@@ -230,6 +230,24 @@ export function pinStage1Bundle(bundle: Stage1Bundle = DEFAULT_STAGE_1_BUNDLE): 
     || snapshot.rules.executionMode.minIndependentSubtasks < 1) {
     throw new Error('minIndependentSubtasks must be a positive integer.');
   }
+  for (const rule of snapshot.rules.riskTriggers) {
+    for (const pattern of rule.textPatterns) {
+      try {
+        new RegExp(pattern, 'i');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`Invalid textPattern in risk trigger '${rule.id}': ${message}`);
+      }
+    }
+    for (const pattern of rule.pathPatterns) {
+      try {
+        new RegExp(pattern, 'i');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`Invalid pathPattern in risk trigger '${rule.id}': ${message}`);
+      }
+    }
+  }
   const bundleSha256 = hashStage1Bundle(snapshot);
   return deepFreeze({
     versions: { ...snapshot.versions },

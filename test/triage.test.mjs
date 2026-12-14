@@ -365,3 +365,29 @@ test('a changed rule/routing table affects only new Runs while active Runs keep 
   assert.equal(view1.decisions[0].inputs.jiraKey, 'PILOT-30');
   assert.equal(view1.decisions[1].outcome.mode, 'subagent-driven');
 });
+
+test('pinStage1Bundle rejects malformed risk regexes before persisting a pin', async () => {
+  const { defaultStage1Bundle, pinStage1Bundle } = await import('../dist/triage-rules.js');
+  const { createTriageRunner, inMemoryTriageStore } = await import('../dist/triage-store.js');
+
+  const brokenText = defaultStage1Bundle();
+  brokenText.rules.riskTriggers[0].textPatterns.push('[unclosed');
+  assert.throws(() => pinStage1Bundle(brokenText), /Invalid textPattern in risk trigger 'authorization'/);
+
+  const brokenPath = defaultStage1Bundle();
+  brokenPath.rules.riskTriggers[0].pathPatterns.push('(unclosed');
+  assert.throws(() => pinStage1Bundle(brokenPath), /Invalid pathPattern in risk trigger 'authorization'/);
+
+  let current = brokenText;
+  const store = inMemoryTriageStore();
+  const runner = createTriageRunner(store, () => current);
+  const run = { jiraKey: 'PILOT-31', run: 1, workflowId: 'lead/PILOT-31/1', executionId: 'exec-31' };
+  const task = { jiraKey: 'PILOT-31', title: 'Regular change', workType: 'standard-feature' };
+
+  await assert.rejects(() => runner.runTriage(run, task), /Invalid textPattern/);
+  assert.equal(await store.getPinnedBundle(run), null);
+
+  current = defaultStage1Bundle();
+  const recovered = await runner.runTriage(run, task);
+  assert.equal(recovered.pinned.versions.rules, 'stage1-rules@1.0.0');
+});

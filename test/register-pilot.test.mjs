@@ -94,6 +94,13 @@ test('an eligible repository without queue configuration does not fall back', (t
   assert.ok(result.record.readiness.issues.some(({ code }) => code === 'merge-queue-not-configured'));
 });
 
+test('recognizes the native queue configured through classic branch protection', (t) => {
+  const result = operator(t)('classic-queue');
+  assert.equal(result.exit, 0);
+  assert.equal(result.record.readiness.canAcceptWork, true);
+  assert.equal(result.record.readiness.mergeQueue.path, 'native');
+});
+
 test('a temporary branch rules failure does not change known merge queue eligibility or allow work', (t) => {
   const result = operator(t)('outage');
   assert.equal(result.exit, 1);

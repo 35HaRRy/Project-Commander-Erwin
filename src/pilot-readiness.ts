@@ -20,11 +20,13 @@ class ProbeError extends Error {
 type Api = ReturnType<typeof api>;
 
 function api(base: string, headers: Record<string, string>) {
-  return async (path: string, code: string, allowNotFound = false) => {
+  return async (path: string, code: string, allowNotFound = false, body?: object) => {
     let response: Response;
     try {
       response = await fetch(base + path, {
-        headers, redirect: 'error', signal: AbortSignal.timeout(8_000),
+        headers: body ? { ...headers, 'Content-Type': 'application/json' } : headers,
+        redirect: 'error', signal: AbortSignal.timeout(8_000),
+        ...(body && { method: 'POST', body: JSON.stringify(body) }),
       });
     } catch {
       throw new ProbeError({ code, category: 'temporary', detail: 'The API request failed or timed out.' });
@@ -48,6 +50,21 @@ function api(base: string, headers: Record<string, string>) {
 
 function inconclusive(code: string, detail: string): never {
   throw new ProbeError({ code, category: 'inconclusive', detail });
+}
+
+async function hasClassicMergeQueue(github: Api, repository: string, branch: string) {
+  const [owner, name] = repository.split('/');
+  const result = await github('/graphql', 'merge-queue-configuration', false, {
+    query: `query ($owner: String!, $name: String!, $branch: String!) {
+      repository(owner: $owner, name: $name) { mergeQueue(branch: $branch) { id } }
+    }`,
+    variables: { owner, name, branch },
+  });
+  const queue = result?.data?.repository?.mergeQueue;
+  if (result?.errors?.length || (queue !== null && typeof queue?.id !== 'string')) {
+    inconclusive('merge-queue-configuration', 'GitHub did not confirm the default branch merge queue configuration.');
+  }
+  return queue !== null;
 }
 
 async function collect<T>(
@@ -204,7 +221,9 @@ export async function inspectPilot(project: PilotProject, env: NodeJS.ProcessEnv
       }
       const requirements = await branchRequirements(github, repo, branchName);
       requiredChecks = requirements.checks;
-      if (requirements.native && repository.owner?.type === 'Organization') eligibility = 'eligible';
+      const native = requirements.native || (repository.owner?.type === 'Organization' && eligibility !== 'ineligible'
+        && await hasClassicMergeQueue(github, project.repository, defaultBranch));
+      if (native && repository.owner?.type === 'Organization') eligibility = 'eligible';
       if (eligibility === 'unknown') {
         recordError(eligibilityError ?? new ProbeError({
           code: 'merge-queue-eligibility', category: 'inconclusive',
@@ -212,14 +231,14 @@ export async function inspectPilot(project: PilotProject, env: NodeJS.ProcessEnv
         }), 'merge-queue-eligibility');
       }
       if (!requiredChecks.length) configuration('required-checks-missing', 'The default branch has no required checks.');
-      if (eligibility === 'eligible' && !requirements.native) {
+      if (eligibility === 'eligible' && !native) {
         configuration('merge-queue-not-configured', 'Enable GitHub Merge Queue on the default branch.');
       }
       if (eligibility === 'ineligible' && !requirements.strict) {
         configuration('strict-checks-missing', 'Require up-to-date branches for serialized merges.');
       }
       if (requiredChecks.length) {
-        if (eligibility === 'eligible' && requirements.native) path = 'native';
+        if (eligibility === 'eligible' && native) path = 'native';
         if (eligibility === 'ineligible' && requirements.strict) path = 'serialized';
       }
       if (requiredChecks.length) {

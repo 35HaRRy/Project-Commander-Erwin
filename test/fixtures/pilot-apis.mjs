@@ -14,11 +14,18 @@ globalThis.fetch = async (url, options) => {
   assert.equal(options.headers.Authorization, 'Bearer fixture-github');
 
   const native = scenario === 'native' || scenario === 'queue-not-configured';
+  if (pathname === '/graphql') {
+    assert.equal(options.method, 'POST');
+    assert.deepEqual(JSON.parse(options.body).variables, { owner: 'example', name: 'pilot', branch: 'main' });
+    return Response.json({
+      data: { repository: { mergeQueue: scenario === 'classic-queue' ? { id: 'queue' } : null } },
+    });
+  }
   const repo = '/repos/example/pilot';
   if (pathname === repo) {
     return Response.json({
       default_branch: 'main', visibility: 'public',
-      owner: { type: native ? 'Organization' : 'User', login: 'example' },
+      owner: { type: native || scenario === 'classic-queue' ? 'Organization' : 'User', login: 'example' },
       permissions: { push: true },
     });
   }

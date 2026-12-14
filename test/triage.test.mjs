@@ -391,3 +391,25 @@ test('pinStage1Bundle rejects malformed risk regexes before persisting a pin', a
   const recovered = await runner.runTriage(run, task);
   assert.equal(recovered.pinned.versions.rules, 'stage1-rules@1.0.0');
 });
+
+test('secret-files text trigger matches standalone dotenv mentions without affectedPaths', async () => {
+  const { pinStage1Bundle } = await import('../dist/triage-rules.js');
+  const { triageTask } = await import('../dist/triage.js');
+  const pinned = pinStage1Bundle();
+
+  const { outcome } = triageTask({
+    jiraKey: 'PILOT-32',
+    title: 'Update .env.production',
+    workType: 'standard-feature',
+  }, pinned);
+
+  assert.equal(outcome.risk.isRisky, true);
+  assert.equal(outcome.risk.label, 'risk');
+  assert.equal(outcome.risk.requiresPlanApproval, true);
+  assert.equal(outcome.risk.requiresTestWriter, true);
+  assert.deepEqual(
+    outcome.risk.matchedTriggers.map((t) => t.id),
+    ['secret-files'],
+  );
+  assert.ok(outcome.risk.matchedTriggers[0].evidence.includes('text:.env.production'));
+});

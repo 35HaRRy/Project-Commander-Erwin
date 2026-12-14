@@ -130,7 +130,8 @@ const DEFAULT_STAGE_1_BUNDLE: Stage1Bundle = {
         id: 'secret-files',
         description: 'Touches files containing secrets, keys, or credentials',
         textPatterns: [
-          '\\b(?:secret(?:s)?\\s+(?:file|key|config)|\\.env(?:\\.[a-z0-9_-]+)?|private[- ]key|signing[- ]key|api[- ]key|credential(?:s)?\\s+file|vault\\s+secret)\\b',
+          '\\b(?:secret(?:s)?\\s+(?:file|key|config)|private[- ]key|signing[- ]key|api[- ]key|credential(?:s)?\\s+file|vault\\s+secret)\\b',
+          '(?:^|[^a-z0-9_])(\\.env(?:\\.[a-z0-9_-]+)?)\\b',
         ],
         pathPatterns: [
           '(?:^|/)\\.env(?:\\.[^/]+)?$',

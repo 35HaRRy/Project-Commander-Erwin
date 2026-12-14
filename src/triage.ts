@@ -148,7 +148,7 @@ function classifyRisk(input: NormalizedTriageInput, bundle: Stage1Bundle): RiskC
     const evidence: string[] = [];
     for (const pattern of rule.textPatterns) {
       const match = new RegExp(pattern, 'i').exec(textCorpus);
-      if (match) evidence.push(`text:${match[0]}`);
+      if (match) evidence.push(`text:${(match[1] ?? match[0]).trim()}`);
     }
     for (const path of input.affectedPaths) {
       if (rule.pathPatterns.some((pattern) => new RegExp(pattern, 'i').test(path))) {

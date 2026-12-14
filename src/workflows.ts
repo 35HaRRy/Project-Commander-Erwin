@@ -13,7 +13,7 @@ export async function lead(input: Simulation): Promise<void> {
   const { workflowId, runId } = workflowInfo();
   const identity = { jiraKey: input.jiraKey, run: input.run, workflowId, executionId: runId };
   for (const [index, step] of steps.entries()) {
-    await simulateStep(identity, index + 1, step, input.scenario ?? 'success');
+    await simulateStep(identity, index + 1, step, input.scenario ?? 'success', input.task, input.plan);
   }
 }
 

@@ -6,6 +6,13 @@ import { taskQueue } from './contracts';
 import { createJiraActivities } from './jira-activities';
 import { jiraRunStore } from './jira-runs';
 import { jiraFieldPattern } from './jira-webhook';
+import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
+
+function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stage1Bundle> {
+  const path = env.STAGE1_BUNDLE_PATH;
+  if (!path) return () => defaultStage1Bundle();
+  return async () => JSON.parse(await readFile(path, 'utf8')) as Stage1Bundle;
+}
 
 function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv) {
   if (!env.JIRA_PILOT_RECORD) return {};
@@ -36,7 +43,7 @@ async function main() {
       connection,
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
-      activities: { ...createActivities(pool), ...jiraActivities(pool, process.env) },
+      activities: { ...createActivities(pool, bundleLoader(process.env)), ...jiraActivities(pool, process.env) },
     });
     await worker.run();
   } finally {

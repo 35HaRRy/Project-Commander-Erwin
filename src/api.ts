@@ -5,10 +5,54 @@ import { jiraDeliverySignal, scenarios, taskQueue, workflowIdFor, type Simulatio
 import { findRecordedExecution, readTimeline } from './events';
 import { findJiraExecution } from './jira-runs';
 import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
+import { pgTriageStore } from './triage-store';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9}$' };
 const run = { type: 'integer', minimum: 1, maximum: 2_147_483_647 };
+const taskSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    title: { type: 'string', minLength: 1, maxLength: 500 },
+    description: { type: 'string', maxLength: 10_000 },
+    labels: { type: 'array', maxItems: 50, items: { type: 'string', minLength: 1, maxLength: 100 } },
+    workType: { type: 'string', minLength: 1, maxLength: 100 },
+    affectedPaths: { type: 'array', maxItems: 200, items: { type: 'string', minLength: 1, maxLength: 500 } },
+    estimatedFileCount: { type: 'integer', minimum: 0, maximum: 100_000 },
+    project: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        confidential: { type: 'boolean' },
+        permittedProviders: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 100 } },
+      },
+    },
+  },
+};
+const planSchema = {
+  type: 'object',
+  required: ['subtasks'],
+  additionalProperties: false,
+  properties: {
+    subtasks: {
+      type: 'array',
+      maxItems: 100,
+      items: {
+        type: 'object',
+        required: ['id'],
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', minLength: 1, maxLength: 100 },
+          files: { type: 'array', maxItems: 100, items: { type: 'string', minLength: 1, maxLength: 500 } },
+          module: { type: 'string', minLength: 1, maxLength: 100 },
+          dependsOn: { type: 'array', maxItems: 50, items: { type: 'string', minLength: 1, maxLength: 100 } },
+          needsSeparateContext: { type: 'boolean' },
+        },
+      },
+    },
+  },
+};
 
 async function main() {
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
@@ -43,9 +87,13 @@ async function main() {
     });
   }
 
+  const triageStore = pgTriageStore(pool);
+
   app.get('/health', async () => {
     await Promise.all([
       pool.query('SELECT 1 FROM lead_events LIMIT 0'),
+      pool.query('SELECT 1 FROM run_pinned_versions LIMIT 0'),
+      pool.query('SELECT 1 FROM triage_decisions LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
       ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
     ]);
@@ -58,7 +106,13 @@ async function main() {
         type: 'object',
         required: ['jiraKey', 'run'],
         additionalProperties: false,
-        properties: { jiraKey, run, scenario: { type: 'string', enum: scenarios } },
+        properties: {
+          jiraKey,
+          run,
+          scenario: { type: 'string', enum: scenarios },
+          task: taskSchema,
+          plan: planSchema,
+        },
       },
     },
   }, async (request, reply) => {
@@ -89,6 +143,16 @@ async function main() {
     const runNumber = Number(request.params.run);
     if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
     return readTimeline(pool, { jiraKey: request.params.jiraKey, run: runNumber });
+  });
+
+  app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/triage', {
+    schema: { params: { type: 'object', properties: { jiraKey, run: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } } } },
+  }, async (request, reply) => {
+    const runNumber = Number(request.params.run);
+    if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
+    const record = await triageStore.readRunTriage({ jiraKey: request.params.jiraKey, run: runNumber });
+    if (!record) return reply.code(404).send({ message: 'No triage record found for this Run' });
+    return record;
   });
 
   app.addHook('onClose', async () => { await Promise.all([pool.end(), connection.close()]); });

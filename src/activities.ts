@@ -1,7 +1,9 @@
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
-import type { RunIdentity, Simulation, Step } from './contracts';
+import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, Step } from './contracts';
 import { recordOutcome, recordStart } from './events';
+import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
+import { createTriageRunner, pgTriageStore } from './triage-store';
 
 const simulatedOutcomes: Record<Step, string> = {
   intake: 'Simulated acceptance of a ready synthetic Jira Task',
@@ -17,12 +19,43 @@ const simulatedOutcomes: Record<Step, string> = {
   close: 'Simulated Done; no Jira update sent',
 };
 
-export function createActivities(pool: Pool) {
+export function createActivities(
+  pool: Pool,
+  getCurrentBundle: () => Stage1Bundle | Promise<Stage1Bundle> = () => defaultStage1Bundle(),
+) {
+  const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
   return {
-    async simulateStep(run: RunIdentity, index: number, step: Step, scenario: NonNullable<Simulation['scenario']>) {
+    async simulateStep(
+      run: RunIdentity,
+      index: number,
+      step: Step,
+      scenario: NonNullable<Simulation['scenario']>,
+      task?: SimulatedTaskInput,
+      plan?: SimulatedPlanInput,
+    ) {
       await recordStart(pool, run, index, step);
       const fail = step === 'implement' && scenario === 'fail';
-      const detail = fail ? 'Simulated implementation failure' : simulatedOutcomes[step];
+      let detail = fail ? 'Simulated implementation failure' : simulatedOutcomes[step];
+      if (!fail && step === 'triage') {
+        const { outcome } = await triageRunner.runTriage(run, {
+          jiraKey: run.jiraKey,
+          title: task?.title ?? `Simulated Task ${run.jiraKey}`,
+          description: task?.description,
+          labels: task?.labels,
+          workType: task?.workType ?? 'standard-feature',
+          affectedPaths: task?.affectedPaths,
+          estimatedFileCount: task?.estimatedFileCount,
+          project: task?.project,
+        });
+        detail = outcome.summary;
+      } else if (!fail && step === 'plan') {
+        const { outcome } = await triageRunner.runPlanReassessment(
+          run,
+          plan ?? { subtasks: [{ id: 'subtask-1', files: ['src/simulated.ts'] }] },
+        );
+        const change = outcome.changed ? `changed from ${outcome.previousMode}` : 'unchanged';
+        detail = `Simulated specification prepared; execution mode reassessed to ${outcome.mode} (${change})`;
+      }
       await recordOutcome(pool, run, index, fail ? 'failed' : 'succeeded', detail);
       if (fail) throw ApplicationFailure.nonRetryable(detail, 'SimulationFailure');
       const context = Context.current();

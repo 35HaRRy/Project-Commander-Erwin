@@ -100,6 +100,28 @@ test('smoke: validates intake and completes the eleven simulated steps once per 
   console.table(rows.filter(({ outcome }) => outcome !== 'started').map(({ step, outcome, occurredAt, durationMs }) => ({ step, outcome, occurredAt, durationMs })));
 });
 
+test('smoke: returns the original execution after Temporal removes its history', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
+  const original = await start(`EXPIRED-${suffix}`, 1);
+  const rows = await until(() => events(original), (timeline) => timeline.length >= 22);
+  const workflow = ['exec', '-T', 'temporal', 'temporal', 'workflow'];
+  const target = ['--address', 'temporal:7233', '--workflow-id', original.workflowId, '--command-timeout', '15s'];
+  compose(...workflow, 'result', ...target, '--run-id', original.executionId);
+  compose(...workflow, 'delete', ...target, '--run-id', original.executionId);
+  await until(() => {
+    try {
+      execFileSync('docker', ['compose', ...workflow, 'describe', ...target], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000,
+      });
+      return false;
+    } catch (error) {
+      assert.match(String(error.stderr), /not found/i);
+      return true;
+    }
+  }, Boolean);
+  assert.deepEqual(await start(original.jiraKey, original.run), original);
+  assert.deepEqual(await events(original), rows);
+});
+
 test('replay: retries a committed Activity after a worker crash and isolates a failed Run', { skip: process.env.REPLAY_CHECK !== '1' }, async () => {
   const replay = await start(`REPLAY-${suffix}`, 1, 'retry');
   const committed = await until(() => events(replay), (timeline) =>

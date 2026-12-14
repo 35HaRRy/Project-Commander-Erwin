@@ -2,7 +2,7 @@ import { Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReu
 import Fastify from 'fastify';
 import { Pool } from 'pg';
 import { scenarios, taskQueue, workflowIdFor, type Simulation } from './contracts';
-import { readTimeline } from './events';
+import { findRecordedExecution, readTimeline } from './events';
 import type { lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9}$' };
@@ -31,18 +31,20 @@ async function main() {
   }, async (request, reply) => {
     const input = request.body;
     const workflowId = workflowIdFor(input);
-    let executionId: string;
-    try {
-      const handle = await temporal.workflow.start<typeof lead>('lead', {
-        args: [input],
-        taskQueue,
-        workflowId,
-        workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
-      });
-      executionId = handle.firstExecutionRunId;
-    } catch (error) {
-      if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
-      executionId = (await temporal.workflow.getHandle(workflowId).describe()).runId;
+    let executionId = await findRecordedExecution(pool, input, workflowId);
+    if (!executionId) {
+      try {
+        const handle = await temporal.workflow.start<typeof lead>('lead', {
+          args: [input],
+          taskQueue,
+          workflowId,
+          workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+        });
+        executionId = handle.firstExecutionRunId;
+      } catch (error) {
+        if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+        executionId = (await temporal.workflow.getHandle(workflowId).describe()).runId;
+      }
     }
     request.log.info({ jiraKey: input.jiraKey, workflowId, executionId }, 'Simulated Run accepted');
     return reply.code(202).send({ jiraKey: input.jiraKey, run: input.run, workflowId, executionId });

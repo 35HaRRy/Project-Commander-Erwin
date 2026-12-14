@@ -26,7 +26,7 @@ curl -fsS http://127.0.0.1:3000/simulated-runs \
 curl -fsS http://127.0.0.1:3000/simulated-runs/DEMO-123/1/events
 ```
 
-Intake returns HTTP 202 with the Jira key, Run number, workflow ID, and Temporal execution ID. The workflow ID is stable per Jira key and Run; duplicate submissions keep the first scenario. Poll the timeline until the last event is `close / succeeded`. The API reads PostgreSQL, not Temporal, for this timeline; an empty array means no events have been recorded for that key and Run yet.
+Intake returns HTTP 202 with the Jira key, Run number, workflow ID, and Temporal execution ID. The workflow ID is stable per Jira key and Run; duplicate submissions return the existing identity and keep the first scenario. Once an event is recorded, this also works after Temporal expires its history. Poll the timeline until the last event is `close / succeeded`. The API reads PostgreSQL, not Temporal, for this timeline; an empty array means no events have been recorded for that key and Run yet.
 
 Each event has the Task and Run identity, workflow and execution IDs, step name and ordinal, outcome, UTC timestamp, duration in milliseconds for terminal outcomes, and a simulation label and detail. Only the worker writes events. Its database role cannot update, delete, or truncate the table; retries use an insert-on-conflict key that preserves the first start and terminal outcome for a step.
 

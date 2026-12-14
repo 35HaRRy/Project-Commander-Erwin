@@ -1,6 +1,16 @@
 import type { Pool } from 'pg';
 import type { RunIdentity, RunKey, Step } from './contracts';
 
+export async function findRecordedExecution(pool: Pool, run: RunKey, workflowId: string): Promise<string | undefined> {
+  const { rows } = await pool.query<{ executionId: string }>(
+    `SELECT execution_id AS "executionId" FROM lead_events
+     WHERE jira_key = $1 AND run = $2 AND workflow_id = $3
+       AND step_number = 1 AND outcome = 'started'`,
+    [run.jiraKey, run.run, workflowId],
+  );
+  return rows[0]?.executionId;
+}
+
 export function recordStart(pool: Pool, run: RunIdentity, index: number, step: Step) {
   return pool.query(
     `INSERT INTO lead_events

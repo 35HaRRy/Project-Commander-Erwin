@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import { Client, Connection, WorkflowFailedError } from '@temporalio/client';
+import { Worker } from '@temporalio/worker';
+import { steps } from './contracts';
+
+async function main() {
+  const [workflowId, executionId, failedId, independentId] = process.argv.slice(2);
+  assert.ok(workflowId && executionId && failedId && independentId, 'Expected workflow ID, execution ID, failed ID and independent ID');
+  const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
+  try {
+    const { workflow } = new Client({ connection });
+    const resumed = workflow.getHandle(workflowId, executionId);
+    await Promise.all([
+      resumed.result(),
+      assert.rejects(workflow.getHandle(failedId).result(), WorkflowFailedError),
+      workflow.getHandle(independentId).result(),
+    ]);
+    const history = await resumed.fetchHistory();
+    const events = history.events ?? [];
+    const attempts = events.filter((event) => event.activityTaskStartedEventAttributes)
+      .map((event) => event.activityTaskStartedEventAttributes?.attempt);
+    const implementIndex = steps.indexOf('implement');
+    assert.equal(attempts.length, steps.length);
+    assert.deepEqual(attempts, steps.map((_, index) => index === implementIndex ? 2 : 1));
+    await Worker.runReplayHistory({ workflowsPath: require.resolve('./workflows') }, history, workflowId);
+    console.log(`Temporal history replay passed for ${workflowId} (${executionId}); implement succeeded on attempt ${attempts[implementIndex]}`);
+  } finally {
+    await connection.close();
+  }
+}
+
+main().catch((error: unknown) => {
+  console.error(error);
+  process.exitCode = 1;
+});

@@ -1,9 +1,11 @@
 import { Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy } from '@temporalio/client';
 import Fastify from 'fastify';
 import { Pool } from 'pg';
-import { scenarios, taskQueue, workflowIdFor, type Simulation } from './contracts';
+import { jiraDeliverySignal, scenarios, taskQueue, workflowIdFor, type Simulation } from './contracts';
 import { findRecordedExecution, readTimeline } from './events';
-import type { lead } from './workflows';
+import { findJiraExecution } from './jira-runs';
+import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
+import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9}$' };
 const run = { type: 'integer', minimum: 1, maximum: 2_147_483_647 };
@@ -15,8 +17,38 @@ async function main() {
   const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
   pool.on('error', (err: Error) => app.log.error({ err }, 'Idle PostgreSQL connection lost'));
 
+  const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
+  if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
+    if (!JIRA_WEBHOOK_SECRET || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
+      throw new Error('Set JIRA_WEBHOOK_SECRET and a valid JIRA_RUN_FIELD together to enable Jira intake.');
+    }
+    await app.register(registerJiraWebhook, {
+      secret: JIRA_WEBHOOK_SECRET,
+      runField: JIRA_RUN_FIELD,
+      async routeRun(input) {
+        if (await findJiraExecution(pool, input)) return;
+        const workflowId = `jira-lead/${input.jiraKey}/${input.run}`;
+        try {
+          await temporal.workflow.signalWithStart<typeof jiraLead>('jiraLead', {
+            args: [input],
+            taskQueue,
+            workflowId,
+            workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
+            signal: jiraDeliverySignal,
+          });
+        } catch (error) {
+          if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+        }
+      },
+    });
+  }
+
   app.get('/health', async () => {
-    await Promise.all([pool.query('SELECT 1 FROM lead_events LIMIT 0'), connection.workflowService.getSystemInfo({})]);
+    await Promise.all([
+      pool.query('SELECT 1 FROM lead_events LIMIT 0'),
+      connection.workflowService.getSystemInfo({}),
+      ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
+    ]);
     return { status: 'ok' };
   });
 

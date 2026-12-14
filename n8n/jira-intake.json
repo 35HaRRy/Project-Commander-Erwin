@@ -1,0 +1,63 @@
+{
+  "name": "Erwin Jira intake",
+  "nodes": [
+    {
+      "id": "a546dba9-b39b-46a1-878d-a6ad2e42840a",
+      "webhookId": "22f328c7-b180-4e81-a8c3-68095732bad7",
+      "name": "Jira webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [0, 0],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "jira-intake",
+        "responseMode": "responseNode",
+        "options": { "rawBody": true }
+      }
+    },
+    {
+      "id": "c0fac237-80a5-4660-a8a6-86ad91d6b400",
+      "name": "Forward raw delivery",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "http://api:3000/webhooks/jira",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-hub-signature", "value": "={{ $json.headers['x-hub-signature'] ?? '' }}" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {
+          "timeout": 10000,
+          "response": { "response": { "fullResponse": true, "neverError": true, "responseFormat": "text" } }
+        }
+      }
+    },
+    {
+      "id": "43295546-86a4-4daf-9080-f3c10aa5d128",
+      "name": "Return delivery status",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [480, 0],
+      "parameters": { "respondWith": "noData", "options": { "responseCode": "={{ $json.statusCode }}" } }
+    }
+  ],
+  "connections": {
+    "Jira webhook": { "main": [[{ "node": "Forward raw delivery", "type": "main", "index": 0 }]] },
+    "Forward raw delivery": { "main": [[{ "node": "Return delivery status", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  }
+}

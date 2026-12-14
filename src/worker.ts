@@ -1,7 +1,31 @@
+import { readFile } from 'node:fs/promises';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { Pool } from 'pg';
 import { createActivities } from './activities';
 import { taskQueue } from './contracts';
+import { createJiraActivities } from './jira-activities';
+import { jiraRunStore } from './jira-runs';
+import { jiraFieldPattern } from './jira-webhook';
+
+function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv) {
+  if (!env.JIRA_PILOT_RECORD) return {};
+  const path = env.JIRA_PILOT_RECORD;
+  const { JIRA_RUN_FIELD, JIRA_STEP_FIELD, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, TEMPORAL_UI_URL } = env;
+  if (!JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD) || !JIRA_STEP_FIELD
+    || !jiraFieldPattern.test(JIRA_STEP_FIELD) || JIRA_STEP_FIELD === JIRA_RUN_FIELD
+    || !JIRA_EMAIL || !JIRA_API_TOKEN || !TEMPORAL_UI_URL
+    || (JIRA_CLOUD_ID && !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(JIRA_CLOUD_ID))) {
+    throw new Error('Jira intake requires valid Jira fields, credentials, and Temporal UI URL.');
+  }
+  const ui = URL.parse(TEMPORAL_UI_URL);
+  if (!ui || !['https:', 'http:'].includes(ui.protocol) || ui.username || ui.password || ui.search || ui.hash) {
+    throw new Error('TEMPORAL_UI_URL must be an HTTP(S) URL without credentials, query or fragment.');
+  }
+  return createJiraActivities({
+    runField: JIRA_RUN_FIELD, stepField: JIRA_STEP_FIELD, temporalUi: ui.href.replace(/\/$/, ''),
+    authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'), cloudId: JIRA_CLOUD_ID,
+  }, jiraRunStore(pool), async () => JSON.parse(await readFile(path, 'utf8')));
+}
 
 async function main() {
   const connection = await NativeConnection.connect({ address: process.env.TEMPORAL_ADDRESS });
@@ -12,7 +36,7 @@ async function main() {
       connection,
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
-      activities: createActivities(pool),
+      activities: { ...createActivities(pool), ...jiraActivities(pool, process.env) },
     });
     await worker.run();
   } finally {

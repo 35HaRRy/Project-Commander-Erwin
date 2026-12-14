@@ -1,0 +1,16 @@
+services:
+  api:
+    environment:
+      JIRA_WEBHOOK_SECRET: ${JIRA_WEBHOOK_SECRET:?Set the Jira webhook signing secret}
+      JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:?Set the Jira Run number field ID}
+  worker:
+    environment:
+      JIRA_PILOT_RECORD: /pilot/pilot-record.json
+      JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:?Set the Jira Run number field ID}
+      JIRA_STEP_FIELD: ${JIRA_STEP_FIELD:?Set the Jira step field ID}
+      JIRA_EMAIL: ${JIRA_EMAIL:?Set the Jira integration account email}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:?Set the Jira integration token}
+      JIRA_CLOUD_ID: ${JIRA_CLOUD_ID:-}
+      TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:?Set the operator-accessible Temporal UI URL}
+    volumes:
+      - ${JIRA_PILOT_DIR:?Set the directory containing pilot-record.json}:/pilot:ro

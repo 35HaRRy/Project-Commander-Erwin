@@ -8,7 +8,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src test",
-    "test": "npm run test:pilot && node --test test/compose.test.mjs",
+    "test": "npm run test:pilot && node --test test/jira-intake.test.mjs test/compose.test.mjs",
     "test:pilot": "npm run build && node --test test/register-pilot.test.mjs",
     "test:replay": "REPLAY_CHECK=1 node --test test/compose.test.mjs"
   },

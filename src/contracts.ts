@@ -15,6 +15,7 @@ export const steps = [
 export type Step = (typeof steps)[number];
 export const scenarios = ['success', 'fail', 'retry'] as const;
 export const taskQueue = 'simulated-lead';
+export const jiraDeliverySignal = 'jiraDelivery';
 
 export interface RunKey {
   jiraKey: string;

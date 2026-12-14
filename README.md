@@ -35,6 +35,7 @@ Development follows a vertical-slice principle: **start with a single task, end-
 
 - [Run a simulated Task locally](docs/local-simulation.md) — Compose startup, PostgreSQL timeline, smoke check, and worker-restart replay.
 - [Register the pilot project](docs/pilot-registration.md) — Local setup and GitHub/Jira readiness checks.
+- [Enable Jira intake](docs/jira-intake.md) — Signed n8n webhook, Run identity and Jira status projection.
 - [Project Brief](docs/PC%20Erwin.md) — full scope, architecture, task lifecycle, roles, routing, budget, memory, and operations.
 - [Architecture Decision Records (ADRs)](docs/architecture/) — rationale behind key system design decisions.
 - [Detailed Roadmap (TR)](docs/02-pc-erwin-yol-haritasi.md) — phase-by-phase breakdown, exit criteria, and estimated timeline.

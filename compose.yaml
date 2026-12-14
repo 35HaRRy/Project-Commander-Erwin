@@ -8,6 +8,7 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql
       - ./db/001-events.sql:/docker-entrypoint-initdb.d/001-events.sql:ro
+      - ./db/002-jira-runs.sql:/docker-entrypoint-initdb.d/002-jira-runs.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s

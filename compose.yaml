@@ -11,6 +11,7 @@ services:
       - ./db/002-jira-runs.sql:/docker-entrypoint-initdb.d/002-jira-runs.sql:ro
       - ./db/003-triage-decisions.sql:/docker-entrypoint-initdb.d/003-triage-decisions.sql:ro
       - ./db/004-human-decisions.sql:/docker-entrypoint-initdb.d/004-human-decisions.sql:ro
+      - ./db/005-lead-event-duration.sql:/docker-entrypoint-initdb.d/005-lead-event-duration.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s

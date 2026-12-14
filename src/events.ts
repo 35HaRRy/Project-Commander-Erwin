@@ -44,7 +44,7 @@ export async function readTimeline(pool: Pool, run: RunKey) {
   const result = await pool.query(
     `SELECT jira_key AS "jiraKey", run, workflow_id AS "workflowId", execution_id AS "executionId",
             step_number AS "stepNumber", step, outcome, occurred_at AS "occurredAt",
-            duration_ms AS "durationMs", simulated, detail
+            duration_ms::double precision AS "durationMs", simulated, detail
      FROM lead_events
      WHERE jira_key = $1 AND run = $2
      ORDER BY step_number, (outcome = 'started') DESC`,

@@ -146,14 +146,22 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
 
   await start(2);
   state = await until(() => json(fake), (row) => row.deliveries.length === 3);
+  compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-v', 'ON_ERROR_STOP=1', '-c',
+    "UPDATE lead_events SET occurred_at = clock_timestamp() - interval '26 days' "
+      + "WHERE jira_key = 'DEMO-7' AND run = 2 AND step = 'human-approval' AND outcome = 'started'");
   const reject = state.deliveries[2].blocks.find(({ type }) => type === 'actions').elements[1];
   const opened = await click(reject);
   assert.equal(opened.status, 200, await opened.text());
   state = await until(() => json(fake), (row) => row.modals.length === 1);
   const view = { ...state.modals[0].view, state: { values: { reason: { reason: { value: 'Please revise' } } } } };
   const rejected = await interact({ type: 'view_submission', view });
-  assert.equal(rejected.status, 200, await rejected.text());
-  await until(() => events(2), (rows) => rows.at(-1)?.detail === 'Simulated decision: reject');
+  const rejectionBody = await rejected.text();
+  assert.equal(rejected.status, 200, rejectionBody);
+  assert.deepEqual(JSON.parse(rejectionBody), { response_action: 'clear' });
+  const delayed = await until(() => events(2), (rows) => rows.at(-1)?.detail === 'Simulated decision: reject');
+  assert.ok(delayed.at(-1).durationMs > 2_147_483_647);
+  assert.equal(delayed.at(-1).durationMs,
+    Date.parse(delayed.at(-1).occurredAt) - Date.parse(delayed.at(-2).occurredAt));
   const audit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT run, actor, action, coalesce(reason, ''), decided_at IS NOT NULL FROM human_decisions ORDER BY run");
   assert.equal(audit.trim(), '1|U123456|approve||t\n2|U123456|reject|Please revise|t');

@@ -11,10 +11,11 @@ An unanswered request stays pending indefinitely. The Lead reminds at 24 hours a
 1. Install a Slack app in the test workspace with the bot scopes `im:write` and `chat:write`, and enable Interactivity. Identify the workspace ID and the supervisor's Slack user ID.
 2. Import both [delivery](../n8n/slack-decision-delivery.json) and [interactions](../n8n/slack-decision-interactions.json) into n8n. On the delivery webhook configure a Header Auth credential named `Authorization` with value `Bearer <delivery token>`. On the three Slack Web API request nodes configure a separate Header Auth credential with value `Bearer <Slack bot token>`. Publish both workflows.
 3. Route only `POST /webhook/slack-decision-interactions` through HTTPS from Slack to n8n. Set the Slack Interactivity Request URL to that route. Keep the delivery webhook, Fastify API, n8n editor, and Temporal internal. The interaction workflow forwards the original form bytes and Slack signature; Fastify verifies them and checks the workspace and supervisor before dispatch.
-4. If the local PostgreSQL volume already exists, apply the migration as the local database owner (fresh volumes do this automatically):
+4. If the local PostgreSQL volume already exists, apply the migrations as the local database owner (fresh volumes do this automatically):
 
    ```sh
    docker compose exec -T postgres psql -U erwin -d erwin -v ON_ERROR_STOP=1 < db/004-human-decisions.sql
+   docker compose exec -T postgres psql -U erwin -d erwin -v ON_ERROR_STOP=1 < db/005-lead-event-duration.sql
    ```
 
 5. Supply `SLACK_SIGNING_SECRET`, `SLACK_TEAM_ID`, `SLACK_SUPERVISOR_ID`, and `N8N_DECISION_TOKEN` through the environment. The delivery token must match n8n's delivery credential. Start the local stack with the Slack overlay:

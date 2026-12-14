@@ -157,6 +157,73 @@ test('Jira intake rechecks a Ready update delivered during an in-flight rejectio
   }
 });
 
+test('Stage 1 triage pins versions, logs explanations and reassesses execution mode in PostgreSQL', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
+  const riskyRun = await request('/simulated-runs', {
+    jiraKey: `TRIAGE-${suffix}`,
+    run: 1,
+    task: {
+      title: 'Rotate Stripe payment webhook secret',
+      labels: ['risk'],
+      workType: 'documentation',
+      affectedPaths: ['src/payments/webhook.ts', '.env.production'],
+      project: { confidential: true, permittedProviders: ['opencode', 'sol'] },
+    },
+    plan: { subtasks: [{ id: 's1', files: ['src/payments/webhook.ts'] }] },
+  });
+  assert.equal(riskyRun.status, 202);
+  await until(() => events(riskyRun.body), (timeline) => timeline.length >= 22);
+
+  const riskyTriage = await request(`/runs/${riskyRun.body.jiraKey}/${riskyRun.body.run}/triage`);
+  assert.equal(riskyTriage.status, 200);
+  assert.ok(riskyTriage.body.pinned.versions.rules);
+  assert.ok(riskyTriage.body.pinned.versions.skills);
+  assert.ok(riskyTriage.body.pinned.versions.prompts);
+  assert.ok(riskyTriage.body.pinned.versions.routing);
+  assert.match(riskyTriage.body.pinned.bundleSha256, /^[a-f0-9]{64}$/);
+  assert.equal(riskyTriage.body.decisions.length, 2);
+  const [initial, reassessed] = riskyTriage.body.decisions;
+  assert.equal(initial.decisionPoint, 'triage');
+  assert.equal(initial.outcome.risk.isRisky, true);
+  assert.equal(initial.outcome.risk.preservedHumanRiskLabel, true);
+  assert.ok(initial.outcome.risk.matchedTriggers.some((t) => t.id === 'payments'));
+  assert.ok(initial.outcome.risk.matchedTriggers.some((t) => t.id === 'secret-files'));
+  assert.equal(initial.outcome.routing.requestedTier, 'cheap');
+  assert.equal(initial.outcome.routing.tier, 'mid');
+  assert.equal(initial.outcome.routing.model, 'Sol');
+  assert.equal(reassessed.decisionPoint, 'execution-mode-reassessment');
+  assert.equal(reassessed.outcome.mode, 'subagent-driven');
+
+  const splitRun = await request('/simulated-runs', {
+    jiraKey: `TRIAGE-${suffix}`,
+    run: 2,
+    task: { title: 'Add three independent dashboard panels', workType: 'standard-feature' },
+    plan: {
+      subtasks: [
+        { id: 's1', files: ['src/panel-a.ts'] },
+        { id: 's2', files: ['src/panel-b.ts'] },
+        { id: 's3', files: ['src/panel-c.ts'] },
+      ],
+    },
+  });
+  assert.equal(splitRun.status, 202);
+  await until(() => events(splitRun.body), (timeline) => timeline.length >= 22);
+
+  const splitTriage = await request(`/runs/${splitRun.body.jiraKey}/${splitRun.body.run}/triage`);
+  assert.equal(splitTriage.status, 200);
+  assert.equal(splitTriage.body.decisions[0].outcome.executionMode.mode, 'native');
+  assert.equal(splitTriage.body.decisions[1].outcome.mode, 'subagent-driven');
+  assert.equal(splitTriage.body.decisions[1].outcome.changed, true);
+
+  const canMutateTriage = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT has_table_privilege('event_writer', 'run_pinned_versions', 'UPDATE,DELETE,TRUNCATE') OR has_table_privilege('event_writer', 'triage_decisions', 'UPDATE,DELETE,TRUNCATE')").trim();
+  assert.equal(canMutateTriage, 'f');
+
+  const tableChangeFixture = await readFile(new URL('./fixtures/triage-table-change.mjs', import.meta.url));
+  const pinOutput = execFileSync('docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node',
+    'worker', '--input-type=module', '-'], { input: tableChangeFixture, encoding: 'utf8', timeout: 60_000 });
+  assert.match(pinOutput, /PostgreSQL pin isolation verified/);
+});
+
 test('replay: retries a committed Activity after a worker crash and isolates a failed Run', { skip: process.env.REPLAY_CHECK !== '1' }, async () => {
   const replay = await start(`REPLAY-${suffix}`, 1, 'retry');
   const committed = await until(() => events(replay), (timeline) =>

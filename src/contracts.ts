@@ -22,8 +22,33 @@ export interface RunKey {
   run: number;
 }
 
+export interface SimulatedTaskInput {
+  title?: string;
+  description?: string;
+  labels?: string[];
+  workType?: string;
+  affectedPaths?: string[];
+  estimatedFileCount?: number;
+  project?: {
+    confidential?: boolean;
+    permittedProviders?: string[];
+  };
+}
+
+export interface SimulatedPlanInput {
+  subtasks: {
+    id: string;
+    files?: string[];
+    module?: string;
+    dependsOn?: string[];
+    needsSeparateContext?: boolean;
+  }[];
+}
+
 export interface Simulation extends RunKey {
   scenario?: (typeof scenarios)[number];
+  task?: SimulatedTaskInput;
+  plan?: SimulatedPlanInput;
 }
 
 export interface RunIdentity extends RunKey {

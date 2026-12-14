@@ -293,8 +293,8 @@ export function createTriageRunner(
       inputs: unknown;
       outcome: TriageOutcome;
     }> {
-      const candidate = pinStage1Bundle(await getCurrentBundle());
-      const pinned = await store.pinBundle(run, candidate);
+      const existing = await store.getPinnedBundle(run);
+      const pinned = existing ?? await store.pinBundle(run, pinStage1Bundle(await getCurrentBundle()));
       try {
         const { inputs, outcome } = triageTask(input, pinned);
         await store.recordDecision(run, 'triage', pinned, inputs, outcome);

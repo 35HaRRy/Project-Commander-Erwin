@@ -390,6 +390,11 @@ test('pinStage1Bundle rejects malformed risk regexes before persisting a pin', a
   current = defaultStage1Bundle();
   const recovered = await runner.runTriage(run, task);
   assert.equal(recovered.pinned.versions.rules, 'stage1-rules@1.0.0');
+
+  // Once pinned, a malformed live bundle must not break retries of the already-pinned Run.
+  current = brokenText;
+  const retriedWithBrokenLive = await runner.runTriage(run, task);
+  assert.equal(retriedWithBrokenLive.pinned.bundleSha256, recovered.pinned.bundleSha256);
 });
 
 test('secret-files text trigger matches standalone dotenv mentions without affectedPaths', async () => {

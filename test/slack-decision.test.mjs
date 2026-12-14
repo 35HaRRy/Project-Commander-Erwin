@@ -82,7 +82,10 @@ test('Slack rejection uses a reason modal and stale submissions show the current
   t.after(() => app.close());
   const calls = [];
   await app.register(registerSlackDecision, { secret, supervisor, team, now: () => now * 1000,
-    submit: async (reply) => { calls.push(reply); return { status: 'stale', current: outcome }; } });
+    submit: async (reply) => {
+      calls.push(reply);
+      return { status: calls.length === 1 ? 'stale' : 'accepted', current: outcome };
+    } });
   const modal = (await inject(app, interaction('reject'))).json().open;
   assert.equal(modal.trigger_id, 'modal-trigger');
   assert.deepEqual(JSON.parse(modal.view.private_metadata), binding);
@@ -98,4 +101,7 @@ test('Slack rejection uses a reason modal and stale submissions show the current
   assert.equal(stale.response_action, 'update');
   assert.match(stale.view.blocks[0].text.text, /stale.*approve/i);
   assert.deepEqual(calls, [{ ...binding, actor: supervisor, action: 'reject', reason: 'Please revise' }]);
+  const accepted = await inject(app, rejection);
+  assert.equal(accepted.statusCode, 200);
+  assert.deepEqual(accepted.json().response, { response_action: 'clear' });
 });

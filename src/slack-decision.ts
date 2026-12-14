@@ -171,7 +171,7 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
         return { response: { response_action: 'errors', errors: { reason: 'Enter a reason (1–500 characters).' } } };
       }
       const result = await options.submit({ ...binding, actor, action: 'reject', reason: rawReason.trim() });
-      if (result.status === 'accepted') return { response: {} };
+      if (result.status === 'accepted') return { response: { response_action: 'clear' } };
       return { response: { response_action: 'update', view: {
         type: 'modal', title: plain('Decision status'), close: plain('Close'),
         blocks: [{ type: 'section', text: plain(resultText(result)) }],

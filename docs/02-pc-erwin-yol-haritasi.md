@@ -9,7 +9,7 @@
 
 ```mermaid
 flowchart TB
-  J["Jira<br/>(Ready, disenga yok)"] -->|webhook| N["n8n<br/>(yalnız kenar)"]
+  J["Jira<br/>(Ready, disengaged yok)"] -->|webhook| N["n8n<br/>(yalnız kenar)"]
   N -->|"start(jiraKey)"| T["Temporal<br/>TaskWorkflow"]
   T -->|activity| R["Kural tablosu<br/>(triage / tier / mod)"]
   T -->|activity| WS["Worktree + sandbox<br/>(Docker/WSL, environment.yaml)"]
@@ -62,7 +62,7 @@ flowchart TB
 
 - **ACP client activity'si:** `claude-agent-acp`'yi headless başlatır, `session/update` akışını event log'a yazar, heartbeat gönderir. İzin isteklerini politika tablosuna göre cevaplar veya insana sorar.
 - **Worktree ve sandbox:** Windows'ta Docker veya WSL2 (Devin CLI sandbox'ı Windows'ta yok). Ağ allowlist'i ve fail-closed çalışma: sandbox kurulamazsa adım başlamaz.
-- **Repo başına `environment.yaml`:** `initialize`, `maintenance`, `knowledge`. Build doğrulaması bir activity'dir; kanıtı (test sayıları) log'a yazılır. Başarısız build `disenga` task'ı açar.
+- **Repo başına `environment.yaml`:** `initialize`, `maintenance`, `knowledge`. Build doğrulaması bir activity'dir; kanıtı (test sayıları) log'a yazılır. Başarısız build `disengaged` task'ı açar.
 - **Bütçe:** adım öncesi rezervasyon, bitince gerçek maliyetle mahsup. %80'de uyarı, %100'de dur.
 - Hook'lar: yıkıcı komut engeli (`git-guardrails`), `.env` ve anahtar dosyalarına yazma engeli. Güvenlik yalnız hook'a bırakılmaz, sandbox da uygular.
 
@@ -86,7 +86,7 @@ flowchart TB
 
 - **Reviewer:** salt okunur, **implementer'dan farklı sağlayıcı** (ACP ile `codex-acp` veya OpenCode). Her review **taze bir session**'da başlar (Devin `/loop` deseni).
 - Bağlamı `REVIEW.md`, standartlar ve kabul kriterleri. Çıktı şeması: Approve / Request Changes / Needs Discussion. Bulgular **Blocker / Major / Minor / Nitpick** dereceli ve dosya:satır referanslı.
-- Blocker bulgu çıkarsa implement adımına döner (3 tur). Bloklamayan bulgular takip task'ı olur (`disenga`).
+- Blocker bulgu çıkarsa implement adımına döner (3 tur). Bloklamayan bulgular takip task'ı olur (`disengaged`).
 - **İnsan onayı:** n8n mesajı ve T3 Code. Onay merge'e götürür; red gerekçesiyle implement'e döner.
 - Opsiyonel: **Devin Review'u shadow mode'da** ikinci görüş olarak bağla. Hiçbir zaman kapı olmaz, yalnız sinyal üretir.
 
@@ -127,7 +127,7 @@ flowchart TB
   - `limits`: `spend_per_run`, `rate` (pencere), `queueing`, `batching`.
   - PC Erwin'e özgü ekler: `idempotency_key`, `budget_parent`, `max_rounds`, `escalation`.
 - İlk şablonlar: **Fix CI Failures**, **Weekly Dependency Update**, **Stale PR Cleanup**, **Catch bugs in merged PRs**.
-- **Goal workflow (Bots karşılığı):** epic seviyesinde hedef; ticket önerir ve öneriler `disenga` + "Awaiting human approval" ile açılır.
+- **Goal workflow (Bots karşılığı):** epic seviyesinde hedef; ticket önerir ve öneriler `disengaged` + "Awaiting human approval" ile açılır.
 
 **Çıkış kriteri:** En az iki zamanlanmış automation, bütçe ve rate limit içinde, insan onay kapısıyla çalışıyor.
 

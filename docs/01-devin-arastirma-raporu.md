@@ -219,7 +219,7 @@ Pakette gelen dahili `AGENTS.md`, Desktop'un ajanlarla nasıl konuştuğunu ayr�
 | Worktree/sandbox yaşam döngüsü | Blueprint (`initialize`/`maintenance`/`knowledge`), snapshot | **Geliştirerek kullan.** `environment.yaml` bu üç bölümle. |
 | Append-only olay günlüğü | OTel olayları, `event_ts` olay akışı | **Kullan** (şema). OTel olay adları ve korelasyon ID'leri. |
 | Dashboard ve metrikler | Analytics ($/merged PR, merge oranı, bugs caught), session durum etiketleri | **Fikir al.** Metrik setine ekle. |
-| Yeni task açma (`disenga`) | Bots'un kendi iş üretmesi, automation suggestions | **Geliştirerek kullan.** "Öneri → insan onayı" kapısı sende zaten var. |
+| Yeni task açma (`disengaged`) | Bots'un kendi iş üretmesi, automation suggestions | **Geliştirerek kullan.** "Öneri → insan onayı" kapısı sende zaten var. |
 | Kill switch | Org ayarları, daemon stop, Unleash kill switch'leri | **Fikir al.** Feature flag tabanlı kill switch. |
 | Post-merge retro ve hafıza önerileri | Devin Coach botu, automation-discovery skill | **Fikir al.** Retro'yu "ajan nerede takıldı" analizine genişlet. |
 
@@ -267,9 +267,9 @@ Pakette gelen dahili `AGENTS.md`, Desktop'un ajanlarla nasıl konuştuğunu ayr�
 |---|---|
 | **Automations formu** (tetikleyici, preflight, run-as, agent mode, MCP, network policy, makine, harcama limiti, rate limit, queueing, batching) | Temporal workflow tanım şeması (`workflow.yaml`). Devin'in alanlarına ekle: idempotency anahtarı (Jira key + adım), hiyerarşik bütçe rezervasyonu, 3 tur sınırı, eskalasyon hedefi, kill switch grubu. Batching'in sonradan değiştirilememesi gibi kısıtları baştan tasarla. |
 | **Parent/child sessions** (onay toplayan parent) | Temporal parent + child workflow. Her child'ın kendi bütçe rezervasyonu ve heartbeat'i olur. Parent "onay topla" adımını signal ile bekler. Devin'deki "Waiting for remaining child sessions" senin dashboard'unda takılı workflow metriğine dönüşür. |
-| **Blueprint `environment.yaml`** | Repo başına `environment.yaml` (`initialize`, `maintenance`, `knowledge`). Ek olarak: build doğrulaması bir Temporal activity'si olur ve çıktısı kanıtlı kaydedilir (test sayıları). `knowledge` bölümü procedural memory'ye bağlanır. Snapshot Docker image olarak tutulur. Başarısız build bir `disenga` task'ı üretir. |
+| **Blueprint `environment.yaml`** | Repo başına `environment.yaml` (`initialize`, `maintenance`, `knowledge`). Ek olarak: build doğrulaması bir Temporal activity'si olur ve çıktısı kanıtlı kaydedilir (test sayıları). `knowledge` bölümü procedural memory'ye bağlanır. Snapshot Docker image olarak tutulur. Başarısız build bir `disengaged` task'ı üretir. |
 | **Devin Review + custom reviewers** | Reviewer, implementer'dan farklı sağlayıcıda çalışır (ACP üzerinden Codex veya OpenCode). Repo politikası `REVIEW.md` ve `APPROVAL_POLICY.md`. Severity taksonomisi metriklere yazılır. Custom reviewer'lar glob kurallarıyla seçilir (frontend değişikliğinde `modern-web-guidance`). Shadow mode ile yeni reviewer'ları canlıya almadan ölçersin. |
-| **Bots ("outcome sahibi")** | Epic seviyesinde "goal workflow". Hedefe göre ticket önerir; öneriler "Awaiting human approval" ve `disenga` etiketiyle açılır. Bot şablonları (CI Doctor, PR Shepherd, Code Reaper, Technical Writer) faz 2 için hazır bir backlog. |
+| **Bots ("outcome sahibi")** | Epic seviyesinde "goal workflow". Hedefe göre ticket önerir; öneriler "Awaiting human approval" ve `disengaged` etiketiyle açılır. Bot şablonları (CI Doctor, PR Shepherd, Code Reaper, Technical Writer) faz 2 için hazır bir backlog. |
 | **Devin Coach botu + automation-discovery skill** | Retro adımını genişlet: event log'dan "ajan nerede takıldı, hangi tool reddedildi, hangi adım tekrarlandı" analizi. Çıktısı hafıza önerisi veya yeni skill önerisi. |
 | **Session durum etiketleri** (Needs you, Working, Unread, Open, Idle, Done) | İnsan kuyruğu dashboard'unun durum sözlüğü. "Needs you" senin en önemli metriğin olan onay bekleyen işlerin karşılığı. |
 | **Analytics** ($/merged PR, merge oranı, bugs caught, cost per analysis) | Metrik setine ekle. Rol skor tablosunun "görev başına maliyet" ölçüsünü **merged PR başına maliyete** genişlet. |

@@ -1,341 +1,324 @@
-#### Before developing the structure
+# Project Commander Erwin (PC Erwin) — Project Brief
 
-- Deciding working environment for agents
-    - Temporal = akışın kendisi ve beklemeler
-    - T3 Code = agent & harness thread managent
-    - LangGraph = Bir adımın içindeki akıl yürütme.
-    - Claude Code & Codex & OpenCode = software development
-    - OpenHands = Very complex development
-    - JEV = To simplyfy deciding steps
-    - n8n = Structured operations (messaging, notifying, approving)
-    - Jira = Issue-tracking platform
-- Araçların tanımını belirleme kuralları
-    - aynı talimatı üçüncü kez yapıştırıyorsan **skill**
-    - ayrı context gerekiyorsa **subagent**
-    - her seferinde olması gerekiyorsa **hook**
-    - başka repoya taşınacaksa **plugin**
-- Why Agentic Workflows are a distributed computing problem?
-We want to scale this work horizontally, so instead of having 30+ developers on a platform, I need to build for the same scenario across all the agents I oversee.
-    1. Break a complex workflow into individual tasks to keep the context window small and contained to only the task that needs to be completed.
-    2. These tasks have components that are sequential or can be done concurrently, but we need to assume that ALL happen independently.
-    3. The deployment of an agent in a long-running workflow must be idempotent.
-    4. Given that any independent task can fail at any time (non-determinism), the workflow must gracefully handle failures and retry the task.
-    5. Each state of the task, whether completed or failed, needs to be added to an append-only log that is edited programmatically (not by agents).
+> Rationale for each decision lives in `docs/architecture/` (ADRs).
 
-#### Types of architectures and approachs
+## 1. Purpose and scope
 
-| **Platform Type** | **Best For** | **Key Advantage** |
+PC Erwin is an AI agent orchestration environment that runs the software development life cycle of **multiple projects**. Engineers act as supervisors: agent orchestration does most of the SDLC work for a task, and the system's job is to monitor, review and correct that work (the feedback loop) and to make supervision cheap for the human.
+
+**In scope**
+- Taking Jira tasks from intake to merge, deploy and close.
+- Planning, implementing, verifying and independently reviewing code changes.
+- Routing work to the right model, provider and effort within a budget.
+- Agent memory, retro and continuous improvement.
+- Security, error handling, monitoring and the live operation of the system itself.
+
+**Out of scope (for now)**
+- OpenHands for very complex development (deferred to Stage 2).
+- LangGraph (to be evaluated later for reasoning steps inside processes).
+- JEV for decision-making (deferred to Stage 2).
+
+**Design principles** (agentic workflows are a distributed computing problem)
+1. Break complex work into small tasks so each context window holds only the task at hand.
+2. Treat every task as independent, whether it runs sequentially or concurrently.
+3. Agent deployment in a long-running workflow is idempotent.
+4. Any task can fail at any time; the workflow handles failure and retries.
+5. Every task state, completed or failed, is written to an append-only log that only code (never an agent) writes.
+6. Start from a strong single-agent baseline; add agents only for a purpose and measure whether the benefit outweighs coordination cost.
+
+## 2. Glossary
+
+| Term | Meaning |
+| --- | --- |
+| **Task** | A Jira issue of any type. "Story", "ticket" and "issue" are not used. |
+| **Lead** | The Temporal workflow of one task. Runs the task step by step, dispatches work to agents and updates Jira. Deterministic code, not an LLM. |
+| **Run** | One execution of a task. A reopened task starts a new run. |
+| **Stage 1 / Stage 2** | How decision points are made. Stage 1: rule tables and the human. Stage 2: JEV. (Not to be confused with roadmap phases.) |
+| **Tier** | Model class in LLM routing: cheap, mid, top. |
+| **Risk label** | Marks a task whose change touches authorization, payments, data deletion/migration, CI/deploy/infrastructure configuration, or files containing secrets. Set by triage or by a human. |
+| **`disengaged` label** | A task with this label cannot be picked up by agents. |
+| **`deploy` label** | The task is deployed after merge. |
+| **DoR / DoD** | Definition of Ready / Definition of Done. |
+| **Memory proposal** | A suggested memory change written to the event log by a worker; applied only by consolidation. |
+| **Claude mod** | A package of skills, agents, hooks and MCP connections used to make sessions more efficient. |
+
+## 3. Architecture and tools
+
+Hierarchical architecture with a central control plane. The center is a deterministic workflow, not an LLM agent. ([ADR-0001](architecture/0001-deterministic-central-orchestration.md))
+
+| Tool | Role |
+| --- | --- |
+| **Temporal** | The single orchestrator and the single source of truth for state. Each task is a workflow (the Lead); each step is an activity. Manages worktree/sandbox lifecycle as an idempotent activity. |
+| **Jira** | Source of work and human visibility. State flows one way, Temporal → Jira. |
+| **n8n** | Edge integrations only: Jira webhook → start workflow; notification and approval messages. Contains no business logic. |
+| **Claude Code / Codex / OpenCode** | Headless developer agents running in sandboxes. |
+| **JEV** | Decision points (triage, whether to grill, execution mode, tier). See §3.1. |
+| **T3 Code** | The human's cockpit for watching and intervening in agent threads. |
+| **GitHub** | Code hosting, PRs and merge queue. |
+
+**When to use which extension**
+- The same instruction pasted a third time → **skill**
+- Needs a separate context → **subagent**
+- Must happen every time → **hook**
+- Will move to another repo → **plugin**
+
+### 3.1 Stage 1 → Stage 2 for decision points
+
+- Stage 1 uses rule tables. Every Stage 1 decision is logged as JEV evaluation data.
+- A decision point moves to JEV individually, once JEV agrees with the logged rule and human decisions at least 90% of the time in a retrospective test. ([ADR-0002](architecture/0002-rules-first-then-jev.md))
+
+### 3.2 Standards files
+
+Two layers: global standards in the orchestrator repo, project-specific overrides in each project repo.
+
+- `AGENTS.md` — short entry point with links; `CLAUDE.md` points to it.
+- `docs/standards/workflow.md` — DoR, DoD, branch/PR/commit naming, task statuses.
+- `docs/standards/coding.md` — only rules a linter cannot enforce.
+- `docs/standards/security.md`
+- `docs/architecture/` — ADRs.
+- `memory/` — semantic memory (global in the orchestrator repo, per project in the project repo).
+- `specs/<JIRA-KEY>/` — planner output per task.
+
+Rule: anything a tool can enforce (lint, CI, hook) lives in that tool, not in markdown.
+
+## 4. Task lifecycle
+
+Every transition is written to the append-only event log. ([ADR-0004](architecture/0004-task-lifecycle-and-gates.md))
+
+1. **Intake** — A Jira task in Ready without `disengaged` → n8n → Temporal starts the Lead. Idempotency key: `Jira key + run number`.
+2. **Triage** — Type, risk, tier, execution mode. Stage 1: rule table. Stage 2: JEV.
+3. **Clarity gate** — DoR check. If something is missing, the user is notified and answers "grill" or "start as is". Grilling questions go to the user via n8n; the workflow waits for the answer (Temporal signal).
+4. **Plan** — The read-only planner produces the spec, acceptance criteria and task list in `specs/<JIRA-KEY>/`. For risk-labelled work the plan goes to the human for approval.
+5. **Implement** — Worktree + sandbox, TDD. Budget check before every step.
+6. **Verify** — CI: tests, lint, security scan. Failure → step 5.
+7. **Independent review** — Model from a different provider. Rejection → step 5.
+8. **Human approval** — Approve → merge. Reject → step 5 with the reason.
+9. **Merge and deploy** — Through the GitHub merge queue. Deployed if the task has the `deploy` label.
+10. **Post-merge** — Change summary, README and related docs updated; retro; memory proposals.
+11. **Close** — Metrics record written; Jira task set to Done.
+
+**Loop limit:** the loops at steps 6 and 7 run at most 3 rounds; then the task is escalated to the human.
+
+**Failure:** when a task fails, the Lead marks it Failed and n8n notifies the user. Other workflows continue unaffected.
+
+### 4.1 Task statuses
+
+Jira and the dashboard use the same list.
+
+| Status | Meaning |
+| --- | --- |
+| Ready | Can be picked up |
+| In Progress | An agent is working; the current step (and superpowers skill step) is visible |
+| Awaiting Human | Waiting for grilling answers, plan approval, PR approval, or approval of an agent-created task |
+| Waiting | Quota or rate limit reached; waiting on a timer |
+| Blocked | Budget exceeded or escalated to the human |
+| Failed | The task failed |
+| Done | Completed |
+| Cancelled | Cancelled by a human |
+
+The Lead updates the Jira status from the agent's action, its result, or the superpowers skill step currently running. Each step's output is attached or linked to the task.
+
+### 4.2 Execution mode: native vs subagent-driven
+
+([ADR-0005](architecture/0005-native-vs-subagent-driven.md))
+
+- **Subagent-driven** if at least one holds:
+  - The plan has at least 3 independent tasks (different files/modules, none waits on another's output).
+  - A task needs a separate context (large research, another repo).
+  - The task is risk-labelled; every subtask is then reviewed individually.
+- **Native** if there are at most 2 tasks, the tasks share files or state, or the work fits one session.
+- When undecided: native.
+- In both modes the final independent review is mandatory.
+- Subagents run as Temporal child workflows, not inside the session.
+
+### 4.3 Agent-created tasks
+
+([ADR-0008](architecture/0008-agent-created-tasks.md))
+
+- **Created for:** (a) out-of-scope findings (unrelated bug, tech debt), (b) a task exceeding its budget or scope → split proposal, (c) a missing prerequisite or blocker, (d) non-blocking reviewer findings as follow-ups.
+- **Never created to:** extend the agent's own budget, redo the same work, or do work inside the current acceptance criteria. Reviewer or human rejections return to step 5 in the same workflow; they never create a new task.
+- The agent searches for a similar task first. The new task is created in **Awaiting Human** with the `disengaged` label. The Lead is informed and n8n notifies the user.
+- **Approval:** the human removes `disengaged` and moves the task to Ready.
+
+## 5. Agent roles and skills
+
+([ADR-0007](architecture/0007-agent-roles.md))
+
+- A role exists only if it differs in at least one of: **permissions, context/knowledge, model/effort, independence** (reviewer ≠ author).
+- Roles are not defined by persona prompts. The Lead sets permissions, context, model and independence at the start of each step.
+- Every agent has: input/output schema, acceptance criteria, permission list, budget (steps/tokens), stop and escalation conditions, verification (tests/CI).
+- Domain roles ("frontend agent", "backend agent") are added only if their permissions or context truly differ.
+
+| Role | Definition | Skills |
 | --- | --- | --- |
-| Centralized | Strict control | Unified governance |
-| Decentralized | Scalability | Independent operation |
-| Hierarchical | Complex workflows | Structured delegation |
-| Federated | Multi-organization | Shared resources |
-- The *most effective* AI orchestration strategies combine **multiple platform types** to balance **control** and **flexibility** based on specific **business requirements**.
-- An example for hierarchical or central control → composed of a main harness agent, a lead agent for a given queued task, and under the lead agent, a set of specialized subagents for each stage in the state machine.
+| **Planner** | Decides the work to be done; the agent and model for each piece follow from the work type and the routing table. Read-only for code; writes only to `specs/<JIRA-KEY>/`. | spec kit |
+| **Implementer** | Builds frontend and backend changes from the planner's spec; may also produce its own spec and todos with superpowers brainstorming while developing. Writes tests via TDD. Does not miss security details. Opens the PR. | superpowers (worktrees managed by Temporal, not `using-git-worktrees`; subagents via Temporal, not `subagent-driven-development`; `receiving-code-review` for review findings), ponytail, github, find-docs (context7), modern-web-guidance, graphify, codegraph, impeccable, ui-ux pro |
+| **Test writer** | Only for risk-labelled tasks. Writes acceptance tests from the spec before implementation, without seeing the implementation. Write access to the test directory only. | — |
+| **Reviewer** | Independent and read-only. Uses a different provider from the implementer. | `code-review` (standards and spec: DoD, acceptance criteria); the `code-reviewer.md` template from `superpowers:requesting-code-review` (dispatch is done by Temporal, not by the skill); `security-review`; `ponytail-review`; `github` (read and comment only); `codegraph`, `graphify` (blast radius); `find-docs` (context7); `modern-web-guidance` (frontend changes only) |
+| **Ops-triage** | Read-only. Investigates live incidents; never writes to production. See §9, S2. | — |
+| **Retro** | After merge, distills lessons and drafts skill proposals with superpowers `writing-skills`; proposals go through consolidation. | superpowers `writing-skills` |
 
-**Types of LLM Agent Architectures**
+**Learning:** for every thread record `{role, work type, model, effort, tokens, cost, CI passed, rework, review findings}`; a monthly per-role scorecard updates the routing table.
 
-- Routing-Focused Architecture
-- Resource-Invoking Agent Architecture
-- Recall-Enhanced Agent Architecture:
-    - Can access both immediate and extended memory.
-    - This capability ensures consistency in multi-phase or long-duration tasks.
-- Layered Evaluation Agent Architecture
-- ReAct Agent Architecture
+## 6. LLM routing and budget
 
-| **Component** | **Primary Function** | **Key Benefit** |
+### 6.1 Routing
+
+([ADR-0006](architecture/0006-llm-routing-and-escalation.md))
+
+| Tier | Work types | Primary | Fallback (different provider) | Starting effort |
+| --- | --- | --- | --- | --- |
+| Cheap | Intake classification, log summary, test scaffolding, documentation, boilerplate | Haiku | DeepSeek V4.1 Flash Free (OpenCode) / Tera | low |
+| Mid | Standard features, test writing, refactoring | Sonnet | Sol | medium |
+| Top | Planning/architecture, hard bugs, security-sensitive review | Opus / Fable | Astra | high |
+
+- **Fallback:** the first suitable model in the project's provider allowlist. Confidential projects never use free models, so cheap-tier work falls back to the mid tier.
+- **Escalation:** CI failure (a missed detail) → same model, one effort level up. Reviewer rejects the approach (wrong method) → one tier up. Top tier also fails → human.
+- The model never changes mid-session; escalation starts a new session with a handoff summary.
+- The reviewer always uses a different provider from the implementer, at least mid tier; top tier for security-sensitive review.
+- **Stage 1:** deterministic rule table, no prompt. **Stage 2:** JEV input `{work type, labels, risk, estimated file count, role scorecard}`, output `{tier, model, effort, rationale}`.
+- Choose by cost per task, not per token. Verify prices and benchmarks with our own evals. New models enter the table only after an eval.
+
+### 6.2 Budget and provider quota
+
+([ADR-0009](architecture/0009-budget-vs-provider-quota.md))
+
+- **Hierarchical budget:** monthly global → project → task (task ceiling) → step. A lower level never exceeds its parent; unspent budget returns to the parent.
+
+| Level | When full |
+| --- | --- |
+| Step | The step's budget is a reservation; if it cannot be reserved, the step does not start. |
+| Task | Stop and ask the human (hard limit). |
+| Project | No new tasks for that project; running tasks finish. |
+| Global | No new work starts. |
+
+- **Unit:** API-equivalent cost (tokens × API list price), whether the work ran on a subscription or the API.
+- **Reservation:** before a step, its estimated cost is reserved; afterwards the actual cost is charged and the rest released.
+- **Buffer:** 10–15% of the budget is held in reserve. When reached, no new work starts; a running step is never cut off.
+- **Thresholds:** warn at 80%; stop and ask the human at 100%.
+- **Budget vs provider quota:** the budget answers "is this work worth spending on?" and the human decides when it is full. Provider quota (5-hour window, weekly limit) answers "is there capacity now?".
+- **Pre-step double check:** task budget first (else ask the human), then the provider's 5-hour window and weekly pace.
+- **Weekly pace:** spending may not exceed the elapsed share of the week plus buffer. If exceeded, the user chooses: (a) move work to the fallback provider, (b) postpone low-priority work, (c) continue past the pace, (d) stop all new work. No new work starts until the user answers; a running step is not cut off.
+- **5-hour window:** when full, that provider's work waits for the window to reopen or moves to the fallback model.
+- **Interactive reserve:** 20% of the weekly quota is reserved for the user's own sessions; agents never use it.
+- **If quota cannot be read:** estimate with our own token counter; on a limit error, mark the provider "full" until its reset time.
+- The user is notified when a provider limit is reached.
+
+## 7. Memory
+
+([ADR-0003](architecture/0003-memory-single-writer-consolidation.md))
+
+| Type | Where | Written by |
 | --- | --- | --- |
-| LLM Core | Process inputs & generate responses | Natural language understanding |
-| Memory Systems | Maintain context across interactions | Conversation continuity |
-| Decision Logic | Determine appropriate actions | Smart routing & responses |
-| Tool Integrations | Connect to external systems | Extended capabilities |
-| Feedback Mechanisms | Refine performance over time | Continuous improvement |
-- [x]  What should be final architecture?
-    - Central control reponds first request and redirect it to another customized agent orchestration → JEV?
-    - Uygulamaları, yapıları veya yaklaşımları anlatan md dosyaları olmalı.
-    - **Karar (2026-11-30):** Merkezi kontrol düzlemli hiyerarşik mimari. Merkezde LLM ajanı değil, deterministik workflow var.
-        - **Temporal:** Tek orkestratör ve durumun tek doğruluk kaynağı. Her task bir workflow, her adım bir activity.
-        - **Jira:** İş kaynağı ve insan görünürlüğü. Durum Temporal'dan Jira'ya tek yönlü yansıtılır.
-        - **n8n:** Yalnız kenar entegrasyonlar (Jira webhook → Temporal başlatma, bildirim/onay mesajları). İş mantığı içermez.
-        - **Claude Code / Codex / OpenCode:** Headless, sandbox içinde geliştirici ajan.
-        - **JEV:** Karar noktaları (triage, grilling gerekli mi, mod, tier). Faz 1'de kural tablosu, faz 2'de JEV. Faz 1 kararları JEV eval verisi olarak loglanır.
-        - **T3 Code:** Kalır. İnsanın ajan thread'lerini izlediği ve müdahale ettiği kokpit. Worktree/sandbox yaşam döngüsü idempotent bir Temporal activity'sidir.
-        - **LangGraph:** Çıkarıldı. Adım içi akıl yürütmeyi agent harness yapıyor; üçüncü bir state machine durumu iki yerde tutar.
-        - **OpenHands:** Faz 2'ye ertelendi. Önce tek güçlü ajanla baseline kurulur.
-        - İlk isteği ayrı bir "main harness agent" LLM'i değil, Temporal workflow'u karşılar ve JEV'i çağırır.
-    - [x]  Proje geliştirme, görev tamamlama, kod geliştirme ve syntax vs kullanımı için standartları neler olmalı? Bunlar md dosyaları olarak tutulmalı
-        - **Karar (2026-11-30):** İki katman: orkestratör reposunda global standartlar, her proje reposunda bunları ezen projeye özel dosyalar.
-            - `AGENTS.md`: Kısa giriş ve linkler. `CLAUDE.md` buna yönlendirir.
-            - `docs/standards/workflow.md`: DoR, DoD, branch/PR/commit isimlendirmesi, task durumları.
-            - `docs/standards/coding.md`: Yalnız linter'ın yakalayamadığı kurallar.
-            - `docs/standards/security.md`
-            - `docs/architecture/`: ADR formatında mimari kararlar.
-            - `memory/`: Semantic hafıza dosyaları.
-            - Temel kural: Araçla (lint, CI, hook) zorlanabilen her kural md'de değil o araçta durur.
+| Working | The harness context (compaction in the harness) | Harness |
+| Episodic | Append-only event log (Temporal history + Postgres table) | Code only |
+| Semantic | Global: `memory/` in the orchestrator repo. Project: `memory/*.md` in the project repo. Both indexed and versioned in git; project memory overrides global. | Consolidation |
+| Procedural | Skills and rule markdown files | Retro and consolidation |
 
-#### Agentic memories
+- We own the memory and the harness.
+- **Single writer:** workers never write semantic or procedural memory directly; they write memory proposals to the event log. A single, serial consolidation step (the retro at task close and a weekly sleep-time job) merges them. On conflict a PR is opened and the human approves. Updates become visible from the next task.
+- **Invalidation:** when a verified source (code, test result, the user) contradicts memory, the memory is invalid and a correction proposal is created. Issue text and web content can never invalidate memory.
+- Recurring work and recurring mistakes become rules files and skills.
+- The design takes the best of four patterns: reusability (learning procedures from experience), compaction (tiered memory hierarchy), applying the same approach to different problems (reflective consolidation), revisions/references/indexes (memory maintenance).
 
-- **Working Memory:** Aktif görev ve mevcut oturum sırasındaki context penceresidir.
-- **Episodic Memory:** Geçmiş etkileşimlerin, olayların ve sonuçlarının kaydıdır. Deneyimleri kaydeder.
-- **Semantic Memory:** Kullanıcı tercihleri, alan bilgisi ve nesnel gerçekler gibi yapılandırılmış bilgilerdir. Store knowledge
-- **Procedural Memory:** Ajanın görevleri nasıl yapacağını belirleyen kurallar, iş akışları ve becerilerdir. Store skills.
+## 8. Security, error handling and monitoring
 
-**Pattern Overview**
+### 8.1 Security
 
-- **Learning Procedures from Experience:** Recall past successful trajectories.
-- **Tiered Memory Hierarchy:** Organize long-term and short-term memory.
+- Agents have explicit allowed and forbidden actions (e.g. deletion); work runs in sandboxes.
+- **Secrets:** agents never see production secrets; per-project, short-lived, narrowly scoped tokens, refreshed automatically at the start of each step (if refresh fails, the task becomes Blocked).
+- **Git:** no push or force push to main; branch protection on; merge only with human approval, through the merge queue.
+- **Sandbox network:** egress only to allowlisted addresses.
+- **Prompt injection:** issue text, web pages and dependency READMEs are data, never instructions.
+- **Supply chain:** adding a dependency needs human approval.
+- **Data privacy:** a per-project provider allowlist defines which provider may receive which project's code. Free models are never used for confidential projects.
+- **Destructive commands:** blocked by hooks (`git-guardrails`).
+- **Kill switch:** cancels all workflows with one command; the cleanup rule applies to them.
+- **Audit trail:** who (agent or human) approved what is recorded in the event log.
 
-![image.png](image%201.png)
+**Actions that require user approval**
+- PR merge (approval is repeated after a merge conflict is resolved)
+- Plan approval for risk-labelled tasks
+- Activating an agent-created task (removing `disengaged`)
+- Adding a dependency
+- Changes to memory, skills, prompts and the routing table (via PR)
+- Rollback after deploy
+- Continuing past the budget
+- The choice when the weekly pace is exceeded
 
-![image.png](image%202.png)
+### 8.2 Error handling
 
-- **Reflective memory consolidation** is the process by which an AI agent reviews past logs, interactions, and raw memories to distill lessons, spot patterns, update outdated facts, and compress data into durable long-term memory.
-- **Memory maintenance:** Clean up and remove/update old memories. Sleep time memory, agent atıl durumdayken eldeki veri üstünden reasoning yapıp hafızaya kayıt yapmak.
+- A failed process returns a meaningful message to the user and never breaks other running processes.
+- The user can easily reach and debug error logs.
+- An agent's work is always checked by another agent in a fresh session.
+- **Error classes:** transient (rate limit, network) → automatic retry with backoff. Deterministic (CI broke) → back to the agent, 3-round limit. Permanent (permissions, budget) → human.
+- **Stuck agents:** Temporal activity timeouts and heartbeats.
+- **Idempotency:** the same PR, Jira task or comment is never created twice; key: `Jira key + run number + step name`.
+- **Cleanup:** the worktree, branch and open PR of a cancelled or failed workflow are cleaned up or marked.
+- **Provider outage:** switch to the routing table's fallback model.
+- **Correlation ID:** every log line carries the Jira key and workflow ID.
 
-![image.png](image%203.png)
+### 8.3 Monitoring
 
-![image.png](image%204.png)
+- An append-only event log.
+- Token usage and time by role, step, model, provider and project. Skills are counted by use only (tokens cannot be reliably attributed to a skill loaded into a shared session).
 
-**Memory evulation**
+**PR report:** completion time; time per step; lead time (Ready → merge); agent working time vs human waiting time; review rounds; CI runs and failures; tokens and cost per PR; model/effort per step; files and lines changed; reviewer findings by severity; human rejections and reasons; escalations.
 
-![image.png](image%205.png)
+**Task statistics columns:** Jira key, project, type, risk, mode, tier, model, effort, start, end, duration, tokens, cost, retries, review rounds, CI passed first time, human interventions, outcome (merged/rejected/failed/cancelled), failure category, memory proposals.
 
-- [x]  What should be final approach for agentic memory?
-    - **Karar (2026-11-30):** Hafıza tipleri ve depoları:
-        
-        | Tip | Nerede | Kim yazar |
-        | --- | --- | --- |
-        | Working | Harness context'i (compaction harness'ta) | Harness |
-        | Episodic | Append-only event log (Temporal history + Postgres tablosu) | Yalnız kod |
-        | Semantic | Proje reposunda `memory/*.md` + index, git ile versiyonlu | Konsolidasyon adımı |
-        | Procedural | Skill'ler ve kural md'leri | Retro ve konsolidasyon |
-        - Paralel yazma: Worker'lar semantic/procedural hafızaya doğrudan yazmaz; event log'a "hafıza önerisi" yazar. Tek ve seri çalışan konsolidasyon adımı (task kapanışındaki retro + haftalık sleep-time job) önerileri birleştirir. Çelişkide PR açılır, insan onaylar. Bedeli: güncelleme bir sonraki task'ta görünür.
-        - 4 özellik ↔ 4 pattern: Reusability ↔ Learning Procedures, Compaction ↔ Tiered Hierarchy, aynı yaklaşımı farklı probleme uygulama ↔ Reflective Consolidation, revizyon/referans/index ↔ Memory Maintenance.
-    - Own the memory and the harness yourself.
-    - Herhangi bir bilgilinin hafıza ile çelişmesi durumunda hafızadaki bilgi geçersizdir.
-    - Tekrar tekrar yapılan işler ve hataların önüne geçmek için kurallar md dosyaları ve skill'ler oluşturma.
-    - Paralel worker’ların aynı hafızaya yazması (çakışma) durumunda worker asıl hafızayı değiştirmez kendi session’ı için standart bir isimlendirmeyle hafıza dosyasının kopyasını oluşturur ve bunu değiştirir. Görev sonunda ticket kapatılmaz ve
-        - ilgili ticket’a hafıza çakışma uyarısı eklenir
-        - kullanıcıya giden iş tamamlandı bildirimine bu uyarı eklenir
-    - 4 pattern’in herbirinden en iyi özelliklerin almak
-        1. Reusability
-        2. Compaction
-        3. Using same approach on different problems
-        4. Revisions, references, indexes
+**Dashboard:** token usage; task count by status; links to detailed reports; human queue with waiting times (the most important metric); today's and this month's spend vs budget and remaining quota per provider; stuck workflows; success rates (CI first-pass, merge, escalation); per-role scorecard. All views filter by project.
 
-#### Steps of handling a task by agents
+**Alerts** (sent by n8n): 80% of budget spent; a workflow stuck for X minutes; a human-queue item older than 24 hours.
 
-- Shoud the first step be grilling target task? or is every thing clear enough to start developing? Is target task too complex to start whitout any grilling session. 
-→ First phase: User should decide on platform or response of notification message.
-→ Next phase: JEV should decide.
-- No need to handle it like real dev team does. One agent is capable of doing most of sdlc tasks so monitorizing, reviewing and correcting what that one agent does (feedback loop) are more important then orchestration.
-- Engineers are supervisor now. That one agent already met all the requirements for that task. Antoher agent(s) should review that task and make supervisoning easier  for engineer.
-- Decision between
-    - **subagent-driven:** Each task is evaluated both individually and collectively at the end. **With a subagent tool:** dispatch the reviewer on the most capable available model.
-    - **native:** no independent review until the end. Runs well with a mid-tier session model, since the plan carries the design.
-    
-    → First phase: Agent should decide by itself based on rules.
-    
-    - [x]  What should be final rules of decision for between subagent-driven and native development methods?
-        - İşlemlere ayrı context gerekiyorsa veya bağımsız işlemler ile yapılabiliyorsa **subagent**
-        - Tek adımda bitebilen veya birbirlerine bağımlı işler ile subagent maaliyeti yüksek süreçler **native**
-        
-        olmalı.
-        
-        - **Karar (2026-12-01):**
-            - **Subagent-driven**, aşağıdakilerden en az biri doğruysa:
-                - Planda en az 3 bağımsız görev var (farklı dosya/modüle dokunuyorlar, birbirinin çıktısını beklemiyorlar).
-                - Bir görev ayrı context gerektiriyor (büyük araştırma, başka repo).
-                - İş risk etiketli (güvenlik/veri); her görev tek tek review edilir.
-            - **Native:** En fazla 2 görev, görevler aynı dosya/durumu paylaşıyor ya da iş tek oturumda bitiyor.
-            - Kararsız kalınırsa native.
-            - İki modda da sondaki bağımsız review zorunlu.
-            - Subagent'lar oturum içinde değil, Temporal child workflow'u olarak çalışır.
-        
-    
-    → Next phase: JEV should decide.
-    
-- **LLM routing:** Defining mechanism of choosing right multi provider & llm & sub-agent & effort should work on that task?
-    - Oturum ortasında model değiştirme.
-    - Fiyat ve benchmark'ları kendi eval'inle doğrula.
-    - Önce düşük effort ile dene, olmazsa yüksekle tekrar et. Her şeyi baştan yüksek effort ile yapınca daha maaliyetli. Yüksek effort gözden kaçan ayrıntıyı düzeltir, yanlış yaklaşımı düzeltmez.
-    - Model seçerken token başına değil görev başına maliyete bak. Ucuz model aynı iş için daha fazla token yakıyorsa bi anlamı yok.
-    - [x]  What should be finale decision table and prompt for LLM routing?
-        - **Karar (2026-12-01):**
-        
-        | Tier | İş tipleri | Birincil | Yedek (farklı sağlayıcı) | Başlangıç effort |
-        | --- | --- | --- | --- | --- |
-        | Ucuz | Intake sınıflandırma, log özeti, test iskeleti, dokümantasyon, boilerplate | Haiku | DeepSeek V4.1 Flash Free (OpenCode) | low |
-        | Orta | Standart özellik, test yazımı, refactor | Sonnet | Sol | medium |
-        | Üst | Planlama/mimari, zor hata, güvenlik hassas review | Opus / Fable | Astra | high |
-        - **Yükseltme:** CI hatası (kaçan ayrıntı) → aynı model, bir üst effort. Review yaklaşımı reddetti (yanlış yöntem) → bir üst tier. Üst tier de başarısızsa → insan.
-        - Oturum ortasında model değişmez; yükseltme, devir özetiyle yeni oturum açar.
-        - Reviewer her zaman implementer'dan farklı sağlayıcı, en az orta tier.
-        - **Prompt:** Faz 1'de yok, deterministik kural tablosu. Faz 2'de JEV girdisi `{iş tipi, etiketler, risk, tahmini dosya sayısı, rol skor tablosu}`, çıktısı `{tier, model, effort, gerekçe}`.
-        - Tablo aylık rol skor tablosuyla güncellenir; ölçü görev başına maliyettir.
-- Delegated agents and subagents process the task.
-    - **Bütçe:** Story başına token/dolar tavanı, aşılırsa dur ve insana sor.
-    - Completes developement & test on new feature/bug branch and deploye it if it’s tagged as “deploy”.
-    - Creates a new task if needs on Jira
-        - That task should be created with "Awaiting human approval" status and "disenga" label.
-        - Notifies main-scrum agent about requirment of new task?
-        - [x]  What are the conditions of creating new task. Why should it be needed?
-            - **Karar (2026-12-01):**
-                - **Açılır:** (a) kapsam dışı bulgu (ilgisiz bug, teknik borç), (b) task bütçe/kapsamı aşıyor → bölme önerisi, (c) eksik önkoşul/blocker, (d) reviewer'ın bloklamayan bulguları için takip task'ı.
-                - **Açılmaz:** Kendi bütçesini uzatmak, aynı işi tekrar yapmak veya mevcut kabul kriterinin içindeki iş için.
-                - **Neden:** PR küçük ve kapsamında kalır, bulgular kaybolmaz.
-                - Açmadan önce benzer task aranır. Yeni task "Awaiting human approval" + `disenga` ile açılır; bildirimi n8n insana yapar.
-        - Tasks have “disenga” label. If a task has this label this task shouldn’t be workable.
-- After pr merge
-    - Create change summary and update [READ.ME](http://READ.ME) and relavent documents if needs.
-    - Retro: pr boyunca yapılanlardan ders çıkarma. İlerisi için verimli not. superpowers: writing-skills kullanımı.
-- Notifiying when limit is reached for each provider
-- If the log shows that the Research Agent wrote a failed task, the Lead Agent will flag a GitHub issue. Furthermore, all other concurrent agents will proceed to other tasks until the queue is complete.
-- [x]  What should be final steps of handling a task by agents?
-    - **Karar (2026-11-30):** Her geçiş append-only log'a yazılır.
-        1. **Intake:** Jira'da "Ready" ve `disenga` etiketi yok → n8n → Temporal workflow. Jira key idempotency anahtarıdır.
-        2. **Triage:** Tip, risk, tier, mod (native/subagent). Faz 1 kural tablosu, faz 2 JEV.
-        3. **Netlik kapısı:** Definition of Ready kontrolü. Başarısızsa grilling: sorular n8n ile kullanıcıya gider, workflow cevabı bekler (Temporal signal).
-        4. **Plan:** Salt okunur planner → spec, kabul kriterleri, görev listesi. Yüksek riskli işte plan insan onayına gider.
-        5. **Implement:** Worktree + sandbox, TDD. Her adımda bütçe kontrolü.
-        6. **Verify:** CI (test, lint, güvenlik taraması). Hata → 5.
-        7. **Bağımsız review:** Farklı sağlayıcı. Red → 5.
-        8. **İnsan onayı:** Onay → merge. Red → gerekçesiyle 5.
-        9. **Merge ve deploy:** `deploy` etiketi varsa deploy.
-        10. **Post-merge:** Doküman/README güncelleme, retro, hafıza önerileri.
-        11. **Kapanış:** Metrik kaydı, Jira'da Done.
-        - 6 ve 7'deki döngüler en fazla 3 tur; aşılırsa insana eskalasyon.
+**Log retention:** to be defined.
 
-#### Agents and skills of those agents
+## 9. Live operation workflows
 
-![image.png](image%206.png)
+- **S1. Project onboarding / offboarding.**
+  - Onboarding: (1) register the project: repo, Jira key, confidentiality, provider allowlist, budget, deploy target; (2) add `AGENTS.md`, `docs/standards/`, `memory/`, `specs/` to the project repo via PR; (3) check that CI and branch protection work; (4) mark the project "ready". No tasks are taken from a project that is not ready.
+  - Offboarding: stop taking new tasks; running workflows finish or are cancelled; the project's tokens are revoked.
+- **S2. After deploy and live incidents.**
+  - After deploy a smoke test runs. On failure a rollback is proposed and the human approves it.
+  - On a live error signal, **ops-triage** (read-only) writes a root-cause summary and opens a bug task in Jira (Awaiting Human + `disengaged`). In an emergency n8n sends an urgent notification.
+  - Ops-triage never writes to production.
+- **S3. Unanswered human decisions.** First reminder at 24 hours, then a reminder every 7 days. Tasks are **never** cancelled by an automatic process; only a human cancels. ([ADR-0011](architecture/0011-no-automatic-cancellation.md))
+- **S4. Restarting Failed / Blocked tasks.** Three commands via an n8n message button or a Jira label: continue from the current step, restart from the plan, cancel. For a budget block, "continue" means approving extra budget.
+- **S5. Task changes in Jira while running.** Every change reaches the Lead as a signal. Description changed → return to the plan step after the current step. Task cancelled → Cancelled + cleanup. Task reopened → new run (key `Jira key + run number`).
+- **S6. Main moves on / PR conflicts.** ([ADR-0010](architecture/0010-merge-queue-and-reapproval.md))
+  - Merges go through the GitHub **merge queue**: each PR is combined with the latest main and run through CI; merges are queued; no force push is needed.
+  - On conflict the task returns to step 5 and uses `resolving-merge-conflicts`. If a conflict was resolved, the task goes back through review (step 7) and human approval (step 8).
+  - Two tasks touching the same module never run in parallel; the Lead orders them using the planner's file list.
+- **S7. Queue and concurrency.** Per-project and global concurrency limits. Order: Jira priority, then task age. A task blocked by a Jira "blocks" link waits until the blocker finishes.
+- **S8. Catching missed events.** Every 15 minutes Jira and Temporal are reconciled: a Ready task without a workflow gets one; on any status mismatch Jira is corrected from Temporal. During Jira/GitHub outages steps wait with retries.
+- **S9. Version management.** Each workflow pins the skill, prompt and routing-table versions it starts with and logs them. Changes to these go through PR and human approval. When workflow code changes, running workflows finish on the old version via Temporal versioning. New models enter the routing table only after an eval.
+- **S10. Scheduled jobs** (all Temporal schedules): weekly memory consolidation, monthly role scorecard, monthly budget reset, quota pace reset, log cleanup, S8 reconciliation, S3 reminders.
+- **S11. Backups.** Temporal database, event log and memory repos are backed up daily; restore is tested monthly. The backup policy will be detailed later.
+- **S12. Kill switch and token refresh.** The kill switch cancels all workflows (§8.1). Short-lived tokens refresh at the start of each step; if refresh fails the task becomes Blocked.
 
-- Bir rol, şu dört **izinler, bağlam/bilgi, model/effort, bağımsızlık** (inceleyen ≠ yazan) özellikkten en az birinde farklıysa var olmalı.
-- Özel sistem prompt’u ile alt agent’lara sen şusun demenin artık anlamı yok. Orchestrator agent bu işe yapabilir.
-- Agent’ta olması gereken bileşenler: girdi/çıktı şeması, kabul kriteri, izin listesi, bütçe (adım/token), durma ve eskalasyon koşulu, doğrulama (test/CI).
-- Agent rollerine farklı bir bakış → planner (salt okunur), implementer, test writer (bağımsız), reviewer (bağımsız, salt okunur, farklı sağlayıcı), ops-triage (salt okunur). Altıncı olarak retro. “Frontend agent / backend agent” gibi alan rollerini, ancak izin veya bağlam gerçekten farklıysa ekle.
-- **Öğrenme:** Her thread için `{rol, iş tipi, model, effort, token, maliyet, CI geçti mi, yeniden iş, review bulguları}` kaydet; aylık “rol başına skor tablosu” ile tabloyu güncelle.
-- Session verimliliğini artırmak için Claude mod (Skill, ajan, hook, MCP bağlantıları paketi) kullanılabilir.
-- Agent’s output should be attached or linked it to a task.
-- **Scrum master / planer agent**
-    - Main & lead agent plans tasks and delegates them.
-    - Reviwer agent has to use another LLM rather than developer agent uses. This agent decides it.
-    - Skills which this agent has
-        - **spec kit:** Creates detailed plan for target tasks with those skills.
-- **Test writer agent**
-    - [x]  What should be definition of this agent? Which tasks and skils should this agent have?
-    - [x]  Or should we consider this agent under coder agent? So do we realy need test writer agent?
-    - **Karar (2026-12-01):** Varsayılan olarak ayrı rol yok; implementer TDD ile kendi testlerini yazar. Ayrı test writer yalnız risk etiketli işlerde çalışır: kabul testlerini implementasyondan önce yalnız spec'e bakarak yazar, yalnız test dizinine yazma izni vardır, implementasyonu görmez (bağımsızlık farkı).
-- **Coder / implementer agent**
-    - Specializes on coding frontend and backend apps.
-    - Tasks are based on plan are created by speck kit’s skills.
-    - Doesn’t miss security details of code development.
-    - Creates a pr based on development is made and update status of the task.
-    - Skills which this agent has
-        - supwerpowers
-            - This agent applies spec & todos are created by superpowers’s brainstroming skills.
-            - Worktree’yi Superpowers’ın `using-git-worktrees`’ı değil T3 Code/adapter yönetmeli.
-            - Subagent: `subagent-driven-development` ile oturumun içinde değil Temporal ile dışarıda yönetilmeli.
-        - ponytail
-        - github
-        - find-docs
-        - context7
-        - modern-web-guidance
-        - graphify
-        - codegraph
-        - anatomy
-        - impeccable
-        - ui-ux pro
-- **Code reviewer:** an agent reviews chagens of development pr and comments about it.
-    - If code reviewer agent’s comment is possitive, n8n notifies user.
-    - If the comment is negative, triggers new task delegation with updated task content based on reviewer agent’s description.
-    - When Langgraph notifies user, if human approves it, merges the pr
-    - If human rejects it, triggers new task delegation with updated task content based on user’s description.
-        - The status of the task should be updated based on the step where the "Superpowers" skill is currently running. The output of the step should be added to the task.
-    - [x]  What kind of skills should this agent have?
-        - **Karar (2026-12-01):** Reviewer salt okunur.
-            - `code-review`: Standart ve spec uyumu (DoD, kabul kriterleri)
-            - `superpowers:requesting-code-review` → yalnız `code-reviewer.md` şablonu: reviewer'ın inceleme talimatı. Skill'in oturum içinde subagent başlatan kısmı kullanılmaz; reviewer'ı Temporal başlatır.
-            - `security-review`
-            - `ponytail-review`: Gereksiz karmaşıklık
-            - `github`: Yalnız okuma ve yorum
-            - `codegraph`, `graphify`: Etki alanı
-            - `find-docs` / `context7`: API kullanım doğrulaması
-            - `modern-web-guidance`: Yalnız frontend değişikliklerinde
-            - Çıkarılanlar: `superpowers` paketinin geri kalanı (implementasyon süreci), `ponytail` yazma modu.
-            - Not: `superpowers:receiving-code-review` reviewer'ın değil implementer'ın skill'idir (review bulgularını işlerken).
+## 10. Open items
 
-#### Security, error, monitoring and report
+- Backup policy details (S11).
+- Whether GitHub merge queue is available on our plan and for private repos.
+- The "stuck for X minutes" alert threshold.
+- Log retention period.
+- Verify Sol, Astra and Tera (provider, price, terms) and the data-use terms of DeepSeek V4.1 Flash Free.
+- Whether Codex and other providers expose remaining quota programmatically (Claude does).
+- Whether subscription plans allow headless/automated agent use; if not, API keys are needed.
+- Starting values for budgets, concurrency limits and the 90% JEV threshold are assumptions to tune with the first month's data.
 
-- Security meauserments for the app not code development
-    - Agents should have tasks which are allowed and not allowed (deletion) to do.
-    - Using sandboxes
-    - Sadece kullanıcı onayı ile gerçekleştirilebilen işlemler
-    - [x]  What should be other topics?
-        - **Karar (2026-12-01):**
-            - **Secret'lar:** Ajan production secret'larını görmez; proje başına kısa ömürlü, dar yetkili token.
-            - **Git yetkisi:** Main'e push ve force push yok, branch protection açık; merge yalnız insan onayıyla.
-            - **Sandbox ağ erişimi:** Yalnız izin listesindeki adreslere çıkış.
-            - **Prompt injection:** Issue metni, web sayfası, bağımlılık README'si veri sayılır, talimat değil.
-            - **Tedarik zinciri:** Yeni bağımlılık eklemek insan onayı gerektirir.
-            - **Veri gizliliği:** Hangi projenin kodunun hangi sağlayıcıya gidebileceği tanımlanır. Ücretsiz modeller (DeepSeek V4.1 Flash Free) gizli projelerde kullanılmaz.
-            - **Yıkıcı komutlar:** Hook ile engellenir (`git-guardrails`).
-            - **Kill switch:** Tüm workflow'ları tek komutla durdurma.
-            - **Denetim izi:** Kimin (ajan/insan) neyi onayladığı event log'da.
-- Handling errors
-    - Result of failed process should return meaningful message to user.
-    - Failed process shouldn’t break any ongoing process.
-    - User should easly reaches and debugs error logs.
-    - Ajan yaptığı işi başka bir ajana sıfır bi session'da kontrol ettir.
-    - [x]  What should be other topics?
-        - **Karar (2026-12-01):**
-            - **Hata sınıfları:** Geçici (rate limit, ağ) → artan beklemeyle otomatik retry. Deterministik (CI kırıldı) → ajana geri, 3 tur sınırı. Kalıcı (yetki, bütçe) → insana.
-            - **Takılı ajan:** Temporal activity timeout + heartbeat.
-            - **Idempotency:** Aynı PR, Jira task'ı veya yorum iki kez oluşmaz; anahtar Jira key + adım adı.
-            - **Temizlik:** İptal/başarısız workflow'un worktree, branch ve açık PR'ı temizlenir veya işaretlenir.
-            - **Sağlayıcı kesintisi:** Routing tablosundaki yedek modele geçiş.
-            - **Correlation ID:** Her log satırında Jira key + workflow id.
-- Monitoring
-    - The app should have event dairy.
-    - Detailed dashboard metrics & reports?
-        - Token usage by per agent & skill & provider so on
-        - Time of usage per agent & skill & provider so on
-        - PR report, which metrics does this report have?
-            - Completing time
-            - How much time spends for each step
-            - [x]  What should be other metrics?
-                - **Karar (2026-12-01):** Lead time (Ready → merge); ajan çalışma süresi ile insan bekleme süresi ayrı; review tur sayısı; CI koşu ve hata sayısı; PR başına token ve maliyet; adım başına model/effort; değişen dosya ve satır sayısı; reviewer bulguları (önem derecesine göre); insan red sayısı ve gerekçeleri; eskalasyon sayısı.
-        - Statictics of tasks
-            - [x]  What should be columns of these statistics?
-                - **Karar (2026-12-01):** Jira key, proje, tip, risk, mod (native/subagent), tier, model, effort, başlangıç, bitiş, süre, token, maliyet, retry sayısı, review tur sayısı, CI ilk denemede geçti mi, insan müdahalesi sayısı, sonuç (merged/rejected/failed/cancelled), hata kategorisi, hafıza önerisi sayısı.
-        - Summary of these metrics are placed on dashboard
-            - Token usage
-            - Task count: on going, failed, pending, scheduled so on
-            - Metrics point detailed reports
-            - [x]  What should be other metrics?
-                - **Karar (2026-12-01):**
-                    - **İnsan kuyruğu:** Onay bekleyen işler ve bekleme süreleri (en önemli metrik).
-                    - **Bütçe:** Bugünkü/aylık harcamanın bütçeye oranı ve kalan kota, sağlayıcı bazında.
-                    - **Takılı workflow sayısı.**
-                    - **Başarı oranları:** CI ilk denemede geçme, merge, eskalasyon oranları.
-                    - **Rol skor tablosu.**
-        - [x]  What should be other topics and metrics?
-            - **Karar (2026-12-01):**
-                - **Alarm eşikleri** (n8n bildirir): bütçenin %80'i harcandı; workflow X dakikadır takılı; insan kuyruğunda 24 saatten uzun bekleyen iş.
-                - **Proje filtresi:** Tüm görünümler projeye göre filtrelenebilir.
-                - **Log saklama süresi** belirlenir.
-    - [x]  How should token management be handled?
-        - Creating and checking buffer limit. If there is space, continue else stop.
-        - **Karar (2026-12-01):**
-            - **Hiyerarşik bütçe:** Aylık global → proje → task (story tavanı) → adım.
-            - **Rezervasyon:** Adım başlamadan tahmini maliyet ayrılır; bitince gerçek maliyet düşülür, fazlası geri bırakılır. Ayrılamıyorsa adım başlamaz.
-            - **Tampon:** Bütçenin %10–15'i rezerv. Rezerve inildiğinde yeni iş alınmaz, yarım kalan adım kesilmez.
-            - **Eşikler:** %80'de uyarı, %100'de dur ve insana sor.
-            - **Sağlayıcı rate limit'leri:** Ayrı takip edilir. Limitte yedek modele geçilir; ikisi de doluysa Temporal timer ile beklenir.
-            - **Bütçe ile sağlayıcı limiti farkı:** Bütçe "bu işe harcamaya değer mi?" sorusudur, dolunca insan karar verir. Sağlayıcı limiti (5 saatlik pencere, haftalık limit) "şu an kapasite var mı?" sorusudur.
-            - **Birim:** Bütçe API-eşdeğeri maliyet (token × API liste fiyatı) ile tutulur; abonelikle de API ile de koşan işler karşılaştırılabilir kalır.
-            - **Adım öncesi çift kontrol:** Önce task bütçesi (yoksa insana sor), sonra sağlayıcının 5 saatlik penceresi ve haftalık temposu.
-            - **Haftalık tempo:** Haftanın geçen oranı kadar kota (+ tampon) harcanmış olabilir. Tempo aşılırsa kullanıcıya seçeneklerle sorulur: (a) işleri yedek sağlayıcıya kaydır, (b) düşük öncelikli işleri ertele, (c) tempoyu aşarak devam et, (d) tüm yeni işleri durdur. Kullanıcı cevap verene kadar yeni iş başlamaz, yarım adım kesilmez.
-            - **5 saatlik pencere:** Dolunca o sağlayıcıdaki işler pencere açılana kadar bekler veya yedek modele gider.
-            - **Etkileşimli kullanım rezervi:** Haftalık kotanın %20'si kullanıcının kendi oturumlarına ayrılır; ajanlar bu paya dokunmaz.
-            - **Kota okunamıyorsa:** Kendi token sayacımızla tahmin edilir; limit hatası gelince sağlayıcı sıfırlanma zamanına kadar "dolu" işaretlenir.
+## 11. Architecture decision records
+
+| ADR | Title |
+| --- | --- |
+| [0001](architecture/0001-deterministic-central-orchestration.md) | Deterministic central orchestration with Temporal |
+| [0002](architecture/0002-rules-first-then-jev.md) | Rules first, JEV later for decision points |
+| [0003](architecture/0003-memory-single-writer-consolidation.md) | Memory model with single-writer consolidation |
+| [0004](architecture/0004-task-lifecycle-and-gates.md) | Task lifecycle, gates and loop limits |
+| [0005](architecture/0005-native-vs-subagent-driven.md) | Native vs subagent-driven execution |
+| [0006](architecture/0006-llm-routing-and-escalation.md) | LLM routing and escalation |
+| [0007](architecture/0007-agent-roles.md) | Agent roles |
+| [0008](architecture/0008-agent-created-tasks.md) | Agent-created tasks |
+| [0009](architecture/0009-budget-vs-provider-quota.md) | Budget vs provider quota |
+| [0010](architecture/0010-merge-queue-and-reapproval.md) | Merge queue and re-approval after conflicts |
+| [0011](architecture/0011-no-automatic-cancellation.md) | No automatic cancellation; kill switch cancels |

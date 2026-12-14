@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomInt } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'node:test';
+
+const baseUrl = process.env.SIMULATION_URL ?? 'http://127.0.0.1:3000';
+const suffix = randomInt(1, 1_000_000_000);
+const steps = [
+  'intake', 'triage', 'clarity-gate', 'plan', 'implement', 'verify',
+  'independent-review', 'human-approval', 'merge-and-deploy', 'post-merge', 'close',
+];
+
+async function request(path, body) {
+  const response = await fetch(baseUrl + path, {
+    signal: AbortSignal.timeout(5_000),
+    ...(body && {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+async function start(jiraKey, run, scenario) {
+  const response = await request('/simulated-runs', { jiraKey, run, scenario });
+  assert.equal(response.status, 202);
+  assert.equal(response.body.workflowId, `lead/${jiraKey}/${run}`);
+  assert.match(response.body.executionId, /^[a-f\d-]{36}$/);
+  return response.body;
+}
+
+async function events({ jiraKey, run }) {
+  const response = await request(`/simulated-runs/${jiraKey}/${run}/events`);
+  assert.equal(response.status, 200);
+  return response.body;
+}
+
+async function until(read, predicate) {
+  const deadline = Date.now() + 90_000;
+  do {
+    const current = await read();
+    if (predicate(current)) return current;
+    await delay(200);
+  } while (Date.now() < deadline);
+  assert.fail('Timed out waiting for the expected timeline');
+}
+
+function compose(...args) {
+  return execFileSync('docker', ['compose', ...args], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000,
+  });
+}
+
+function verifyTimeline(rows, identity, failed = false) {
+  const expected = (failed ? steps.slice(0, 5) : steps).flatMap((step) => [
+    [step, 'started'], [step, failed && step === 'implement' ? 'failed' : 'succeeded'],
+  ]);
+  assert.deepEqual(rows.map(({ step, outcome }) => [step, outcome]), expected);
+  for (const [i, event] of rows.entries()) {
+    assert.equal(event.jiraKey, identity.jiraKey);
+    assert.equal(event.run, identity.run);
+    assert.equal(event.workflowId, identity.workflowId);
+    assert.equal(event.executionId, identity.executionId);
+    assert.equal(event.simulated, true);
+    assert.ok(event.detail.length);
+    assert.ok(Number.isFinite(Date.parse(event.occurredAt)));
+    if (event.outcome === 'started') {
+      assert.equal(event.durationMs, null);
+    } else {
+      assert.ok(Number.isInteger(event.durationMs) && event.durationMs >= 0);
+      assert.equal(event.durationMs, Date.parse(event.occurredAt) - Date.parse(rows[i - 1].occurredAt));
+    }
+  }
+}
+
+test('smoke: validates intake and completes the eleven simulated steps once per Run', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
+  assert.equal((await request('/health')).status, 200);
+  assert.equal((await request('/simulated-runs', { jiraKey: 'not-jira', run: 1 })).status, 400);
+  assert.equal((await request('/simulated-runs', { jiraKey: 'DEMO-1', run: '1' })).status, 400);
+  const jiraKey = `SMOKE-${suffix}`;
+  const [first, second] = await Promise.all([start(jiraKey, 1), start(jiraKey, 1)]);
+  assert.deepEqual(first, second);
+  const rows = await until(() => events(first), (timeline) => timeline.length >= 22);
+  verifyTimeline(rows, first);
+  compose('exec', '-T', 'temporal', 'temporal', 'workflow', 'result', '--address', 'temporal:7233',
+    '--workflow-id', first.workflowId, '--run-id', first.executionId, '--command-timeout', '15s');
+  assert.deepEqual(await start(jiraKey, 1), first);
+  assert.deepEqual(await events(first), rows);
+
+  const reopened = await start(jiraKey, 2);
+  assert.notEqual(reopened.executionId, first.executionId);
+  verifyTimeline(await until(() => events(reopened), (timeline) => timeline.length >= 22), reopened);
+
+  const canMutate = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT has_table_privilege('event_writer', 'lead_events', 'UPDATE,DELETE,TRUNCATE')").trim();
+  assert.equal(canMutate, 'f');
+  console.log(`Smoke: ${first.jiraKey} Run ${first.run} (${first.workflowId}, ${first.executionId}) recorded ${rows.length} simulated events; duplicate unchanged; Run 2 independent`);
+  console.table(rows.filter(({ outcome }) => outcome !== 'started').map(({ step, outcome, occurredAt, durationMs }) => ({ step, outcome, occurredAt, durationMs })));
+});
+
+test('replay: retries a committed Activity after a worker crash and isolates a failed Run', { skip: process.env.REPLAY_CHECK !== '1' }, async () => {
+  const replay = await start(`REPLAY-${suffix}`, 1, 'retry');
+  const committed = await until(() => events(replay), (timeline) =>
+    timeline.some(({ step, outcome }) => step === 'implement' && outcome === 'succeeded'));
+  assert.equal(committed.length, 10);
+  const container = compose('ps', '-q', 'worker').trim();
+  assert.ok(container);
+  compose('kill', '-s', 'SIGKILL', 'worker');
+  try {
+    assert.equal(compose('ps', '--status', 'exited', '-q', 'worker').trim(), container);
+    console.log(`Killed worker ${container} after ${replay.workflowId} committed its implement outcome (${committed.length} events)`);
+  } finally {
+    compose('start', 'worker');
+  }
+  const [failed, independent] = await Promise.all([
+    start(`FAIL-${suffix}`, 1, 'fail'), start(`OTHER-${suffix}`, 1),
+  ]);
+  const [rows, failedRows, independentRows] = await Promise.all([
+    until(() => events(replay), (timeline) => timeline.length >= 22),
+    until(() => events(failed), (timeline) => timeline.length >= 10),
+    until(() => events(independent), (timeline) => timeline.length >= 22),
+  ]);
+  verifyTimeline(rows, replay);
+  verifyTimeline(failedRows, failed, true);
+  verifyTimeline(independentRows, independent);
+  assert.deepEqual(rows.slice(0, committed.length), committed);
+  assert.deepEqual(await start(replay.jiraKey, replay.run, 'retry'), replay);
+  console.log(compose('exec', '-T', 'worker', 'node', 'dist/replay.js', replay.workflowId, replay.executionId, failed.workflowId, independent.workflowId).trim());
+  console.log(`Replay: same execution, ${rows.length} events with the pre-restart rows unchanged; ${failed.workflowId} failed, ${independent.workflowId} completed`);
+});

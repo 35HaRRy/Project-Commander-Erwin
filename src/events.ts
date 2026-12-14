@@ -1,0 +1,44 @@
+import type { Pool } from 'pg';
+import type { RunIdentity, RunKey, Step } from './contracts';
+
+export function recordStart(pool: Pool, run: RunIdentity, index: number, step: Step) {
+  return pool.query(
+    `INSERT INTO lead_events
+       (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, simulated, detail)
+     VALUES ($1, $2, $3, $4, $5, $6, 'started', clock_timestamp(), true, 'Simulation started')
+     ON CONFLICT DO NOTHING`,
+    [run.jiraKey, run.run, run.workflowId, run.executionId, index, step],
+  );
+}
+
+export function recordOutcome(
+  pool: Pool, run: RunIdentity, index: number, outcome: 'succeeded' | 'failed', detail: string,
+) {
+  return pool.query(
+    `INSERT INTO lead_events
+       (jira_key, run, workflow_id, execution_id, step_number, step, outcome,
+        occurred_at, duration_ms, simulated, detail)
+     SELECT jira_key, run, workflow_id, execution_id, step_number, step, $5,
+            ended_at, extract(epoch FROM ended_at - occurred_at) * 1000, true, $6
+     FROM lead_events
+     CROSS JOIN LATERAL (
+       SELECT greatest(occurred_at, clock_timestamp()::timestamptz(3)) AS ended_at
+     ) AS timing
+     WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND step_number = $4 AND outcome = 'started'
+     ON CONFLICT DO NOTHING`,
+    [run.jiraKey, run.run, run.executionId, index, outcome, detail],
+  );
+}
+
+export async function readTimeline(pool: Pool, run: RunKey) {
+  const result = await pool.query(
+    `SELECT jira_key AS "jiraKey", run, workflow_id AS "workflowId", execution_id AS "executionId",
+            step_number AS "stepNumber", step, outcome, occurred_at AS "occurredAt",
+            duration_ms AS "durationMs", simulated, detail
+     FROM lead_events
+     WHERE jira_key = $1 AND run = $2
+     ORDER BY step_number, (outcome = 'started') DESC`,
+    [run.jiraKey, run.run],
+  );
+  return result.rows;
+}

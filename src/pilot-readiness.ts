@@ -12,7 +12,7 @@ type Eligibility = 'eligible' | 'ineligible' | 'unknown';
 type Issue = { code: string; category: 'configuration' | 'access' | 'temporary' | 'inconclusive'; detail: string };
 
 class ProbeError extends Error {
-  constructor(readonly issue: Issue) {
+  constructor(readonly issue: Issue, readonly status?: number) {
     super(issue.detail);
   }
 }
@@ -38,7 +38,7 @@ function api(base: string, headers: Record<string, string>) {
           || response.headers.has('retry-after')));
       throw new ProbeError({
         code, category: temporary ? 'temporary' : 'access', detail: `API returned HTTP ${response.status}.`,
-      });
+      }, response.status);
     }
     try {
       return await response.json();
@@ -99,11 +99,25 @@ async function checkJira(project: PilotProject, env: NodeJS.ProcessEnv) {
   if (!env.JIRA_EMAIL || !env.JIRA_API_TOKEN) {
     throw new ProbeError({ code: 'jira-access', category: 'access', detail: 'Set JIRA_EMAIL and JIRA_API_TOKEN.' });
   }
-  const jira = api(project.jira.baseUrl, {
+  const headers = {
     Authorization: 'Basic ' + Buffer.from(`${env.JIRA_EMAIL}:${env.JIRA_API_TOKEN}`).toString('base64'),
     Accept: 'application/json',
-  });
-  const user = await jira('/rest/api/3/myself', 'jira-access');
+  };
+  const me = '/rest/api/3/myself';
+  let jira = api(project.jira.baseUrl, headers);
+  let user;
+  try {
+    user = await jira(me, 'jira-access');
+  } catch (error) {
+    if (!(error instanceof ProbeError) || error.issue.category !== 'access'
+      || (error.status !== 401 && error.status !== 403)) throw error;
+    const tenant = await api(project.jira.baseUrl, { Accept: 'application/json' })('/_edge/tenant_info', 'jira-access');
+    if (typeof tenant?.cloudId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(tenant.cloudId)) {
+      inconclusive('jira-access', 'The configured Jira site did not provide a valid Cloud ID.');
+    }
+    jira = api('https://api.atlassian.com/ex/jira/' + tenant.cloudId, headers);
+    user = await jira(me, 'jira-access');
+  }
   const result = await jira('/rest/api/3/project/' + project.jira.projectKey, 'jira-access');
   if (!user?.accountId || result?.key !== project.jira.projectKey) {
     inconclusive('jira-access', 'Jira did not verify the authenticated account and configured project.');

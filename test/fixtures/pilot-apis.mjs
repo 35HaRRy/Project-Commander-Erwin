@@ -1,14 +1,26 @@
 import assert from 'node:assert/strict';
 
 const scenario = process.env.PILOT_TEST_SCENARIO;
+const cloudId = '12345678-1234-1234-1234-123456789abc';
 globalThis.fetch = async (url, options) => {
   const { origin, pathname } = new URL(url);
   assert.equal(options.redirect, 'error');
 
+  const jiraAuthorization = 'Basic ' + Buffer.from('pilot@example.test:fixture-jira').toString('base64');
   if (origin === 'https://pilot.atlassian.net') {
-    assert.equal(options.headers.Authorization, 'Basic ' + Buffer.from('pilot@example.test:fixture-jira').toString('base64'));
+    if (pathname === '/_edge/tenant_info') {
+      assert.equal(options.headers.Authorization, undefined);
+      return Response.json({ cloudId });
+    }
+    assert.equal(options.headers.Authorization, jiraAuthorization);
+    if (scenario === 'scoped-jira') return new Response(null, { status: 401 });
     if (pathname === '/rest/api/3/myself') return Response.json({ accountId: 'fixture' });
     if (pathname === '/rest/api/3/project/PILOT') return Response.json({ key: 'PILOT' });
+  }
+  if (origin === 'https://api.atlassian.com' && scenario === 'scoped-jira') {
+    assert.equal(options.headers.Authorization, jiraAuthorization);
+    if (pathname === `/ex/jira/${cloudId}/rest/api/3/myself`) return Response.json({ accountId: 'fixture' });
+    if (pathname === `/ex/jira/${cloudId}/rest/api/3/project/PILOT`) return Response.json({ key: 'PILOT' });
   }
   assert.equal(origin, 'https://api.github.com');
   assert.equal(options.headers.Authorization, 'Bearer fixture-github');

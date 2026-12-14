@@ -101,6 +101,13 @@ test('recognizes the native queue configured through classic branch protection',
   assert.equal(result.record.readiness.mergeQueue.path, 'native');
 });
 
+test('verifies scoped Jira credentials through the API gateway of the configured site', (t) => {
+  const result = operator(t)('scoped-jira');
+  assert.equal(result.exit, 0);
+  assert.equal(result.record.readiness.canAcceptWork, true);
+  assert.deepEqual(result.record.project.jira, pilot.jira);
+});
+
 test('a temporary branch rules failure does not change known merge queue eligibility or allow work', (t) => {
   const result = operator(t)('outage');
   assert.equal(result.exit, 1);

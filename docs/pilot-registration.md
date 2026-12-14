@@ -17,7 +17,7 @@ Run this local operator command with Node.js 24 or later. It reads GitHub and Ji
 
    Budget values are API-equivalent USD (ADR-0009). Set `enabled` to `true` and supply a target alias only for a configured deployment. Registration records these settings; it does not validate provider accounts or deploy targets.
 
-2. Supply already-authorized credentials in the environment, not in either file: `GH_TOKEN` (or `GITHUB_TOKEN`) and `JIRA_EMAIL` with `JIRA_API_TOKEN`. The GitHub identity must have repository write access and be able to read repository metadata, branch protection and rules, checks, and commit statuses. For fine-grained GitHub tokens, reading classic branch protection requires repository Administration read access. Jira credentials must authenticate and be able to see the configured project.
+2. Supply already-authorized credentials in the environment, not in either file: `GH_TOKEN` (or `GITHUB_TOKEN`) and `JIRA_EMAIL` with `JIRA_API_TOKEN`. The GitHub identity must have repository write access and be able to read repository metadata, branch protection and rules, checks, and commit statuses. For fine-grained GitHub tokens, reading classic branch protection requires repository Administration read access. Jira credentials must authenticate and be able to see the configured project. For scoped Jira Cloud tokens, the command discovers the site's Cloud ID and retries through the Atlassian API gateway when the site rejects direct authentication.
 
 3. Build and run the command, with an existing parent directory for the output:
 

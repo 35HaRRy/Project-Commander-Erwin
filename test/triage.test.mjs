@@ -413,3 +413,32 @@ test('secret-files text trigger matches standalone dotenv mentions without affec
   );
   assert.ok(outcome.risk.matchedTriggers[0].evidence.includes('text:.env.production'));
 });
+
+test('blocked routing records the triage decision before rejecting so retrospective evaluation sees why it failed', async () => {
+  const { defaultStage1Bundle } = await import('../dist/triage-rules.js');
+  const { TriageRoutingError } = await import('../dist/triage.js');
+  const { createTriageRunner, inMemoryTriageStore } = await import('../dist/triage-store.js');
+
+  const store = inMemoryTriageStore();
+  const runner = createTriageRunner(store, () => defaultStage1Bundle());
+  const run = { jiraKey: 'PILOT-33', run: 1, workflowId: 'lead/PILOT-33/1', executionId: 'exec-33' };
+
+  await assert.rejects(
+    () => runner.runTriage(run, {
+      jiraKey: 'PILOT-33',
+      title: 'Update Stripe checkout',
+      workType: 'standard-feature',
+      project: { confidential: true, permittedProviders: ['unavailable-provider'] },
+    }),
+    (error) => error instanceof TriageRoutingError && /No permitted model available/.test(error.message),
+  );
+
+  const view = await store.readRunTriage(run);
+  assert.ok(view);
+  assert.equal(view.decisions.length, 1);
+  assert.equal(view.decisions[0].decisionPoint, 'triage');
+  assert.equal(view.decisions[0].outcome.status, 'blocked');
+  assert.equal(view.decisions[0].outcome.risk.isRisky, true);
+  assert.ok(view.decisions[0].outcome.routing.skippedCandidates.length > 0);
+  assert.match(view.decisions[0].outcome.routing.error, /No permitted model available/);
+});

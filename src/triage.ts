@@ -80,6 +80,32 @@ export interface TriageOutcome {
   summary: string;
 }
 
+export interface BlockedTriageOutcome {
+  status: 'blocked';
+  workType: string | null;
+  risk: RiskClassification;
+  executionMode: ExecutionModeDecision;
+  routing: {
+    requestedTier: Tier;
+    skippedCandidates: { model: string; provider: string; reason: string }[];
+    reasons: string[];
+    error: string;
+  };
+  summary: string;
+}
+
+export class TriageRoutingError extends Error {
+  readonly inputs: NormalizedTriageInput;
+  readonly outcome: BlockedTriageOutcome;
+
+  constructor(message: string, inputs: NormalizedTriageInput, outcome: BlockedTriageOutcome) {
+    super(message);
+    this.name = 'TriageRoutingError';
+    this.inputs = inputs;
+    this.outcome = outcome;
+  }
+}
+
 export interface PlanSubtask {
   id: string;
   files?: readonly string[];
@@ -205,7 +231,17 @@ function resolveRequestedTier(workType: string | null, bundle: Stage1Bundle): { 
   };
 }
 
-function selectRouting(input: NormalizedTriageInput, bundle: Stage1Bundle): RoutingDecision {
+type RoutingSelectionResult =
+  | { ok: true; decision: RoutingDecision }
+  | {
+    ok: false;
+    requestedTier: Tier;
+    skippedCandidates: { model: string; provider: string; reason: string }[];
+    reasons: string[];
+    error: string;
+  };
+
+function selectRouting(input: NormalizedTriageInput, bundle: Stage1Bundle): RoutingSelectionResult {
   const { tier: requestedTier, reason: tierReason } = resolveRequestedTier(input.workType, bundle);
   const startIndex = TIER_ORDER.indexOf(requestedTier);
   const skippedCandidates: { model: string; provider: string; reason: string }[] = [];
@@ -249,21 +285,30 @@ function selectRouting(input: NormalizedTriageInput, bundle: Stage1Bundle): Rout
         );
       }
       return {
-        requestedTier,
-        tier: currentTier,
-        effort: config.effort,
-        model: candidate.model,
-        provider: candidate.provider,
-        selection,
-        skippedCandidates,
-        reasons,
+        ok: true,
+        decision: {
+          requestedTier,
+          tier: currentTier,
+          effort: config.effort,
+          model: candidate.model,
+          provider: candidate.provider,
+          selection,
+          skippedCandidates,
+          reasons,
+        },
       };
     }
   }
 
-  throw new Error(
-    `No permitted model available from '${requestedTier}' tier or higher for project allowlist [${allowlist?.join(', ') ?? 'all'}].`,
-  );
+  const error = `No permitted model available from '${requestedTier}' tier or higher for project allowlist [${allowlist?.join(', ') ?? 'all'}].`;
+  reasons.push(error);
+  return {
+    ok: false,
+    requestedTier,
+    skippedCandidates,
+    reasons,
+    error,
+  };
 }
 
 function decideProvisionalExecutionMode(risk: RiskClassification, bundle: Stage1Bundle): ExecutionModeDecision {
@@ -292,13 +337,32 @@ export function triageTask(
   const normalized = normalizeTaskInput(input);
   const risk = classifyRisk(normalized, pinned.bundle);
   const executionMode = decideProvisionalExecutionMode(risk, pinned.bundle);
-  const routing = selectRouting(normalized, pinned.bundle);
+  const routingResult = selectRouting(normalized, pinned.bundle);
 
   const riskParts = [
     ...(risk.preservedHumanRiskLabel ? ['human label preserved'] : []),
     ...risk.matchedTriggers.map((trigger) => trigger.id),
   ];
   const riskLabel = risk.isRisky ? `risk-labelled (${riskParts.join(', ')})` : 'low risk';
+  if (!routingResult.ok) {
+    const summary = `Stage 1 triage blocked (${pinned.versions.rules}/${pinned.versions.routing}): ${riskLabel}, `
+      + `${executionMode.mode} (provisional); ${routingResult.error}`;
+    throw new TriageRoutingError(routingResult.error, normalized, {
+      status: 'blocked',
+      workType: normalized.workType,
+      risk,
+      executionMode,
+      routing: {
+        requestedTier: routingResult.requestedTier,
+        skippedCandidates: routingResult.skippedCandidates,
+        reasons: routingResult.reasons,
+        error: routingResult.error,
+      },
+      summary,
+    });
+  }
+
+  const routing = routingResult.decision;
   const summary = `Stage 1 triage (${pinned.versions.rules}/${pinned.versions.routing}): ${riskLabel}, `
     + `${executionMode.mode} (provisional), ${routing.tier} tier (${routing.model}, ${routing.effort} effort)`;
 

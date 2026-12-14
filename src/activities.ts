@@ -2,6 +2,7 @@ import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, Step } from './contracts';
 import { recordOutcome, recordStart } from './events';
+import { TriageRoutingError } from './triage';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import { createTriageRunner, pgTriageStore } from './triage-store';
 
@@ -37,17 +38,25 @@ export function createActivities(
       const fail = step === 'implement' && scenario === 'fail';
       let detail = fail ? 'Simulated implementation failure' : simulatedOutcomes[step];
       if (!fail && step === 'triage') {
-        const { outcome } = await triageRunner.runTriage(run, {
-          jiraKey: run.jiraKey,
-          title: task?.title ?? `Simulated Task ${run.jiraKey}`,
-          description: task?.description,
-          labels: task?.labels,
-          workType: task?.workType ?? 'standard-feature',
-          affectedPaths: task?.affectedPaths,
-          estimatedFileCount: task?.estimatedFileCount,
-          project: task?.project,
-        });
-        detail = outcome.summary;
+        try {
+          const { outcome } = await triageRunner.runTriage(run, {
+            jiraKey: run.jiraKey,
+            title: task?.title ?? `Simulated Task ${run.jiraKey}`,
+            description: task?.description,
+            labels: task?.labels,
+            workType: task?.workType ?? 'standard-feature',
+            affectedPaths: task?.affectedPaths,
+            estimatedFileCount: task?.estimatedFileCount,
+            project: task?.project,
+          });
+          detail = outcome.summary;
+        } catch (error) {
+          if (error instanceof TriageRoutingError) {
+            await recordOutcome(pool, run, index, 'failed', error.outcome.summary);
+            throw ApplicationFailure.nonRetryable(error.message, 'TriageRoutingBlocked');
+          }
+          throw error;
+        }
       } else if (!fail && step === 'plan') {
         const { outcome } = await triageRunner.runPlanReassessment(
           run,

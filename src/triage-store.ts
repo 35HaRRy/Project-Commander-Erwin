@@ -2,6 +2,7 @@ import type { Pool } from 'pg';
 import type { RunIdentity, RunKey } from './contracts';
 import {
   reassessExecutionMode,
+  TriageRoutingError,
   triageTask,
   type ExecutionModeDecision,
   type PlanInput,
@@ -294,9 +295,16 @@ export function createTriageRunner(
     }> {
       const candidate = pinStage1Bundle(await getCurrentBundle());
       const pinned = await store.pinBundle(run, candidate);
-      const { inputs, outcome } = triageTask(input, pinned);
-      await store.recordDecision(run, 'triage', pinned, inputs, outcome);
-      return { pinned, inputs, outcome };
+      try {
+        const { inputs, outcome } = triageTask(input, pinned);
+        await store.recordDecision(run, 'triage', pinned, inputs, outcome);
+        return { pinned, inputs, outcome };
+      } catch (error) {
+        if (error instanceof TriageRoutingError) {
+          await store.recordDecision(run, 'triage', pinned, error.inputs, error.outcome);
+        }
+        throw error;
+      }
     },
     async runPlanReassessment(run: RunIdentity, plan: PlanInput): Promise<{
       pinned: PinnedStage1Bundle;

@@ -3,9 +3,11 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import { Pool } from 'pg';
 import { createActivities } from './activities';
 import { taskQueue } from './contracts';
+import { decisionStore } from './decision-store';
 import { createJiraActivities } from './jira-activities';
 import { jiraRunStore } from './jira-runs';
 import { jiraFieldPattern } from './jira-webhook';
+import { createSlackActivities } from './slack-decision';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 
 function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stage1Bundle> {
@@ -34,16 +36,30 @@ function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv) {
   }, jiraRunStore(pool), async () => JSON.parse(await readFile(path, 'utf8')));
 }
 
+function slackActivities({ N8N_DECISION_URL, N8N_DECISION_TOKEN }: NodeJS.ProcessEnv) {
+  if (!N8N_DECISION_URL && !N8N_DECISION_TOKEN) return {};
+  const url = N8N_DECISION_URL && URL.parse(N8N_DECISION_URL);
+  if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password
+    || url.search || url.hash || !N8N_DECISION_TOKEN) {
+    throw new Error('Set an n8n delivery URL and token together to enable human decision notifications.');
+  }
+  return createSlackActivities({ url: url.href, token: N8N_DECISION_TOKEN });
+}
+
 async function main() {
   const connection = await NativeConnection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   pool.on('error', (error: Error) => console.error('Idle PostgreSQL connection lost', error));
   try {
+    const { recordHumanDecision } = decisionStore(pool);
     const worker = await Worker.create({
       connection,
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
-      activities: { ...createActivities(pool, bundleLoader(process.env)), ...jiraActivities(pool, process.env) },
+      activities: {
+        ...createActivities(pool, bundleLoader(process.env)), ...jiraActivities(pool, process.env), recordHumanDecision,
+        ...slackActivities(process.env),
+      },
     });
     await worker.run();
   } finally {

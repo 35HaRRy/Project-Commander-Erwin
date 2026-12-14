@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHmac } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const env = {
+  ...process.env, SLACK_SIGNING_SECRET: 'synthetic-signing-secret', SLACK_TEAM_ID: 'T123456',
+  SLACK_SUPERVISOR_ID: 'U123456', N8N_DECISION_TOKEN: 'synthetic-webhook',
+  N8N_DECISION_URL: 'http://n8n:5678/webhook/slack-decision-delivery',
+};
+const api = 'http://127.0.0.1:3106';
+const n8n = 'http://127.0.0.1:3108';
+const fake = 'http://127.0.0.1:3107';
+
+function compose(...args) {
+  return execFileSync('docker', ['compose', '-p', `erwin-slack-test-${process.pid}`, '-f', 'compose.yaml',
+    '-f', 'compose.slack.yaml', '-f', 'test/fixtures/compose.slack.yaml', ...args],
+  { env, encoding: 'utf8', timeout: 120_000 });
+}
+
+async function installWorkflows(dir) {
+  const credential = (id) => ({ id, name: id });
+  const credentials = ['synthetic-webhook', 'synthetic-bot'].map((id) => ({
+    ...credential(id), type: 'httpHeaderAuth', data: { name: 'Authorization', value: `Bearer ${id}` },
+  }));
+  const importJson = async (command, content) => {
+    const file = join(dir, 'import.json');
+    await writeFile(file, JSON.stringify(content));
+    compose('cp', file, 'n8n:/home/node/import.json');
+    compose('exec', '-T', 'n8n', 'n8n', command, '--input=/home/node/import.json');
+  };
+  await importJson('import:credentials', credentials);
+  for (const id of ['slack-decision-delivery', 'slack-decision-interactions']) {
+    const workflow = JSON.parse(await readFile(`n8n/${id}.json`, 'utf8'));
+    for (const node of workflow.nodes) {
+      if (node.parameters.authentication === 'headerAuth') {
+        node.credentials = { httpHeaderAuth: credential('synthetic-webhook') };
+      }
+      if (node.parameters.genericAuthType === 'httpHeaderAuth') {
+        node.credentials = { httpHeaderAuth: credential('synthetic-bot') };
+        node.parameters.url = node.parameters.url.replace('https://slack.com/api', 'http://slack-fake:3107');
+      }
+      if (node.name === 'Send decision feedback') node.parameters.url = 'http://slack-fake:3107/actions/test';
+    }
+    await importJson('import:workflow', [{ id, ...workflow }]);
+    compose('exec', '-T', 'n8n', 'n8n', 'publish:workflow', `--id=${id}`);
+  }
+  compose('restart', 'n8n');
+  compose('up', '-d', '--wait');
+}
+
+async function until(read, predicate) {
+  for (let i = 0; i < 300; i++) {
+    const result = await read();
+    if (predicate(result)) return result;
+    await delay(100);
+  }
+  assert.fail('Timed out waiting for the expected Slack or Run state');
+}
+
+const json = async (url) => (await fetch(url, { signal: AbortSignal.timeout(5_000) })).json();
+const start = async (run) => {
+  const response = await fetch(`${api}/simulated-runs`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jiraKey: 'DEMO-7', run, decision: {
+      gate: 'human-approval', revision: 'rev-new', reason: 'Review revised evidence',
+      evidenceUrl: 'https://example.com/decision', actions: ['approve', 'reject'],
+    } }),
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(response.status, 202, await response.clone().text());
+  return response.json();
+};
+
+async function interact(payload) {
+  const raw = new URLSearchParams({ payload: JSON.stringify({
+    team: { id: 'T123456' }, user: { id: 'U123456' }, ...payload,
+  }) }).toString();
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = createHmac('sha256', env.SLACK_SIGNING_SECRET).update(`v0:${timestamp}:${raw}`).digest('hex');
+  return fetch(`${n8n}/webhook/slack-decision-interactions`, {
+    method: 'POST', headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'x-slack-request-timestamp': timestamp, 'x-slack-signature': `v0=${signature}`,
+    },
+    body: raw, signal: AbortSignal.timeout(5_000),
+  });
+}
+
+function click(button, overrides) {
+  return interact({
+    type: 'block_actions', actions: [button], trigger_id: 'synthetic-trigger',
+    response_url: 'https://hooks.slack.com/actions/T123456/456/synthetic', ...overrides,
+  });
+}
+
+test('Slack through n8n waits and resumes one Lead, including interrupted delivery and late duplicate replies', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'erwin-slack-test-'));
+  t.after(async () => {
+    if (t.passed === false) console.error(compose('logs', '--tail', '30', 'api', 'worker', 'n8n'));
+    try {
+      compose('down', '--volumes');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  compose('up', '-d', '--wait');
+  await installWorkflows(dir);
+  const identity = await start(1);
+  const { deliveries } = await until(() => json(fake), (state) => state.deliveries.length >= 2);
+  assert.deepEqual(deliveries[0], deliveries[1]);
+  assert.equal(deliveries[1].channel, 'D123456');
+  const buttons = deliveries[1].blocks.find(({ type }) => type === 'actions').elements;
+  const [approve] = buttons;
+  const binding = JSON.parse(approve.value);
+  assert.equal(binding.executionId, identity.executionId);
+  const events = (run) => json(`${api}/simulated-runs/DEMO-7/${run}/events`);
+  assert.equal((await events(1)).at(-1).step, 'human-approval');
+  assert.equal((await events(1)).at(-1).outcome, 'started');
+
+  const forbidden = await click(approve, { user: { id: 'UOTHER' } });
+  assert.equal(forbidden.status, 403, await forbidden.text());
+  const stale = { ...approve, value: JSON.stringify({ ...binding, revision: 'rev-old' }) };
+  const staleResponse = await click(stale);
+  assert.equal(staleResponse.status, 200, await staleResponse.clone().text());
+  assert.equal(await staleResponse.text(), '');
+  let state = await until(() => json(fake), (row) => row.feedback.length === 1);
+  assert.match(state.feedback[0].text, /stale.*No decision/i);
+
+  const replies = await Promise.all([click(approve), click(approve)]);
+  for (const response of replies) assert.equal(response.status, 200, await response.text());
+  await until(() => events(1), (rows) => rows.at(-1)?.step === 'close' && rows.at(-1)?.outcome === 'succeeded');
+  const closed = compose('exec', '-T', 'temporal', 'temporal', 'workflow', 'result', '--address', 'temporal:7233',
+    '--workflow-id', identity.workflowId, '--run-id', identity.executionId, '--command-timeout', '10s');
+  assert.match(closed, /COMPLETED/i);
+  const duplicate = await click(approve);
+  assert.equal(duplicate.status, 200, await duplicate.text());
+  state = await until(() => json(fake), (row) => row.feedback.length === 4);
+  assert.equal(state.feedback.filter(({ text }) => /Decision recorded\./.test(text)).length, 1);
+  assert.equal(state.feedback.filter(({ text }) => /Decision already recorded\..*Approve/.test(text)).length, 2);
+  assert.equal((await events(1)).filter(({ step }) => step === 'merge-and-deploy').length, 2);
+
+  await start(2);
+  state = await until(() => json(fake), (row) => row.deliveries.length === 3);
+  const reject = state.deliveries[2].blocks.find(({ type }) => type === 'actions').elements[1];
+  const opened = await click(reject);
+  assert.equal(opened.status, 200, await opened.text());
+  state = await until(() => json(fake), (row) => row.modals.length === 1);
+  const view = { ...state.modals[0].view, state: { values: { reason: { reason: { value: 'Please revise' } } } } };
+  const rejected = await interact({ type: 'view_submission', view });
+  assert.equal(rejected.status, 200, await rejected.text());
+  await until(() => events(2), (rows) => rows.at(-1)?.detail === 'Simulated decision: reject');
+  const audit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT run, actor, action, coalesce(reason, ''), decided_at IS NOT NULL FROM human_decisions ORDER BY run");
+  assert.equal(audit.trim(), '1|U123456|approve||t\n2|U123456|reject|Please revise|t');
+  assert.ok(!(await events(2)).some(({ step }) => step === 'merge-and-deploy'));
+});

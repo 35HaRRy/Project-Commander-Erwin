@@ -1,0 +1,11 @@
+services:
+  api:
+    ports: !override ["127.0.0.1:3106:3000"]
+  n8n:
+    ports: !override ["127.0.0.1:3108:5678"]
+  slack-fake:
+    image: node:24-bookworm-slim
+    ports: ["127.0.0.1:3107:3107"]
+    volumes:
+      - ./test/fixtures/slack-api.mjs:/fake.mjs:ro
+    command: ["node", "/fake.mjs"]

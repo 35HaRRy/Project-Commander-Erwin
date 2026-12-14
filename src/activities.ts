@@ -2,6 +2,7 @@ import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, Step } from './contracts';
 import { recordOutcome, recordStart } from './events';
+import type { DecisionOutcome } from './human-decision';
 import { TriageRoutingError } from './triage';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import { createTriageRunner, pgTriageStore } from './triage-store';
@@ -26,6 +27,12 @@ export function createActivities(
 ) {
   const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
   return {
+    async startSimulatedDecision(run: RunIdentity, index: number) {
+      await recordStart(pool, run, index, 'human-approval');
+    },
+    async finishSimulatedDecision(run: RunIdentity, index: number, outcome: DecisionOutcome) {
+      await recordOutcome(pool, run, index, 'succeeded', `Simulated decision: ${outcome.action}`);
+    },
     async simulateStep(
       run: RunIdentity,
       index: number,

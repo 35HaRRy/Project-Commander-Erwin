@@ -1,15 +1,32 @@
-import { Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy } from '@temporalio/client';
+import {
+  Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
+} from '@temporalio/client';
 import Fastify from 'fastify';
 import { Pool } from 'pg';
 import { jiraDeliverySignal, scenarios, taskQueue, workflowIdFor, type Simulation } from './contracts';
+import { decisionStore } from './decision-store';
 import { findRecordedExecution, readTimeline } from './events';
+import { decisionActions, decisionUpdateName, type DecisionResult } from './human-decision';
 import { findJiraExecution } from './jira-runs';
 import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
+import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, slackUserId } from './slack-decision';
 import { pgTriageStore } from './triage-store';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9}$' };
 const run = { type: 'integer', minimum: 1, maximum: 2_147_483_647 };
+const decisionSchema = {
+  type: 'object',
+  required: ['gate', 'revision', 'reason', 'evidenceUrl', 'actions'],
+  additionalProperties: false,
+  properties: {
+    gate: { type: 'string', pattern: gateId.source },
+    revision: { type: 'string', pattern: revisionId.source },
+    reason: { type: 'string', minLength: 1, maxLength: 500 },
+    evidenceUrl: { type: 'string', minLength: 1, maxLength: 2000 },
+    actions: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', enum: decisionActions } },
+  },
+};
 const taskSchema = {
   type: 'object',
   additionalProperties: false,
@@ -88,6 +105,32 @@ async function main() {
   }
 
   const triageStore = pgTriageStore(pool);
+  const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
+  if (SLACK_SIGNING_SECRET || SLACK_TEAM_ID || SLACK_SUPERVISOR_ID) {
+    if (!SLACK_SIGNING_SECRET || !SLACK_TEAM_ID || !slackTeamId.test(SLACK_TEAM_ID)
+      || !SLACK_SUPERVISOR_ID || !slackUserId.test(SLACK_SUPERVISOR_ID)) {
+      throw new Error('Slack decisions require a signing secret, workspace ID, and supervisor user ID.');
+    }
+    const { readHumanDecision } = decisionStore(pool);
+    await app.register(registerSlackDecision, {
+      secret: SLACK_SIGNING_SECRET,
+      team: SLACK_TEAM_ID,
+      supervisor: SLACK_SUPERVISOR_ID,
+      async submit(input): Promise<DecisionResult> {
+        const handle = temporal.workflow.getHandle(workflowIdFor(input), input.executionId);
+        try {
+          return await connection.withDeadline(Date.now() + 2000,
+            () => handle.executeUpdate<DecisionResult, [typeof input]>(decisionUpdateName, { args: [input] }));
+        } catch (error) {
+          if (!(error instanceof WorkflowNotFoundError)) throw error;
+          const current = await readHumanDecision(input);
+          if (current && current.actor !== input.actor) return { status: 'unauthorized' };
+          const exact = current?.gate === input.gate && current.revision === input.revision;
+          return { status: exact ? 'duplicate' : 'stale', current };
+        }
+      },
+    });
+  }
 
   app.get('/health', async () => {
     await Promise.all([
@@ -96,6 +139,7 @@ async function main() {
       pool.query('SELECT 1 FROM triage_decisions LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
       ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
+      ...(SLACK_SIGNING_SECRET ? [pool.query('SELECT 1 FROM human_decisions LIMIT 0')] : []),
     ]);
     return { status: 'ok' };
   });
@@ -112,17 +156,22 @@ async function main() {
           scenario: { type: 'string', enum: scenarios },
           task: taskSchema,
           plan: planSchema,
+          decision: decisionSchema,
         },
       },
     },
   }, async (request, reply) => {
     const input = request.body;
+    if (input.decision && !SLACK_SUPERVISOR_ID) return reply.code(503).send({ message: 'Slack decisions are disabled' });
+    if (input.decision && (!input.decision.reason.trim() || !evidenceLink(input.decision.evidenceUrl))) {
+      return reply.code(400).send({ message: 'A decision requires a reason and an HTTPS evidence link' });
+    }
     const workflowId = workflowIdFor(input);
     let executionId = await findRecordedExecution(pool, input, workflowId);
     if (!executionId) {
       try {
         const handle = await temporal.workflow.start<typeof lead>('lead', {
-          args: [input],
+          args: input.decision ? [input, SLACK_SUPERVISOR_ID] : [input],
           taskQueue,
           workflowId,
           workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,

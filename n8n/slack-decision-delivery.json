@@ -1,0 +1,74 @@
+{
+  "name": "Erwin Slack decision delivery",
+  "nodes": [
+    {
+      "id": "82a5d90c-c454-4881-ad69-3c81bfea4c5a",
+      "webhookId": "be939df0-8510-4b25-ac10-eb749d348c1b",
+      "name": "Decision notification",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [0, 0],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "slack-decision-delivery",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "0e54b4df-df52-4082-af91-6f943626b55b",
+      "name": "Open supervisor DM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/conversations.open",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { users: $json.body.recipient } }}",
+        "options": { "timeout": 4000 }
+      }
+    },
+    {
+      "id": "9a00f1a8-8999-4a11-b7ca-37651b601ae3",
+      "name": "Send decision DM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { ...$('Decision notification').first().json.body.message, channel: $json.channel?.id } }}",
+        "options": { "timeout": 4000 }
+      }
+    },
+    {
+      "id": "82bf34cd-95fc-496b-aeb3-a379af57439c",
+      "name": "Return delivery status",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [720, 0],
+      "parameters": { "respondWith": "noData", "options": { "responseCode": "={{ $json.ok === true ? 204 : 502 }}" } }
+    }
+  ],
+  "connections": {
+    "Decision notification": { "main": [[{ "node": "Open supervisor DM", "type": "main", "index": 0 }]] },
+    "Open supervisor DM": { "main": [[{ "node": "Send decision DM", "type": "main", "index": 0 }]] },
+    "Send decision DM": { "main": [[{ "node": "Return delivery status", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  }
+}

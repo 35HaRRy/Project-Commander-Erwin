@@ -1,7 +1,7 @@
 import { Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy } from '@temporalio/client';
 import Fastify from 'fastify';
 import { Pool } from 'pg';
-import { scenarios, taskQueue, workflowIdFor, type Simulation } from './contracts';
+import { jiraDeliverySignal, scenarios, taskQueue, workflowIdFor, type Simulation } from './contracts';
 import { findRecordedExecution, readTimeline } from './events';
 import { findJiraExecution } from './jira-runs';
 import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
@@ -29,11 +29,12 @@ async function main() {
         if (await findJiraExecution(pool, input)) return;
         const workflowId = `jira-lead/${input.jiraKey}/${input.run}`;
         try {
-          await temporal.workflow.start<typeof jiraLead>('jiraLead', {
+          await temporal.workflow.signalWithStart<typeof jiraLead>('jiraLead', {
             args: [input],
             taskQueue,
             workflowId,
             workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
+            signal: jiraDeliverySignal,
           });
         } catch (error) {
           if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;

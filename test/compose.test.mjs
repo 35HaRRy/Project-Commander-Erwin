@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 
@@ -142,6 +143,18 @@ test('smoke: API and worker survive an idle PostgreSQL disconnect', { skip: proc
   const after = await start(before.jiraKey, 2);
   verifyTimeline(await until(() => events(after), (timeline) => timeline.length >= 22), after);
   assert.equal(startedAt(), originalStarts);
+});
+
+test('Jira intake rechecks a Ready update delivered during an in-flight rejection', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
+  const fixture = await readFile(new URL('./fixtures/jira-ready-race.mjs', import.meta.url));
+  compose('stop', 'worker');
+  try {
+    const output = execFileSync('docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node',
+      'worker', '--input-type=module', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
+    assert.match(output, /Ready delivery triggered a second admission check and one projection/);
+  } finally {
+    compose('start', 'worker');
+  }
 });
 
 test('replay: retries a committed Activity after a worker crash and isolates a failed Run', { skip: process.env.REPLAY_CHECK !== '1' }, async () => {

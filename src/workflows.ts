@@ -1,6 +1,6 @@
-import { ApplicationFailure, proxyActivities, workflowInfo } from '@temporalio/workflow';
+import { ApplicationFailure, defineSignal, proxyActivities, setHandler, workflowInfo } from '@temporalio/workflow';
 import type { createActivities } from './activities';
-import { steps, type RunKey, type Simulation } from './contracts';
+import { jiraDeliverySignal, steps, type RunKey, type Simulation } from './contracts';
 import type { createJiraActivities } from './jira-activities';
 
 const { simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
@@ -26,7 +26,17 @@ const { admitJiraRun, projectJiraIntake } = proxyActivities<ReturnType<typeof cr
 export async function jiraLead(input: RunKey): Promise<void> {
   const { workflowId, runId, namespace } = workflowInfo();
   const identity = { ...input, workflowId, executionId: runId };
-  const pilot = await admitJiraRun(identity);
-  if (!pilot) throw ApplicationFailure.nonRetryable('Task is not eligible for Jira intake', 'JiraIntakeNotAdmitted');
-  await projectJiraIntake(identity, pilot, namespace);
+  let deliveries = 0;
+  setHandler(defineSignal(jiraDeliverySignal), () => { deliveries++; });
+  for (;;) {
+    const checkedThrough = deliveries;
+    const pilot = await admitJiraRun(identity);
+    if (pilot) {
+      await projectJiraIntake(identity, pilot, namespace);
+      return;
+    }
+    if (deliveries === checkedThrough) {
+      throw ApplicationFailure.nonRetryable('Task is not eligible for Jira intake', 'JiraIntakeNotAdmitted');
+    }
+  }
 }

@@ -109,17 +109,39 @@ test('smoke: returns the original execution after Temporal removes its history',
   compose(...workflow, 'delete', ...target, '--run-id', original.executionId);
   await until(() => {
     try {
-      execFileSync('docker', ['compose', ...workflow, 'describe', ...target], {
+      execFileSync('docker', ['compose', ...workflow, 'describe', ...target, '--client-connect-timeout', '3s'], {
         encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000,
       });
       return false;
     } catch (error) {
+      if (/context deadline exceeded/i.test(String(error.stderr))) return false;
       assert.match(String(error.stderr), /not found/i);
       return true;
     }
   }, Boolean);
   assert.deepEqual(await start(original.jiraKey, original.run), original);
   assert.deepEqual(await events(original), rows);
+});
+
+test('smoke: API and worker survive an idle PostgreSQL disconnect', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
+  const before = await start(`DISCONNECT-${suffix}`, 1);
+  await until(() => events(before), (timeline) => timeline.length >= 22);
+  assert.equal((await request('/health')).status, 200);
+  const ids = compose('ps', '-q', 'api', 'worker').trim().split(/\s+/);
+  assert.equal(ids.length, 2);
+  const startedAt = () => execFileSync('docker', ['inspect', '--format', '{{.State.StartedAt}}', ...ids],
+    { encoding: 'utf8', timeout: 10_000 });
+  const originalStarts = startedAt();
+  const disconnected = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    `WITH idle_clients AS MATERIALIZED (
+       SELECT usename, pid FROM pg_stat_activity
+       WHERE usename IN ('event_reader', 'event_writer') AND state = 'idle'
+     )
+     SELECT DISTINCT usename FROM idle_clients WHERE pg_terminate_backend(pid) ORDER BY usename`);
+  assert.deepEqual(disconnected.trim().split('\n'), ['event_reader', 'event_writer']);
+  const after = await start(before.jiraKey, 2);
+  verifyTimeline(await until(() => events(after), (timeline) => timeline.length >= 22), after);
+  assert.equal(startedAt(), originalStarts);
 });
 
 test('replay: retries a committed Activity after a worker crash and isolates a failed Run', { skip: process.env.REPLAY_CHECK !== '1' }, async () => {
@@ -129,9 +151,11 @@ test('replay: retries a committed Activity after a worker crash and isolates a f
   assert.equal(committed.length, 10);
   const container = compose('ps', '-q', 'worker').trim();
   assert.ok(container);
-  compose('kill', '-s', 'SIGKILL', 'worker');
+  compose('stop', '--timeout', '0', 'worker');
   try {
     assert.equal(compose('ps', '--status', 'exited', '-q', 'worker').trim(), container);
+    assert.equal(execFileSync('docker', ['inspect', '--format', '{{.State.ExitCode}}', container],
+      { encoding: 'utf8', timeout: 10_000 }).trim(), '137');
     console.log(`Killed worker ${container} after ${replay.workflowId} committed its implement outcome (${committed.length} events)`);
   } finally {
     compose('start', 'worker');

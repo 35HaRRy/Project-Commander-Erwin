@@ -34,6 +34,7 @@ services:
   worker:
     build: .
     image: erwin-simulation:local
+    restart: unless-stopped
     command: ["node", "dist/worker.js"]
     environment:
       TEMPORAL_ADDRESS: temporal:7233
@@ -45,6 +46,7 @@ services:
   api:
     build: .
     image: erwin-simulation:local
+    restart: unless-stopped
     command: ["node", "dist/api.js"]
     ports:
       - "127.0.0.1:3000:3000"

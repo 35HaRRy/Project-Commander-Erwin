@@ -13,6 +13,7 @@ async function main() {
   const temporal = new Client({ connection });
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
+  pool.on('error', (err: Error) => app.log.error({ err }, 'Idle PostgreSQL connection lost'));
 
   app.get('/health', async () => {
     await Promise.all([pool.query('SELECT 1 FROM lead_events LIMIT 0'), connection.workflowService.getSystemInfo({})]);

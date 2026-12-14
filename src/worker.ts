@@ -6,6 +6,7 @@ import { taskQueue } from './contracts';
 async function main() {
   const connection = await NativeConnection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  pool.on('error', (error: Error) => console.error('Idle PostgreSQL connection lost', error));
   try {
     const worker = await Worker.create({
       connection,

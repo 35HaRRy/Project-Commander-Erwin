@@ -1,0 +1,207 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+import Fastify from 'fastify';
+
+const secret = 'synthetic-webhook-secret';
+const event = { webhookEvent: 'jira:issue_updated', issue: { key: 'PILOT-1', fields: { customfield_10001: 1 } } };
+const raw = JSON.stringify(event, null, 2);
+const signature = (payload) => 'sha256=' + createHmac('sha256', secret).update(payload).digest('hex');
+
+test('the private webhook verifies raw Jira bytes before routing a Run to Temporal', async (t) => {
+  const { registerJiraWebhook } = await import('../dist/jira-webhook.js');
+  const app = Fastify();
+  t.after(() => app.close());
+  const routes = [];
+  await app.register(registerJiraWebhook, {
+    secret,
+    runField: 'customfield_10001',
+    async routeRun(run) { routes.push(run); },
+  });
+  const send = (payload, signed) => app.inject({
+    method: 'POST', url: '/webhooks/jira', payload,
+    headers: { 'content-type': 'application/json', ...(signed && { 'x-hub-signature': signed }) },
+  });
+  assert.equal((await send(raw)).statusCode, 401);
+  assert.equal((await send(raw + '\n', signature(raw))).statusCode, 401);
+  assert.equal((await send('{', signature('{'))).statusCode, 400);
+  assert.equal((await send(raw, signature(raw))).statusCode, 202);
+  const ignored = JSON.stringify({ ...event, webhookEvent: 'jira:issue_deleted' });
+  assert.equal((await send(ignored, signature(ignored))).statusCode, 204);
+  const invalid = raw.replace(': 1', ': "1"');
+  assert.equal((await send(invalid, signature(invalid))).statusCode, 204);
+  assert.deepEqual(routes, [{ jiraKey: 'PILOT-1', run: 1 }]);
+});
+
+test('the importable n8n workflow routes only the named POST webhook and forwards unmodified bytes', async () => {
+  const workflow = JSON.parse(await readFile(new URL('../n8n/jira-intake.json', import.meta.url)));
+  const [webhook, forward, respond] = workflow.nodes;
+  assert.equal(webhook.parameters.httpMethod, 'POST');
+  assert.equal(webhook.parameters.path, 'jira-intake');
+  assert.equal(webhook.parameters.options.rawBody, true);
+  assert.equal(forward.parameters.url, 'http://api:3000/webhooks/jira');
+  assert.equal(forward.parameters.contentType, 'binaryData');
+  assert.equal(forward.parameters.inputDataFieldName, 'data');
+  assert.match(JSON.stringify(forward.parameters.headerParameters), /x-hub-signature/);
+  assert.match(respond.parameters.options.responseCode, /statusCode/);
+});
+
+const identity = { jiraKey: 'PILOT-1', run: 1, workflowId: 'jira-lead/PILOT-1/1', executionId: 'execution-1' };
+const jiraBase = 'https://pilot.atlassian.net';
+
+async function jiraFixture() {
+  const { createJiraActivities } = await import('../dist/jira-activities.js');
+  const state = {
+    record: { version: 1, readiness: { canAcceptWork: true }, project: { jira: { baseUrl: jiraBase, projectKey: 'PILOT' } } },
+    issue: { key: identity.jiraKey, fields: {
+      project: { key: 'PILOT' }, status: { name: 'Ready' }, labels: [], customfield_10001: 1,
+    } },
+    claims: new Map(), reservations: new Set(), links: new Map(), comments: [], requests: [],
+    loseTransition: false, loseComment: false, refuseComment: false, rateLimitComment: false, hideComments: false,
+  };
+  const config = {
+    runField: 'customfield_10001', stepField: 'customfield_10002',
+    temporalUi: 'http://127.0.0.1:8233', authorization: 'Basic synthetic',
+  };
+  const store = {
+    async claim(run) {
+      const claimed = state.claims.get(run.workflowId);
+      if (claimed) return claimed === run.executionId;
+      state.claims.set(run.workflowId, run.executionId);
+      return true;
+    },
+    async reserveComment(run) {
+      if (state.reservations.has(run.workflowId)) return false;
+      state.reservations.add(run.workflowId);
+      return true;
+    },
+    async releaseComment(run) { state.reservations.delete(run.workflowId); },
+  };
+  const activities = createJiraActivities(config, store, async () => state.record, async (url, options) => {
+    assert.equal(url.origin, jiraBase);
+    assert.equal(options.headers.Authorization, config.authorization);
+    assert.equal(options.redirect, 'error');
+    const path = url.pathname.split('/').slice(6).join('/');
+    const { method = 'GET', body } = options;
+    const content = body && JSON.parse(body);
+    state.requests.push([method, path]);
+    if (!path && method === 'GET') return Response.json(state.issue);
+    if (!path && method === 'PUT') {
+      Object.assign(state.issue.fields, content.fields);
+      return new Response(null, { status: 204 });
+    }
+    if (path === 'transitions' && method === 'GET') {
+      return Response.json({ transitions: [{ id: '11', to: { name: 'In Progress' } }] });
+    }
+    if (path === 'transitions' && method === 'POST') {
+      assert.deepEqual(content, { transition: { id: '11' } });
+      state.issue.fields.status.name = 'In Progress';
+      if (state.loseTransition) {
+        state.loseTransition = false;
+        throw new TypeError('Lost transition response');
+      }
+      return new Response(null, { status: 204 });
+    }
+    if (path === 'remotelink' && method === 'POST') {
+      state.links.set(content.globalId, content.object);
+      return Response.json({}, { status: 201 });
+    }
+    if (path === 'comment' && method === 'GET') {
+      assert.equal(url.searchParams.get('expand'), 'properties');
+      const startAt = Number(url.searchParams.get('startAt'));
+      const comments = state.hideComments ? [] : state.comments;
+      return Response.json({ total: comments.length, comments: comments.slice(startAt, startAt + 1) });
+    }
+    if (path === 'comment' && method === 'POST') {
+      if (state.refuseComment) {
+        state.refuseComment = false;
+        throw new TypeError('Connection refused', { cause: { code: 'ECONNREFUSED' } });
+      }
+      if (state.rateLimitComment) {
+        state.rateLimitComment = false;
+        return Response.json({}, { status: 429 });
+      }
+      state.comments.push({ id: String(state.comments.length + 1), ...content });
+      if (state.loseComment) {
+        state.loseComment = false;
+        throw new TypeError('Lost comment response');
+      }
+      return Response.json({}, { status: 201 });
+    }
+    if (path.startsWith('comment/') && method === 'PUT') {
+      const comment = state.comments.find(({ id }) => id === path.split('/')[1]);
+      Object.assign(comment, content);
+      return Response.json(comment);
+    }
+    assert.fail(`Unexpected Jira request ${method} ${path}`);
+  });
+  return { activities, state };
+}
+
+test('Lead admission uses current Ready state, registration, project, labels and Run number', async () => {
+  for (const change of [
+    ({ record }) => { record.readiness.canAcceptWork = false; },
+    ({ record }) => { record.project.jira.projectKey = 'OTHER'; },
+    ({ issue }) => { issue.fields.project.key = 'OTHER'; },
+    ({ issue }) => { issue.fields.status.name = 'In Progress'; },
+    ({ issue }) => { issue.fields.labels.push('disengaged'); },
+    ({ issue }) => { issue.fields.customfield_10001 = 2; },
+  ]) {
+    const { activities, state } = await jiraFixture();
+    change(state);
+    assert.equal(await activities.admitJiraRun(identity), null);
+    assert.equal(state.claims.size, 0);
+    assert.ok(state.requests.every(([method]) => method === 'GET'));
+  }
+  const { activities, state } = await jiraFixture();
+  const admission = await activities.admitJiraRun(identity);
+  assert.ok(admission);
+  assert.deepEqual(await activities.admitJiraRun(identity), admission);
+  assert.equal(await activities.admitJiraRun({ ...identity, executionId: 'another-execution' }), null);
+  assert.equal(state.claims.size, 1);
+  state.issue.fields.customfield_10001 = 2;
+  assert.ok(await activities.admitJiraRun({ ...identity, run: 2, workflowId: 'jira-lead/PILOT-1/2' }));
+  assert.equal(state.claims.size, 2);
+});
+
+test('a committed transition and comment survive lost responses without duplicate writes', async () => {
+  const { activities, state } = await jiraFixture();
+  state.comments.push({ id: 'unrelated', body: { content: [] } });
+  const pilot = await activities.admitJiraRun(identity);
+  state.loseTransition = true;
+  state.loseComment = true;
+  await assert.rejects(activities.projectJiraIntake(identity, pilot, 'default'), /failed/i);
+  await assert.rejects(activities.projectJiraIntake(identity, pilot, 'default'), /failed/i);
+  state.hideComments = true;
+  await assert.rejects(activities.projectJiraIntake(identity, pilot, 'default'), /reconcil/i);
+  assert.equal(state.comments.length, 2);
+  state.hideComments = false;
+  await activities.projectJiraIntake(identity, pilot, 'default');
+  assert.equal(state.issue.fields.status.name, 'In Progress');
+  assert.equal(state.issue.fields.customfield_10002, 'intake');
+  assert.equal(state.links.size, 1);
+  assert.equal(state.comments.length, 2);
+  assert.match(JSON.stringify(state.comments[1].body), /In Progress.*intake.*history/);
+  assert.deepEqual(state.comments[1].properties, [{ key: 'pc-erwin-run', value: { workflowId: identity.workflowId } }]);
+  assert.equal(state.requests.filter(([method, path]) => method === 'POST' && path === 'transitions').length, 1);
+  assert.equal(state.requests.filter(([method, path]) => method === 'POST' && path === 'comment').length, 1);
+  assert.ok(state.requests.some(([method, path]) => method === 'PUT' && path === 'comment/2'));
+});
+
+test('a refused or rate-limited comment can be retried and an obsolete Run cannot project into a reopened Task', async () => {
+  const { activities, state } = await jiraFixture();
+  const pilot = await activities.admitJiraRun(identity);
+  state.refuseComment = true;
+  state.rateLimitComment = true;
+  await assert.rejects(activities.projectJiraIntake(identity, pilot, 'default'), /before connecting/);
+  await assert.rejects(activities.projectJiraIntake(identity, pilot, 'default'), /429/);
+  await activities.projectJiraIntake(identity, pilot, 'default');
+  assert.equal(state.comments.length, 1);
+  state.issue.fields.customfield_10001 = 2;
+  state.issue.fields.status.name = 'Ready';
+  const previousWrites = state.requests.filter(([method]) => method !== 'GET').length;
+  await activities.projectJiraIntake(identity, pilot, 'default');
+  assert.equal(state.requests.filter(([method]) => method !== 'GET').length, previousWrites);
+  assert.equal(state.issue.fields.status.name, 'Ready');
+});

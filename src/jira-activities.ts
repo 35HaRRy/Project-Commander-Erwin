@@ -1,0 +1,198 @@
+import { ApplicationFailure } from '@temporalio/activity';
+import type { RunIdentity } from './contracts';
+import type { JiraRunStore } from './jira-runs';
+
+interface JiraConfig {
+  runField: string;
+  stepField: string;
+  temporalUi: string;
+  authorization: string;
+  cloudId?: string;
+}
+
+interface JiraPilot {
+  baseUrl: string;
+  projectKey: string;
+}
+
+interface Issue {
+  key?: string;
+  fields?: {
+    project?: { key?: string };
+    status?: { name?: string };
+    labels?: unknown;
+    [field: string]: unknown;
+  };
+}
+
+interface CommentPage {
+  total: number;
+  comments: {
+    id: string;
+    properties?: { key: string; value: unknown }[];
+  }[];
+}
+
+const commentProperty = 'pc-erwin-run';
+
+function readyPilot(value: unknown): JiraPilot | null {
+  const record = value as {
+    version?: number;
+    project?: { jira?: JiraPilot };
+    readiness?: { canAcceptWork?: boolean };
+  } | null;
+  const jira = record?.project?.jira;
+  return record?.version === 1 && record.readiness?.canAcceptWork === true && jira
+    && typeof jira.baseUrl === 'string' && /^https:\/\/[a-z0-9-]+\.atlassian\.net$/i.test(jira.baseUrl)
+    && typeof jira.projectKey === 'string' && /^[A-Z][A-Z0-9_]+$/.test(jira.projectKey) ? jira : null;
+}
+
+function belongsToRun(issue: Issue | null, pilot: JiraPilot, key: RunIdentity, field: string) {
+  return issue?.key === key.jiraKey && issue.fields?.project?.key === pilot.projectKey
+    && issue.fields[field] === key.run && Array.isArray(issue.fields.labels)
+    && !issue.fields.labels.includes('disengaged');
+}
+
+class JiraHttpError extends Error {
+  constructor(readonly status: number, readonly retryAfter: string | null) {
+    super(`Jira request failed (HTTP ${status})`);
+  }
+}
+
+class JiraConnectionUnavailable extends Error {
+  constructor() {
+    super('Jira request failed before connecting');
+  }
+}
+
+function jiraFailure(error: unknown): never {
+  if (error instanceof JiraHttpError) {
+    if ([408, 429].includes(error.status) || error.status >= 500) {
+      const seconds = Number(error.retryAfter);
+      if (Number.isFinite(seconds) && seconds > 0) {
+        throw ApplicationFailure.create({ message: error.message, nextRetryDelay: seconds * 1000 });
+      }
+      throw error;
+    }
+    throw ApplicationFailure.nonRetryable(error.message, 'JiraRequestRejected');
+  }
+  throw error;
+}
+
+export function createJiraActivities(
+  config: JiraConfig, store: JiraRunStore, readPilot: () => Promise<unknown>, send = fetch,
+) {
+  function issueApi(pilot: JiraPilot, jiraKey: string) {
+    const root = config.cloudId ? `https://api.atlassian.com/ex/jira/${config.cloudId}` : pilot.baseUrl;
+    return async <T = unknown>(
+      path: string, method = 'GET', body?: unknown, allowMissing = false,
+    ): Promise<T> => {
+      const url = new URL(`${root}/rest/api/3/issue/${encodeURIComponent(jiraKey)}${path}`);
+      let response: Response;
+      try {
+        response = await send(url, {
+          method, redirect: 'error', signal: AbortSignal.timeout(8_000),
+          headers: {
+            Authorization: config.authorization, Accept: 'application/json',
+            ...(body !== undefined && { 'Content-Type': 'application/json' }),
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+      } catch (error) {
+        const code = (error as { cause?: { code?: string } } | null)?.cause?.code;
+        if (code && ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(code)) {
+          throw new JiraConnectionUnavailable();
+        }
+        throw new Error('Jira request failed before a response was received');
+      }
+      if (allowMissing && response.status === 404) return null as T;
+      if (!response.ok) throw new JiraHttpError(response.status, response.headers.get('retry-after'));
+      return (method === 'GET' ? await response.json() : undefined) as T;
+    };
+  }
+
+  type IssueApi = ReturnType<typeof issueApi>;
+  const readIssue = (jira: IssueApi) =>
+    jira<Issue | null>(`?fields=project,status,labels,${config.runField},${config.stepField}`, 'GET', undefined, true);
+
+  async function upsertComment(jira: IssueApi, run: RunIdentity, outputUrl: string) {
+    const properties = [{ key: commentProperty, value: { workflowId: run.workflowId } }];
+    const comment = {
+      body: { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [
+        { type: 'text', text: `Erwin Run ${run.run} — In Progress | intake | Accepted for processing. ` },
+        { type: 'text', text: 'Lead Run history', marks: [{ type: 'link', attrs: { href: outputUrl } }] },
+      ] }] },
+      properties,
+    };
+    for (let startAt = 0;;) {
+      const page = await jira<CommentPage>(`/comment?expand=properties&maxResults=100&startAt=${startAt}`);
+      const match = page.comments.find(({ properties }) => properties?.some(({ key, value }) =>
+        key === commentProperty && value !== null && typeof value === 'object'
+        && 'workflowId' in value && value.workflowId === run.workflowId,
+      ));
+      if (match) {
+        await jira(`/comment/${encodeURIComponent(match.id)}`, 'PUT', comment);
+        return;
+      }
+      startAt += page.comments.length;
+      if (startAt >= page.total) break;
+      if (!page.comments.length) throw new Error('Jira comment listing did not return every page');
+    }
+
+    // Jira comment POST has no idempotency key; an ambiguous attempt must only be reconciled, never repeated.
+    if (!await store.reserveComment(run)) throw new Error('Waiting to reconcile the reserved Jira Run comment');
+    try {
+      await jira('/comment', 'POST', comment);
+    } catch (error) {
+      if (error instanceof JiraConnectionUnavailable || (error instanceof JiraHttpError && error.status === 429)) {
+        await store.releaseComment(run);
+      }
+      throw error;
+    }
+  }
+
+  return {
+    async admitJiraRun(run: RunIdentity): Promise<JiraPilot | null> {
+      const pilot = readyPilot(await readPilot());
+      if (!pilot || run.jiraKey.split('-')[0] !== pilot.projectKey) return null;
+      try {
+        const issue = await readIssue(issueApi(pilot, run.jiraKey));
+        if (!belongsToRun(issue, pilot, run, config.runField) || issue?.fields?.status?.name !== 'Ready') {
+          return null;
+        }
+        return await store.claim(run) ? pilot : null;
+      } catch (error) {
+        jiraFailure(error);
+      }
+    },
+    async projectJiraIntake(run: RunIdentity, pilot: JiraPilot, namespace: string) {
+      try {
+        const jira = issueApi(pilot, run.jiraKey);
+        const issue = await readIssue(jira);
+        const status = issue?.fields?.status?.name;
+        if (!belongsToRun(issue, pilot, run, config.runField) || !['Ready', 'In Progress'].includes(status ?? '')) {
+          return;
+        }
+        if (status === 'Ready') {
+          const { transitions } = await jira<{ transitions: { id: string; to: { name: string } }[] }>('/transitions');
+          const target = transitions.find(({ to }) => to.name === 'In Progress');
+          if (!target) throw ApplicationFailure.nonRetryable(
+            'Jira has no available transition from Ready to In Progress', 'JiraTransitionUnavailable',
+          );
+          await jira('/transitions', 'POST', { transition: { id: target.id } });
+        }
+        if (issue?.fields?.[config.stepField] !== 'intake') {
+          await jira('', 'PUT', { fields: { [config.stepField]: 'intake' } });
+        }
+        const url = `${config.temporalUi}/namespaces/${encodeURIComponent(namespace)}/workflows/`
+          + `${encodeURIComponent(run.workflowId)}/${encodeURIComponent(run.executionId)}/history`;
+        await jira('/remotelink', 'POST', {
+          globalId: `pc-erwin:${run.workflowId}`, object: { title: `Erwin Run ${run.run} history`, url },
+        });
+        await upsertComment(jira, run, url);
+      } catch (error) {
+        jiraFailure(error);
+      }
+    },
+  };
+}

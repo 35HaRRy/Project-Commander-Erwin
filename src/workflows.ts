@@ -13,12 +13,12 @@ import type { createJiraActivities } from './jira-activities';
 import type { createSlackActivities } from './slack-decision';
 import type { ReadinessAssessment } from './readiness';
 import type { TriageOutcome } from './triage';
+import { nativeImplementationPermitted, planApprovalProblem, testWriterRequired } from './risk-gate';
 import type { DependencyChange } from './implementation-store';
 import type { NativeImplementationResult } from './implementation';
 import { triageTaskForScheduledFiles } from './scheduler-scope';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
 import { resolvePrApprovalMergeReadiness } from './pr-approval';
-import { nativeImplementationPermitted, planApprovalProblem, testWriterRequired } from './risk-gate';
 
 const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',

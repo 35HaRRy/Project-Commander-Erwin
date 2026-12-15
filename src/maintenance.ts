@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { activityInfo } from '@temporalio/activity';
 import type { Client } from '@temporalio/client';
@@ -156,7 +156,9 @@ async function exists(target: string): Promise<boolean> {
 
 async function writeJson(file: string, value: unknown): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  await rename(temporary, file);
 }
 
 async function readJson<T>(file: string): Promise<T> {
@@ -632,29 +634,25 @@ async function removeExpiredBackupArtifacts(root: string): Promise<{ backupDirec
   let rehearsalDirectoriesRemoved = 0;
   if (!(await exists(root))) return { backupDirectoriesRemoved, rehearsalDirectoriesRemoved };
   for (const entry of await readdir(root, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name === 'restore-rehearsals') continue;
+    if (!entry.isDirectory() || !/^backup-[a-f0-9]{32}-attempt-\d+$/.test(entry.name)) continue;
     const directory = path.join(root, entry.name);
     const manifestFile = path.join(directory, 'manifest.json');
-    const removeIncompleteArtifact = async (): Promise<void> => {
+    if (!(await exists(manifestFile))) {
       const info = await stat(directory);
       if (now - info.mtimeMs > incompleteArtifactRetentionMs) {
         await rm(directory, { recursive: true, force: true });
         backupDirectoriesRemoved++;
       }
-    };
+      continue;
+    }
     let manifest: BackupManifest;
     try {
-      if (!(await exists(manifestFile))) throw new Error('missing manifest');
       manifest = await readJson<BackupManifest>(manifestFile);
     } catch {
-      await removeIncompleteArtifact();
       continue;
     }
     const completedAt = Date.parse(manifest.completedAt);
-    if (!Number.isFinite(completedAt)) {
-      await removeIncompleteArtifact();
-      continue;
-    }
+    if (!Number.isFinite(completedAt)) continue;
     const monthly = new Date(completedAt).getUTCDate() === 1;
     const retentionDays = monthly ? maintenanceRetention.monthlyBackupDays : maintenanceRetention.dailyBackupDays;
     if (now - completedAt > retentionDays * 24 * 60 * 60 * 1000) {

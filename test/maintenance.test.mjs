@@ -153,12 +153,15 @@ test('cleanup expires closed workflow history while retaining live history and a
     VALUES ('${marker}', 1, 'fabricated', '${liveExecution}', 1, 'intake', 'succeeded', clock_timestamp(), 1, true, 'fabricated')`));
   assert.equal(psqlAsMaintenanceWriter(`SELECT archive_expired_lead_events(ARRAY['${liveExecution}']::uuid[])`), '0');
 
-  const incompleteBackup = `incomplete-${marker}`;
-  const corruptBackup = `corrupt-${marker}`;
-  const activePartialBackup = `active-${marker}`;
-  maintenanceWorkerShell(`mkdir -p /backups/${incompleteBackup} /backups/${corruptBackup} /backups/${activePartialBackup};
+  const backupSuffix = randomUUID().replaceAll('-', '');
+  const incompleteBackup = `backup-${backupSuffix}-attempt-1`;
+  const corruptBackup = `backup-${backupSuffix}-attempt-2`;
+  const activePartialBackup = `backup-${randomUUID().replaceAll('-', '')}-attempt-1`;
+  const unrelatedDirectory = `unrelated-${marker}`;
+  maintenanceWorkerShell(`mkdir -p /backups/${incompleteBackup} /backups/${corruptBackup} /backups/${activePartialBackup} /backups/${unrelatedDirectory};
     echo truncated > /backups/${corruptBackup}/manifest.json;
-    touch -d '2 days ago' /backups/${incompleteBackup} /backups/${corruptBackup}`);
+    echo keep > /backups/${unrelatedDirectory}/keep.txt;
+    touch -d '2 days ago' /backups/${incompleteBackup} /backups/${corruptBackup} /backups/${unrelatedDirectory}`);
 
   const started = await request('/maintenance/cleanup', { trigger: 'manual-test', eventHistoryOlderThanDays: 30 });
   assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -176,8 +179,9 @@ test('cleanup expires closed workflow history while retaining live history and a
   assert.equal(liveCount, '1');
   assert.ok(Number(archivedCount) >= 4);
   assert.equal(maintenanceWorkerShell(`test -d /backups/${incompleteBackup} && echo present || echo absent`), 'absent');
-  assert.equal(maintenanceWorkerShell(`test -d /backups/${corruptBackup} && echo present || echo absent`), 'absent');
+  assert.equal(maintenanceWorkerShell(`test -d /backups/${corruptBackup} && echo present || echo absent`), 'present');
   assert.equal(maintenanceWorkerShell(`test -d /backups/${activePartialBackup} && echo present || echo absent`), 'present');
+  assert.equal(maintenanceWorkerShell(`test -f /backups/${unrelatedDirectory}/keep.txt && echo present || echo absent`), 'present');
 
   const timelineResponse = await fetch(`${apiBaseUrl}/simulated-runs/${marker}/1/events`, { signal: AbortSignal.timeout(5_000) });
   assert.equal(timelineResponse.status, 200);

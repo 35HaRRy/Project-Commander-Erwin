@@ -1,0 +1,61 @@
+services:
+  postgres:
+    volumes:
+      - ./db/010-maintenance-backup-retention.sql:/docker-entrypoint-initdb.d/010-maintenance-backup-retention.sql:ro
+
+  maintenance-worker:
+    build: .
+    image: erwin-simulation:local
+    restart: unless-stopped
+    command: ["node", "dist/maintenance-worker.js"]
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      MAINTENANCE_MIGRATION_DATABASE_URL: postgresql://erwin:local-postgres@postgres:5432/erwin
+      MAINTENANCE_DATABASE_HOST: postgres
+      MAINTENANCE_DATABASE_NAME: erwin
+      MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:-local-maintenance-writer}
+      MAINTENANCE_READER_PASSWORD: ${MAINTENANCE_READER_PASSWORD:-local-maintenance-reader}
+      MAINTENANCE_BACKUP_ROOT: /backups
+      MAINTENANCE_MEMORY_REPOSITORIES: '[{"name":"orchestrator-docs","path":"/memory-repos/orchestrator"}]'
+      MAINTENANCE_MIGRATION_PATH: /app/db/010-maintenance-backup-retention.sql
+    volumes:
+      - maintenance-backups:/backups
+      - ./docs:/memory-repos/orchestrator:ro
+      - ./db/010-maintenance-backup-retention.sql:/app/db/010-maintenance-backup-retention.sql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_healthy
+
+  maintenance-api:
+    build: .
+    image: erwin-simulation:local
+    restart: unless-stopped
+    command: ["node", "dist/maintenance-api.js"]
+    ports:
+      - "127.0.0.1:3001:3001"
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      MAINTENANCE_DATABASE_HOST: postgres
+      MAINTENANCE_DATABASE_NAME: erwin
+      MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:-local-maintenance-writer}
+      MAINTENANCE_BACKUP_ROOT: /backups
+      MAINTENANCE_API_TOKEN: ${MAINTENANCE_API_TOKEN:-local-maintenance-token}
+    volumes:
+      - maintenance-backups:/backups:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_healthy
+      maintenance-worker:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/maintenance/health', { headers: { authorization: 'Bearer ' + process.env.MAINTENANCE_API_TOKEN } }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+volumes:
+  maintenance-backups:

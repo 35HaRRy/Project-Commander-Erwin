@@ -3,7 +3,7 @@ import { steps, type RunIdentity, type RunKey, type Step } from './contracts';
 
 export async function findRecordedExecution(pool: Pool, run: RunKey, workflowId: string): Promise<string | undefined> {
   const { rows } = await pool.query<{ executionId: string }>(
-    `SELECT execution_id AS "executionId" FROM lead_events
+    `SELECT execution_id AS "executionId" FROM lead_events_with_archive
      WHERE jira_key = $1 AND run = $2 AND workflow_id = $3
        AND step_number = 1`,
     [run.jiraKey, run.run, workflowId],
@@ -57,7 +57,7 @@ export async function readTimeline(pool: Pool, run: RunKey) {
     `SELECT jira_key AS "jiraKey", run, workflow_id AS "workflowId", execution_id AS "executionId",
             step_number AS "stepNumber", step, outcome, occurred_at AS "occurredAt",
             duration_ms::double precision AS "durationMs", simulated, detail
-     FROM lead_events
+     FROM lead_events_with_archive
      WHERE jira_key = $1 AND run = $2
      ORDER BY step_number, (outcome = 'started') DESC`,
     [run.jiraKey, run.run],

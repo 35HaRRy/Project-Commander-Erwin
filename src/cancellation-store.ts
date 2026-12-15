@@ -260,10 +260,10 @@ export function pgCancellationStore(pool: Pool) {
          FROM (
            SELECT jira_key, run, workflow_id FROM lead_dispatches
            UNION
-           SELECT jira_key, run, workflow_id FROM lead_events WHERE step_number = 1
+           SELECT jira_key, run, workflow_id FROM lead_events_with_archive WHERE step_number = 1
          ) starts
          WHERE NOT EXISTS (
-           SELECT 1 FROM lead_events terminal
+           SELECT 1 FROM lead_events_with_archive terminal
            WHERE terminal.jira_key = starts.jira_key AND terminal.run = starts.run
              AND (terminal.outcome IN ('failed', 'cancelled', 'rejected')
                OR (terminal.step = 'close' AND terminal.outcome = 'succeeded'))
@@ -280,7 +280,7 @@ export function pgCancellationStore(pool: Pool) {
       await pool.query(
         `INSERT INTO lead_dispatches (jira_key, run, workflow_id)
          VALUES ($1, $2, $3)
-         ON CONFLICT (jira_key, run) DO NOTHING`,
+         ON CONFLICT DO NOTHING`,
         [run.jiraKey, run.run, run.workflowId],
       );
     },

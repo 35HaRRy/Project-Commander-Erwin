@@ -1,0 +1,150 @@
+import { randomUUID } from 'node:crypto';
+import { Client, Connection, ScheduleClient } from '@temporalio/client';
+import Fastify from 'fastify';
+import { Pool } from 'pg';
+import { maintenanceDatabaseConfig, maintenanceTaskQueue } from './maintenance';
+
+type JobRow = {
+  backup_id?: string;
+  rehearsal_id?: string;
+  cleanup_id?: string;
+  workflow_id: string;
+  backup_id_fk?: string;
+  trigger: string;
+  status: string;
+  started_at: Date;
+  completed_at: Date | null;
+  destination?: string | null;
+  details: Record<string, unknown>;
+  error: string | null;
+};
+
+function job(row: JobRow) {
+  return {
+    backupId: row.backup_id,
+    rehearsalId: row.rehearsal_id,
+    cleanupId: row.cleanup_id,
+    workflowId: row.workflow_id,
+    trigger: row.trigger,
+    status: row.status,
+    startedAt: row.started_at.toISOString(),
+    completedAt: row.completed_at?.toISOString() ?? null,
+    destination: row.destination ?? undefined,
+    details: row.details,
+    error: row.error ?? undefined,
+  };
+}
+
+function required(value: string | undefined, name: string): string {
+  if (!value) throw new Error(`${name} is required for the maintenance API.`);
+  return value;
+}
+
+async function main(): Promise<void> {
+  const pool = new Pool(maintenanceDatabaseConfig(process.env, 'MAINTENANCE_WRITER', 'maintenance_writer'));
+  pool.on('error', (error: Error) => console.error('Idle maintenance API PostgreSQL connection lost', error));
+  const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
+  const temporal = new Client({ connection });
+  const schedules = new ScheduleClient({ connection });
+  const app = Fastify({ logger: true });
+  const token = required(process.env.MAINTENANCE_API_TOKEN, 'MAINTENANCE_API_TOKEN');
+
+  app.addHook('onRequest', async (request, reply) => {
+    if (request.headers.authorization !== `Bearer ${token}`) {
+      await reply.code(401).send({ message: 'Maintenance API bearer token is missing or invalid' });
+    }
+  });
+
+  app.get('/maintenance/health', async () => {
+    await Promise.all([
+      pool.query('SELECT 1 FROM maintenance_backup_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM maintenance_restore_rehearsals LIMIT 0'),
+      pool.query('SELECT 1 FROM maintenance_cleanup_runs LIMIT 0'),
+      connection.workflowService.getSystemInfo({}),
+    ]);
+    return { status: 'ok' };
+  });
+
+  app.get('/maintenance/schedules', async () => {
+    const output = [];
+    for await (const schedule of schedules.list({ pageSize: 100 })) {
+      output.push({
+        scheduleId: schedule.scheduleId,
+        workflowType: schedule.action?.workflowType,
+        paused: schedule.state.paused,
+        memo: schedule.memo,
+        specText: typeof schedule.memo?.cron === 'string' ? schedule.memo.cron : JSON.stringify(schedule.spec ?? {}),
+      });
+    }
+    return { schedules: output };
+  });
+
+  app.get('/maintenance/reports', async () => {
+    const [backups, rehearsals, cleanup] = await Promise.all([
+      pool.query<JobRow>('SELECT * FROM maintenance_backup_runs ORDER BY started_at DESC LIMIT 20'),
+      pool.query<JobRow>('SELECT *, backup_id AS backup_id_fk FROM maintenance_restore_rehearsals ORDER BY started_at DESC LIMIT 20'),
+      pool.query<JobRow>('SELECT * FROM maintenance_cleanup_runs ORDER BY started_at DESC LIMIT 20'),
+    ]);
+    const restoreRehearsals = rehearsals.rows.map((row) => ({ ...job(row), backupId: row.backup_id }));
+    return {
+      backups: backups.rows.map(job),
+      restoreRehearsals,
+      failedRestores: restoreRehearsals.filter((row) => row.status === 'failed'),
+      cleanupRuns: cleanup.rows.map(job),
+    };
+  });
+
+  const triggerSchema = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      trigger: { type: 'string', minLength: 1, maxLength: 100 },
+      backupId: { type: 'string', minLength: 1, maxLength: 160 },
+      eventHistoryOlderThanDays: { type: 'integer', minimum: 0, maximum: 36500 },
+    },
+  };
+
+  async function startMaintenance(
+    workflowType: 'maintenanceBackupWorkflow' | 'maintenanceRestoreRehearsalWorkflow' | 'maintenanceCleanupWorkflow',
+    input: Record<string, unknown>,
+  ) {
+    const workflowId = `${workflowType}/${randomUUID()}`;
+    await temporal.workflow.start(workflowType, {
+      taskQueue: maintenanceTaskQueue,
+      workflowId,
+      args: [input],
+      workflowExecutionTimeout: '45 minutes',
+    });
+    return { workflowId };
+  }
+
+  app.post<{ Body: Record<string, unknown> }>('/maintenance/backups', {
+    schema: { body: triggerSchema },
+  }, async (request, reply) => {
+    const started = await startMaintenance('maintenanceBackupWorkflow', request.body ?? {});
+    return reply.code(202).send(started);
+  });
+
+  app.post<{ Body: Record<string, unknown> }>('/maintenance/restore-rehearsals', {
+    schema: { body: triggerSchema },
+  }, async (request, reply) => {
+    const started = await startMaintenance('maintenanceRestoreRehearsalWorkflow', request.body ?? {});
+    return reply.code(202).send(started);
+  });
+
+  app.post<{ Body: Record<string, unknown> }>('/maintenance/cleanup', {
+    schema: { body: triggerSchema },
+  }, async (request, reply) => {
+    const started = await startMaintenance('maintenanceCleanupWorkflow', request.body ?? {});
+    return reply.code(202).send(started);
+  });
+
+  app.addHook('onClose', async () => { await Promise.all([pool.end(), connection.close()]); });
+  await app.listen({ host: '0.0.0.0', port: 3001 });
+  process.once('SIGTERM', () => { void app.close(); });
+}
+
+main().catch((error: unknown) => {
+  console.error(error);
+  process.exitCode = 1;
+});

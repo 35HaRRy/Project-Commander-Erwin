@@ -1,5 +1,5 @@
 import {
-  allHandlersFinished, ApplicationFailure, condition, defineSignal, defineUpdate, log, proxyActivities,
+  allHandlersFinished, ApplicationFailure, condition, defineSignal, defineUpdate, log, patched, proxyActivities,
   setHandler, workflowInfo,
 } from '@temporalio/workflow';
 import type { createActivities } from './activities';
@@ -160,12 +160,35 @@ async function runBudgetedStep(
   return 'continue';
 }
 
+async function runUnbudgetedStep(
+  input: Simulation,
+  identity: RunIdentity,
+  index: number,
+  step: Step,
+  supervisor: string | undefined,
+  registry: ReturnType<typeof installDecisionHandler>,
+): Promise<'continue' | 'rejected'> {
+  if (step === 'human-approval' && input.decision && supervisor) {
+    await startSimulatedDecision(identity, index);
+    const decision = await resolveHumanDecision(identity, input.decision, supervisor, registry);
+    await finishSimulatedDecision(identity, index, decision);
+    return decision.action === 'reject' ? 'rejected' : 'continue';
+  }
+  await simulateStep(identity, index, step, input.scenario ?? 'success', input.task, input.plan);
+  return 'continue';
+}
+
 export async function lead(input: Simulation, supervisor?: string): Promise<void> {
   const { workflowId, runId } = workflowInfo();
   const identity = { jiraKey: input.jiraKey, run: input.run, workflowId, executionId: runId };
   const registry = installDecisionHandler(identity);
+  const budgeted = patched('task-step-budget-reservations');
   for (const [index, step] of steps.entries()) {
-    if (await runBudgetedStep(input, identity, index + 1, step, supervisor, registry) === 'rejected') return;
+    const stepNumber = index + 1;
+    const result = budgeted
+      ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry)
+      : await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry);
+    if (result === 'rejected') return;
   }
 }
 

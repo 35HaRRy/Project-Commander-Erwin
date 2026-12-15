@@ -73,6 +73,19 @@ A simulated scheduler payload names the same input shape as the existing simulat
 
 The dispatch input must match the queued Run. Production dispatch is internal to the control plane; no external Jira credential is introduced by this migration.
 
+## Applying migration 016 to an existing Compose volume
+
+Fresh Compose volumes apply `db/016-task-scheduling.sql` automatically. For an existing volume, recreate the PostgreSQL service with the new mount and apply the idempotent migration once before starting the upgraded API:
+
+```sh
+docker compose up -d postgres
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
+  -f /docker-entrypoint-initdb.d/016-task-scheduling.sql
+docker compose up -d
+```
+
+Until that migration is applied, `/health` correctly reports the API as unhealthy because the scheduler control plane cannot use its tables.
+
 ## Local validation
 
 Use a fresh volume when validating migrations because PostgreSQL initdb scripts run only for a new data volume:

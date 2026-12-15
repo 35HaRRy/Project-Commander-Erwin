@@ -476,6 +476,7 @@ export async function registerAgentAssignments(
         approvedAt,
         requiredApprovalArtifact: {
           path: approvalArtifact.path,
+          content: approvalArtifact.content,
           approvalMarker: approvalArtifact.approvalMarker,
         },
       });

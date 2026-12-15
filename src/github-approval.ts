@@ -26,6 +26,7 @@ export interface PullRequestApprovalVerifier {
     approvedAt: string;
     requiredApprovalArtifact?: {
       path: string;
+      content: string;
       approvalMarker: string;
     };
   }): Promise<PullRequestApprovalVerification>;
@@ -129,11 +130,15 @@ export function githubPullRequestApprovalVerifier(options: {
           return unverified('github-approval-artifact-invalid', 'GitHub returned an invalid assignment approval artifact response.');
         }
         let artifactJson: unknown;
+        let artifactText = '';
         try {
-          const artifactText = Buffer.from((approvalArtifact.content as string).replace(/\s/g, ''), 'base64').toString('utf8');
+          artifactText = Buffer.from((approvalArtifact.content as string).replace(/\s/g, ''), 'base64').toString('utf8');
           artifactJson = JSON.parse(artifactText);
         } catch {
           return unverified('pull-request-approval-artifact-invalid', 'The assignment approval artifact is not valid JSON content.');
+        }
+        if (artifactText !== input.requiredApprovalArtifact.content) {
+          return unverified('pull-request-approval-artifact-mismatch', 'The reviewed pull request head does not contain the exact assignment approval artifact.');
         }
         if (!isObject(artifactJson) || artifactJson.approvalMarker !== input.requiredApprovalArtifact.approvalMarker) {
           return unverified('pull-request-approval-artifact-mismatch', 'The reviewed pull request head does not contain the required assignment approval artifact.');

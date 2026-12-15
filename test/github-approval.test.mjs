@@ -99,6 +99,7 @@ test('GitHub approval verification rejects self-approval, stale-head approval an
 test('GitHub approval verification requires the assignment approval artifact in the reviewed head', async () => {
   const requiredApprovalArtifact = {
     path: '.pc-erwin/agent-assignments/version-id.json',
+    content: JSON.stringify({ approvalMarker: 'agent-assignment-sha256:abc123' }),
     approvalMarker: 'agent-assignment-sha256:abc123',
   };
   const verifier = await verifierWith({

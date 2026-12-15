@@ -597,8 +597,11 @@ async function main() {
   }, async (request, reply) => {
     const runNumber = Number(request.params.run);
     if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
-    const record = await acceptanceTestStore.readLatestRun({ jiraKey: request.params.jiraKey, run: runNumber });
-    if (!record) return reply.code(404).send({ message: 'No acceptance test record found for this Run' });
+    const plan = await taskPlanStore.readPlan({ jiraKey: request.params.jiraKey, run: runNumber });
+    const record = plan
+      ? await acceptanceTestStore.readRun({ jiraKey: request.params.jiraKey, run: runNumber }, plan.planSha256)
+      : null;
+    if (!record) return reply.code(404).send({ message: 'No acceptance test record found for the current plan revision' });
     return record;
   });
 

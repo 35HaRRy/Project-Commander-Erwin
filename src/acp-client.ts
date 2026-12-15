@@ -29,6 +29,7 @@ export interface AcpClientOptions {
   onNotification?: (method: string, params: unknown) => void;
   onStderr?: (line: string) => void;
   permissionHandler?: (params: unknown) => Promise<unknown> | unknown;
+  requestHandlers?: Record<string, (params: unknown) => Promise<unknown> | unknown>;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -177,11 +178,16 @@ export class AcpClient {
   private async answerRequest(message: Record<string, unknown>): Promise<void> {
     const id = message.id as string | number;
     try {
-      if (message.method !== 'session/request_permission' || !this.options.permissionHandler) {
+      if (message.method === 'session/request_permission' && this.options.permissionHandler) {
+        const outcome = await this.options.permissionHandler(message.params);
+        this.send({ jsonrpc: '2.0', id, result: { outcome } });
+        return;
+      }
+      const handler = this.options.requestHandlers?.[String(message.method)];
+      if (!handler) {
         throw new AcpRpcError(-32601, `Unsupported client method ${String(message.method)}`);
       }
-      const outcome = await this.options.permissionHandler(message.params);
-      this.send({ jsonrpc: '2.0', id, result: { outcome } });
+      this.send({ jsonrpc: '2.0', id, result: await handler(message.params) ?? {} });
     } catch (error) {
       const rpc = error instanceof AcpRpcError ? error : new AcpRpcError(-32603, 'Client method failed.');
       try {

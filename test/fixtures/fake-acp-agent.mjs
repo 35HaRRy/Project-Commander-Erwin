@@ -11,6 +11,7 @@ const spawnError = profile === 'spawn-error';
 const promptAuthError = profile === 'prompt-auth-error';
 const modelAccessDenied = profile === 'model-access-denied';
 const pendingPermissions = new Map();
+const pendingHostRequests = new Map();
 
 if (profile === 'exit-immediately') process.exit(0);
 let nextPermissionId = 100;
@@ -33,6 +34,20 @@ function notification(method, params) {
 
 function sessionUpdate(sessionId, update) {
   notification('session/update', { sessionId, update });
+}
+
+function sendHostRequest(sessionId, promptId, method, params, onResponse) {
+  const requestId = nextPermissionId++;
+  pendingHostRequests.set(requestId, { sessionId, promptId, onResponse });
+  send({ jsonrpc: '2.0', id: requestId, method, params: { sessionId, ...params } });
+}
+
+function finishHostRequest(message) {
+  const pending = pendingHostRequests.get(message.id);
+  if (!pending) return false;
+  pendingHostRequests.delete(message.id);
+  pending.onResponse(message, pending);
+  return true;
 }
 
 function finishPermissionRequest(message) {
@@ -62,14 +77,15 @@ function finishPermissionRequest(message) {
 function handle(message) {
   if (!message || typeof message !== 'object') return;
   if ('id' in message && !message.method) {
-    finishPermissionRequest(message);
+    if (!finishHostRequest(message)) finishPermissionRequest(message);
     return;
   }
   if (!message.method) return;
   if (message.method === 'initialize') {
-    if (profile === 'planner' && (message.params?.clientCapabilities?.fs?.writeTextFile !== false
+    if (profile === 'planner' && (message.params?.clientCapabilities?.fs?.readTextFile !== true
+      || message.params?.clientCapabilities?.fs?.writeTextFile !== true
       || message.params?.clientCapabilities?.terminal !== false)) {
-      rpcError(message.id, -32000, 'planner client capabilities are not read-only');
+      rpcError(message.id, -32000, 'planner client capabilities do not expose scoped filesystem access');
       return;
     }
     result(message.id, {
@@ -117,11 +133,36 @@ function handle(message) {
   if (message.method === 'session/prompt') {
     const sessionId = message.params.sessionId;
     if (profile === 'planner') {
-      sessionUpdate(sessionId, {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: process.env.FAKE_ACP_PLAN_JSON ?? '{}' },
+      const finish = () => {
+        sessionUpdate(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: process.env.FAKE_ACP_PLAN_JSON ?? '{}' },
+        });
+        result(message.id, { stopReason: 'end_turn' });
+      };
+      const fail = (text) => rpcError(message.id, -32000, text);
+      const tryDisallowedWrite = () => sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
+        path: `${process.cwd()}/src/evil.ts`,
+        content: 'project code mutation',
+      }, (reply) => {
+        if (!reply.error) fail('planner host allowed a project-code write');
+        else finish();
       });
-      result(message.id, { stopReason: 'end_turn' });
+      const tryAllowedWrite = () => sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
+        path: `${process.cwd()}/specs/PILOT-11/specification.md`,
+        content: '# Scoped specification\n',
+      }, (reply) => {
+        if (reply.error) fail(`planner host rejected the scoped specification write: ${reply.error.message}`);
+        else tryDisallowedWrite();
+      });
+      sendHostRequest(sessionId, message.id, 'fs/read_text_file', {
+        path: `${process.cwd()}/package.json`,
+        line: 1,
+        limit: 20,
+      }, (reply) => {
+        if (reply.error || !reply.result?.content?.includes('"name"')) fail('planner host did not read project code');
+        else tryAllowedWrite();
+      });
       return;
     }
     sessionUpdate(sessionId, {

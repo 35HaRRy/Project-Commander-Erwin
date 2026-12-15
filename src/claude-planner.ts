@@ -1,5 +1,7 @@
+import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
-import { validatePlannerOutput, type TaskPlan } from './planner';
+import { plannerWriteScope, validatePlannerOutput, type TaskPlan } from './planner';
 
 export interface ClaudeCodePlannerOptions {
   command: string;
@@ -40,6 +42,67 @@ function parsePlanJson(text: string): unknown {
   }
 }
 
+function insidePath(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function requestPath(params: unknown, sessionId: string): string {
+  if (!sessionId || !isObject(params) || params.sessionId !== sessionId || typeof params.path !== 'string'
+    || !isAbsolute(params.path) || params.path.includes('\0')) {
+    throw new AcpRpcError(-32602, 'A planner filesystem request needs the session id and an absolute path.');
+  }
+  return params.path;
+}
+
+function lineWindow(content: string, params: Record<string, unknown>): string {
+  const line = params.line === undefined || params.line === null ? 1 : params.line;
+  const limit = params.limit === undefined || params.limit === null ? undefined : params.limit;
+  if (typeof line !== 'number' || !Number.isInteger(line) || line < 1
+    || (limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 10_000))) {
+    throw new AcpRpcError(-32602, 'A planner file read needs a positive line and optional positive limit.');
+  }
+  if (line === 1 && limit === undefined) return content;
+  const lines = content.split('\n');
+  return lines.slice(line - 1, limit === undefined ? undefined : line - 1 + limit).join('\n');
+}
+
+function plannerFileSystemHandlers(cwd: string, jiraKey: string, currentSessionId: () => string) {
+  return {
+    async 'fs/read_text_file'(params: unknown) {
+      const root = await realpath(cwd);
+      const requested = requestPath(params, currentSessionId());
+      const path = await realpath(requested).catch(() => {
+        throw new AcpRpcError(-32000, 'The Planner file does not exist or cannot be read.');
+      });
+      if (!insidePath(root, path)) throw new AcpRpcError(-32000, 'The Planner file read is outside the project workspace.');
+      const content = await readFile(path, 'utf8');
+      if (content.length > 1_000_000) throw new AcpRpcError(-32000, 'The Planner file read is too large.');
+      return { content: lineWindow(content, isObject(params) ? params : {}) };
+    },
+    async 'fs/write_text_file'(params: unknown) {
+      const root = await realpath(cwd);
+      const requested = requestPath(params, currentSessionId());
+      if (!isObject(params) || typeof params.content !== 'string' || params.content.length > 100_000) {
+        throw new AcpRpcError(-32602, 'A planner file write needs text content of at most 100000 characters.');
+      }
+      const path = resolve(requested);
+      const rel = relative(resolve(cwd), path).split(sep).join('/');
+      if (!plannerWriteScope(jiraKey).includes(rel)) {
+        throw new AcpRpcError(-32000, `${rel} is outside the Planner write scope for specs/${jiraKey}/.`);
+      }
+      const parent = dirname(path);
+      await mkdir(parent, { recursive: true });
+      const realParent = await realpath(parent);
+      if (!insidePath(root, realParent)) throw new AcpRpcError(-32000, 'The Planner write parent escapes the project workspace.');
+      const existing = await lstat(path).catch(() => null);
+      if (existing?.isSymbolicLink()) throw new AcpRpcError(-32000, 'The Planner write target must not be a symbolic link.');
+      await writeFile(path, params.content, 'utf8');
+      return {};
+    },
+  };
+}
+
 export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): Promise<ClaudeCodePlannerResult> {
   let responseText = '';
   let sessionId = '';
@@ -64,12 +127,13 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
         ? { outcome: 'selected', optionId: reject.optionId }
         : { outcome: 'cancelled' };
     },
+    requestHandlers: plannerFileSystemHandlers(options.cwd, options.jiraKey, () => sessionId),
   });
   try {
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: {
-        fs: { readTextFile: true, writeTextFile: false },
+        fs: { readTextFile: true, writeTextFile: true },
         terminal: false,
       },
       clientInfo: { name: 'pc-erwin', title: 'Project Commander Erwin', version: '0.1.0' },

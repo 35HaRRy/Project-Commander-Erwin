@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
 import type { RunIdentity, RunKey } from './contracts';
 import {
+  assertPlanUsesStandards,
   assertPlannerWriteScope,
   plannerWriteScope,
   taskPlanSha256,
@@ -40,7 +41,7 @@ export interface TaskPlanStore {
 }
 
 function normalizeInput(run: RunIdentity, input: SaveTaskPlanInput): TaskPlanRecord {
-  const plan = validatePlannerOutput(input.plan);
+  const plan = assertPlanUsesStandards(validatePlannerOutput(input.plan), input.appliedStandards);
   return {
     ...input,
     plan,

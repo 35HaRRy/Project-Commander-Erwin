@@ -1,7 +1,8 @@
 ALTER TABLE human_decisions DROP CONSTRAINT IF EXISTS human_decisions_reason_check;
 ALTER TABLE human_decisions DROP CONSTRAINT IF EXISTS human_decisions_check;
 ALTER TABLE human_decisions ADD CONSTRAINT human_decisions_reason_check CHECK (
-    (action IN ('reject', 'grill') AND reason IS NOT NULL AND length(reason) BETWEEN 1 AND 2000)
+    (action = 'reject' AND reason IS NOT NULL AND length(reason) BETWEEN 1 AND 500)
+    OR (action = 'grill' AND reason IS NOT NULL AND length(reason) BETWEEN 1 AND 2000)
     OR (action NOT IN ('reject', 'grill') AND reason IS NULL)
 );
 

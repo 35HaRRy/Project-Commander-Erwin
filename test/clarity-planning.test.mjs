@@ -131,3 +131,16 @@ test('task plan store persists one immutable validated plan per Run with applied
   assert.equal(read.plan.specification, plan.specification);
   assert.equal(read.planSha256, saved.planSha256);
 });
+
+
+test('planner standards enforcement rejects output missing a project-required specification section', async () => {
+  const { assertPlanUsesStandards, createTaskPlan } = await import('../dist/planner.js');
+  const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const standards = resolvePlanningStandards({ additionalSpecificationSections: ['Rollback'] });
+  const plan = createTaskPlan({ jiraKey, task: completeTask, standards });
+  assert.equal(assertPlanUsesStandards(plan, standards), plan);
+  assert.throws(() => assertPlanUsesStandards({
+    ...plan,
+    specification: plan.specification.replace('## Rollback', '## Notes'),
+  }, standards), /missing required specification section Rollback/);
+});

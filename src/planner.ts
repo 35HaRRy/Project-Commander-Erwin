@@ -113,6 +113,16 @@ export function validatePlannerOutput(candidate: unknown): TaskPlan {
   };
 }
 
+export function assertPlanUsesStandards(plan: TaskPlan, standards: PlanningStandards): TaskPlan {
+  for (const section of standards.requiredSpecificationSections) {
+    const heading = new RegExp(`(?:^|\n)## ${section.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\s*\n|\s*$)`);
+    if (!heading.test(plan.specification)) {
+      throw new Error(`The Planner specification is missing required specification section ${section}.`);
+    }
+  }
+  return plan;
+}
+
 export function plannerWriteScope(jiraKey: string): string[] {
   return [
     `specs/${jiraKey}/specification.md`,

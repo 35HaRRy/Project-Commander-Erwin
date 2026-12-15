@@ -1,19 +1,32 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
+const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
+
 const plan = {
-  specification: '# Plan\n\n## Goal\n\nDo the planned work.',
+  specification: '# Plan\n\n## Goal\n\nDo the planned work.\n\n## Scope\n\nScoped.\n\n## Verification\n\nVerified.',
   acceptanceCriteria: ['A validated plan is stored'],
   subtasks: [{ id: 'implement', files: ['src/feature.ts'] }],
   intendedFiles: ['src/feature.ts'],
 };
 
-test('Claude Code ACP planner runs read-only and returns a validated exact-shape plan', async () => {
+async function plannerCwd() {
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-planner-acp-'));
+  await writeFile(join(cwd, 'package.json'), '{"name":"planner-workspace"}\n');
+  return cwd;
+}
+
+test('Claude Code ACP planner reads project code and writes only scoped plan artifacts', async () => {
   const { runClaudeCodePlanner } = await import('../dist/claude-planner.js');
+  const cwd = await plannerCwd();
   const result = await runClaudeCodePlanner({
     command: process.execPath,
-    args: ['test/fixtures/fake-acp-agent.mjs', 'planner'],
-    cwd: process.cwd(),
+    args: [fixture, 'planner'],
+    cwd,
     env: { ...process.env, FAKE_ACP_PLAN_JSON: JSON.stringify(plan) },
     jiraKey: 'PILOT-11',
     prompt: 'Produce the exact JSON plan.',
@@ -22,14 +35,17 @@ test('Claude Code ACP planner runs read-only and returns a validated exact-shape
   assert.equal(result.sessionId, 'sess-fake-acp-agent');
   assert.equal(result.stopReason, 'end_turn');
   assert.deepEqual(result.output, plan);
+  assert.equal(await readFile(join(cwd, 'specs/PILOT-11/specification.md'), 'utf8'), '# Scoped specification\n');
+  await assert.rejects(() => stat(join(cwd, 'src/evil.ts')));
 });
 
 test('Claude Code ACP planner rejects malformed agent output before persistence', async () => {
   const { runClaudeCodePlanner } = await import('../dist/claude-planner.js');
+  const cwd = await plannerCwd();
   await assert.rejects(() => runClaudeCodePlanner({
     command: process.execPath,
-    args: ['test/fixtures/fake-acp-agent.mjs', 'planner'],
-    cwd: process.cwd(),
+    args: [fixture, 'planner'],
+    cwd,
     env: { ...process.env, FAKE_ACP_PLAN_JSON: JSON.stringify({ ...plan, implementationNotes: 'write code' }) },
     jiraKey: 'PILOT-11',
     prompt: 'Produce the exact JSON plan.',

@@ -1,17 +1,10 @@
-import type { SimulatedTaskInput } from './contracts';
+import type { PlanningStandardOverrides, SimulatedTaskInput } from './contracts';
 
 export interface PlanningStandards {
   requireAcceptanceCriteria: boolean;
   requireAffectedPaths: boolean;
   requiredSpecificationSections: string[];
   plannerInstructions: string[];
-}
-
-export interface PlanningStandardOverrides {
-  requireAcceptanceCriteria?: boolean;
-  requireAffectedPaths?: boolean;
-  additionalSpecificationSections?: string[];
-  additionalPlannerInstructions?: string[];
 }
 
 export interface ReadinessMissingItem {

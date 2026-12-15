@@ -49,6 +49,9 @@ function slackActivities({ N8N_DECISION_URL, N8N_DECISION_TOKEN }: NodeJS.Proces
 function plannerConfig(env: NodeJS.ProcessEnv): PlannerActivityConfig {
   const command = env.CLAUDE_CODE_ACP_COMMAND;
   if (!command) return {};
+  if (!env.CLAUDE_CODE_ACP_WORKSPACE) {
+    throw new Error('CLAUDE_CODE_ACP_WORKSPACE is required when CLAUDE_CODE_ACP_COMMAND is configured.');
+  }
   let args: string[] = [];
   if (env.CLAUDE_CODE_ACP_ARGS) {
     const parsed = JSON.parse(env.CLAUDE_CODE_ACP_ARGS) as unknown;
@@ -68,7 +71,7 @@ function plannerConfig(env: NodeJS.ProcessEnv): PlannerActivityConfig {
   return {
     command,
     args,
-    cwd: env.CLAUDE_CODE_ACP_WORKSPACE ?? process.cwd(),
+    cwd: env.CLAUDE_CODE_ACP_WORKSPACE,
     env: childEnv,
   };
 }

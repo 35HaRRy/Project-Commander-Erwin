@@ -13,7 +13,7 @@ Both choices are persisted in `human_decisions` with the Run, gate and revision 
 
 ## Claude Code Planner output
 
-The Planner role is Claude Code through ACP when `CLAUDE_CODE_ACP_COMMAND` is configured. The client provides project-file reads plus host-mediated writes to only the four scoped plan artifacts, disables terminal use, and rejects every permission request. `CLAUDE_CODE_ACP_ARGS`, `CLAUDE_CODE_ACP_WORKSPACE` and `CLAUDE_CODE_ACP_ENV` configure the adapter; only environment variables explicitly named in `CLAUDE_CODE_ACP_ENV` are passed to the agent. Without a configured adapter, local simulation uses the deterministic fixture Planner so Compose verification needs no external credential.
+The Planner role is Claude Code through ACP when `CLAUDE_CODE_ACP_COMMAND` is configured. The client provides project-file reads plus host-mediated writes to only the four scoped plan artifacts, disables terminal use, and rejects every permission request. `CLAUDE_CODE_ACP_WORKSPACE` is required with the command and selects the target project workspace. `CLAUDE_CODE_ACP_ARGS` and `CLAUDE_CODE_ACP_ENV` complete the adapter configuration; only environment variables explicitly named in `CLAUDE_CODE_ACP_ENV` are passed to the agent. Without a configured adapter, local simulation uses the deterministic fixture Planner so Compose verification needs no external credential.
 
 The accepted plan has exactly four fields:
 

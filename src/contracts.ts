@@ -1,5 +1,4 @@
 import type { DecisionRequest } from './human-decision';
-import type { PlanningStandardOverrides } from './readiness';
 
 export const steps = [
   'intake',
@@ -23,6 +22,13 @@ export const jiraDeliverySignal = 'jiraDelivery';
 export interface RunKey {
   jiraKey: string;
   run: number;
+}
+
+export interface PlanningStandardOverrides {
+  requireAcceptanceCriteria?: boolean;
+  requireAffectedPaths?: boolean;
+  additionalSpecificationSections?: string[];
+  additionalPlannerInstructions?: string[];
 }
 
 export interface SimulatedTaskInput {

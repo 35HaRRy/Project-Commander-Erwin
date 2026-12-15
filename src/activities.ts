@@ -9,7 +9,7 @@ import { TriageRoutingError } from './triage';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import { createTriageRunner, pgTriageStore } from './triage-store';
 import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment } from './readiness';
-import { createClaudePlannerPrompt, createTaskPlan, type ClarityResolution } from './planner';
+import { assertPlanUsesStandards, createClaudePlannerPrompt, createTaskPlan, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { runClaudeCodePlanner } from './claude-planner';
 import type { ExecutionModeDecision, TriageOutcome } from './triage';
@@ -117,6 +117,7 @@ export function createActivities(
         } else {
           plan = createTaskPlan(input);
         }
+        plan = assertPlanUsesStandards(plan, standards);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         await recordOutcome(pool, run, index, 'failed', `Claude Code planning failed: ${message.slice(0, 500)}`);

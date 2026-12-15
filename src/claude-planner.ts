@@ -96,7 +96,9 @@ function plannerFileSystemHandlers(cwd: string, jiraKey: string, currentSessionI
       const realParent = await realpath(parent);
       if (!insidePath(root, realParent)) throw new AcpRpcError(-32000, 'The Planner write parent escapes the project workspace.');
       const existing = await lstat(path).catch(() => null);
-      if (existing?.isSymbolicLink()) throw new AcpRpcError(-32000, 'The Planner write target must not be a symbolic link.');
+      if (existing?.isSymbolicLink() || (existing?.nlink ?? 0) > 1) {
+        throw new AcpRpcError(-32000, 'The Planner write target must not be a link.');
+      }
       await writeFile(path, params.content, 'utf8');
       return {};
     },

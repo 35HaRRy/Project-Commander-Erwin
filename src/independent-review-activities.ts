@@ -61,7 +61,11 @@ function reviewContextHeadSha(ciEvidence: Record<string, unknown>): string | nul
   return null;
 }
 
-function gitOutput(args: string[], cwd: string): Promise<string> {
+function redactSecret(value: string, secret?: string): string {
+  return secret ? value.split(secret).join('[redacted]') : value;
+}
+
+function gitOutput(args: string[], cwd: string, secret?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, { cwd, env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp' } });
     let stdout = '';
@@ -86,7 +90,7 @@ function gitOutput(args: string[], cwd: string): Promise<string> {
     child.on('close', (code) => {
       clearTimeout(timeout);
       if (code === 0 || outputLimitHit) resolve(stdout);
-      else reject(new Error(`git ${args[0] ?? 'command'} failed: ${stderr.slice(0, 500)}`));
+      else reject(new Error(`git ${args[0] ?? 'command'} failed: ${redactSecret(stderr.slice(0, 500), secret)}`));
     });
   });
 }
@@ -123,11 +127,12 @@ export async function fetchRemoteBranchHead(input: {
   repositoryPath: string;
   remote: string;
   branch: string;
+  secret?: string;
 }): Promise<string> {
   await gitOutput([
     'fetch', '--no-tags', input.remote,
     `refs/heads/${input.branch}:refs/remotes/${input.remote}/${input.branch}`,
-  ], input.repositoryPath);
+  ], input.repositoryPath, input.secret);
   return (await gitOutput(['rev-parse', '--verify', `${input.remote}/${input.branch}^{commit}`], input.repositoryPath)).trim();
 }
 
@@ -135,6 +140,7 @@ export async function resolveIndependentReviewBaseRef(input: {
   repositoryPath: string;
   remote: string;
   baseBranch: string;
+  secret?: string;
   fallbackBaseRef: string;
 }): Promise<string> {
   try {
@@ -142,6 +148,7 @@ export async function resolveIndependentReviewBaseRef(input: {
       repositoryPath: input.repositoryPath,
       remote: input.remote,
       branch: input.baseBranch,
+      secret: input.secret,
     });
   } catch {
     return input.fallbackBaseRef;
@@ -211,6 +218,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         repositoryPath,
         remote: github.pushRemote ?? 'origin',
         baseBranch: github.baseBranch,
+        secret: github.token,
         fallbackBaseRef: implementation.baseRef,
       });
       const requiredChecks = implementationConfig.requiredVerificationChecks?.length
@@ -273,6 +281,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
             repositoryPath,
             remote: github.pushRemote ?? 'origin',
             branch: latest.branch,
+            secret: github.token,
           });
           if (remoteHead !== input.headSha) {
             return {
@@ -410,6 +419,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                   repositoryPath,
                   remote: github.pushRemote ?? 'origin',
                   branch: implementationBranch,
+                  secret: github.token,
                 });
                 if (remoteHead !== headSha) {
                   throw new Error(`The PR head changed to ${remoteHead} after CI verified ${headSha}; independent review cannot use stale evidence.`);

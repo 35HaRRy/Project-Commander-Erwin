@@ -112,6 +112,26 @@ test('GitHub approval verification requires the assignment change marker when on
   assert.equal(missing.code, 'pull-request-change-marker-missing');
 });
 
+test('GitHub approval verification rejects caller-selected repositories', async () => {
+  const verifier = await verifierWith({ reviews: [approvedReview] });
+  const result = await verifier.verify({
+    pullRequest: { url: 'https://github.com/attacker/other-repo/pull/73', number: 73 },
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-15T12:00:00.000Z',
+  });
+  assert.equal(result.status, 'unverified');
+  assert.equal(result.code, 'pull-request-repository-mismatch');
+
+  const { githubPullRequestApprovalVerifier } = await import('../dist/github-approval.js');
+  const missing = await githubPullRequestApprovalVerifier({ token: 'token' }).verify({
+    pullRequest,
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-15T12:00:00.000Z',
+  });
+  assert.equal(missing.status, 'unverified');
+  assert.equal(missing.code, 'github-repository-missing');
+});
+
 test('GitHub approval verification fails closed without a token', async () => {
   const { githubPullRequestApprovalVerifier } = await import('../dist/github-approval.js');
   const result = await githubPullRequestApprovalVerifier({ token: '' }).verify({

@@ -359,7 +359,7 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
     projectKey,
     project: { confidential: false, permittedProviders: ['anthropic'] },
     assignments: {
-      implementer: assignment('codex', 'gpt-5.1-codex', codexAlias),
+      reviewer: assignment('codex', 'gpt-5.1-codex', codexAlias),
     },
     pullRequest: restrictedProjectPr,
     summary: 'Invalid project provider allowlist check',

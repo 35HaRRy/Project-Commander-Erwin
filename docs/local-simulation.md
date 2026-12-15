@@ -30,6 +30,24 @@ Intake returns HTTP 202 with the Jira key, Run number, workflow ID, and Temporal
 
 Each event has the Task and Run identity, workflow and execution IDs, step name and ordinal, outcome, UTC timestamp, duration in milliseconds for terminal outcomes, and a simulation label and detail. Only the worker writes events. Its database role cannot update, delete, or truncate the table; retries use an insert-on-conflict key that preserves the first start and terminal outcome for a step.
 
+## Inspect the Task budget
+
+Every simulated step is wrapped in a budget reservation before dispatch and a settlement after the step succeeds or fails. Costs are API-equivalent micro-USD amounts (one million micro-USD = one USD), calculated as estimated or actual token use multiplied by the configured per-million-token list price. A retry reuses the first reservation; settlement is idempotent, and the unspent remainder is released exactly once. The resulting Task balance is available while or after the Run:
+
+```sh
+curl -fsS http://127.0.0.1:3000/tasks/DEMO-123/budget
+```
+
+The response shows the task, project and global ceilings, reserved and spent micro-USD, committed total, 80% warning state, per-step reservations, recorded budget decisions, and historical 80% warnings. A Task-level shortfall blocks dispatch until the supervisor explicitly approves or refuses an increase through the human-decision path; parent project/global ceilings remain hard limits. Simulation input may override ceilings, token usage, price, the approval evidence link and the requested approval increase under the optional `budget` field. When actual usage is configured, the amount reserved covers the larger of the estimate and that known actual usage so parent ceilings cannot be exceeded by a declared cost; each reservation reports `estimatedCostMicros` separately from `reservedCostMicros` and settled `actualCostMicros`. The defaults are deliberately small simulated values and do not represent a real provider invoice.
+
+For an existing local simulation database, apply the new table migration before starting the updated stack. Fresh volumes run it automatically:
+
+```sh
+docker compose up -d --wait postgres
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
+  -f /docker-entrypoint-initdb.d/006-budgets.sql
+```
+
 ## Rehearse a worker crash and replay
 
 Run this check only on your local simulation stack: it intentionally kills the worker.

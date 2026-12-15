@@ -54,6 +54,19 @@ function compose(...args) {
   });
 }
 
+async function temporalWorkflowResult(...args) {
+  for (let attempt = 0;; attempt++) {
+    try {
+      return execFileSync('docker', ['compose', ...args], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000,
+      });
+    } catch (error) {
+      if (attempt === 2 || !/context deadline exceeded/i.test(String(error.stderr))) throw error;
+      await delay(250 * (attempt + 1));
+    }
+  }
+}
+
 function verifyTimeline(rows, identity, failed = false) {
   const expected = (failed ? steps.slice(0, 5) : steps).flatMap((step) => [
     [step, 'started'], [step, failed && step === 'implement' ? 'failed' : 'succeeded'],
@@ -85,10 +98,19 @@ test('smoke: validates intake and completes the eleven simulated steps once per 
   assert.deepEqual(first, second);
   const rows = await until(() => events(first), (timeline) => timeline.length >= 22);
   verifyTimeline(rows, first);
-  compose('exec', '-T', 'temporal', 'temporal', 'workflow', 'result', '--address', 'temporal:7233',
+  await temporalWorkflowResult('exec', '-T', 'temporal', 'temporal', 'workflow', 'result', '--address', 'temporal:7233',
     '--workflow-id', first.workflowId, '--run-id', first.executionId, '--command-timeout', '15s');
   assert.deepEqual(await start(jiraKey, 1), first);
   assert.deepEqual(await events(first), rows);
+
+  const budgetBody = await until(
+    async () => (await request(`/tasks/${jiraKey}/budget`)).body,
+    (body) => body.jiraKey === jiraKey && body.task?.reservedMicros === 0 && body.reservations?.length === 11,
+  );
+  assert.equal(budgetBody.task.effectiveCeilingMicros, 10_000_000);
+  assert.ok(budgetBody.task.spentMicros > 0);
+  assert.ok(budgetBody.reservations.every((reservation) => reservation.status === 'settled'));
+  assert.ok(budgetBody.reservations.every((reservation) => reservation.actualCostMicros < reservation.estimatedCostMicros));
 
   const reopened = await start(jiraKey, 2);
   assert.notEqual(reopened.executionId, first.executionId);
@@ -101,12 +123,25 @@ test('smoke: validates intake and completes the eleven simulated steps once per 
   console.table(rows.filter(({ outcome }) => outcome !== 'started').map(({ step, outcome, occurredAt, durationMs }) => ({ step, outcome, occurredAt, durationMs })));
 });
 
+test('budget denial before intake preserves the Run identity', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
+  const jiraKey = `BUDGETD-${suffix}`;
+  const input = { jiraKey, run: 1, budget: { taskCeilingMicros: 1 } };
+  const first = (await request('/simulated-runs', input)).body;
+  const rows = await until(() => events(first), (timeline) => timeline.length === 1);
+  assert.equal(rows[0].step, 'intake');
+  assert.equal(rows[0].outcome, 'failed');
+  assert.equal(rows[0].durationMs, 0);
+  assert.match(rows[0].detail, /Task budget is explicitly increased/);
+  const duplicate = (await request('/simulated-runs', input)).body;
+  assert.deepEqual(duplicate, first);
+});
+
 test('smoke: returns the original execution after Temporal removes its history', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
   const original = await start(`EXPIRED-${suffix}`, 1);
   const rows = await until(() => events(original), (timeline) => timeline.length >= 22);
   const workflow = ['exec', '-T', 'temporal', 'temporal', 'workflow'];
   const target = ['--address', 'temporal:7233', '--workflow-id', original.workflowId, '--command-timeout', '15s'];
-  compose(...workflow, 'result', ...target, '--run-id', original.executionId);
+  await temporalWorkflowResult(...workflow, 'result', ...target, '--run-id', original.executionId);
   compose(...workflow, 'delete', ...target, '--run-id', original.executionId);
   await until(() => {
     try {
@@ -251,8 +286,31 @@ test('replay: retries a committed Activity after a worker crash and isolates a f
   verifyTimeline(rows, replay);
   verifyTimeline(failedRows, failed, true);
   verifyTimeline(independentRows, independent);
+  const replayBudget = await until(
+    async () => (await request(`/tasks/${replay.jiraKey}/budget`)).body,
+    (body) => body.task?.reservedMicros === 0 && body.reservations?.length === 11,
+  );
+  assert.equal(replayBudget.task.reservedMicros, 0);
+  assert.equal(replayBudget.reservations.length, 11);
+  assert.ok(replayBudget.reservations.every(({ status }) => status === 'settled'));
+  assert.equal(new Set(replayBudget.reservations.map(({ reservationId }) => reservationId)).size, 11);
+  const failedBudget = await until(
+    async () => (await request(`/tasks/${failed.jiraKey}/budget`)).body,
+    (body) => body.task?.reservedMicros === 0 && body.reservations?.length === 5,
+  );
+  assert.equal(failedBudget.task.reservedMicros, 0);
+  assert.equal(failedBudget.reservations.length, 5);
+  assert.equal(failedBudget.reservations.at(-1).terminalOutcome, 'failed');
+  assert.ok(failedBudget.reservations.every(({ status }) => status === 'settled'));
   assert.deepEqual(rows.slice(0, committed.length), committed);
   assert.deepEqual(await start(replay.jiraKey, replay.run, 'retry'), replay);
   console.log(compose('exec', '-T', 'worker', 'node', 'dist/replay.js', replay.workflowId, replay.executionId, failed.workflowId, independent.workflowId).trim());
   console.log(`Replay: same execution, ${rows.length} events with the pre-restart rows unchanged; ${failed.workflowId} failed, ${independent.workflowId} completed`);
+});
+
+test('PostgreSQL budget ledger reserves competitively and settles exactly once', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
+  const fixture = await readFile(new URL('./fixtures/budget-race.mjs', import.meta.url));
+  const output = execFileSync('docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node',
+    'worker', '--input-type=module', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
+  assert.match(output, /PostgreSQL budget ledger verified/);
 });

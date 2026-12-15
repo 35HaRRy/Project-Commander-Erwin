@@ -47,11 +47,42 @@ export interface SimulatedPlanInput {
   }[];
 }
 
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface TokenPrice {
+  inputMicrosPerMillionTokens: number;
+  outputMicrosPerMillionTokens: number;
+}
+
+export interface StepBudgetUsage {
+  step: Step;
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+  actualInputTokens?: number;
+  actualOutputTokens?: number;
+}
+
+export interface SimulationBudget {
+  globalAccountId?: string;
+  globalCeilingMicros?: number;
+  projectAccountId?: string;
+  projectCeilingMicros?: number;
+  taskCeilingMicros?: number;
+  price?: TokenPrice;
+  steps?: StepBudgetUsage[];
+  approvalEvidenceUrl?: string;
+  approvalIncreaseMicros?: number;
+}
+
 export interface Simulation extends RunKey {
   scenario?: (typeof scenarios)[number];
   task?: SimulatedTaskInput;
   plan?: SimulatedPlanInput;
   decision?: DecisionRequest;
+  budget?: SimulationBudget;
 }
 
 export interface RunIdentity extends RunKey {

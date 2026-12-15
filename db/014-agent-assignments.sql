@@ -62,7 +62,26 @@ ON CONFLICT (decision_key) DO NOTHING;
 
 -- Older 014 previews offered reverse provider pairs, but Claude reviewer sessions do not
 -- have enforced read-only sandbox metadata and a Codex implementer therefore has no
--- independent executable reviewer. Remove those unexecutable catalog rows idempotently.
+-- independent executable reviewer. Retire active versions that use those rows before
+-- removing the rows, so inheritance falls back instead of stranding active assignments.
+WITH removed_options(role, agent, model) AS (
+    VALUES
+        ('implementer'::text, 'codex'::text, 'gpt-5.1-codex'::text),
+        ('reviewer'::text, 'claude-code'::text, 'Sonnet'::text),
+        ('reviewer'::text, 'claude-code'::text, 'Opus'::text)
+)
+UPDATE agent_assignment_versions versions
+SET status = 'superseded', superseded_at = clock_timestamp()
+WHERE versions.status = 'active'
+  AND EXISTS (
+      SELECT 1
+      FROM removed_options removed
+      WHERE versions.assignments ? removed.role
+        AND jsonb_typeof(versions.assignments -> removed.role) = 'object'
+        AND versions.assignments -> removed.role ->> 'agent' = removed.agent
+        AND versions.assignments -> removed.role ->> 'model' = removed.model
+  );
+
 DELETE FROM agent_assignment_decision_options
 WHERE decision_key IN (
     'implementer-codex-gpt-5-1',

@@ -83,7 +83,7 @@ function handle(message) {
   if (!message.method) return;
   if (message.method === 'initialize') {
     if (profile === 'planner' && (message.params?.clientCapabilities?.fs?.readTextFile !== true
-      || message.params?.clientCapabilities?.fs?.writeTextFile !== false
+      || message.params?.clientCapabilities?.fs?.writeTextFile !== true
       || message.params?.clientCapabilities?.terminal !== false)) {
       rpcError(message.id, -32000, 'planner client capabilities do not expose scoped filesystem access');
       return;
@@ -148,13 +148,27 @@ function handle(message) {
         if (!reply.error) fail('planner host allowed a project-code write');
         else finish();
       });
-      const tryAllowedWrite = () => sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
-        path: `${process.cwd()}/specs/PILOT-11/specification.md`,
-        content: '# Direct write\n',
-      }, (reply) => {
-        if (!reply.error) fail('planner host allowed a direct artifact write');
-        else tryDisallowedWrite();
-      });
+      const artifactWrites = [
+        ['specification.md', '# Scoped specification\n'],
+        ['acceptance-criteria.md', '- Scoped acceptance\n'],
+        ['subtasks.md', '- Scoped subtask\n'],
+        ['intended-files.json', '["src/feature.ts"]\n'],
+      ];
+      const writeArtifact = (index) => {
+        if (index >= artifactWrites.length) {
+          tryDisallowedWrite();
+          return;
+        }
+        const [file, content] = artifactWrites[index];
+        sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
+          path: `${process.cwd()}/specs/PILOT-11/${file}`,
+          content,
+        }, (reply) => {
+          if (reply.error) fail(`planner host rejected the scoped ${file} write: ${reply.error.message}`);
+          else writeArtifact(index + 1);
+        });
+      };
+      const tryAllowedWrite = () => writeArtifact(0);
       sendHostRequest(sessionId, message.id, 'fs/read_text_file', {
         path: `${process.cwd()}/package.json`,
         line: 1,

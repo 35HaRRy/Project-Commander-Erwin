@@ -1,5 +1,5 @@
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
 import { plannerWriteScope, taskPlanArtifactContents, validatePlannerOutput, type TaskPlan } from './planner';
 
@@ -92,11 +92,15 @@ export async function writeTaskPlanArtifacts(cwd: string, jiraKey: string, plan:
   }
 }
 
-function plannerFileSystemHandlers(cwd: string, currentSessionId: () => string) {
+function plannerFileSystemHandlers(cwd: string, jiraKey: string, currentSessionId: () => string) {
+  const stagedWrites = new Map<string, string>();
   return {
     async 'fs/read_text_file'(params: unknown) {
       const root = await realpath(cwd);
       const requested = requestPath(params, currentSessionId());
+      const lexicalRel = relative(resolve(cwd), resolve(requested)).split(sep).join('/');
+      const staged = stagedWrites.get(lexicalRel);
+      if (staged !== undefined) return { content: lineWindow(staged, isObject(params) ? params : {}) };
       const path = await realpath(requested).catch(() => {
         throw new AcpRpcError(-32000, 'The Planner file does not exist or cannot be read.');
       });
@@ -106,8 +110,16 @@ function plannerFileSystemHandlers(cwd: string, currentSessionId: () => string) 
       return { content: lineWindow(content, isObject(params) ? params : {}) };
     },
     async 'fs/write_text_file'(params: unknown) {
-      requestPath(params, currentSessionId());
-      throw new AcpRpcError(-32000, 'Direct Planner file writes are disabled; the host materializes validated plans.');
+      const requested = requestPath(params, currentSessionId());
+      if (!isObject(params) || typeof params.content !== 'string' || params.content.length > 100_000) {
+        throw new AcpRpcError(-32602, 'A planner file write needs text content of at most 100000 characters.');
+      }
+      const rel = relative(resolve(cwd), resolve(requested)).split(sep).join('/');
+      if (!plannerWriteScope(jiraKey).includes(rel)) {
+        throw new AcpRpcError(-32000, `${rel} is outside the Planner write scope for specs/${jiraKey}/.`);
+      }
+      stagedWrites.set(rel, params.content);
+      return {};
     },
   };
 }
@@ -136,13 +148,13 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
         ? { outcome: 'selected', optionId: reject.optionId }
         : { outcome: 'cancelled' };
     },
-    requestHandlers: plannerFileSystemHandlers(options.cwd, () => sessionId),
+    requestHandlers: plannerFileSystemHandlers(options.cwd, options.jiraKey, () => sessionId),
   });
   try {
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: {
-        fs: { readTextFile: true, writeTextFile: false },
+        fs: { readTextFile: true, writeTextFile: true },
         terminal: false,
       },
       clientInfo: { name: 'pc-erwin', title: 'Project Commander Erwin', version: '0.1.0' },

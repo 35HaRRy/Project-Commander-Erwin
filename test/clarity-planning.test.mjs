@@ -202,17 +202,17 @@ test('workspace artifacts follow the first stored plan across planning retries',
   assert.equal(await readFile(join(cwd, `specs/${jiraKey}/specification.md`), 'utf8'), `${first.specification}\n`);
 });
 
-test('the Claude planner prompt keeps direct writes forbidden while naming the materialized artifacts', async () => {
+test('the Claude planner prompt requires the four scoped artifacts without allowing other writes', async () => {
   const { createClaudePlannerPrompt } = await import('../dist/planner.js');
   const { resolvePlanningStandards } = await import('../dist/readiness.js');
   const prompt = createClaudePlannerPrompt({ jiraKey, task: completeTask, standards: resolvePlanningStandards() });
-  assert.match(prompt, /host materializes validated output/i);
+  assert.match(prompt, /write exactly the four scoped planning artifacts/i);
   assert.match(prompt, /specs\/PILOT-11\/specification\.md/);
   assert.match(prompt, /specs\/PILOT-11\/acceptance-criteria\.md/);
   assert.match(prompt, /specs\/PILOT-11\/subtasks\.md/);
   assert.match(prompt, /specs\/PILOT-11\/intended-files\.json/);
-  assert.match(prompt, /do not edit files/i);
-  assert.match(prompt, /do not write files yourself/i);
+  assert.match(prompt, /do not edit any other file/i);
+  assert.doesNotMatch(prompt, /do not edit files/i);
 });
 
 test('planner standards enforcement rejects output missing a project-required specification section', async () => {

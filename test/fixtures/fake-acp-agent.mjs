@@ -1,0 +1,173 @@
+#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+
+const profile = process.argv[2] ?? process.env.FAKE_ACP_PROFILE ?? 'full';
+const name = process.env.FAKE_ACP_NAME ?? 'fake-acp-agent';
+const limited = profile === 'limited';
+const secretError = profile === 'secret-error';
+const nullCapabilities = profile === 'null-capabilities';
+const apiAccount = profile === 'api-account';
+const spawnError = profile === 'spawn-error';
+const promptAuthError = profile === 'prompt-auth-error';
+const modelAccessDenied = profile === 'model-access-denied';
+const pendingPermissions = new Map();
+
+if (profile === 'exit-immediately') process.exit(0);
+let nextPermissionId = 100;
+
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + '\n');
+}
+
+function result(id, value) {
+  send({ jsonrpc: '2.0', id, result: value });
+}
+
+function rpcError(id, code, message, data) {
+  send({ jsonrpc: '2.0', id, error: { code, message, ...(data === undefined ? {} : { data }) } });
+}
+
+function notification(method, params) {
+  send({ jsonrpc: '2.0', method, params });
+}
+
+function sessionUpdate(sessionId, update) {
+  notification('session/update', { sessionId, update });
+}
+
+function finishPermissionRequest(message) {
+  const pending = pendingPermissions.get(message.id);
+  if (!pending) return;
+  pendingPermissions.delete(message.id);
+  if (secretError) {
+    rpcError(pending.promptId, -32000, `provider failed with token ${process.env.OPENAI_API_KEY ?? 'missing'} store sk-proj-providerstoresecret123456789 opaqueproviderstoresecret123456789`);
+    return;
+  }
+  if (spawnError) {
+    rpcError(pending.promptId, -32000, 'spawn helper failed');
+    return;
+  }
+  if (modelAccessDenied) {
+    rpcError(pending.promptId, -32001, 'signed-in account is not authorized to use the requested model');
+    return;
+  }
+  if (promptAuthError) {
+    rpcError(pending.promptId, -32001, 'authentication_required');
+    return;
+  }
+  sessionUpdate(pending.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });
+  result(pending.promptId, { stopReason: profile === 'max-tokens' ? 'max_tokens' : 'end_turn' });
+}
+
+function handle(message) {
+  if (!message || typeof message !== 'object') return;
+  if ('id' in message && !message.method) {
+    finishPermissionRequest(message);
+    return;
+  }
+  if (!message.method) return;
+  if (message.method === 'initialize') {
+    result(message.id, {
+      protocolVersion: 1,
+      agentCapabilities: {
+        loadSession: true,
+        promptCapabilities: { embeddedContext: true },
+        ...(profile === 'no-auth-status' ? {} : { auth: { status: nullCapabilities ? null : {} } }),
+        ...(limited ? {} : { sessionCapabilities: { close: nullCapabilities ? null : {} } }),
+      },
+      agentInfo: {
+        name,
+        title: secretError ? `Fake ${name} token ${process.env.OPENAI_API_KEY ?? 'missing'}` : `Fake ${name}`,
+        version: '1.0.0',
+      },
+      authMethods: message.params?.clientCapabilities?.auth?.terminal === true
+        ? [{ id: `${name}-login`, name: `Log in with ${name}`, type: 'terminal' }]
+        : [],
+    });
+    return;
+  }
+  if (message.method === 'auth/status') {
+    if (profile === 'no-auth-status') {
+      rpcError(message.id, -32601, 'Method not found');
+      return;
+    }
+    result(message.id, {
+      state: 'authenticated',
+      accounts: [{
+        label: apiAccount ? 'OpenAI API key' : 'Claude Max subscription',
+        active: true,
+        email: `${name}@fixture.example`,
+      }],
+    });
+    return;
+  }
+  if (message.method === 'session/new') {
+    if (profile === 'auth-required') {
+      rpcError(message.id, -32001, 'auth_required');
+      return;
+    }
+    result(message.id, { sessionId: `sess-${name}` });
+    return;
+  }
+  if (message.method === 'session/prompt') {
+    const sessionId = message.params.sessionId;
+    sessionUpdate(sessionId, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'Validation response' },
+    });
+    if (!limited) {
+      sessionUpdate(sessionId, {
+        sessionUpdate: 'usage_update',
+        used: 128,
+        size: 200000,
+        cost: { amount: 0.001, currency: 'USD' },
+      });
+    }
+    sessionUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'call-1', status: 'pending' });
+    if (profile === 'no-permission') {
+      sessionUpdate(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });
+      result(message.id, { stopReason: 'end_turn' });
+      return;
+    }
+    const permissionId = nextPermissionId++;
+    pendingPermissions.set(permissionId, { promptId: message.id, sessionId });
+    send({
+      jsonrpc: '2.0',
+      id: permissionId,
+      method: 'session/request_permission',
+      params: {
+        sessionId,
+        toolCall: { toolCallId: 'call-1' },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject once', kind: 'reject_once' },
+        ],
+      },
+    });
+    return;
+  }
+  if (message.method === 'session/close') {
+    if (limited) {
+      rpcError(message.id, -32601, 'Method not found');
+      return;
+    }
+    result(message.id, {});
+    return;
+  }
+  if ('id' in message) rpcError(message.id, -32601, 'Method not found');
+}
+
+const lines = createInterface({ input: process.stdin, terminal: false });
+lines.on('line', (line) => {
+  if (!line.trim()) return;
+  try {
+    handle(JSON.parse(line));
+  } catch (error) {
+    console.error('invalid fixture input', error.message);
+  }
+});
+if (profile === 'ignore-stdin') {
+  setInterval(() => {}, 1000);
+} else {
+  process.stdin.on('end', () => process.exit(profile === 'exit-error' ? 7 : 0));
+}

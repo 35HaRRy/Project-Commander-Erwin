@@ -395,4 +395,38 @@ test('HTTP scheduler API updates plans, Jira blockers and concurrency configurat
   });
   assert.equal(replacement.statusCode, 200, replacement.body);
   assert.equal(replacement.json().payload.dispatch.input.plan.subtasks[0].files[0], 'src/reporting/report.ts');
+
+  const combinedPayload = {
+    dispatch: {
+      type: 'simulated',
+      input: {
+        jiraKey: 'ALPHA-4',
+        run: 4,
+        task: { affectedPaths: ['src/payments/ledger.ts'] },
+        plan: { subtasks: [{ id: 'fixture', files: ['src/reporting/report.ts'] }] },
+      },
+    },
+  };
+  const combinedInput = enqueueInput({ jiraKey: 'ALPHA-4', run: 4, payload: combinedPayload });
+  delete combinedInput.plannedFiles;
+  const combined = await app.inject({ method: 'POST', url: '/scheduler/tasks', payload: combinedInput });
+  assert.equal(combined.statusCode, 202, combined.body);
+  assert.deepEqual(combined.json().task.modules, ['src/payments', 'src/reporting']);
+  const partial = await app.inject({
+    method: 'POST', url: '/scheduler/tasks',
+    payload: enqueueInput({
+      jiraKey: 'ALPHA-5', run: 5, plannedFiles: ['src/reporting/report.ts'],
+      payload: {
+        dispatch: {
+          type: 'simulated',
+          input: {
+            jiraKey: 'ALPHA-5', run: 5,
+            task: { affectedPaths: ['src/payments/ledger.ts'] },
+            plan: { subtasks: [{ id: 'fixture', files: ['src/reporting/report.ts'] }] },
+          },
+        },
+      },
+    }),
+  });
+  assert.equal(partial.statusCode, 400);
 });

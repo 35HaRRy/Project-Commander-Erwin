@@ -49,7 +49,7 @@ Configure limits with `PUT /scheduler/config`:
 All routes are registered on the Fastify control plane:
 
 - `POST /scheduler/tasks` enqueues a Task; repeating the same Run is idempotent.
-- `POST /scheduler/tasks/:jiraKey/:run/plan` replaces planner files for re-evaluation. When the dispatch carries a simulated plan fixture, the same request must either keep the fixture files aligned or include a replacement `payload`; mismatched fixtures are rejected so execution cannot reserve one module while implementing another.
+- `POST /scheduler/tasks/:jiraKey/:run/plan` replaces planner files for re-evaluation. When the dispatch carries simulated planner input, scheduler files cover both the Task's affected paths and subtask fixture files; the same request must either keep them aligned or include a replacement `payload`, so execution cannot reserve one module while implementing another.
 - `POST /scheduler/blockers/:jiraKey` records blocker status.
 - `POST /scheduler/evaluate` leases eligible work and starts executions.
 - `POST /scheduler/tasks/:jiraKey/:run/finish` is the operator/manual completion path after the Lead is terminal or missing; it returns 409 while that Lead is active, so cancel or wait first.

@@ -159,26 +159,31 @@ function objectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export function payloadPlanFixtureFiles(payload: Record<string, unknown>): string[] {
+export function payloadPlannerFiles(payload: Record<string, unknown>): string[] {
   const dispatch = payload.dispatch;
   if (!objectRecord(dispatch) || !objectRecord(dispatch.input)) return [];
-  const plan = dispatch.input.plan;
-  if (!objectRecord(plan) || !Array.isArray(plan.subtasks)) return [];
+  const input = dispatch.input;
   const files: string[] = [];
-  for (const subtask of plan.subtasks) {
-    if (!objectRecord(subtask) || !Array.isArray(subtask.files)) continue;
-    files.push(...subtask.files.filter((file): file is string => typeof file === 'string'));
+  if (objectRecord(input.task) && Array.isArray(input.task.affectedPaths)) {
+    files.push(...input.task.affectedPaths.filter((file): file is string => typeof file === 'string').map((file) => file.trim()).filter(Boolean));
+  }
+  const plan = input.plan;
+  if (objectRecord(plan) && Array.isArray(plan.subtasks)) {
+    for (const subtask of plan.subtasks) {
+      if (!objectRecord(subtask) || !Array.isArray(subtask.files)) continue;
+      files.push(...subtask.files.filter((file): file is string => typeof file === 'string'));
+    }
   }
   return [...new Set(files)];
 }
 
 export function planFilesMatchPayload(plannedFiles: string[], payload: Record<string, unknown>): boolean {
-  const fixtureFiles = payloadPlanFixtureFiles(payload);
-  if (!fixtureFiles.length) return true;
+  const plannerFiles = payloadPlannerFiles(payload);
+  if (!plannerFiles.length) return true;
   try {
     const normalize = (files: string[]) => files.map((file, index) => normalizePlannerFile(file, index)).sort();
     const expected = normalize(plannedFiles);
-    const actual = normalize(fixtureFiles);
+    const actual = normalize(plannerFiles);
     return expected.length === actual.length && expected.every((file, index) => file === actual[index]);
   } catch {
     return false;
@@ -204,7 +209,7 @@ export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSch
     throw new Error('planRevision must be a nonempty string of at most 200 characters');
   }
   const payload = input.payload ? structuredClone(input.payload) : {};
-  const plannedFiles = input.plannedFiles ?? payloadPlanFixtureFiles(payload);
+  const plannedFiles = input.plannedFiles ?? payloadPlannerFiles(payload);
   if (!planFilesMatchPayload(plannedFiles, payload)) {
     throw new Error('plannedFiles must match the dispatch plan fixture files');
   }

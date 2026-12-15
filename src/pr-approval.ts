@@ -16,6 +16,7 @@ export interface PrApprovalEvidence {
     specification: string;
     acceptanceCriteria: string[];
     intendedFiles: string[];
+    subtasks: TaskPlanRecord['plan']['subtasks'];
   };
   pullRequest: VerificationTarget & { headSha: string };
   ci: {
@@ -120,6 +121,7 @@ export function createPrApprovalEvidence(input: {
       specification: input.plan.plan.specification,
       acceptanceCriteria: [...input.plan.plan.acceptanceCriteria],
       intendedFiles: [...input.plan.plan.intendedFiles],
+      subtasks: structuredClone(input.plan.plan.subtasks),
     },
     pullRequest: { ...input.pullRequest, headSha: input.headSha },
     ci: {

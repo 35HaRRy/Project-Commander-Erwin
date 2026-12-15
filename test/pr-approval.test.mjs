@@ -84,6 +84,7 @@ test('approval evidence includes the plan, PR, CI and independent review and bin
 
   assert.equal(built.plan.sha256, 'plan-sha-256');
   assert.deepEqual(built.plan.acceptanceCriteria, ['CI passes', 'Independent review approves']);
+  assert.deepEqual(built.plan.subtasks, [{ id: 'implement', files: ['src/feature.ts'] }]);
   assert.equal(built.pullRequest.number, 42);
   assert.equal(built.pullRequest.headSha, headSha);
   assert.equal(built.ci.status, 'verified');

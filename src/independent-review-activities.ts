@@ -19,6 +19,7 @@ import { runCodexReviewer, ReviewerCancelledError } from './codex-reviewer';
 import {
   codexReviewerPermitted,
   runIndependentReviewLoop,
+  type IndependentReviewContext,
   type IndependentReviewLoopRecord,
 } from './independent-review';
 import { pgIndependentReviewStore } from './independent-review-store';
@@ -59,6 +60,19 @@ function reviewContextHeadSha(ciEvidence: Record<string, unknown>): string | nul
     if (typeof headSha === 'string' && headSha.trim()) return headSha;
   }
   return null;
+}
+
+
+function independentReviewRecordHeadSha(record: { context: IndependentReviewContext } | null | undefined): string | null {
+  const changeEvidence = record?.context.changeEvidence;
+  if (typeof changeEvidence === 'object' && changeEvidence !== null) {
+    const headSha = (changeEvidence as Record<string, unknown>).headSha;
+    if (typeof headSha === 'string' && /^[0-9a-f]{40}$/i.test(headSha)) return headSha;
+  }
+  const ciEvidence = record?.context.ciEvidence;
+  return typeof ciEvidence === 'object' && ciEvidence !== null
+    ? reviewContextHeadSha(ciEvidence as Record<string, unknown>)
+    : null;
 }
 
 function redactSecret(value: string, secret?: string): string {
@@ -163,6 +177,36 @@ export async function fetchRemoteBranchHead(input: {
   throw new Error(`Remote branch ${input.branch} at ${input.remote} did not converge while fetching its head`);
 }
 
+export function resumableCorrectionHeadSha(
+  record: Pick<IndependentReviewLoopRecord, 'rounds'> | null | undefined,
+): string | null {
+  for (const round of [...(record?.rounds ?? [])].reverse()) {
+    if (round.correction?.status === 'corrected' && round.correction.headSha && !round.verification) {
+      return round.correction.headSha;
+    }
+  }
+  return null;
+}
+
+export async function fetchVerifiedIndependentReviewHead(input: {
+  repositoryPath: string;
+  remote: string;
+  branch: string;
+  headSha: string;
+  secret?: string;
+}): Promise<string> {
+  const remoteHead = await fetchRemoteBranchHead({
+    repositoryPath: input.repositoryPath,
+    remote: input.remote,
+    branch: input.branch,
+    secret: input.secret,
+  });
+  if (remoteHead !== input.headSha) {
+    throw new Error(`The PR head changed from verified revision ${input.headSha} to ${remoteHead}; independent review cannot use stale evidence.`);
+  }
+  return remoteHead;
+}
+
 export async function correctionStartedInCheckout(input: {
   workspace: string;
   reviewedHeadSha: string;
@@ -263,10 +307,14 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       const implementation = await implementationStore.read(run);
       const verified = await verificationStore.read(run);
       const previous = await reviewStore.read(run);
-      const resumedContext = previous?.mode === 'native' ? previous.context : null;
-      const initialHeadSha = resumedContext
-        ? reviewContextHeadSha(resumedContext.ciEvidence)
-        : latestVerificationHead(verified);
+      const verifiedHeadSha = latestVerificationHead(verified);
+      const previousHeadSha = previous?.mode === 'native' ? independentReviewRecordHeadSha(previous) : null;
+      const previousMatchesVerifiedHead = Boolean(previousHeadSha && verifiedHeadSha && previousHeadSha === verifiedHeadSha);
+      const resumeRecord = previous?.mode === 'native' && previous.status === 'in-progress' && previousMatchesVerifiedHead
+        ? previous
+        : null;
+      const resumedContext = resumeRecord?.context ?? null;
+      const initialHeadSha = resumedContext ? previousHeadSha : verifiedHeadSha;
       if (!implementation?.pullRequest || !implementation.branch || !implementation.baseRef || !verified || !initialHeadSha) {
         return { status: 'unavailable' };
       }
@@ -464,10 +512,17 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       };
 
       try {
-        if (previous?.mode === 'native' && (previous.status === 'approved' || previous.status === 'blocked')) {
+        if (previous?.mode === 'native' && (previous.status === 'approved' || previous.status === 'blocked') && previousMatchesVerifiedHead) {
           await recordOutcome(pool, run, index, previous.status === 'approved' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
         }
+        await fetchVerifiedIndependentReviewHead({
+          repositoryPath,
+          remote: github.pushRemote ?? 'origin',
+          branch: implementation.branch,
+          headSha: resumableCorrectionHeadSha(resumeRecord) ?? initialHeadSha,
+          secret: github.token,
+        });
         const initialChangeEvidence = await collectIndependentReviewChangeEvidence({
           workspace,
           baseRef: reviewBaseRef,
@@ -572,6 +627,10 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               },
               persist: persistVerification,
               resume: verificationResume?.mode === 'native' && verificationResume.status === 'in-progress' ? verificationResume : null,
+              preservedRounds: verificationResume?.mode === 'native'
+                && (verificationResume.status === 'verified' || verificationResume.status === 'blocked')
+                ? verificationResume.rounds
+                : [],
             });
             await persistVerification(result);
             return result.status === 'in-progress'
@@ -579,7 +638,12 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               : { status: result.status, detail: result.detail };
           },
           persist,
-          resume: previous,
+          resume: resumeRecord,
+          preservedRounds: previous?.mode === 'native'
+            && (previous.status === 'approved' || previous.status === 'blocked')
+            && !previousMatchesVerifiedHead
+            ? previous.rounds
+            : [],
         });
         await persist(result);
         await recordOutcome(pool, run, index, result.status === 'approved' ? 'succeeded' : 'failed', result.detail, false);

@@ -37,7 +37,10 @@ export function createSlackActivities(config: { url: string; token: string }, se
     async notifyHumanDecision({ run, request, supervisor, reminder }: DecisionNotification) {
       const { jiraKey, run: runNumber, executionId } = run;
       const { gate, revision, reason, actions } = request;
-      const binding: DecisionBinding = { jiraKey, run: runNumber, executionId, gate, revision };
+      const binding: DecisionBinding = {
+        jiraKey, run: runNumber, executionId, gate, revision,
+        ...(request.decisionRound !== undefined ? { decisionRound: request.decisionRound } : {}),
+      };
       const url = evidenceLink(request.evidenceUrl, true);
       if (!url) throw new Error('Human decision evidence must be an HTTPS link, or loopback HTTP for local evidence.');
       const text = `${reminder ? 'Reminder: ' : ''}${jiraKey} Run ${runNumber} — ${reason}`;
@@ -152,9 +155,13 @@ function parseBinding(value: unknown): DecisionBinding | null {
     || !Number.isInteger(binding.run) || binding.run < 1 || binding.run > 2_147_483_647
     || typeof binding.executionId !== 'string' || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(binding.executionId)
     || typeof binding.gate !== 'string' || !gateId.test(binding.gate)
-    || typeof binding.revision !== 'string' || !revisionId.test(binding.revision)) return null;
-  const { jiraKey, run, executionId, gate, revision } = binding;
-  return { jiraKey, run, executionId, gate, revision };
+    || typeof binding.revision !== 'string' || !revisionId.test(binding.revision)
+    || (binding.decisionRound !== undefined && (!Number.isInteger(binding.decisionRound) || binding.decisionRound < 1 || binding.decisionRound > 2_147_483_647))) return null;
+  const { jiraKey, run, executionId, gate, revision, decisionRound } = binding;
+  return {
+    jiraKey, run, executionId, gate, revision,
+    ...(decisionRound !== undefined ? { decisionRound } : {}),
+  };
 }
 
 function resultText(result: DecisionResult) {

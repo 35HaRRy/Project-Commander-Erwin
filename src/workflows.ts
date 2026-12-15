@@ -17,6 +17,7 @@ import type { DependencyChange } from './implementation-store';
 import type { NativeImplementationResult } from './implementation';
 import { triageTaskForScheduledFiles } from './scheduler-scope';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
+import { resolvePrApprovalMergeReadiness } from './pr-approval';
 
 const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -62,6 +63,26 @@ const { reviewNativeChange } = proxyActivities<ReturnType<typeof createActivitie
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
+const {
+  prepareNativePrApproval, recordNativePrApprovalDecision, finishNativePrApproval, validateNativePrApproval,
+} =
+  proxyActivities<ReturnType<typeof createActivities>>({
+    startToCloseTimeout: '60 seconds',
+    retry: { initialInterval: '1 second', maximumAttempts: 3 },
+  });
+
+const { watchNativePrApprovalRevision } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 days',
+  heartbeatTimeout: '20 seconds',
+  retry: { initialInterval: '1 second', maximumInterval: '1 minute' },
+});
+
+const { correctHumanRejectedNativeChange } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 minutes',
+  heartbeatTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
 const { notifyIndependentReviewEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -89,7 +110,7 @@ type DecisionGate = ReturnType<typeof createDecisionGate>;
 
 function installDecisionHandler(run: RunIdentity) {
   const decisions = new Map<string, { gate: DecisionGate; recording?: Promise<void> }>();
-  const key = (request: { gate: string; revision: string }) => `${request.gate}/${request.revision}`;
+  const key = (request: { gate: string; revision: string; decisionRound?: number }) => `${request.gate}/${request.revision}/${request.decisionRound ?? 1}`;
   setHandler(submitHumanDecision, async (reply) => {
     const registration = decisions.get(key(reply));
     if (!registration) return { status: 'stale' as const, current: null };
@@ -111,6 +132,9 @@ function installDecisionHandler(run: RunIdentity) {
     async recording(request: DecisionRequest) {
       await decisions.get(key(request))?.recording;
     },
+    invalidate(request: DecisionRequest) {
+      decisions.delete(key(request));
+    },
   };
 }
 
@@ -130,6 +154,78 @@ async function resolveHumanDecision(
   await registry.recording(request);
   await condition(allHandlersFinished);
   return outcome;
+}
+
+
+async function resolveNativePrApprovalDecision(
+  run: RunIdentity,
+  request: DecisionRequest,
+  supervisor: string,
+  registry: ReturnType<typeof installDecisionHandler>,
+): Promise<{ status: 'decided'; outcome: DecisionOutcome } | { status: 'stale'; detail: string }> {
+  const gate = createDecisionGate(run, request, supervisor, Date.now);
+  registry.register(request, gate);
+  const dayMs = 24 * 60 * 60 * 1000;
+  let reminder = 0;
+  let nextReminderAt = Date.now();
+  const watcherScope = new CancellationScope();
+  const watcher = watcherScope.run(() => watchNativePrApprovalRevision(run, request.revision));
+  let watcherStopped = false;
+  const stopWatcher = async () => {
+    if (watcherStopped) return;
+    watcherStopped = true;
+    watcherScope.cancel();
+    try {
+      await watcher;
+    } catch (error) {
+      if (!isCancellation(error)) throw error;
+    }
+  };
+  try {
+    for (;;) {
+      const existing = gate.current();
+      if (existing) {
+        await stopWatcher();
+        await registry.recording(request);
+        await condition(allHandlersFinished);
+        return { status: 'decided', outcome: existing };
+      }
+      const now = Date.now();
+      if (now >= nextReminderAt) {
+        void notifyHumanDecision({ run, request, supervisor, reminder }).catch(() => {
+          log.warn('Could not deliver PR approval notification; the decision remains pending', { reminder });
+        });
+        reminder += 1;
+        nextReminderAt = now + (reminder === 1 ? dayMs : 7 * dayMs);
+      }
+      const waitScope = new CancellationScope();
+      const waited = waitScope.run(async () => ({
+        type: 'decision' as const,
+        decided: await condition(() => gate.current() !== null, Math.max(1, nextReminderAt - Date.now())),
+      }));
+      const watched = watcher.then((validation) => ({ type: 'watcher' as const, validation }));
+      const result = await Promise.race([waited, watched]);
+      waitScope.cancel();
+      try {
+        await waited;
+      } catch (error) {
+        if (!isCancellation(error)) throw error;
+      }
+      if (result.type === 'watcher') {
+        if (gate.current()) continue;
+        registry.invalidate(request);
+        return {
+          status: 'stale',
+          detail: 'detail' in result.validation
+            ? result.validation.detail
+            : 'The pending PR approval watcher ended before a decision',
+        };
+      }
+      if (result.decided) continue;
+    }
+  } finally {
+    await stopWatcher();
+  }
 }
 
 async function failUnstartedStep(
@@ -278,6 +374,114 @@ function dependencyApprovalRequest(
   };
 }
 
+async function refreshReviewedNativePr(
+  input: Simulation,
+  identity: RunIdentity,
+  supervisor: string | undefined,
+  planning: PlanningState,
+): Promise<{ status: 'approved' | 'rejected'; detail: string }> {
+  if (!planning.plan) {
+    throw ApplicationFailure.nonRetryable('The Task plan is required to refresh PR approval evidence', 'PrApprovalPlanMissing');
+  }
+  const verifyIndex = steps.indexOf('verify') + 1;
+  const verification = await verifyNativeChange(
+    identity,
+    verifyIndex,
+    input.task,
+    planning.plan,
+    planning.triageOutcome?.routing.effort ?? 'medium',
+  );
+  if (verification.status === 'unavailable') {
+    throw ApplicationFailure.nonRetryable('Native CI verification became unavailable while refreshing PR approval evidence', 'CiVerificationUnavailable');
+  }
+  if (verification.status !== 'verified') {
+    if (supervisor && verification.supervisorEscalation) {
+      await notifyVerificationEscalation({ run: identity, escalation: verification.supervisorEscalation, supervisor });
+    }
+    return { status: 'rejected', detail: `CI did not verify the corrected PR revision: ${verification.detail}` };
+  }
+
+  const reviewIndex = steps.indexOf('independent-review') + 1;
+  const review = await reviewNativeChange(
+    identity,
+    reviewIndex,
+    input.task,
+    planning.plan,
+    planning.triageOutcome?.routing.tier ?? 'mid',
+    planning.triageOutcome?.risk.isRisky === true,
+  );
+  if (review.status === 'unavailable') {
+    throw ApplicationFailure.nonRetryable(
+      review.detail ?? 'Independent review became unavailable while refreshing PR approval evidence',
+      'IndependentReviewUnavailable',
+    );
+  }
+  if (review.status !== 'approved') {
+    if (supervisor && review.supervisorEscalation) {
+      await notifyIndependentReviewEscalation({ run: identity, escalation: review.supervisorEscalation, supervisor });
+    }
+    return { status: 'rejected', detail: `Independent review did not approve the corrected PR revision: ${review.detail}` };
+  }
+  return { status: 'approved', detail: 'CI and independent review approved the current PR revision' };
+}
+
+async function runNativePrApprovalLoop(
+  input: Simulation,
+  identity: RunIdentity,
+  index: number,
+  supervisor: string | undefined,
+  registry: ReturnType<typeof installDecisionHandler>,
+  planning: PlanningState,
+  evidenceBaseUrl: string | undefined,
+): Promise<{ status: 'approved' | 'rejected'; detail: string }> {
+  if (!supervisor) {
+    throw ApplicationFailure.nonRetryable('A supervisor is required for native PR approval', 'PrApprovalSupervisorUnavailable');
+  }
+  if (!planning.plan) {
+    throw ApplicationFailure.nonRetryable('The Task plan is required for native PR approval', 'PrApprovalPlanMissing');
+  }
+  const evidenceBase = decisionEvidenceBase(evidenceBaseUrl);
+  for (;;) {
+    const prepared = await prepareNativePrApproval(identity, index, evidenceBase);
+    if (prepared.status === 'unavailable') {
+      throw ApplicationFailure.nonRetryable(prepared.detail, 'PrApprovalEvidenceUnavailable');
+    }
+    if (prepared.status === 'stale') {
+      const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning);
+      if (refreshed.status === 'rejected') return refreshed;
+      continue;
+    }
+
+    const decisionWait = await resolveNativePrApprovalDecision(identity, prepared.request, supervisor, registry);
+    if (decisionWait.status === 'stale') continue;
+    const decision = decisionWait.outcome;
+    const recorded = await recordNativePrApprovalDecision(identity, decision);
+    if (recorded.status === 'stale') continue;
+    if (decision.action === 'approve') {
+      return { status: 'approved', detail: recorded.record.detail };
+    }
+
+    const correction = await correctHumanRejectedNativeChange(
+      identity,
+      index,
+      input.task,
+      planning.plan,
+      decision,
+      planning.triageOutcome?.routing.effort ?? 'medium',
+    );
+    if (correction.status === 'stale') {
+      const staleRefresh = await refreshReviewedNativePr(input, identity, supervisor, planning);
+      if (staleRefresh.status === 'rejected') return staleRefresh;
+      continue;
+    }
+    if (correction.status !== 'corrected') {
+      return { status: 'rejected', detail: correction.detail };
+    }
+    const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning);
+    if (refreshed.status === 'rejected') return refreshed;
+  }
+}
+
 async function runBudgetedStep(
   input: Simulation,
   identity: RunIdentity,
@@ -288,12 +492,28 @@ async function runBudgetedStep(
   planningEnabled: boolean,
   nativeImplementationEnabled: boolean,
   verificationLoopEnabled: boolean,
+  prApprovalEnabled: boolean,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
   await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry);
   try {
+    if (prApprovalEnabled && step === 'human-approval' && planning.implementation?.pullRequest) {
+      const approval = await runNativePrApprovalLoop(
+        input,
+        identity,
+        index,
+        supervisor,
+        registry,
+        planning,
+        evidenceBaseUrl,
+      );
+      await finishNativePrApproval(identity, index, approval.status, approval.detail);
+      await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+      return { status: approval.status === 'rejected' ? 'rejected' : 'continue' };
+    }
+
     if (step === 'human-approval' && input.decision && supervisor) {
       await startSimulatedDecision(identity, index);
       const decision = await resolveHumanDecision(identity, input.decision, supervisor, registry);
@@ -436,6 +656,30 @@ async function runBudgetedStep(
       return { status: approved ? 'continue' : 'rejected' };
     }
 
+    if (prApprovalEnabled && step === 'merge-and-deploy' && planning.implementation?.pullRequest) {
+      const readiness = await resolvePrApprovalMergeReadiness({
+        validate: () => validateNativePrApproval(identity),
+        renewApproval: () => runNativePrApprovalLoop(
+          input,
+          identity,
+          steps.indexOf('human-approval') + 1,
+          supervisor,
+          registry,
+          planning,
+          evidenceBaseUrl,
+        ),
+      });
+      if (readiness.status === 'rejected') {
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        return { status: 'rejected' };
+      }
+      if (readiness.status !== 'merge-ready') {
+        const detail = readiness.detail || 'The approved PR revision is not merge-ready';
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        throw ApplicationFailure.nonRetryable(detail, 'PrApprovalNotMergeReady');
+      }
+    }
+
     const output = await simulateStep(identity, index, step, scenario, triageTaskForScheduledFiles(input.task, input.schedulerCapacity?.plannedFiles), input.plan);
     await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
     return { status: 'continue', triageOutcome: output?.triageOutcome };
@@ -472,6 +716,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const nativeImplementationEnabled = patched('native-implementation-pilot');
   const verificationLoopEnabled = patched('ci-verification-loop');
   const planning: PlanningState = {};
+  const prApprovalEnabled = patched('pr-approval-loop');
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
@@ -484,7 +729,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       currentStepNumber = stepNumber;
       currentStep = step;
       const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, planning, evidenceBaseUrl)
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, planning, evidenceBaseUrl)
         : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;

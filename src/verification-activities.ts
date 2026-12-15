@@ -45,6 +45,15 @@ function currentActivityContext(): Context | null {
   }
 }
 
+
+function verificationHeadSha(record: Pick<VerificationLoopRecord, 'rounds'> | null | undefined): string | null {
+  for (const round of [...(record?.rounds ?? [])].reverse()) {
+    const headSha = round.assessment?.headSha;
+    if (typeof headSha === 'string' && /^[0-9a-f]{40}$/i.test(headSha)) return headSha;
+  }
+  return null;
+}
+
 export function correctionAcpEnv(baseEnv: NodeJS.ProcessEnv | undefined, effort: Effort): NodeJS.ProcessEnv {
   return { ...(baseEnv ?? {}), CLAUDE_CODE_EFFORT_LEVEL: effort };
 }
@@ -132,16 +141,27 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       const heartbeats = setInterval(() => activity?.heartbeat('CI verification loop'), 1_000);
       heartbeats.unref();
       try {
+        const provider = githubCiVerificationProvider(github);
         const previous = await verificationStore.read(run);
-        if (previous?.mode === 'native' && (previous.status === 'verified' || previous.status === 'blocked')) {
+        const previousHeadSha = verificationHeadSha(previous);
+        const currentHeadSha = previousHeadSha ? await provider.getCurrentHeadSha(target) : null;
+        const previousMatchesCurrentHead = Boolean(previousHeadSha && currentHeadSha === previousHeadSha);
+        if (previous?.mode === 'native' && (previous.status === 'verified' || previous.status === 'blocked') && previousMatchesCurrentHead) {
           await recordOutcome(pool, run, index, previous.status === 'verified' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
         }
+        const resume = previous?.mode === 'native' && previous.status === 'in-progress' ? previous : null;
+        const preservedRounds = previous?.mode === 'native'
+          && (previous.status === 'verified' || previous.status === 'blocked')
+          && !previousMatchesCurrentHead
+          ? previous.rounds
+          : [];
         const result = await runVerificationLoop({
           target,
           baseEffort,
           requiredChecks,
-          provider: githubCiVerificationProvider(github),
+          provider,
+          preservedRounds,
           corrector: async (request) => {
             const latest = await implementationStore.read(run);
             if (!latest?.pullRequest || !latest.branch) {
@@ -231,7 +251,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
             },
           },
           persist,
-          resume: previous,
+          resume,
         });
         await persist(result);
         await recordOutcome(pool, run, index, result.status === 'verified' ? 'succeeded' : 'failed', result.detail, false);

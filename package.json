@@ -19,10 +19,10 @@
     "test:slack-compose": "node --test test/slack-compose.test.mjs",
     "test:budget": "npm run build && node --test test/budget.test.mjs",
     "test:cancellation": "node --test test/cancellation.test.mjs test/maintenance.test.mjs test/project-lifecycle-compose.test.mjs",
-    "posttest": "npm run test:independent-review",
+    "posttest": "npm run test:review-approval",
     "test:scheduler": "npm run build && node --test test/task-scheduler.test.mjs test/task-scheduler-compose.test.mjs",
     "test:verification": "npm run build && node --test test/verification.test.mjs",
-    "test:independent-review": "npm run build && node --test test/independent-review.test.mjs"
+    "test:review-approval": "npm run build && node --test test/independent-review.test.mjs test/pr-approval.test.mjs"
   },
   "dependencies": {
     "@temporalio/activity": "1.28.0",

@@ -12,6 +12,7 @@ import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment
 import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
+import { createPrApprovalActivities } from './pr-approval-activities';
 import {
   PlannerCancelledError,
   runClaudeCodePlanner,
@@ -463,6 +464,7 @@ export function createActivities(
       }
       return { triageOutcome };
     },
+    ...createPrApprovalActivities(pool, implementationConfig),
     ...createIndependentReviewActivities(pool, implementationConfig),
   };
 }

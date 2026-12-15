@@ -100,6 +100,41 @@ test('reviewer assignment requires provider independence and at least mid tier',
   assert.equal(codexReviewerPermitted(['anthropic']), false);
 });
 
+
+test('a stale terminal review round is preserved when a changed head is reviewed again', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  const staleRound = {
+    round: 1,
+    implementationTier: 'mid',
+    reviewerTier: 'mid',
+    review: reviewResult([], { sessionId: 'stale-approved-review' }),
+    blockingFindings: [],
+    handoff: null,
+    correction: null,
+    verification: null,
+  };
+  const result = await runIndependentReviewLoop(reviewInput({
+    preservedRounds: [staleRound],
+    reviewer: { async review() { return reviewResult([], { sessionId: 'fresh-head-review' }); } },
+    corrector: async () => ({ status: 'not-corrected', headSha: null, summary: 'not needed' }),
+    verifier: async () => ({ status: 'failed', detail: 'not needed' }),
+  }));
+  assert.equal(result.status, 'approved');
+  assert.equal(result.rounds.length, 2);
+  assert.equal(result.rounds[0].review.sessionId, 'stale-approved-review');
+  assert.equal(result.rounds[1].round, 2);
+  assert.equal(result.rounds[1].review.sessionId, 'fresh-head-review');
+});
+
+
+test('a resumed correction expects the corrected remote head while CI catches up', async () => {
+  const { resumableCorrectionHeadSha } = await import('../dist/independent-review-activities.js');
+  const correction = { status: 'corrected', headSha: 'sha-correction-pushed', tier: 'top', summary: 'corrected' };
+  assert.equal(resumableCorrectionHeadSha({ rounds: [{ correction, verification: null }] }), 'sha-correction-pushed');
+  assert.equal(resumableCorrectionHeadSha({ rounds: [{ correction, verification: { status: 'verified', detail: 'done' } }] }), null);
+  assert.equal(resumableCorrectionHeadSha({ rounds: [{ correction: null, verification: null }] }), null);
+});
+
 test('blocking findings return to implementation and CI in the same Run at a higher tier before approval', async () => {
   const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
   const corrections = [];
@@ -472,6 +507,55 @@ test('GitHub pull request base lookup uses the current retargeted branch', async
   }
 });
 
+
+test('the verified PR head is fetched before collecting initial review evidence', async () => {
+  const source = mkdtempSync(join(tmpdir(), 'erwin-review-source-'));
+  const central = mkdtempSync(join(tmpdir(), 'erwin-review-central-'));
+  const remote = mkdtempSync(join(tmpdir(), 'erwin-review-remote-'));
+  rmSync(central, { recursive: true, force: true });
+  try {
+    execFileSync('git', ['init', '--bare'], { cwd: remote });
+    const gitSource = (...args) => execFileSync('git', args, { cwd: source, encoding: 'utf8' });
+    gitSource('init');
+    gitSource('config', 'user.email', 'test@example.com');
+    gitSource('config', 'user.name', 'Test');
+    writeFileSync(join(source, 'feature.ts'), 'base\n');
+    gitSource('add', 'feature.ts');
+    gitSource('commit', '-m', 'base');
+    gitSource('branch', '-M', 'master');
+    gitSource('remote', 'add', 'origin', remote);
+    gitSource('push', '-u', 'origin', 'master');
+    execFileSync('git', ['clone', remote, central]);
+    gitSource('checkout', '-b', 'pc-erwin/pilot-15/run-1');
+    writeFileSync(join(source, 'feature.ts'), 'externally pushed\n');
+    gitSource('add', 'feature.ts');
+    gitSource('commit', '-m', 'external head');
+    gitSource('push', 'origin', 'pc-erwin/pilot-15/run-1');
+    const headSha = gitSource('rev-parse', 'HEAD').trim();
+    execFileSync('git', ['cat-file', '-e', `${headSha}^{commit}`], { cwd: source });
+    assert.throws(() => execFileSync('git', ['cat-file', '-e', `${headSha}^{commit}`], { cwd: central, stdio: 'pipe' }));
+
+    const { fetchVerifiedIndependentReviewHead } = await import('../dist/independent-review-activities.js');
+    assert.equal(await fetchVerifiedIndependentReviewHead({
+      repositoryPath: central,
+      remote: 'origin',
+      branch: 'pc-erwin/pilot-15/run-1',
+      headSha,
+    }), headSha);
+    execFileSync('git', ['cat-file', '-e', `${headSha}^{commit}`], { cwd: central });
+    await assert.rejects(() => fetchVerifiedIndependentReviewHead({
+      repositoryPath: central,
+      remote: 'origin',
+      branch: 'pc-erwin/pilot-15/run-1',
+      headSha: 'f'.repeat(40),
+    }), /changed|stale|does not match/i);
+  } finally {
+    rmSync(source, { recursive: true, force: true });
+    rmSync(central, { recursive: true, force: true });
+    rmSync(remote, { recursive: true, force: true });
+  }
+});
+
 test('remote branch head and review base resolution use the GitHub target refs', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-remote-'));
   const remote = mkdtempSync(join(tmpdir(), 'erwin-review-bare-'));
@@ -731,4 +815,32 @@ test('independent review store persists rounds, context and escalation by Run id
   assert.equal(stored.detail, 'approved after correction');
   assert.equal(stored.createdAt, created.createdAt);
   assert.equal(await store.read({ jiraKey: 'PILOT-15', run: 2 }), null);
+});
+
+test('preserved review rounds survive a later activity retry', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  const staleRound = {
+    round: 1,
+    implementationTier: 'mid',
+    reviewerTier: 'mid',
+    review: reviewResult([], { sessionId: 'stale-approved-review' }),
+    blockingFindings: [],
+    handoff: null,
+    correction: null,
+    verification: null,
+  };
+  const reviewer = { async review() { return reviewResult([], { sessionId: 'fresh-head-review' }); } };
+  const input = (resume = null) => reviewInput({
+    preservedRounds: resume ? [] : [staleRound],
+    resume,
+    reviewer,
+    corrector: async () => ({ status: 'not-corrected', headSha: null, summary: 'not needed' }),
+    verifier: async () => ({ status: 'failed', detail: 'not needed' }),
+  });
+  const first = await runIndependentReviewLoop(input());
+  assert.equal(first.rounds[0].superseded, true);
+  const retried = await runIndependentReviewLoop(input({ ...first, status: 'in-progress' }));
+  assert.equal(retried.rounds.length >= 2, true);
+  assert.equal(retried.rounds[0].review.sessionId, 'stale-approved-review');
+  assert.equal(retried.rounds[0].superseded, true);
 });

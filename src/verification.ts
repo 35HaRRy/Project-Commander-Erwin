@@ -298,6 +298,7 @@ export interface VerificationRoundRecord {
   assessment: VerificationAssessment;
   handoff: string | null;
   correction: VerificationCorrectionResult | null;
+  superseded?: boolean;
 }
 
 export interface VerificationEscalation {
@@ -332,10 +333,14 @@ export async function runVerificationLoop(input: {
   maxCiAttempts?: number;
   now?: () => Date;
   resume?: VerificationLoopRecord | null;
+  preservedRounds?: readonly VerificationRoundRecord[];
 }): Promise<VerificationLoopRecord> {
-  const completedRounds = (input.resume?.rounds ?? [])
-    .filter((round) => round.correction)
-    .map((round) => structuredClone(round));
+  const completedRounds = [
+    ...(input.preservedRounds ?? []).map((round) => ({ ...structuredClone(round), superseded: true })),
+    ...(input.resume?.rounds ?? [])
+      .filter((round) => round.correction || round.superseded)
+      .map((round) => structuredClone(round)),
+  ];
   const firstRound = (completedRounds.at(-1)?.round ?? 0) + 1;
   const record: VerificationLoopRecord = {
     status: 'in-progress',
@@ -349,6 +354,25 @@ export async function runVerificationLoop(input: {
   };
   const persist = async () => { await input.persist?.(structuredClone(record)); };
   await persist();
+
+  if (firstRound > 3) {
+    record.status = 'blocked';
+    record.currentRound = 3;
+    record.detail = `PR #${input.target.number} reached Blocked after the three-round verification limit`;
+    const assessment = completedRounds.at(-1)?.assessment;
+    const escalation: VerificationEscalation = {
+      status: 'blocked',
+      round: 3,
+      target: input.target,
+      failures: structuredClone(assessment?.failures ?? []),
+      handoff: 'CI verification already used its three rounds; a changed PR head requires supervisor intervention rather than another automatic round',
+      surfacedAt: (input.now?.() ?? new Date()).toISOString(),
+    };
+    record.supervisorEscalation = escalation;
+    await persist();
+    await input.supervisor.surface(structuredClone(escalation));
+    return structuredClone(record);
+  }
 
   for (let round = firstRound; round <= 3; round += 1) {
     record.currentRound = round;

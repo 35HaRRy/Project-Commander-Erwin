@@ -523,3 +523,249 @@ test('correction ACP environment overrides Claude Code effort while preserving c
     CLAUDE_CODE_EFFORT_LEVEL: 'high',
   });
 });
+
+test('terminal native verification is reused only while the PR head is unchanged', async () => {
+  const { createVerificationActivities } = await import('../dist/verification-activities.js');
+  const oldHead = '0123456789abcdef0123456789abcdef01234567';
+  const newHead = '89abcdef0123456789abcdef0123456789abcdef';
+  const run = runIdentity();
+
+  async function exercise(currentHead) {
+    const implementationRow = {
+      workflow_id: run.workflowId,
+      execution_id: run.executionId,
+      status: 'succeeded',
+      plan_sha256: 'plan-sha',
+      base_ref: 'base-sha',
+      branch: target().branch,
+      detail: 'implementation complete',
+      checkpoints: {},
+      dependency: {},
+      model_usage: {},
+      pull_request: { number: 42, url: target().url, title: target().title },
+      created_at: new Date(),
+      updated_at: new Date(),
+    };
+    const verificationRow = {
+      workflow_id: run.workflowId,
+      execution_id: run.executionId,
+      mode: 'native',
+      status: 'verified',
+      current_round: 1,
+      base_effort: 'medium',
+      pull_request: target(),
+      required_checks: requiredChecks,
+      rounds: [{ round: 1, effort: 'medium', assessment: { headSha: oldHead, status: 'passed', checks: [], failures: [], retryReasons: [], staleIgnored: 0 } }],
+      detail: 'CI passed',
+      supervisor_escalation: null,
+      created_at: new Date(),
+      updated_at: new Date(),
+    };
+    let verificationStoredRow = verificationRow;
+    let saves = 0;
+    const pool = {
+      async query(sql, values = []) {
+        const text = String(sql);
+        if (text.includes('FROM implementation_runs')) return { rows: [implementationRow], rowCount: 1 };
+        if (text.includes('INSERT INTO verification_runs')) {
+          saves += 1;
+          verificationStoredRow = {
+            ...verificationStoredRow,
+            status: values[5],
+            current_round: values[6],
+            base_effort: values[7],
+            pull_request: JSON.parse(values[8]),
+            required_checks: JSON.parse(values[9]),
+            rounds: JSON.parse(values[10]),
+            detail: values[11],
+            supervisor_escalation: JSON.parse(values[12]),
+          };
+          return { rows: [], rowCount: 1 };
+        }
+        if (text.includes('FROM verification_runs')) return { rows: [verificationStoredRow], rowCount: 1 };
+        return { rows: [], rowCount: 1 };
+      },
+    };
+    const originalFetch = globalThis.fetch;
+    const requested = [];
+    globalThis.fetch = async (url) => {
+      requested.push(String(url));
+      if (String(url).includes('/pulls/42')) return Response.json({ head: { sha: currentHead } });
+      if (String(url).includes('/check-runs')) {
+        return Response.json({
+          check_runs: requiredChecks.map((check) => ({
+            name: check.name,
+            head_sha: currentHead,
+            status: 'completed',
+            conclusion: 'success',
+            output: { title: `${check.name} passed` },
+            completed_at: '2026-01-01T00:00:00.000Z',
+          })),
+        });
+      }
+      if (String(url).includes('/statuses')) return Response.json([]);
+      return new Response('not found', { status: 404 });
+    };
+    try {
+      const activities = createVerificationActivities(pool, {
+        command: 'claude-agent-acp',
+        repositoryPath: '/repo',
+        workspaceRoot: '/workspace',
+        github: { repository: 'example/project', baseBranch: 'main', token: 'token', apiUrl: 'https://github.example.test/api' },
+      });
+      const result = await activities.verifyNativeChange(run, 6, undefined, { record: { planSha256: 'plan-sha', plan: { subtasks: [] } } }, 'medium');
+      return { result, saves, requested, stored: verificationStoredRow };
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+
+  const unchanged = await exercise(oldHead);
+  assert.equal(unchanged.result.status, 'verified');
+  assert.equal(unchanged.result.rounds[0].assessment.headSha, oldHead);
+  assert.equal(unchanged.saves, 0);
+  assert.equal(unchanged.requested.filter((url) => url.includes('/pulls/42')).length, 1);
+
+  const changed = await exercise(newHead);
+  assert.equal(changed.result.status, 'verified');
+  assert.equal(changed.result.rounds.length, 2);
+  assert.equal(changed.result.rounds[0].assessment.headSha, oldHead);
+  assert.equal(changed.result.rounds.at(-1).assessment.headSha, newHead);
+  assert.equal(changed.saves > 0, true);
+  assert.equal(changed.stored.rounds.at(-1).assessment.headSha, newHead);
+});
+
+
+test('an in-progress native verification retry preserves completed correction rounds after its head advances', async () => {
+  const { createVerificationActivities } = await import('../dist/verification-activities.js');
+  const firstHead = '0123456789abcdef0123456789abcdef01234567';
+  const interruptedHead = '1111111111111111111111111111111111111111';
+  const correctedHead = '89abcdef0123456789abcdef0123456789abcdef';
+  const run = runIdentity();
+  const implementationRow = {
+    workflow_id: run.workflowId,
+    execution_id: run.executionId,
+    status: 'succeeded',
+    plan_sha256: 'plan-sha',
+    base_ref: 'base-sha',
+    branch: target().branch,
+    detail: 'implementation complete',
+    checkpoints: {},
+    dependency: {},
+    model_usage: {},
+    pull_request: { number: 42, url: target().url, title: target().title },
+    created_at: new Date(),
+    updated_at: new Date(),
+  };
+  const completedRound = {
+    round: 1,
+    effort: 'high',
+    assessment: { headSha: firstHead, status: 'failed', checks: [], failures: [], retryReasons: [], staleIgnored: 0 },
+    handoff: 'correct',
+    correction: { status: 'corrected', headSha: interruptedHead, summary: 'fixed round one' },
+  };
+  const incompleteRound = {
+    round: 2,
+    effort: 'high',
+    assessment: { headSha: interruptedHead, status: 'failed', checks: [], failures: [], retryReasons: [], staleIgnored: 0 },
+    handoff: 'interrupted',
+    correction: null,
+  };
+  let verificationStoredRow = {
+    workflow_id: run.workflowId,
+    execution_id: run.executionId,
+    mode: 'native',
+    status: 'in-progress',
+    current_round: 2,
+    base_effort: 'medium',
+    pull_request: target(),
+    required_checks: requiredChecks,
+    rounds: [completedRound, incompleteRound],
+    detail: 'interrupted during correction',
+    supervisor_escalation: null,
+    created_at: new Date(),
+    updated_at: new Date(),
+  };
+  const pool = {
+    async query(sql, values = []) {
+      const text = String(sql);
+      if (text.includes('FROM implementation_runs')) return { rows: [implementationRow], rowCount: 1 };
+      if (text.includes('INSERT INTO verification_runs')) {
+        verificationStoredRow = {
+          ...verificationStoredRow,
+          status: values[5],
+          current_round: values[6],
+          rounds: JSON.parse(values[10]),
+          detail: values[11],
+        };
+        return { rows: [], rowCount: 1 };
+      }
+      if (text.includes('FROM verification_runs')) return { rows: [verificationStoredRow], rowCount: 1 };
+      return { rows: [], rowCount: 1 };
+    },
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/pulls/42')) return Response.json({ head: { sha: correctedHead } });
+    if (String(url).includes('/check-runs')) {
+      return Response.json({
+        check_runs: requiredChecks.map((check) => ({
+          name: check.name,
+          head_sha: correctedHead,
+          status: 'completed',
+          conclusion: 'success',
+          output: { title: `${check.name} passed` },
+          completed_at: '2026-01-01T00:00:00.000Z',
+        })),
+      });
+    }
+    if (String(url).includes('/statuses')) return Response.json([]);
+    return new Response('not found', { status: 404 });
+  };
+  try {
+    const activities = createVerificationActivities(pool, {
+      command: 'claude-agent-acp',
+      repositoryPath: '/repo',
+      workspaceRoot: '/workspace',
+      github: { repository: 'example/project', baseBranch: 'main', token: 'token', apiUrl: 'https://github.example.test/api' },
+    });
+    const result = await activities.verifyNativeChange(run, 6, undefined, { record: { planSha256: 'plan-sha', plan: { subtasks: [] } } }, 'medium');
+    assert.equal(result.status, 'verified');
+    assert.equal(result.rounds.length, 2);
+    assert.deepEqual(result.rounds[0], completedRound);
+    assert.equal(result.rounds[1].assessment.headSha, correctedHead);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('preserved verification rounds survive a later activity retry', async () => {
+  const { runVerificationLoop } = await import('../dist/verification.js');
+  const oldRound = {
+    round: 1,
+    effort: 'medium',
+    assessment: { headSha: 'sha-old', status: 'passed', checks: [], failures: [], retryReasons: [], staleIgnored: 0 },
+    handoff: null,
+    correction: null,
+  };
+  const input = (resume = null) => ({
+    target: target(),
+    baseEffort: 'medium',
+    requiredChecks,
+    provider: {
+      async getCurrentHeadSha() { return 'sha-current'; },
+      async listChecks() { return passingChecks('sha-current'); },
+    },
+    corrector: async () => ({ status: 'not-corrected', headSha: null, summary: 'not needed' }),
+    supervisor: { async surface() {} },
+    maxCiAttempts: 1,
+    preservedRounds: resume ? [] : [oldRound],
+    resume,
+  });
+  const first = await runVerificationLoop(input());
+  assert.equal(first.rounds[0].superseded, true);
+  const retried = await runVerificationLoop(input({ ...first, status: 'in-progress' }));
+  assert.equal(retried.rounds.length >= 2, true);
+  assert.equal(retried.rounds[0].assessment.headSha, 'sha-old');
+  assert.equal(retried.rounds[0].superseded, true);
+});

@@ -7,13 +7,17 @@ import { test } from 'node:test';
 
 const baseUrl = process.env.MAINTENANCE_URL ?? 'http://127.0.0.1:3001';
 const apiBaseUrl = process.env.API_URL ?? 'http://127.0.0.1:3000';
+const maintenanceToken = process.env.MAINTENANCE_API_TOKEN ?? 'local-maintenance-token';
 
 async function request(path, body) {
   const response = await fetch(baseUrl + path, {
     signal: AbortSignal.timeout(5_000),
+    headers: {
+      authorization: `Bearer ${maintenanceToken}`,
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    },
     ...(body !== undefined && {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     }),
   });
@@ -37,6 +41,12 @@ async function until(read, predicate, message = 'expected maintenance state') {
 
 function psql(sql) {
   return execFileSync('docker', ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin',
+    '-v', 'ON_ERROR_STOP=1', '-Atc', sql], { encoding: 'utf8', timeout: 20_000 }).trim();
+}
+
+function psqlAsMaintenanceWriter(sql) {
+  return execFileSync('docker', ['compose', 'exec', '-T', 'postgres', 'psql',
+    'postgresql://maintenance_writer:local-maintenance-writer@localhost:5432/erwin',
     '-v', 'ON_ERROR_STOP=1', '-Atc', sql], { encoding: 'utf8', timeout: 20_000 }).trim();
 }
 
@@ -71,6 +81,9 @@ test('retention policy documents periods objectives destinations and access boun
 test('scheduled maintenance backs up protected data rehearse-restores it and reports failed restores', async (t) => {
   if (process.env.REPLAY_CHECK === '1') return t.skip('replay check does not exercise maintenance');
   await until(async () => request('/maintenance/health'), ({ status }) => status === 200, 'maintenance API health');
+
+  const unauthenticated = await fetch(`${baseUrl}/maintenance/reports`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(unauthenticated.status, 401);
 
   const schedules = await request('/maintenance/schedules');
   assert.equal(schedules.status, 200, JSON.stringify(schedules.body));
@@ -126,6 +139,9 @@ test('cleanup expires closed workflow history while retaining live history and a
     ('${marker}', 3, 'lead/${marker}/3', '${recentClosedExecution}', 11, 'close', 'started', clock_timestamp() - interval '100 days', NULL, true, 'recent close start'),
     ('${marker}', 3, 'lead/${marker}/3', '${recentClosedExecution}', 11, 'close', 'succeeded', clock_timestamp() - interval '100 days' + interval '1 second', 1000, true, 'recent close outcome'),
     ('${marker}', 2, 'lead/${marker}/2', '${liveExecution}', 1, 'intake', 'started', clock_timestamp() - interval '400 days', NULL, true, 'live workflow history')`);
+
+  psqlAsMaintenanceWriter(`DELETE FROM lead_events WHERE execution_id = '${liveExecution}'`);
+  assert.equal(psql(`SELECT count(*) FROM lead_events WHERE execution_id = '${liveExecution}'`), '1');
 
   const started = await request('/maintenance/cleanup', { trigger: 'manual-test', eventHistoryOlderThanDays: 30 });
   assert.equal(started.status, 202, JSON.stringify(started.body));

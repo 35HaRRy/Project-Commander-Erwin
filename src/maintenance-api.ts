@@ -47,10 +47,9 @@ async function main(): Promise<void> {
   const temporal = new Client({ connection });
   const schedules = new ScheduleClient({ connection });
   const app = Fastify({ logger: true });
-  const token = process.env.MAINTENANCE_API_TOKEN?.trim();
+  const token = required(process.env.MAINTENANCE_API_TOKEN, 'MAINTENANCE_API_TOKEN');
 
   app.addHook('onRequest', async (request, reply) => {
-    if (!token) return;
     if (request.headers.authorization !== `Bearer ${token}`) {
       await reply.code(401).send({ message: 'Maintenance API bearer token is missing or invalid' });
     }

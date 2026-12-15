@@ -37,7 +37,7 @@ services:
       TEMPORAL_ADDRESS: temporal:7233
       MAINTENANCE_WRITER_DATABASE_URL: postgresql://maintenance_writer:local-maintenance-writer@postgres:5432/erwin
       MAINTENANCE_BACKUP_ROOT: /backups
-      MAINTENANCE_API_TOKEN: ${MAINTENANCE_API_TOKEN:-}
+      MAINTENANCE_API_TOKEN: ${MAINTENANCE_API_TOKEN:-local-maintenance-token}
     volumes:
       - maintenance-backups:/backups:ro
     depends_on:
@@ -48,7 +48,7 @@ services:
       maintenance-worker:
         condition: service_started
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/maintenance/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/maintenance/health', { headers: { authorization: 'Bearer ' + process.env.MAINTENANCE_API_TOKEN } }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 3s
       timeout: 5s
       retries: 40

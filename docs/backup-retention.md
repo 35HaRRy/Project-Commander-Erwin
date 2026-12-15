@@ -37,7 +37,7 @@ The local Compose installation treats `docs/` as the memory-repository stand-in 
 
 - `maintenance_reader` is a read-only PostgreSQL role used only for backup export.
 - `maintenance_writer` may write maintenance job tables, archive audit evidence and delete expired rows only from `lead_events`; it cannot update audit evidence.
-- The maintenance API is bound to loopback in the local installation. If `MAINTENANCE_API_TOKEN` is configured, every maintenance API request requires `Authorization: Bearer <token>`.
+- Every maintenance API request requires `Authorization: Bearer <token>`. The Compose installation uses the documented development token `local-maintenance-token` unless `MAINTENANCE_API_TOKEN` overrides it; production installations must set a secret token. The published port is bound to loopback in the local installation.
 - The maintenance worker is the only writer to backup artifacts. The maintenance API mounts the backup destination read-only.
 - No cloud credential or external backup service is required for the Stage 1 local installation. Adding one is a separate human-approved change.
 

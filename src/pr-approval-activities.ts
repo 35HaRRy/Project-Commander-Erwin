@@ -96,8 +96,18 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
     if (!github) return { status: 'not-pending', detail: 'GitHub CI verification is not configured.' };
     const currentHeadSha = await githubCiVerificationProvider(github).getCurrentHeadSha(record.target);
     if (currentHeadSha === revision) return { status: 'current', currentHeadSha };
-    const invalidated = invalidatePendingPrApprovalRound(record, revision, currentHeadSha, new Date());
-    if (invalidated) await approvalStore.save(run, invalidated);
+    let concurrentlyDecided = false;
+    await approvalStore.update(run, (latest) => {
+      const stillPending = latest.rounds.find((round) => round.revision === revision && round.status === 'awaiting-decision');
+      if (!stillPending) {
+        concurrentlyDecided = true;
+        return null;
+      }
+      return invalidatePendingPrApprovalRound(latest, revision, currentHeadSha, new Date());
+    });
+    if (concurrentlyDecided) {
+      return { status: 'not-pending', detail: `No awaiting PR approval round exists for revision ${revision}` };
+    }
     return {
       status: 'stale',
       currentHeadSha,
@@ -194,33 +204,32 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
       if (matchesOutcome(prior)) return { status: 'recorded', record: existing };
 
       const validation = await validateRevision(run, outcome.revision);
-      const current = await approvalStore.read(run);
-      if (!current) throw new Error('PR approval state disappeared while recording the decision');
-      if (validation.status !== 'current') {
-        const record = await approvalStore.save(run, recordInvalidatedPrApprovalDecision(current, outcome));
-        return {
-          status: 'stale',
-          detail: validation.detail,
-          record,
-        };
-      }
-      try {
-        const record = await approvalStore.save(run, recordPrApprovalDecision(current, outcome));
-        return { status: 'recorded', record };
-      } catch (error) {
-        if (!(error instanceof Error) || !error.message.includes('No awaiting PR approval round exists')) throw error;
-        const latest = await approvalStore.read(run);
-        if (!latest) throw error;
-        const latestPrior = latest.rounds.find((round) => round.revision === outcome.revision
+      let recorded = false;
+      const staleDetail = validation.status === 'current'
+        ? `The PR approval round for revision ${outcome.revision} was invalidated before the decision could be applied`
+        : validation.detail;
+      const stored = await approvalStore.update(run, (current) => {
+        const currentPrior = current.rounds.find((round) => round.revision === outcome.revision
           && (outcome.decisionRound === undefined || round.round === outcome.decisionRound))?.decision;
-        if (matchesOutcome(latestPrior)) return { status: 'recorded', record: latest };
-        const record = await approvalStore.save(run, recordInvalidatedPrApprovalDecision(latest, outcome));
-        return {
-          status: 'stale',
-          detail: `The PR approval round for revision ${outcome.revision} was invalidated before the decision could be applied`,
-          record,
-        };
-      }
+        if (matchesOutcome(currentPrior)) {
+          recorded = true;
+          return null;
+        }
+        if (validation.status === 'current') {
+          try {
+            const applied = recordPrApprovalDecision(current, outcome);
+            recorded = true;
+            return applied;
+          } catch (error) {
+            if (!(error instanceof Error) || !error.message.includes('No awaiting PR approval round exists')) throw error;
+          }
+        }
+        return recordInvalidatedPrApprovalDecision(current, outcome);
+      });
+      if (!stored) throw new Error('PR approval state disappeared while recording the decision');
+      return recorded
+        ? { status: 'recorded', record: stored }
+        : { status: 'stale', detail: staleDetail, record: stored };
     },
 
     async finishNativePrApproval(

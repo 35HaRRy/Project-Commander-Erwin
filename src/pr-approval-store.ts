@@ -14,6 +14,7 @@ export interface PrApprovalRunRecord extends PrApprovalLoopRecord {
 export interface PrApprovalStore {
   read(run: RunKey): Promise<PrApprovalRunRecord | null>;
   save(run: RunIdentity, input: PrApprovalLoopRecord): Promise<PrApprovalRunRecord>;
+  update(run: RunIdentity, update: (record: PrApprovalRunRecord) => PrApprovalLoopRecord | null): Promise<PrApprovalRunRecord | null>;
 }
 
 interface PrApprovalRow {
@@ -104,6 +105,52 @@ export function pgPrApprovalStore(pool: Pool): PrApprovalStore {
       if (!stored) throw new Error(`Failed to read PR approval state for ${run.jiraKey} Run ${run.run}`);
       return stored;
     },
+    async update(run, update) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const { rows } = await client.query<PrApprovalRow>(
+          `SELECT workflow_id, execution_id, status, current_round, pull_request, rounds,
+                  approved_revision, approved_by, detail, created_at, updated_at
+           FROM pr_approval_runs WHERE jira_key = $1 AND run = $2 FOR UPDATE`,
+          [run.jiraKey, run.run],
+        );
+        if (!rows[0]) {
+          await client.query('COMMIT');
+          return null;
+        }
+        const current = rowToRecord(rows[0], run);
+        const replacement = update(current);
+        if (!replacement) {
+          await client.query('COMMIT');
+          return current;
+        }
+        const record = normalize(run, replacement);
+        await client.query(
+          `UPDATE pr_approval_runs SET
+             status = $3,
+             current_round = $4,
+             pull_request = $5::jsonb,
+             rounds = $6::jsonb,
+             approved_revision = $7,
+             approved_by = $8,
+             detail = $9,
+             updated_at = clock_timestamp()
+           WHERE jira_key = $1 AND run = $2`,
+          [run.jiraKey, run.run, record.status, record.currentRound,
+            JSON.stringify(record.target), JSON.stringify(record.rounds), record.approvedRevision, record.approvedBy, record.detail],
+        );
+        await client.query('COMMIT');
+        const stored = await read(run);
+        if (!stored) throw new Error(`Failed to read PR approval state for ${run.jiraKey} Run ${run.run}`);
+        return stored;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
   };
 }
 
@@ -125,6 +172,14 @@ export function inMemoryPrApprovalStore(): PrApprovalStore {
       } satisfies PrApprovalRunRecord;
       records.set(key, structuredClone(record));
       return structuredClone(record);
+    },
+    async update(run, update) {
+      const key = `${run.jiraKey}/${run.run}`;
+      const existing = records.get(key);
+      if (!existing) return null;
+      const replacement = update(structuredClone(existing));
+      if (!replacement) return structuredClone(existing);
+      return this.save(run, replacement);
     },
   };
 }

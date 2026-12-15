@@ -228,27 +228,47 @@ function implementationRow(overrides = {}) {
 
 function prApprovalTestPool({ approval = approvalRow(), implementation = implementationRow(), onApprovalSave = null } = {}) {
   let storedApproval = approval;
+  const query = async (sql, values = []) => {
+    const text = String(sql);
+    if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [], rowCount: 0 };
+    if (text.includes('FROM pr_approval_runs')) return { rows: storedApproval ? [storedApproval] : [], rowCount: storedApproval ? 1 : 0 };
+    if (text.includes('FROM implementation_runs')) return { rows: implementation ? [implementation] : [], rowCount: implementation ? 1 : 0 };
+    if (text.includes('INSERT INTO pr_approval_runs')) {
+      storedApproval = {
+        ...storedApproval,
+        status: values[4],
+        current_round: values[5],
+        pull_request: JSON.parse(values[6]),
+        rounds: JSON.parse(values[7]),
+        approved_revision: values[8],
+        approved_by: values[9],
+        detail: values[10],
+      };
+      onApprovalSave?.(storedApproval);
+      return { rows: [], rowCount: 1 };
+    }
+    if (text.includes('UPDATE pr_approval_runs')) {
+      storedApproval = {
+        ...storedApproval,
+        status: values[2],
+        current_round: values[3],
+        pull_request: JSON.parse(values[4]),
+        rounds: JSON.parse(values[5]),
+        approved_revision: values[6],
+        approved_by: values[7],
+        detail: values[8],
+      };
+      onApprovalSave?.(storedApproval);
+      return { rows: [], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 1 };
+  };
   return {
     get storedApproval() { return storedApproval; },
-    async query(sql, values = []) {
-      const text = String(sql);
-      if (text.includes('FROM pr_approval_runs')) return { rows: storedApproval ? [storedApproval] : [], rowCount: storedApproval ? 1 : 0 };
-      if (text.includes('FROM implementation_runs')) return { rows: implementation ? [implementation] : [], rowCount: implementation ? 1 : 0 };
-      if (text.includes('INSERT INTO pr_approval_runs')) {
-        storedApproval = {
-          ...storedApproval,
-          status: values[4],
-          current_round: values[5],
-          pull_request: JSON.parse(values[6]),
-          rounds: JSON.parse(values[7]),
-          approved_revision: values[8],
-          approved_by: values[9],
-          detail: values[10],
-        };
-        onApprovalSave?.(storedApproval);
-        return { rows: [], rowCount: 1 };
-      }
-      return { rows: [], rowCount: 1 };
+    set storedApproval(value) { storedApproval = value; },
+    query,
+    async connect() {
+      return { query, release() {} };
     },
   };
 }
@@ -343,6 +363,52 @@ test('a pending approval round is invalidated when the PR head changes before th
   assert.equal(result.currentHeadSha, nextHeadSha);
   assert.equal(pool.storedApproval.rounds[0].status, 'invalidated');
   assert.match(pool.storedApproval.rounds[0].invalidationReason, new RegExp(nextHeadSha));
+});
+
+
+test('pending-head invalidation does not overwrite a decision saved concurrently', async () => {
+  const { createPrApprovalActivities } = await import('../dist/pr-approval-activities.js');
+  const pendingRound = {
+    round: 1,
+    revision: headSha,
+    requestedAt: '2026-12-15T20:00:00.000Z',
+    status: 'awaiting-decision',
+    evidence: {},
+    decision: null,
+    invalidatedAt: null,
+    invalidationReason: null,
+  };
+  const approvedRound = {
+    ...pendingRound,
+    status: 'approved',
+    decision: {
+      gate: 'pr-approval', revision: headSha, decisionRound: 1, actor: 'U123456', action: 'approve', decidedAt: '2026-12-15T20:06:00.000Z',
+    },
+  };
+  const pool = prApprovalTestPool({
+    approval: approvalRow(pendingRound, { status: 'awaiting-decision', detail: 'awaiting supervisor' }),
+  });
+  const activities = createPrApprovalActivities(pool, {
+    github: { repository: 'example/project', baseBranch: 'master', token: 'token', apiUrl: 'https://github.example.test/api' },
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/pulls/42')) {
+      pool.storedApproval = approvalRow(approvedRound, {
+        status: 'approved', approved_revision: headSha, approved_by: 'U123456', detail: 'approved concurrently',
+      });
+      return Response.json({ head: { sha: nextHeadSha } });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  try {
+    await activities.validateNativePrApprovalRevision(run, headSha);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(pool.storedApproval.status, 'approved');
+  assert.equal(pool.storedApproval.rounds[0].status, 'approved');
+  assert.equal(pool.storedApproval.approved_revision, headSha);
 });
 
 test('validateNativePrApproval invalidates an approved round through the real activity before merge', async () => {

@@ -23,7 +23,7 @@ The command prints the same JSON record it writes. Its exit code is `0` when the
 }
 ```
 
-`repositoryPath`, `jiraKey`, `run` and `workspaceRoot` are required. `ref` defaults to `HEAD`, `role` defaults to `implementer`, and `environmentFile` defaults to `environment.yaml`. `jiraKey` may use only letters, digits, underscores and dashes, which keeps workspace paths and Docker names predictable.
+`repositoryPath`, `jiraKey`, `run` and `workspaceRoot` are required. `repositoryPath` may name the checkout root or a directory inside it. `ref` defaults to `HEAD`, `role` defaults to `implementer`, and `environmentFile` defaults to `environment.yaml`. `jiraKey` may use only letters, digits, underscores and dashes, which keeps workspace paths and Docker names predictable.
 
 The workspace identity is `<workspaceRoot>/<jiraKey>/<run>/<role>`. Retrying the same Run and role reuses the same worktree, so package-manager caches, build artifacts and interrupted evidence are preserved. Concurrent work is isolated by using a different Run or role. Workspace ownership is claimed with atomic per-process claim files; a second attempt to use the exact workspace while it is active is blocked rather than interleaving commands, and claims left by an interrupted process are recovered without deleting another retry's live claim.
 
@@ -83,7 +83,7 @@ Every command runs in a fresh container with:
 - `no-new-privileges`;
 - CPU, memory and process-count limits;
 - a bounded `/tmp` mounted `nosuid,nodev`;
-- the project worktree mounted at `/workspace`, plus a read-only shallow copy of the requested revision's git metadata at `/pc-erwin-git` with repository-local config hidden;
+- the project worktree mounted at `/workspace`, plus a read-only shallow copy of the requested revision's git metadata at `/pc-erwin-git` with repository-local config replaced by a minimal generated format-only config;
 - no inherited host environment variables; only minimal runtime values, declared command `env` values, proxy settings and validated short-lived credentials.
 
 The role controls both workspace writes and executables:

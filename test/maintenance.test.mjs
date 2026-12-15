@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 
 const baseUrl = process.env.MAINTENANCE_URL ?? 'http://127.0.0.1:3001';
+const apiBaseUrl = process.env.API_URL ?? 'http://127.0.0.1:3000';
 
 async function request(path, body) {
   const response = await fetch(baseUrl + path, {
@@ -141,4 +142,10 @@ test('cleanup expires closed workflow history while retaining live history and a
   assert.equal(recentClosedCount, '2');
   assert.equal(liveCount, '1');
   assert.ok(Number(archivedCount) >= 4);
+
+  const timelineResponse = await fetch(`${apiBaseUrl}/simulated-runs/${marker}/1/events`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(timelineResponse.status, 200);
+  const timeline = await timelineResponse.json();
+  assert.equal(timeline.length, 4);
+  assert.ok(timeline.some((event) => event.stepNumber === 1 && event.executionId === closedExecution));
 });

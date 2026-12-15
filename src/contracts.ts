@@ -1,3 +1,5 @@
+import type { DecisionRequest } from './human-decision';
+
 export const steps = [
   'intake',
   'triage',
@@ -49,6 +51,7 @@ export interface Simulation extends RunKey {
   scenario?: (typeof scenarios)[number];
   task?: SimulatedTaskInput;
   plan?: SimulatedPlanInput;
+  decision?: DecisionRequest;
 }
 
 export interface RunIdentity extends RunKey {

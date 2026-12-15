@@ -1,0 +1,10 @@
+services:
+  api:
+    environment:
+      SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:?Set the Slack app signing secret}
+      SLACK_TEAM_ID: ${SLACK_TEAM_ID:?Set the Slack workspace ID}
+      SLACK_SUPERVISOR_ID: ${SLACK_SUPERVISOR_ID:?Set the supervisor Slack user ID}
+  worker:
+    environment:
+      N8N_DECISION_URL: ${N8N_DECISION_URL:-http://n8n:5678/webhook/slack-decision-delivery}
+      N8N_DECISION_TOKEN: ${N8N_DECISION_TOKEN:?Set the n8n delivery webhook token}

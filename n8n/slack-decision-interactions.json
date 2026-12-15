@@ -1,0 +1,166 @@
+{
+  "name": "Erwin Slack decision interactions",
+  "nodes": [
+    {
+      "id": "23632685-d900-4abd-86e0-b72fbfa77316",
+      "webhookId": "59b66497-7935-4b8a-b6ff-0fec930dbd8e",
+      "name": "Slack interaction",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [0, 0],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "slack-decision-interactions",
+        "responseMode": "responseNode",
+        "options": { "rawBody": true }
+      }
+    },
+    {
+      "id": "dba63890-7d11-4ed7-9ff8-13e2cbef348c",
+      "name": "Forward signed interaction",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "http://api:3000/webhooks/slack/decisions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-slack-request-timestamp", "value": "={{ $json.headers['x-slack-request-timestamp'] ?? '' }}" },
+            { "name": "x-slack-signature", "value": "={{ $json.headers['x-slack-signature'] ?? '' }}" },
+            { "name": "content-type", "value": "application/octet-stream" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {
+          "timeout": 2500,
+          "response": { "response": { "fullResponse": true, "neverError": true, "responseFormat": "text" } }
+        }
+      }
+    },
+    {
+      "id": "22e184c0-bc2c-4c14-9c6b-33dc87edc2e0",
+      "name": "Open modal requested",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [480, 0],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [{
+            "id": "5ab2914a-de69-4f97-a0c0-51404f5ed1e8",
+            "leftValue": "={{ $json.statusCode === 200 && Boolean(JSON.parse($json.data).open) }}",
+            "rightValue": "",
+            "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+          }],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b573cbf6-51f5-4b42-a57c-53dd66e44a54",
+      "name": "Open rejection modal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [720, -100],
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/views.open",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.parse($json.data).open }}",
+        "options": { "timeout": 1500 }
+      }
+    },
+    {
+      "id": "0356002f-84d9-4964-8a76-11dfc13f3056",
+      "name": "Acknowledge modal",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [960, -100],
+      "parameters": { "respondWith": "noData", "options": { "responseCode": "={{ $json.ok === true ? 200 : 502 }}" } }
+    },
+    {
+      "id": "9d70d138-f382-43ba-88ae-c1a80c0f344f",
+      "name": "Send feedback requested",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [720, 100],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [{
+            "id": "4c8f4d12-69f8-4bcf-adc1-e95f69a7de1b",
+            "leftValue": "={{ $json.statusCode === 200 && Boolean(JSON.parse($json.data).responseUrl) }}",
+            "rightValue": "",
+            "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+          }],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c3aa7269-b81f-4f37-8d4c-a2d82ccdbd20",
+      "name": "Acknowledge decision button",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [960, 60],
+      "parameters": { "respondWith": "noData", "options": {} }
+    },
+    {
+      "id": "030ea2a2-43c6-40b8-9c32-ccbcd8b11e49",
+      "name": "Send decision feedback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1200, 60],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ JSON.parse($('Forward signed interaction').first().json.data).responseUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.parse($('Forward signed interaction').first().json.data).response }}",
+        "options": { "timeout": 3500, "redirect": { "redirect": { "followRedirects": false } } }
+      }
+    },
+    {
+      "id": "7dad15ba-2a8b-4d2b-bce2-38464aa0a630",
+      "name": "Return decision response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [960, 220],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.statusCode === 200 ? JSON.parse($json.data).response : {} }}",
+        "options": { "responseCode": "={{ $json.statusCode }}" }
+      }
+    }
+  ],
+  "connections": {
+    "Slack interaction": { "main": [[{ "node": "Forward signed interaction", "type": "main", "index": 0 }]] },
+    "Forward signed interaction": { "main": [[{ "node": "Open modal requested", "type": "main", "index": 0 }]] },
+    "Open modal requested": { "main": [
+      [{ "node": "Open rejection modal", "type": "main", "index": 0 }],
+      [{ "node": "Send feedback requested", "type": "main", "index": 0 }]
+    ] },
+    "Open rejection modal": { "main": [[{ "node": "Acknowledge modal", "type": "main", "index": 0 }]] },
+    "Send feedback requested": { "main": [
+      [{ "node": "Acknowledge decision button", "type": "main", "index": 0 }],
+      [{ "node": "Return decision response", "type": "main", "index": 0 }]
+    ] },
+    "Acknowledge decision button": { "main": [[{ "node": "Send decision feedback", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  }
+}

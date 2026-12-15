@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+import Fastify from 'fastify';
+
+const require = createRequire(import.meta.url);
+const secret = 'synthetic-signing-secret';
+const supervisor = 'U123456';
+const team = 'T123456';
+const now = 1_800_000_000;
+const binding = { jiraKey: 'DEMO-7', run: 2, executionId: '4f341c33-ff90-4ece-9382-d3efb39d4f49',
+  gate: 'human-approval', revision: 'revision-2' };
+const outcome = { actor: supervisor, action: 'approve', gate: binding.gate, revision: binding.revision,
+  decidedAt: new Date(now * 1000).toISOString() };
+const interaction = (action = 'approve') => ({
+  type: 'block_actions', team: { id: team }, user: { id: supervisor }, trigger_id: 'modal-trigger',
+  response_url: 'https://hooks.slack.com/actions/T123456/456/synthetic',
+  actions: [{ action_id: `decision:${action}`, value: JSON.stringify(binding) }],
+});
+
+function inject(app, value, { timestamp = now, invalidSignature = false } = {}) {
+  const payload = new URLSearchParams({ payload: JSON.stringify(value) }).toString();
+  const signature = createHmac('sha256', invalidSignature ? 'different' : secret)
+    .update(`v0:${timestamp}:${payload}`).digest('hex');
+  return app.inject({
+    method: 'POST', url: '/webhooks/slack/decisions', payload,
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'x-slack-request-timestamp': String(timestamp), 'x-slack-signature': `v0=${signature}`,
+    },
+  });
+}
+
+test('Slack DM includes Jira key, reason, evidence and only applicable actions bound to the exact Run', async () => {
+  const { createSlackActivities } = require('../dist/slack-decision');
+  const calls = [];
+  const { notifyHumanDecision } = createSlackActivities({ url: 'http://n8n/webhook/decision', token: 'synthetic' },
+    async (url, options) => {
+      calls.push({ url, ...options, body: JSON.parse(options.body) });
+      return new Response(null, { status: calls.length === 1 ? 502 : 204 });
+    });
+  const notification = { run: { ...binding, workflowId: 'lead/DEMO-7/2' }, supervisor, reminder: 2,
+    request: { ...binding, reason: 'Approval required', evidenceUrl: 'https://example.com/evidence',
+      actions: ['approve', 'reject'] } };
+  await assert.rejects(notifyHumanDecision(notification), /HTTP 502/);
+  await notifyHumanDecision(notification);
+  assert.deepEqual(calls[0].body, calls[1].body);
+  const { recipient, message } = calls[1].body;
+  assert.equal(recipient, supervisor);
+  assert.match(message.text, /DEMO-7.*Approval required/);
+  assert.match(JSON.stringify(message.blocks), /https:\/\/example.com\/evidence/);
+  assert.match(message.text, /Reminder/);
+  const buttons = message.blocks.find((block) => block.type === 'actions').elements;
+  assert.deepEqual(buttons.map((button) => button.action_id), ['decision:approve', 'decision:reject']);
+  assert.deepEqual(buttons.map((button) => JSON.parse(button.value)), [binding, binding]);
+});
+
+test('Slack verifies the raw signature, freshness, workspace and supervisor before dispatch', async (t) => {
+  const { registerSlackDecision } = require('../dist/slack-decision');
+  const app = Fastify();
+  t.after(() => app.close());
+  const calls = [];
+  await app.register(registerSlackDecision, { secret, supervisor, team, now: () => now * 1000,
+    submit: async (reply) => { calls.push(reply); return { status: 'duplicate', current: outcome }; } });
+  assert.equal((await inject(app, interaction(), { invalidSignature: true })).statusCode, 401);
+  assert.equal((await inject(app, interaction(), { timestamp: now - 301 })).statusCode, 401);
+  assert.equal((await inject(app, { ...interaction(), team: { id: 'TOTHER' } })).statusCode, 403);
+  assert.equal((await inject(app, { ...interaction(), user: { id: 'UOTHER' } })).statusCode, 403);
+  assert.equal((await inject(app, { ...interaction(), response_url: 'https://example.com/actions/fake' })).statusCode, 400);
+  assert.equal(calls.length, 0);
+  const result = await inject(app, interaction());
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.json().responseUrl, interaction().response_url);
+  assert.match(result.json().response.text, /already recorded.*approve/i);
+  assert.deepEqual(calls, [{ ...binding, actor: supervisor, action: 'approve' }]);
+});
+
+test('Slack rejection uses a reason modal and stale submissions show the current outcome', async (t) => {
+  const { registerSlackDecision } = require('../dist/slack-decision');
+  const app = Fastify();
+  t.after(() => app.close());
+  const calls = [];
+  await app.register(registerSlackDecision, { secret, supervisor, team, now: () => now * 1000,
+    submit: async (reply) => {
+      calls.push(reply);
+      return { status: calls.length === 1 ? 'stale' : 'accepted', current: outcome };
+    } });
+  const modal = (await inject(app, interaction('reject'))).json().open;
+  assert.equal(modal.trigger_id, 'modal-trigger');
+  assert.deepEqual(JSON.parse(modal.view.private_metadata), binding);
+  assert.equal(calls.length, 0);
+  const rejection = {
+    type: 'view_submission', team: { id: team }, user: { id: supervisor },
+    view: { ...modal.view, state: { values: { reason: { reason: { value: ' ' } } } } },
+  };
+  assert.equal((await inject(app, rejection)).json().response.response_action, 'errors');
+  assert.equal(calls.length, 0);
+  rejection.view.state.values.reason.reason.value = 'Please revise';
+  const stale = (await inject(app, rejection)).json().response;
+  assert.equal(stale.response_action, 'update');
+  assert.match(stale.view.blocks[0].text.text, /stale.*approve/i);
+  assert.deepEqual(calls, [{ ...binding, actor: supervisor, action: 'reject', reason: 'Please revise' }]);
+  const accepted = await inject(app, rejection);
+  assert.equal(accepted.statusCode, 200);
+  assert.deepEqual(accepted.json().response, { response_action: 'clear' });
+});

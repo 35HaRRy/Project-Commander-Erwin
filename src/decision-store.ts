@@ -1,0 +1,30 @@
+import type { Pool } from 'pg';
+import type { RunIdentity } from './contracts';
+import type { DecisionBinding, DecisionOutcome } from './human-decision';
+
+export function decisionStore(pool: Pool) {
+  return {
+    async recordHumanDecision(run: RunIdentity, outcome: DecisionOutcome) {
+      await pool.query(
+        `INSERT INTO human_decisions (jira_key, run, execution_id, gate, revision, actor, action, reason, decided_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT DO NOTHING`,
+        [run.jiraKey, run.run, run.executionId, outcome.gate, outcome.revision, outcome.actor,
+          outcome.action, outcome.reason ?? null, outcome.decidedAt],
+      );
+    },
+    async readHumanDecision(binding: DecisionBinding): Promise<DecisionOutcome | null> {
+      const { rows } = await pool.query<Omit<DecisionOutcome, 'decidedAt' | 'reason'> & {
+        decidedAt: Date; reason: string | null;
+      }>(
+        `SELECT gate, revision, actor, action, reason, decided_at AS "decidedAt"
+         FROM human_decisions WHERE jira_key = $1 AND run = $2 AND execution_id = $3
+         ORDER BY decided_at DESC, gate DESC, revision DESC LIMIT 1`,
+        [binding.jiraKey, binding.run, binding.executionId],
+      );
+      if (!rows.length) return null;
+      const { decidedAt, reason, ...outcome } = rows[0];
+      return { ...outcome, decidedAt: decidedAt.toISOString(), ...(reason !== null && { reason }) };
+    },
+  };
+}

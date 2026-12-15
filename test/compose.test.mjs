@@ -231,7 +231,7 @@ test('replay: retries a committed Activity after a worker crash and isolates a f
   assert.equal(committed.length, 10);
   const container = compose('ps', '-q', 'worker').trim();
   assert.ok(container);
-  compose('stop', '--timeout', '0', 'worker');
+  compose('kill', '--signal', 'SIGKILL', 'worker');
   try {
     assert.equal(compose('ps', '--status', 'exited', '-q', 'worker').trim(), container);
     assert.equal(execFileSync('docker', ['inspect', '--format', '{{.State.ExitCode}}', container],

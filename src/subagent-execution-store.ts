@@ -1,0 +1,439 @@
+import type { Pool } from 'pg';
+import type { RunIdentity, RunKey } from './contracts';
+import type { SubagentExecutionSchedule, SubagentScheduleItem } from './subagent-execution';
+import { validateSubagentSchedule } from './subagent-execution';
+
+export type SubagentExecutionStatus = 'running' | 'succeeded' | 'failed';
+export type SubagentChildStatus = 'pending' | 'running' | 'implemented' | 'succeeded' | 'failed';
+export type SubagentReviewStatus = 'not-required' | 'pending' | 'approved' | 'rejected';
+
+export interface SubagentChildRunRecord {
+  subtaskId: string;
+  ordinal: number;
+  group: number;
+  workflowId: string | null;
+  executionId: string | null;
+  files: string[];
+  module: string | null;
+  dependsOn: string[];
+  needsSeparateContext: boolean;
+  writeKeys: string[];
+  estimatedCostMicros: number;
+  actualCostMicros: number | null;
+  requiresReview: boolean;
+  reviewStatus: SubagentReviewStatus;
+  status: SubagentChildStatus;
+  attemptCount: number;
+  detail: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface SubagentExecutionRunRecord {
+  jiraKey: string;
+  run: number;
+  workflowId: string;
+  executionId: string;
+  mode: 'subagent-driven';
+  reasons: string[];
+  parentBudgetMicros: number;
+  totalEstimatedCostMicros: number;
+  schedule: SubagentExecutionSchedule;
+  status: SubagentExecutionStatus;
+  detail: string | null;
+  createdAt: string;
+  completedAt: string | null;
+  children: SubagentChildRunRecord[];
+}
+
+export interface StartSubagentExecutionInput {
+  mode: 'subagent-driven';
+  reasons: string[];
+  schedule: SubagentExecutionSchedule;
+}
+
+export interface FinishChildImplementationInput {
+  status: 'implemented' | 'failed';
+  actualCostMicros: number;
+  detail: string;
+}
+
+export interface FinishChildReviewInput {
+  status: 'approved' | 'rejected';
+  detail: string;
+}
+
+export interface SubagentExecutionStore {
+  startRun(run: RunIdentity, input: StartSubagentExecutionInput): Promise<SubagentExecutionRunRecord>;
+  readRun(run: RunKey): Promise<SubagentExecutionRunRecord | null>;
+  readChild(run: RunKey, subtaskId: string): Promise<SubagentChildRunRecord | null>;
+  markChildStarted(run: RunKey, subtaskId: string, child: { workflowId: string; executionId: string }, attempt: number): Promise<SubagentChildRunRecord>;
+  finishChildImplementation(run: RunKey, subtaskId: string, input: FinishChildImplementationInput): Promise<SubagentChildRunRecord>;
+  finishChildReview(run: RunKey, subtaskId: string, input: FinishChildReviewInput): Promise<SubagentChildRunRecord>;
+  finishRun(run: RunKey, status: Exclude<SubagentExecutionStatus, 'running'>, detail: string): Promise<SubagentExecutionRunRecord>;
+}
+
+function requireDetail(detail: string, label: string): void {
+  if (typeof detail !== 'string' || !detail.trim() || detail.length > 2000) {
+    throw new Error(`${label} must be a nonempty string of at most 2000 characters.`);
+  }
+}
+
+function validateStartInput(input: StartSubagentExecutionInput): void {
+  if (input.mode !== 'subagent-driven') throw new Error('Subagent execution mode must be subagent-driven.');
+  if (!Array.isArray(input.reasons) || input.reasons.some((reason) => typeof reason !== 'string' || !reason.trim())) {
+    throw new Error('Subagent execution mode reasons must be nonempty strings.');
+  }
+  validateSubagentSchedule(input.schedule);
+  if (input.schedule.totalEstimatedCostMicros > input.schedule.parentBudgetMicros) {
+    throw new Error('Subagent child allocations exceed the parent budget.');
+  }
+}
+
+function validatePositiveMicros(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${label} must be a positive integer number of micros.`);
+}
+
+function childFromItem(item: SubagentScheduleItem): SubagentChildRunRecord {
+  return {
+    subtaskId: item.id,
+    ordinal: item.ordinal,
+    group: item.group,
+    workflowId: null,
+    executionId: null,
+    files: [...item.files],
+    module: item.module,
+    dependsOn: [...item.dependsOn],
+    needsSeparateContext: item.needsSeparateContext,
+    writeKeys: [...item.writeKeys],
+    estimatedCostMicros: item.estimatedCostMicros,
+    actualCostMicros: null,
+    requiresReview: item.requiresReview,
+    reviewStatus: item.requiresReview ? 'pending' : 'not-required',
+    status: 'pending',
+    attemptCount: 0,
+    detail: null,
+    startedAt: null,
+    completedAt: null,
+  };
+}
+
+function parentRecord(run: RunIdentity, input: StartSubagentExecutionInput, now: string): SubagentExecutionRunRecord {
+  return {
+    jiraKey: run.jiraKey,
+    run: run.run,
+    workflowId: run.workflowId,
+    executionId: run.executionId,
+    mode: input.mode,
+    reasons: [...input.reasons],
+    parentBudgetMicros: input.schedule.parentBudgetMicros,
+    totalEstimatedCostMicros: input.schedule.totalEstimatedCostMicros,
+    schedule: structuredClone(input.schedule),
+    status: 'running',
+    detail: null,
+    createdAt: now,
+    completedAt: null,
+    children: input.schedule.items.map(childFromItem),
+  };
+}
+
+function ensureChild(record: SubagentExecutionRunRecord, subtaskId: string): SubagentChildRunRecord {
+  const child = record.children.find((item) => item.subtaskId === subtaskId);
+  if (!child) throw new Error(`No subagent child exists for subtask '${subtaskId}'.`);
+  return child;
+}
+
+function finishImplementation(child: SubagentChildRunRecord, input: FinishChildImplementationInput, now: string): void {
+  if (child.attemptCount < 1) throw new Error(`Subagent child '${child.subtaskId}' cannot finish before it starts.`);
+  validatePositiveMicros(input.actualCostMicros, 'Child actual cost');
+  requireDetail(input.detail, 'Child implementation detail');
+  if (input.actualCostMicros > child.estimatedCostMicros) {
+    throw new Error(`Subagent child '${child.subtaskId}' exceeded its parent-budget allocation.`);
+  }
+  if (child.actualCostMicros !== null && child.actualCostMicros !== input.actualCostMicros) {
+    throw new Error(`Subagent child '${child.subtaskId}' already has different implementation evidence.`);
+  }
+  child.actualCostMicros = input.actualCostMicros;
+  child.detail = input.detail;
+  child.completedAt = child.completedAt ?? now;
+  if (input.status === 'failed') {
+    child.status = 'failed';
+  } else {
+    child.status = child.requiresReview ? 'implemented' : 'succeeded';
+  }
+}
+
+function finishReview(child: SubagentChildRunRecord, input: FinishChildReviewInput, now: string): void {
+  requireDetail(input.detail, 'Child review detail');
+  if (!child.requiresReview) throw new Error(`Subagent child '${child.subtaskId}' does not require review.`);
+  if (child.reviewStatus === 'approved' || child.reviewStatus === 'rejected') {
+    if (child.reviewStatus !== input.status) throw new Error(`Subagent child '${child.subtaskId}' already has a different review result.`);
+    return;
+  }
+  child.reviewStatus = input.status;
+  child.detail = input.detail;
+  child.completedAt = now;
+  child.status = input.status === 'approved' ? 'succeeded' : 'failed';
+}
+
+interface ChildRow {
+  subtaskId: string;
+  ordinal: number;
+  group: number;
+  workflowId: string | null;
+  executionId: string | null;
+  files: string[];
+  module: string | null;
+  dependsOn: string[];
+  needsSeparateContext: boolean;
+  writeKeys: string[];
+  estimatedCostMicros: string | number;
+  actualCostMicros: string | number | null;
+  requiresReview: boolean;
+  reviewStatus: SubagentReviewStatus;
+  status: SubagentChildStatus;
+  attemptCount: number;
+  detail: string | null;
+  startedAt: Date | string | null;
+  completedAt: Date | string | null;
+}
+
+interface RunRow {
+  workflowId: string;
+  executionId: string;
+  mode: 'subagent-driven';
+  reasons: string[];
+  parentBudgetMicros: string | number;
+  totalEstimatedCostMicros: string | number;
+  schedule: SubagentExecutionSchedule;
+  status: SubagentExecutionStatus;
+  detail: string | null;
+  createdAt: Date | string;
+  completedAt: Date | string | null;
+}
+
+const timestamp = (value: Date | string | null): string | null => value instanceof Date ? value.toISOString() : value;
+const numberValue = (value: string | number | null): number | null => value === null ? null : Number(value);
+
+function rowToChild(row: ChildRow): SubagentChildRunRecord {
+  return {
+    ...row,
+    estimatedCostMicros: Number(row.estimatedCostMicros),
+    actualCostMicros: numberValue(row.actualCostMicros),
+    startedAt: timestamp(row.startedAt),
+    completedAt: timestamp(row.completedAt),
+  };
+}
+
+function rowToRecord(row: RunRow, children: ChildRow[], run: RunKey): SubagentExecutionRunRecord {
+  return {
+    jiraKey: run.jiraKey,
+    run: run.run,
+    workflowId: row.workflowId,
+    executionId: row.executionId,
+    mode: row.mode,
+    reasons: row.reasons,
+    parentBudgetMicros: Number(row.parentBudgetMicros),
+    totalEstimatedCostMicros: Number(row.totalEstimatedCostMicros),
+    schedule: row.schedule,
+    status: row.status,
+    detail: row.detail,
+    createdAt: timestamp(row.createdAt) as string,
+    completedAt: timestamp(row.completedAt),
+    children: children.map(rowToChild),
+  };
+}
+
+const parentColumns = `workflow_id AS "workflowId", execution_id AS "executionId", mode, reasons,
+  parent_budget_micros AS "parentBudgetMicros", total_estimated_cost_micros AS "totalEstimatedCostMicros",
+  schedule, status, detail, created_at AS "createdAt", completed_at AS "completedAt"`;
+const childColumns = `subtask_id AS "subtaskId", ordinal, group_number AS "group", child_workflow_id AS "workflowId",
+  child_execution_id AS "executionId", files, module, depends_on AS "dependsOn", needs_separate_context AS "needsSeparateContext",
+  write_keys AS "writeKeys", estimated_cost_micros AS "estimatedCostMicros", actual_cost_micros AS "actualCostMicros",
+  requires_review AS "requiresReview", review_status AS "reviewStatus", status, attempt_count AS "attemptCount",
+  detail, started_at AS "startedAt", completed_at AS "completedAt"`;
+
+export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
+  async function readChildren(run: RunKey): Promise<ChildRow[]> {
+    const { rows } = await pool.query<ChildRow>(
+      `SELECT ${childColumns} FROM subagent_child_runs WHERE jira_key = $1 AND run = $2 ORDER BY ordinal`,
+      [run.jiraKey, run.run],
+    );
+    return rows;
+  }
+
+  async function readRun(run: RunKey): Promise<SubagentExecutionRunRecord | null> {
+    const { rows } = await pool.query<RunRow>(
+      `SELECT ${parentColumns} FROM subagent_execution_runs WHERE jira_key = $1 AND run = $2`,
+      [run.jiraKey, run.run],
+    );
+    if (!rows[0]) return null;
+    return rowToRecord(rows[0], await readChildren(run), run);
+  }
+
+  async function readChild(run: RunKey, subtaskId: string): Promise<SubagentChildRunRecord | null> {
+    const { rows } = await pool.query<ChildRow>(
+      `SELECT ${childColumns} FROM subagent_child_runs WHERE jira_key = $1 AND run = $2 AND subtask_id = $3`,
+      [run.jiraKey, run.run, subtaskId],
+    );
+    return rows[0] ? rowToChild(rows[0]) : null;
+  }
+
+  async function requireRecord(run: RunKey): Promise<SubagentExecutionRunRecord> {
+    const record = await readRun(run);
+    if (!record) throw new Error(`No subagent execution exists for ${run.jiraKey} Run ${run.run}`);
+    return record;
+  }
+
+  return {
+    async startRun(run, input) {
+      validateStartInput(input);
+      const record = parentRecord(run, input, new Date().toISOString());
+      await pool.query(
+        `INSERT INTO subagent_execution_runs
+          (jira_key, run, workflow_id, execution_id, mode, reasons, parent_budget_micros,
+           total_estimated_cost_micros, schedule, status, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9::jsonb,'running',clock_timestamp())
+         ON CONFLICT (jira_key, run) DO NOTHING`,
+        [run.jiraKey, run.run, run.workflowId, run.executionId, input.mode, JSON.stringify(input.reasons),
+          input.schedule.parentBudgetMicros, input.schedule.totalEstimatedCostMicros, JSON.stringify(input.schedule)],
+      );
+      for (const child of record.children) {
+        await pool.query(
+          `INSERT INTO subagent_child_runs
+            (jira_key, run, subtask_id, ordinal, group_number, files, module, depends_on,
+             needs_separate_context, write_keys, estimated_cost_micros, requires_review, review_status, status)
+           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9,$10::jsonb,$11,$12,$13,'pending')
+           ON CONFLICT (jira_key, run, subtask_id) DO NOTHING`,
+          [run.jiraKey, run.run, child.subtaskId, child.ordinal, child.group, JSON.stringify(child.files), child.module,
+            JSON.stringify(child.dependsOn), child.needsSeparateContext, JSON.stringify(child.writeKeys),
+            child.estimatedCostMicros, child.requiresReview, child.reviewStatus],
+        );
+      }
+      return requireRecord(run);
+    },
+    readRun,
+    readChild,
+    async markChildStarted(run, subtaskId, child, attempt) {
+      validatePositiveMicros(attempt, 'Child attempt');
+      const { rows } = await pool.query<ChildRow>(
+        `UPDATE subagent_child_runs
+         SET child_workflow_id = $4, child_execution_id = $5,
+             attempt_count = GREATEST(attempt_count, $6),
+             status = CASE WHEN status IN ('pending', 'running') THEN 'running' ELSE status END,
+             started_at = COALESCE(started_at, clock_timestamp())
+         WHERE jira_key = $1 AND run = $2 AND subtask_id = $3
+         RETURNING ${childColumns}`,
+        [run.jiraKey, run.run, subtaskId, child.workflowId, child.executionId, attempt],
+      );
+      if (!rows[0]) throw new Error(`No subagent child exists for subtask '${subtaskId}'.`);
+      return rowToChild(rows[0]);
+    },
+    async finishChildImplementation(run, subtaskId, input) {
+      const record = await requireRecord(run);
+      const child = ensureChild(record, subtaskId);
+      finishImplementation(child, input, new Date().toISOString());
+      await pool.query(
+        `UPDATE subagent_child_runs
+         SET actual_cost_micros = $4, detail = $5, status = $6, completed_at = COALESCE(completed_at, clock_timestamp())
+         WHERE jira_key = $1 AND run = $2 AND subtask_id = $3`,
+        [run.jiraKey, run.run, subtaskId, child.actualCostMicros, child.detail, child.status],
+      );
+      const stored = await readChild(run, subtaskId);
+      if (!stored) throw new Error(`Failed to read subagent child '${subtaskId}'.`);
+      return stored;
+    },
+    async finishChildReview(run, subtaskId, input) {
+      const record = await requireRecord(run);
+      const child = ensureChild(record, subtaskId);
+      finishReview(child, input, new Date().toISOString());
+      await pool.query(
+        `UPDATE subagent_child_runs
+         SET review_status = $4, detail = $5, status = $6, completed_at = clock_timestamp()
+         WHERE jira_key = $1 AND run = $2 AND subtask_id = $3`,
+        [run.jiraKey, run.run, subtaskId, child.reviewStatus, child.detail, child.status],
+      );
+      const stored = await readChild(run, subtaskId);
+      if (!stored) throw new Error(`Failed to read subagent child '${subtaskId}'.`);
+      return stored;
+    },
+    async finishRun(run, status, detail) {
+      requireDetail(detail, 'Subagent execution detail');
+      const record = await requireRecord(run);
+      if (status === 'succeeded' && !record.children.every((child) => child.status === 'succeeded')) {
+        throw new Error('Subagent execution cannot succeed until every child succeeds.');
+      }
+      await pool.query(
+        `UPDATE subagent_execution_runs
+         SET status = $3, detail = $4, completed_at = COALESCE(completed_at, clock_timestamp())
+         WHERE jira_key = $1 AND run = $2`,
+        [run.jiraKey, run.run, status, detail],
+      );
+      return requireRecord(run);
+    },
+  };
+}
+
+export function inMemorySubagentExecutionStore(): SubagentExecutionStore {
+  const records = new Map<string, SubagentExecutionRunRecord>();
+  const key = (run: RunKey) => `${run.jiraKey}/${run.run}`;
+  const clone = <T>(value: T): T => structuredClone(value);
+  const requireRecord = (run: RunKey): SubagentExecutionRunRecord => {
+    const record = records.get(key(run));
+    if (!record) throw new Error(`No subagent execution exists for ${run.jiraKey} Run ${run.run}`);
+    return record;
+  };
+
+  return {
+    async startRun(run, input) {
+      validateStartInput(input);
+      if (!records.has(key(run))) records.set(key(run), parentRecord(run, input, new Date().toISOString()));
+      return clone(requireRecord(run));
+    },
+    async readRun(run) {
+      const record = records.get(key(run));
+      return record ? clone(record) : null;
+    },
+    async readChild(run, subtaskId) {
+      const record = records.get(key(run));
+      const child = record?.children.find((item) => item.subtaskId === subtaskId);
+      return child ? clone(child) : null;
+    },
+    async markChildStarted(run, subtaskId, childIdentity, attempt) {
+      validatePositiveMicros(attempt, 'Child attempt');
+      const record = requireRecord(run);
+      const child = ensureChild(record, subtaskId);
+      child.workflowId = childIdentity.workflowId;
+      child.executionId = childIdentity.executionId;
+      child.attemptCount = Math.max(child.attemptCount, attempt);
+      if (child.status === 'pending' || child.status === 'running') {
+        child.status = 'running';
+        child.startedAt = child.startedAt ?? new Date().toISOString();
+      }
+      return clone(child);
+    },
+    async finishChildImplementation(run, subtaskId, input) {
+      const record = requireRecord(run);
+      const child = ensureChild(record, subtaskId);
+      finishImplementation(child, input, new Date().toISOString());
+      return clone(child);
+    },
+    async finishChildReview(run, subtaskId, input) {
+      const record = requireRecord(run);
+      const child = ensureChild(record, subtaskId);
+      finishReview(child, input, new Date().toISOString());
+      return clone(child);
+    },
+    async finishRun(run, status, detail) {
+      requireDetail(detail, 'Subagent execution detail');
+      const record = requireRecord(run);
+      if (status === 'succeeded' && !record.children.every((child) => child.status === 'succeeded')) {
+        throw new Error('Subagent execution cannot succeed until every child succeeds.');
+      }
+      record.status = status;
+      record.detail = detail;
+      record.completedAt = record.completedAt ?? new Date().toISOString();
+      return clone(record);
+    },
+  };
+}

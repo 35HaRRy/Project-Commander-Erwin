@@ -166,4 +166,39 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
     "SELECT run, actor, action, coalesce(reason, ''), decided_at IS NOT NULL FROM human_decisions ORDER BY run");
   assert.equal(audit.trim(), '1|U123456|approve||t\n2|U123456|reject|Please revise|t');
   assert.ok(!(await events(2)).some(({ step }) => step === 'merge-and-deploy'));
+
+  const budgetResponse = await fetch(`${api}/simulated-runs`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jiraKey: 'BUDGET-7', run: 1, budget: {
+      taskCeilingMicros: 1_000,
+      approvalEvidenceUrl: 'https://example.com/budget-evidence',
+      approvalIncreaseMicros: 1_000_000,
+      steps: [{ step: 'intake', estimatedInputTokens: 1_000, estimatedOutputTokens: 100 }],
+    } }),
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(budgetResponse.status, 202, await budgetResponse.clone().text());
+  const budgetRun = await budgetResponse.json();
+  state = await until(() => json(fake), (row) => row.deliveries.length === 4);
+  const budgetApprove = state.deliveries[3].blocks.find(({ type }) => type === 'actions').elements[0];
+  assert.match(state.deliveries[3].text, /Task budget limit reached before intake/);
+  assert.match(state.deliveries[3].text, /1000000 micro-USD/);
+  const budgetApproved = await click(budgetApprove);
+  assert.equal(budgetApproved.status, 200, await budgetApproved.text());
+  const budgetEvents = () => json(`${api}/simulated-runs/BUDGET-7/1/events`);
+  await until(budgetEvents, (rows) => rows.at(-1)?.step === 'close' && rows.at(-1)?.outcome === 'succeeded');
+  const budgetBalance = await until(() => json(`${api}/tasks/BUDGET-7/budget`),
+    (row) => row.task?.reservedMicros === 0 && row.reservations?.length === 11);
+  assert.equal(budgetBalance.task.approvedIncreaseMicros, 1_000_000);
+  assert.equal(budgetBalance.task.reservedMicros, 0);
+  assert.equal(budgetBalance.decisions.length, 1);
+  assert.equal(budgetBalance.decisions[0].action, 'approve-increase');
+  assert.equal(budgetBalance.decisions[0].actor, 'U123456');
+  const auditBudget = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT gate, actor, action FROM human_decisions WHERE jira_key = 'BUDGET-7'");
+  assert.equal(auditBudget.trim(), 'task-budget|U123456|approve');
+  assert.equal((await budgetEvents()).length, 22);
+  assert.equal(budgetBalance.reservations.length, 11);
+  assert.ok(budgetBalance.reservations.every(({ status }) => status === 'settled'));
+  assert.ok(budgetRun.executionId);
 });

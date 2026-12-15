@@ -90,6 +90,15 @@ test('smoke: validates intake and completes the eleven simulated steps once per 
   assert.deepEqual(await start(jiraKey, 1), first);
   assert.deepEqual(await events(first), rows);
 
+  const budgetBody = await until(
+    async () => (await request(`/tasks/${jiraKey}/budget`)).body,
+    (body) => body.jiraKey === jiraKey && body.task?.reservedMicros === 0 && body.reservations?.length === 11,
+  );
+  assert.equal(budgetBody.task.effectiveCeilingMicros, 10_000_000);
+  assert.ok(budgetBody.task.spentMicros > 0);
+  assert.ok(budgetBody.reservations.every((reservation) => reservation.status === 'settled'));
+  assert.ok(budgetBody.reservations.every((reservation) => reservation.actualCostMicros < reservation.estimatedCostMicros));
+
   const reopened = await start(jiraKey, 2);
   assert.notEqual(reopened.executionId, first.executionId);
   verifyTimeline(await until(() => events(reopened), (timeline) => timeline.length >= 22), reopened);
@@ -251,8 +260,31 @@ test('replay: retries a committed Activity after a worker crash and isolates a f
   verifyTimeline(rows, replay);
   verifyTimeline(failedRows, failed, true);
   verifyTimeline(independentRows, independent);
+  const replayBudget = await until(
+    async () => (await request(`/tasks/${replay.jiraKey}/budget`)).body,
+    (body) => body.task?.reservedMicros === 0 && body.reservations?.length === 11,
+  );
+  assert.equal(replayBudget.task.reservedMicros, 0);
+  assert.equal(replayBudget.reservations.length, 11);
+  assert.ok(replayBudget.reservations.every(({ status }) => status === 'settled'));
+  assert.equal(new Set(replayBudget.reservations.map(({ reservationId }) => reservationId)).size, 11);
+  const failedBudget = await until(
+    async () => (await request(`/tasks/${failed.jiraKey}/budget`)).body,
+    (body) => body.task?.reservedMicros === 0 && body.reservations?.length === 5,
+  );
+  assert.equal(failedBudget.task.reservedMicros, 0);
+  assert.equal(failedBudget.reservations.length, 5);
+  assert.equal(failedBudget.reservations.at(-1).terminalOutcome, 'failed');
+  assert.ok(failedBudget.reservations.every(({ status }) => status === 'settled'));
   assert.deepEqual(rows.slice(0, committed.length), committed);
   assert.deepEqual(await start(replay.jiraKey, replay.run, 'retry'), replay);
   console.log(compose('exec', '-T', 'worker', 'node', 'dist/replay.js', replay.workflowId, replay.executionId, failed.workflowId, independent.workflowId).trim());
   console.log(`Replay: same execution, ${rows.length} events with the pre-restart rows unchanged; ${failed.workflowId} failed, ${independent.workflowId} completed`);
+});
+
+test('PostgreSQL budget ledger reserves competitively and settles exactly once', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
+  const fixture = await readFile(new URL('./fixtures/budget-race.mjs', import.meta.url));
+  const output = execFileSync('docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node',
+    'worker', '--input-type=module', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
+  assert.match(output, /PostgreSQL budget ledger verified/);
 });

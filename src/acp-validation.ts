@@ -261,12 +261,16 @@ function authMethods(value: unknown, secrets: readonly string[]): { id?: string;
   });
 }
 
+function normalizedErrorMessage(message: string): string {
+  return message.replace(/[_-]+/g, ' ');
+}
+
 function isAuthenticationFailureMessage(message: string): boolean {
-  return /unauthenticated|not authenticated|unauthorized|authentication (?:missing|expired|required|failed|invalid)|invalid (?:api[- ]?key|token|credentials?)|\b401\b/i.test(message);
+  return /unauthenticated|not authenticated|unauthorized|auth(?:entication)? (?:missing|expired|required|failed|invalid)|invalid (?:api[- ]?key|token|credentials?)|\b401\b/i.test(normalizedErrorMessage(message));
 }
 
 function isAuthorizationFailureMessage(message: string): boolean {
-  return /not authorized|forbidden|permission denied|access denied|\b403\b/i.test(message);
+  return /not authorized|forbidden|permission denied|access denied|\b403\b/i.test(normalizedErrorMessage(message));
 }
 
 function safeRpcErrorMessage(error: AcpRpcError): string {

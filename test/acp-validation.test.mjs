@@ -316,6 +316,21 @@ test('does not classify later errors mentioning spawn as adapter startup failure
   assert.equal(result.unavailableReasons.some(({ code }) => code === 'agent-command-unavailable'), false);
 });
 
+test('reports an auth_required session creation failure as authentication-unverified', async (t) => {
+  const directory = workspace(t);
+  const { validateAgentConnections } = await validator();
+  const report = await validateAgentConnections({
+    connections: [connection('codex', directory)],
+  }, {
+    env: validationEnv({ FAKE_ACP_PROFILE: 'auth-required' }),
+    heartbeatIntervalMs: 2,
+  });
+  const [result] = report.connections;
+  assert.equal(result.status, 'unavailable');
+  assert.ok(result.unavailableReasons.some(({ code }) => code === 'authentication-unverified'));
+  assert.equal(result.unavailableReasons.some(({ code }) => code === 'session/new-failed'), false);
+});
+
 test('marks authentication unverified when the sample prompt fails because authentication expired', async (t) => {
   const directory = workspace(t);
   const { validateAgentConnections } = await validator();

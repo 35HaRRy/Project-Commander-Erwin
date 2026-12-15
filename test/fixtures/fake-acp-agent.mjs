@@ -52,7 +52,7 @@ function finishPermissionRequest(message) {
     return;
   }
   if (promptAuthError) {
-    rpcError(pending.promptId, -32001, 'authentication expired');
+    rpcError(pending.promptId, -32001, 'authentication_required');
     return;
   }
   sessionUpdate(pending.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });

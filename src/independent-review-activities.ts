@@ -124,16 +124,12 @@ export async function collectIndependentReviewChangeEvidence(input: {
   };
 }
 
-export async function fetchRemoteBranchHead(input: {
+async function lsRemoteBranchHead(input: {
   repositoryPath: string;
   remote: string;
   branch: string;
   secret?: string;
 }): Promise<string> {
-  await gitOutput([
-    'fetch', '--no-tags', '--no-write-fetch-head', input.remote,
-    `refs/heads/${input.branch}`,
-  ], input.repositoryPath, input.secret);
   const listing = await gitOutput(['ls-remote', '--heads', input.remote, input.branch], input.repositoryPath, input.secret);
   const line = listing.split('\n').find((candidate) => candidate.endsWith(`\trefs/heads/${input.branch}`));
   const headSha = line?.split(/\s+/, 1)[0];
@@ -141,6 +137,30 @@ export async function fetchRemoteBranchHead(input: {
     throw new Error(`Remote branch ${input.branch} was not found at ${input.remote}`);
   }
   return headSha;
+}
+
+export async function fetchRemoteBranchHead(input: {
+  repositoryPath: string;
+  remote: string;
+  branch: string;
+  secret?: string;
+}): Promise<string> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const beforeFetch = await lsRemoteBranchHead(input);
+    await gitOutput([
+      'fetch', '--no-tags', '--no-write-fetch-head', input.remote,
+      `refs/heads/${input.branch}`,
+    ], input.repositoryPath, input.secret);
+    const afterFetch = await lsRemoteBranchHead(input);
+    if (beforeFetch !== afterFetch) continue;
+    try {
+      await gitOutput(['cat-file', '-e', `${afterFetch}^{commit}`], input.repositoryPath);
+      return afterFetch;
+    } catch {
+      // A concurrent rewrite can leave the agreed tip out of the fetched objects; fetch it again.
+    }
+  }
+  throw new Error(`Remote branch ${input.branch} at ${input.remote} did not converge while fetching its head`);
 }
 
 export async function correctionStartedInCheckout(input: {

@@ -361,43 +361,54 @@ test('review git commands trust the configured checkout ownership', async () => 
 });
 
 
-test('remote head lookup fetches before rereading the remote tip', async () => {
-  const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-order-'));
-  const remote = mkdtempSync(join(tmpdir(), 'erwin-review-order-bare-'));
+test('remote head lookup converges on a fetched and locally available remote tip', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-converge-'));
   const originalPath = process.env.PATH;
+  const oldHead = '1111111111111111111111111111111111111111';
+  const newHead = '2222222222222222222222222222222222222222';
   try {
-    execFileSync('git', ['init', '--bare'], { cwd: remote });
-    const git = (...args) => execFileSync('git', args, { cwd: workspace, encoding: 'utf8' });
-    git('init');
-    git('config', 'user.email', 'test@example.com');
-    git('config', 'user.name', 'Test');
-    writeFileSync(join(workspace, 'feature.ts'), 'base\n');
-    git('add', 'feature.ts');
-    git('commit', '-m', 'base');
-    git('branch', '-M', 'master');
-    git('remote', 'add', 'origin', remote);
-    git('push', '-u', 'origin', 'master');
-
     const bin = join(workspace, 'bin');
     const log = join(workspace, 'git-order.log');
     mkdirSync(bin);
     writeFileSync(join(bin, 'git'), `#!/bin/sh
+printf '%s\n' "$*" >> '${log}'
+command=""
 for arg in "$@"; do
-  if [ "$arg" = "ls-remote" ] || [ "$arg" = "fetch" ]; then
-    echo "$arg" >> '${log}'
-  fi
+  case "$arg" in
+    ls-remote|fetch|cat-file) command="$arg"; break ;;
+  esac
 done
-exec /usr/bin/git "$@"
+state='${workspace}/ls-count'
+count=0
+if [ -f "$state" ]; then count=$(cat "$state"); fi
+if [ "$command" = "ls-remote" ]; then
+  count=$((count + 1))
+  echo "$count" > "$state"
+  if [ "$count" -eq 1 ]; then
+    printf '${oldHead}\trefs/heads/master\n'
+  else
+    printf '${newHead}\trefs/heads/master\n'
+  fi
+elif [ "$command" = "cat-file" ]; then
+  catstate='${workspace}/cat-count'
+  catcount=0
+  if [ -f "$catstate" ]; then catcount=$(cat "$catstate"); fi
+  catcount=$((catcount + 1))
+  echo "$catcount" > "$catstate"
+  if [ "$catcount" -eq 1 ]; then exit 1; fi
+  exit 0
+fi
+exit 0
 `, { mode: 0o755 });
     process.env.PATH = `${bin}:${originalPath ?? ''}`;
     const { fetchRemoteBranchHead } = await import('../dist/independent-review-activities.js');
     const head = await fetchRemoteBranchHead({ repositoryPath: workspace, remote: 'origin', branch: 'master' });
-    assert.equal(head, git('rev-parse', 'master').trim());
-    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['fetch', 'ls-remote']);
+    assert.equal(head, newHead);
+    const commands = readFileSync(log, 'utf8').trim().split('\n').map((line) => line.split(' ').find((part) => ['ls-remote', 'fetch', 'cat-file'].includes(part)));
+    assert.deepEqual(commands, ['ls-remote', 'fetch', 'ls-remote', 'ls-remote', 'fetch', 'ls-remote', 'cat-file', 'ls-remote', 'fetch', 'ls-remote', 'cat-file']);
   } finally {
     process.env.PATH = originalPath;
     rmSync(workspace, { recursive: true, force: true });
-    rmSync(remote, { recursive: true, force: true });
   }
 });
 

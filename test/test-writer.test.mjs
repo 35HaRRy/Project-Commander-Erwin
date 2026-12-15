@@ -220,6 +220,7 @@ test('Test writer activity publishes ACP tests before running the test-writer is
   execFileSync('git', ['config', 'user.email', 'fixture@example.test'], { cwd: repository });
   execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: repository });
   execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'initial'], { cwd: repository });
+  const initialHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repository, encoding: 'utf8' }).trim();
   const planSha256 = 'e'.repeat(64);
   const produced = {
     record: {
@@ -267,6 +268,7 @@ test('Test writer activity publishes ACP tests before running the test-writer is
   assert.equal(record.evidence.testsFailed, 1);
   assert.equal(builds.length, 1);
   assert.equal(builds[0].role, 'test-writer');
+  assert.equal(builds[0].ref, initialHead, 'the build must use the exact writer commit instead of a moving branch');
   const written = await readFile(join(workspaceRoot, jiraKey, '2', 'test-writer', 'worktree', 'test/acceptance/RISK-32/webhook.test.mjs'), 'utf8');
   assert.match(written, /rejects invalid signatures/);
 });

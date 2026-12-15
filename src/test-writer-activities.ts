@@ -241,7 +241,7 @@ export function createTestWriterActivities(
         }
         report = await buildRunner({
           repositoryPath: config.repositoryPath,
-          ref: config.ref,
+          ref: head,
           jiraKey: run.jiraKey,
           run: run.run,
           role: 'test-writer',

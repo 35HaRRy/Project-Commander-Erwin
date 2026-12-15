@@ -132,6 +132,7 @@ function handle(message) {
   }
   if (message.method === 'session/prompt') {
     const sessionId = message.params.sessionId;
+    if (profile === 'planner-hang') return;
     if (profile === 'planner') {
       const finish = () => {
         sessionUpdate(sessionId, {

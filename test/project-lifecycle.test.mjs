@@ -116,6 +116,7 @@ function scaffoldClient({ baseFiles = {}, branchFiles = {}, pullRequest = null }
     createBranchCalls: 0,
     upsertCalls: [],
     createPrCalls: 0,
+    resetCalls: 0,
   };
   const client = {
     async defaultBranch() {
@@ -127,6 +128,10 @@ function scaffoldClient({ baseFiles = {}, branchFiles = {}, pullRequest = null }
     async createBranch() {
       state.createBranchCalls++;
       return 'created';
+    },
+    async resetBranch() {
+      state.resetCalls = (state.resetCalls ?? 0) + 1;
+      state.branchFiles = {};
     },
     async upsertFile(path, content) {
       state.upsertCalls.push(path);
@@ -446,6 +451,10 @@ test('GitHub scaffolding client uses repository-scoped idempotent API operations
     if (path === '/repos/example/second/git/refs' && options.method === 'POST') {
       return Response.json({ ref: options.body ? JSON.parse(options.body).ref : undefined }, { status: 201 });
     }
+    if (path === '/repos/example/second/git/ref/heads/pc-erwin/onboard/second' && options.method === 'PATCH') {
+      assert.deepEqual(JSON.parse(options.body), { sha: 'a'.repeat(40), force: true });
+      return Response.json({ ref: 'refs/heads/pc-erwin/onboard/second' });
+    }
     if (path.startsWith('/repos/example/second/pulls') && options.method === 'GET') {
       return Response.json(pulls);
     }
@@ -464,6 +473,7 @@ test('GitHub scaffolding client uses repository-scoped idempotent API operations
   assert.deepEqual(await client.defaultBranch(), { name: 'main', sha: 'a'.repeat(40) });
   assert.equal(await client.getFile('docs/standards/workflow.md', 'main'), null);
   assert.equal(await client.createBranch('pc-erwin/onboard/second', 'a'.repeat(40)), 'created');
+  await client.resetBranch('pc-erwin/onboard/second', 'a'.repeat(40));
   await client.createPullRequest({ branch: 'pc-erwin/onboard/second', base: 'main', title: 'Onboard', body: 'Body' });
   assert.equal(JSON.stringify(requests).includes('fixture-token'), false);
 });
@@ -530,6 +540,7 @@ test('an old merged scaffold PR does not complete onboarding while required file
   state.pullRequest = { ...state.pullRequest, state: 'closed', merged: true };
   const repeat = await onboardProject(project, deps);
   assert.equal(state.createPrCalls, 2);
+  assert.equal(state.resetCalls, 1);
   assert.equal(repeat.status, 'scaffolding');
   assert.equal(repeat.intakeEnabled, false);
   assert.equal(records.get('SECOND').intakeEnabled, false);

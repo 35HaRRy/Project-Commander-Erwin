@@ -67,6 +67,7 @@ export interface ScaffoldClient {
   defaultBranch(): Promise<{ name: string; sha: string }>;
   getFile(path: string, ref: string): Promise<string | null>;
   createBranch(branch: string, sha: string): Promise<'created' | 'exists'>;
+  resetBranch(branch: string, sha: string): Promise<void>;
   upsertFile(path: string, content: string, branch: string, message: string): Promise<'created' | 'updated' | 'unchanged'>;
   findPullRequest(branch: string): Promise<ScaffoldPullRequest | null>;
   createPullRequest(input: {
@@ -77,7 +78,7 @@ export interface ScaffoldClient {
   }): Promise<ScaffoldPullRequest>;
 }
 
-export type ScaffoldState = 'already-present' | 'open' | 'merged' | 'closed-unmerged';
+export type ScaffoldState = 'already-present' | 'open' | 'closed-unmerged';
 
 interface ReadinessResult {
   canAcceptWork: boolean;
@@ -294,7 +295,9 @@ export async function ensureScaffoldingPullRequest(
   if (!missingFiles.length) return { state: 'already-present', pullRequest: null, missingFiles };
 
   const branch = scaffoldBranch(project);
+  let pullRequest = await client.findPullRequest(branch);
   await client.createBranch(branch, base.sha);
+  if (pullRequest?.merged) await client.resetBranch(branch, base.sha);
   for (const path of missingFiles) {
     if (await client.getFile(path, base.name) !== null) continue;
     const branchContent = await client.getFile(path, branch);
@@ -312,7 +315,6 @@ export async function ensureScaffoldingPullRequest(
       'Existing project files are preserved; this PR creates only files absent from the default branch.',
     ].join('\n'),
   };
-  let pullRequest = await client.findPullRequest(branch);
   if (pullRequest?.merged) {
     pullRequest = await client.createPullRequest(pullRequestInput);
     if (pullRequest.merged) throw new Error('A replacement scaffolding pull request could not be opened.');
@@ -320,7 +322,7 @@ export async function ensureScaffoldingPullRequest(
     pullRequest = await client.createPullRequest(pullRequestInput);
   }
   if (pullRequest.state === 'open') return { state: 'open', pullRequest, missingFiles };
-  if (pullRequest.merged) return { state: 'merged', pullRequest, missingFiles };
+  if (pullRequest.merged) throw new Error('A replacement scaffolding pull request could not be opened.');
   return { state: 'closed-unmerged', pullRequest, missingFiles };
 }
 
@@ -332,7 +334,7 @@ export async function onboardProject(
   const started = await dependencies.store.beginOnboarding(project);
   const scaffold = await ensureScaffoldingPullRequest(project, dependencies.scaffold);
   const readiness = await dependencies.inspect(project);
-  const scaffoldComplete = scaffold.state === 'already-present' || scaffold.state === 'merged';
+  const scaffoldComplete = scaffold.state === 'already-present';
   const status: ProjectLifecycleStatus = scaffoldComplete
     ? readiness.canAcceptWork ? 'ready' : 'blocked'
     : scaffold.state === 'closed-unmerged' ? 'blocked' : 'scaffolding';

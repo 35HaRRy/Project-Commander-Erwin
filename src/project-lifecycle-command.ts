@@ -91,6 +91,7 @@ async function onboard(settingsPath: string, env: NodeJS.ProcessEnv): Promise<nu
     throw new Error('Could not read the project lifecycle settings as JSON.');
   }
   const project = parseProjectLifecycleSettings(raw);
+  const githubApiUrl = env.PROJECT_LIFECYCLE_GITHUB_API_URL ?? env.GITHUB_API_URL;
   const pool = new Pool({ connectionString: databaseUrl(env), max: 2 });
   try {
     const result = await onboardProject(project, {
@@ -98,9 +99,9 @@ async function onboard(settingsPath: string, env: NodeJS.ProcessEnv): Promise<nu
       scaffold: createGitHubScaffoldingClient({
         repository: project.repository,
         token,
-        apiUrl: env.PROJECT_LIFECYCLE_GITHUB_API_URL ?? env.GITHUB_API_URL,
+        apiUrl: githubApiUrl,
       }),
-      inspect: (input) => inspectPilot(input, env),
+      inspect: (input) => inspectPilot(input, { ...env, ...(githubApiUrl && { GITHUB_API_URL: githubApiUrl }) }),
     });
     console.log(JSON.stringify({ action: 'onboard', result }));
     return result.status === 'ready' ? 0 : 1;

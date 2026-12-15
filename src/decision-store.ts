@@ -18,9 +18,9 @@ export function decisionStore(pool: Pool) {
         decidedAt: Date; reason: string | null;
       }>(
         `SELECT gate, revision, actor, action, reason, decided_at AS "decidedAt"
-         FROM human_decisions WHERE jira_key = $1 AND run = $2 AND execution_id = $3
-         ORDER BY decided_at DESC, gate DESC, revision DESC LIMIT 1`,
-        [binding.jiraKey, binding.run, binding.executionId],
+         FROM human_decisions WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND gate = $4
+         ORDER BY (revision = $5) DESC, decided_at DESC, revision DESC LIMIT 1`,
+        [binding.jiraKey, binding.run, binding.executionId, binding.gate, binding.revision],
       );
       if (!rows.length) return null;
       const { decidedAt, reason, ...outcome } = rows[0];

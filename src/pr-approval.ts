@@ -213,8 +213,11 @@ export function upsertPrApprovalRound(
   return { record, round, reused: false };
 }
 
-function pendingRound(record: PrApprovalLoopRecord, revision: string): PrApprovalRoundRecord {
-  const round = record.rounds.find((candidate) => candidate.revision === revision && candidate.status === 'awaiting-decision');
+function pendingRound(record: PrApprovalLoopRecord, revision: string, decisionRound?: number): PrApprovalRoundRecord {
+  const round = record.rounds.find((candidate) => candidate.revision === revision
+    && (decisionRound === undefined || candidate.round === decisionRound)
+    && (candidate.status === 'awaiting-decision'
+      || (candidate.status === 'invalidated' && candidate.invalidationReason?.startsWith('The PR head changed'))));
   if (!round) throw new Error(`No awaiting PR approval round exists for revision ${revision}`);
   return round;
 }
@@ -222,17 +225,20 @@ function pendingRound(record: PrApprovalLoopRecord, revision: string): PrApprova
 export function recordPrApprovalDecision(record: PrApprovalLoopRecord, outcome: DecisionOutcome): PrApprovalLoopRecord {
   if (outcome.gate !== prApprovalGate) throw new Error(`Expected a ${prApprovalGate} decision, received ${outcome.gate}`);
   const next = structuredClone(record);
-  const prior = next.rounds.find((candidate) => candidate.revision === outcome.revision)?.decision;
+  const prior = next.rounds.find((candidate) => candidate.revision === outcome.revision
+    && (outcome.decisionRound === undefined || candidate.round === outcome.decisionRound))?.decision;
   if (prior && prior.actor === outcome.actor && prior.action === outcome.action && prior.decidedAt === outcome.decidedAt) {
     return next;
   }
-  const round = pendingRound(next, outcome.revision);
+  const round = pendingRound(next, outcome.revision, outcome.decisionRound);
   const reason = outcome.reason?.trim();
   if (outcome.action === 'reject' && !reason) throw new Error('A PR approval rejection reason is required.');
   if (outcome.action !== 'approve' && outcome.action !== 'reject') {
     throw new Error(`PR approval does not accept ${outcome.action}`);
   }
   round.status = outcome.action === 'approve' ? 'approved' : 'rejected';
+  round.invalidatedAt = null;
+  round.invalidationReason = null;
   round.decision = { ...outcome, ...(outcome.action === 'reject' ? { reason } : {}) };
   next.currentRound = round.round;
   if (outcome.action === 'approve') {

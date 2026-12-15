@@ -344,6 +344,37 @@ test('validateNativePrApproval invalidates an approved round through the real ac
   assert.equal(result.record.approvedBy, 'U123456');
 });
 
+
+test('a decision accepted while head validation runs can still be recorded on its invalidated round', async () => {
+  const { recordPrApprovalDecision } = await import('../dist/pr-approval.js');
+  const record = {
+    status: 'stale',
+    currentRound: 1,
+    target,
+    approvedRevision: null,
+    approvedBy: null,
+    detail: 'invalidated while validating',
+    rounds: [{
+      round: 1,
+      revision: headSha,
+      requestedAt: '2026-12-15T20:00:00.000Z',
+      status: 'invalidated',
+      evidence: {},
+      decision: null,
+      invalidatedAt: '2026-12-15T20:05:00.000Z',
+      invalidationReason: `The PR head changed to ${nextHeadSha} before the supervisor decided`,
+    }],
+  };
+  const outcome = {
+    gate: 'pr-approval', revision: headSha, decisionRound: 1, actor: 'U123456', action: 'approve', decidedAt: '2026-12-15T20:04:59.000Z',
+  };
+  const recorded = recordPrApprovalDecision(record, outcome);
+  assert.equal(recorded.rounds[0].status, 'approved');
+  assert.equal(recorded.rounds[0].decision.actor, 'U123456');
+  assert.equal(recorded.rounds[0].invalidatedAt, null);
+  assert.equal(recorded.status, 'approved');
+});
+
 test('recording the same accepted approval decision twice is idempotent for activity retries', async () => {
   const {
     createPrApprovalEvidence,

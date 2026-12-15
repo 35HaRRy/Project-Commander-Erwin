@@ -131,7 +131,7 @@ ${maintenanceCredentials}knowledge:
 ${network}${credentials}`;
 }
 
-function fixtureProject(t, buildCommand = 'node, scripts/environment.mjs, build', options = {}) {
+function fixtureProject(t, buildCommand = 'node, scripts/environment.mjs, build', options = {}, gitOptions = {}) {
   const root = mkdtempSync(join(tmpdir(), 'erwin-isolated-build-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repository = join(root, 'repository');
@@ -140,7 +140,7 @@ function fixtureProject(t, buildCommand = 'node, scripts/environment.mjs, build'
   mkdirSync(join(repository, 'scripts'), { recursive: true });
   writeFileSync(join(repository, 'scripts', 'environment.mjs'), environmentScript);
   writeFileSync(join(repository, 'environment.yaml'), environmentYaml(buildCommand, options));
-  git(repository, 'init', '-q');
+  git(repository, 'init', '-q', ...(gitOptions.objectFormat ? [`--object-format=${gitOptions.objectFormat}`] : []));
   git(repository, 'config', 'user.email', 'fixture@example.test');
   git(repository, 'config', 'user.name', 'Fixture');
   git(repository, 'add', '.');
@@ -196,6 +196,29 @@ test('runs environment setup, maintenance and build in a reusable isolated workt
   assert.deepEqual(second.steps.map((step) => step.phase), ['maintenance', 'build']);
   assert.equal(lines(join(first.workspace.path, '.initialize-count')), 1);
   assert.equal(lines(join(first.workspace.path, '.maintenance-count')), 2);
+});
+
+test('supports repositories using the sha256 object format', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build', {}, { objectFormat: 'sha256' });
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  assert.equal(report.workspace.head, fixture.head);
+  assert.equal(report.workspace.head.length, 64);
+});
+
+test('accepts a repository path inside a checkout', async (t) => {
+  const fixture = fixtureProject(t);
+  const nested = join(fixture.repository, 'nested');
+  mkdirSync(nested, { recursive: true });
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture, { repositoryPath: nested }));
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  assert.equal(report.workspace.head, fixture.head);
 });
 
 test('blocks a reused workspace when the requested ref no longer matches its checkout', async (t) => {

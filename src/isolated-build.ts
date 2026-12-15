@@ -863,12 +863,22 @@ interface WorktreeGitMetadata {
 }
 
 async function prepareGitMetadata(repositoryPath: string, worktree: string, head: string, metadataDirectory: string): Promise<WorktreeGitMetadata> {
+  const objectFormatResult = await git(repositoryPath, ['rev-parse', '--show-object-format']);
+  const objectFormat = objectFormatResult.stdout.trim();
+  if (objectFormatResult.code !== 0 || !['sha1', 'sha256'].includes(objectFormat)) {
+    throw new Error('The repository object format is not readable.');
+  }
+  const commonDirResult = await git(repositoryPath, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (commonDirResult.code !== 0 || !commonDirResult.stdout.trim()) {
+    throw new Error('The repository git directory is not readable.');
+  }
+  const sourceRepository = commonDirResult.stdout.trim();
   const temporary = `${metadataDirectory}.${process.pid}.${randomUUID()}.tmp`;
   await rm(temporary, { recursive: true, force: true }).catch(() => undefined);
   try {
-    const init = await runProcess('git', ['init', '-q', '--bare', temporary], { timeoutMs: 20_000, maxOutput: 20_000 });
+    const init = await runProcess('git', ['init', '-q', '--bare', `--object-format=${objectFormat}`, temporary], { timeoutMs: 20_000, maxOutput: 20_000 });
     if (init.code !== 0) throw new Error(`git metadata initialization failed: ${init.stderr.trim() || init.stdout.trim()}`);
-    const fetch = await runProcess('git', ['--git-dir', temporary, 'fetch', '-q', '--depth=1', '--no-tags', repositoryPath, head], { timeoutMs: 60_000, maxOutput: 50_000 });
+    const fetch = await runProcess('git', ['--git-dir', temporary, 'fetch', '-q', '--depth=1', '--no-tags', sourceRepository, head], { timeoutMs: 60_000, maxOutput: 50_000 });
     if (fetch.code !== 0) throw new Error(`git metadata fetch failed: ${fetch.stderr.trim() || fetch.stdout.trim()}`);
     const updateRef = await runProcess('git', ['--git-dir', temporary, 'update-ref', 'refs/heads/pc-erwin-build', 'FETCH_HEAD'], { timeoutMs: 20_000, maxOutput: 20_000 });
     const symbolicRef = updateRef.code === 0

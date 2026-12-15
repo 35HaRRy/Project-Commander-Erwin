@@ -52,8 +52,6 @@ docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
   -f /docker-entrypoint-initdb.d/009-native-implementation.sql
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
   -f /docker-entrypoint-initdb.d/012-verification-loop.sql
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
-  -f /docker-entrypoint-initdb.d/015-independent-review.sql
 ```
 
 ## Cancel a Run or stop all workflows

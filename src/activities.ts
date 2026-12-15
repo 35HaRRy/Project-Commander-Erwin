@@ -22,8 +22,8 @@ import type { ExecutionModeDecision, TriageOutcome } from './triage';
 import { runNativeImplementation, type NativeImplementationResult } from './implementation';
 import { ImplementerCancelledError } from './claude-implementer';
 import { pgImplementationStore } from './implementation-store';
-import { createVerificationActivities } from './verification-activities';
 import { createIndependentReviewActivities, type IndependentReviewActivityConfig } from './independent-review-activities';
+import { createVerificationActivities, type VerificationActivityConfig } from './verification-activities';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -67,7 +67,7 @@ export interface PlannerActivityConfig {
   env?: NodeJS.ProcessEnv;
 }
 
-export type ImplementationActivityConfig = IndependentReviewActivityConfig;
+export type ImplementationActivityConfig = VerificationActivityConfig & IndependentReviewActivityConfig;
 
 export interface ProducedTaskPlan {
   record: TaskPlanRecord;
@@ -87,7 +87,6 @@ export function createActivities(
   const implementationStore = pgImplementationStore(pool);
   return {
     ...createVerificationActivities(pool, implementationConfig),
-    ...createIndependentReviewActivities(pool, implementationConfig),
     async cleanupCancelledRun(
       run: RunIdentity,
       index: number,
@@ -451,5 +450,6 @@ export function createActivities(
       }
       return { triageOutcome };
     },
+    ...createIndependentReviewActivities(pool, implementationConfig),
   };
 }

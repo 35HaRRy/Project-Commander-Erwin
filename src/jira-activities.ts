@@ -13,6 +13,7 @@ interface JiraConfig {
 interface JiraPilot {
   baseUrl: string;
   projectKey: string;
+  cloudId?: string | null;
 }
 
 interface Issue {
@@ -42,7 +43,9 @@ function readyPilot(value: unknown): JiraPilot | null {
     readiness?: { canAcceptWork?: boolean };
   } | null;
   const jira = record?.project?.jira;
-  return record?.version === 1 && record.readiness?.canAcceptWork === true && jira
+  const validCloudId = jira?.cloudId === undefined || jira.cloudId === null
+    || (typeof jira.cloudId === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(jira.cloudId));
+  return record?.version === 1 && record.readiness?.canAcceptWork === true && jira && validCloudId
     && typeof jira.baseUrl === 'string' && /^https:\/\/[a-z0-9-]+\.atlassian\.net$/i.test(jira.baseUrl)
     && typeof jira.projectKey === 'string' && /^[A-Z][A-Z0-9_]+$/.test(jira.projectKey) ? jira : null;
 }
@@ -83,7 +86,8 @@ export function createJiraActivities(
   config: JiraConfig, store: JiraRunStore, readPilot: (run?: RunIdentity) => Promise<unknown>, send = fetch,
 ) {
   function issueApi(pilot: JiraPilot, jiraKey: string) {
-    const root = config.cloudId ? `https://api.atlassian.com/ex/jira/${config.cloudId}` : pilot.baseUrl;
+    const cloudId = pilot.cloudId === null ? undefined : pilot.cloudId ?? config.cloudId;
+    const root = cloudId ? `https://api.atlassian.com/ex/jira/${cloudId}` : pilot.baseUrl;
     return async <T = unknown>(
       path: string, method = 'GET', body?: unknown, allowMissing = false,
     ): Promise<T> => {

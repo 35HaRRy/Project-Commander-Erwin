@@ -302,18 +302,22 @@ export async function ensureScaffoldingPullRequest(
     await client.upsertFile(path, files[path], branch, `Add ${path} project scaffolding`);
   }
 
+  const pullRequestInput = {
+    branch,
+    base: base.name,
+    title: `Onboard ${project.jira.projectKey} project scaffolding`,
+    body: [
+      `Adds missing PC Erwin agent instructions, standards, memory and specification scaffolding for ${project.jira.projectKey}.`,
+      '',
+      'Existing project files are preserved; this PR creates only files absent from the default branch.',
+    ].join('\n'),
+  };
   let pullRequest = await client.findPullRequest(branch);
-  if (!pullRequest) {
-    pullRequest = await client.createPullRequest({
-      branch,
-      base: base.name,
-      title: `Onboard ${project.jira.projectKey} project scaffolding`,
-      body: [
-        `Adds missing PC Erwin agent instructions, standards, memory and specification scaffolding for ${project.jira.projectKey}.`,
-        '',
-        'Existing project files are preserved; this PR creates only files absent from the default branch.',
-      ].join('\n'),
-    });
+  if (pullRequest?.merged) {
+    pullRequest = await client.createPullRequest(pullRequestInput);
+    if (pullRequest.merged) throw new Error('A replacement scaffolding pull request could not be opened.');
+  } else if (!pullRequest) {
+    pullRequest = await client.createPullRequest(pullRequestInput);
   }
   if (pullRequest.state === 'open') return { state: 'open', pullRequest, missingFiles };
   if (pullRequest.merged) return { state: 'merged', pullRequest, missingFiles };

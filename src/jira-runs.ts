@@ -19,7 +19,15 @@ export function jiraRunStore(pool: Pool): JiraRunStore {
   return {
     async claim(run) {
       await pool.query(
-        'INSERT INTO jira_runs (jira_key, run, execution_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+        `INSERT INTO jira_runs (jira_key, run, execution_id)
+         SELECT $1, $2, $3
+         WHERE NOT EXISTS (
+           SELECT 1 FROM project_lifecycle
+           WHERE project_key = split_part($1, '-', 1)
+             AND (lifecycle_status <> 'ready' OR NOT intake_enabled
+               OR COALESCE(readiness->>'canAcceptWork', 'false') <> 'true')
+         )
+         ON CONFLICT DO NOTHING`,
         keys(run),
       );
       return (await findJiraExecution(pool, run)) === run.executionId;

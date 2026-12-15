@@ -266,6 +266,7 @@ test('repeated onboarding reuses the scaffolding PR and enables intake only afte
   assert.equal(state.createPrCalls, 1);
   assert.equal(state.upsertCalls.length, Object.keys(state.branchFiles).length);
 
+  state.baseFiles = { ...state.branchFiles };
   state.pullRequest = { ...state.pullRequest, state: 'closed', merged: true };
   const ready = await onboardProject(project, deps);
   assert.equal(ready.status, 'ready');
@@ -381,7 +382,11 @@ test('project admission reader selects the matching ready project and falls back
     async query(sql, values) {
       queries.push(values);
       if (values[0] === 'SECOND') {
-        return { rows: [{ settings: { jira: { baseUrl: 'https://second.atlassian.net', projectKey: 'SECOND' } } }] };
+        return { rows: [{
+          settings: { jira: { baseUrl: 'https://second.atlassian.net', projectKey: 'SECOND' } },
+          lifecycle_status: 'ready', intake_enabled: true,
+          readiness: { canAcceptWork: true, jiraCloudId: '12345678-1234-1234-1234-123456789abc' },
+        }] };
       }
       return { rows: [] };
     },
@@ -391,6 +396,7 @@ test('project admission reader selects the matching ready project and falls back
   const second = await read({ jiraKey: 'SECOND-9' });
   assert.equal(second.project.jira.projectKey, 'SECOND');
   assert.equal(second.readiness.canAcceptWork, true);
+  assert.equal(second.project.jira.cloudId, '12345678-1234-1234-1234-123456789abc');
   const legacyResult = await read({ jiraKey: 'PILOT-1' });
   assert.equal(legacyResult, legacy);
   assert.deepEqual(queries, [['SECOND'], ['PILOT']]);
@@ -449,6 +455,9 @@ test('GitHub scaffolding client uses repository-scoped idempotent API operations
     }
     throw new Error(`unexpected ${options.method ?? 'GET'} ${path}`);
   };
+  assert.throws(() => createGitHubScaffoldingClient({
+    repository: 'example/second', token: 'fixture-token', apiUrl: 'http://github.enterprise.test/api/v3/', fetchImpl: send,
+  }), /HTTPS/);
   const client = createGitHubScaffoldingClient({
     repository: 'example/second', token: 'fixture-token', apiUrl: 'https://github.enterprise.test/api/v3/', fetchImpl: send,
   });
@@ -492,6 +501,82 @@ test('offboarding keeps the originally recorded mode instead of changing it on r
     () => offboardProject('SECOND', 'cancel', 'owner@example.com', deps),
     /mode/i,
   );
+});
+
+
+test('a retired managed project does not fall back to the legacy pilot', async () => {
+  const { createProjectAdmissionReader } = await import('../dist/project-intake.js');
+  const legacy = { version: 1, readiness: { canAcceptWork: true }, project: { jira: { baseUrl: 'https://pilot.atlassian.net', projectKey: 'SECOND' } } };
+  const pool = {
+    async query() {
+      return { rows: [{
+        settings: { jira: { baseUrl: 'https://second.atlassian.net', projectKey: 'SECOND' } },
+        lifecycle_status: 'retired', intake_enabled: false,
+        readiness: { canAcceptWork: true },
+      }] };
+    },
+  };
+  const read = createProjectAdmissionReader(pool, async () => legacy);
+  assert.equal(await read({ jiraKey: 'SECOND-9' }), null);
+});
+
+test('an old merged scaffold PR does not complete onboarding while required files are missing', async () => {
+  const { onboardProject, parseProjectLifecycleSettings } = await lifecycle();
+  const { store, records } = memoryStore();
+  const { client, state } = scaffoldClient();
+  const project = parseProjectLifecycleSettings(baseSettings);
+  const deps = { store, scaffold: client, inspect: async () => readyResult(true) };
+  await onboardProject(project, deps);
+  state.pullRequest = { ...state.pullRequest, state: 'closed', merged: true };
+  const repeat = await onboardProject(project, deps);
+  assert.equal(state.createPrCalls, 2);
+  assert.equal(repeat.status, 'scaffolding');
+  assert.equal(repeat.intakeEnabled, false);
+  assert.equal(records.get('SECOND').intakeEnabled, false);
+});
+
+test('readiness inspection uses the configured GitHub Enterprise API root', async () => {
+  const { inspectPilot } = await import('../dist/pilot-readiness.js');
+  const originalFetch = globalThis.fetch;
+  const requested = [];
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    requested.push(parsed.origin + parsed.pathname);
+    if (parsed.origin === 'https://second.atlassian.net') {
+      if (parsed.pathname === '/rest/api/3/myself') return Response.json({ accountId: 'fixture' });
+      if (parsed.pathname === '/rest/api/3/project/SECOND') return Response.json({ key: 'SECOND' });
+    }
+    assert.equal(parsed.origin, 'https://ghe.example.test');
+    assert.ok(parsed.pathname.startsWith('/api/v3/'));
+    const path = parsed.pathname.slice('/api/v3'.length);
+    const repo = '/repos/example/second';
+    if (path === repo) {
+      return Response.json({
+        default_branch: 'main', visibility: 'public', owner: { type: 'User', login: 'example' }, permissions: { push: true },
+      });
+    }
+    if (path === repo + '/branches/main') return Response.json({ protected: true, commit: { sha: 'a'.repeat(40) } });
+    if (path === repo + '/rules/branches/main') return Response.json([]);
+    if (path === repo + '/branches/main/protection/required_status_checks') {
+      return Response.json({ strict: true, checks: [{ context: 'test', app_id: 1 }] });
+    }
+    if (path === repo + '/commits/' + 'a'.repeat(40) + '/check-runs') {
+      return Response.json({ check_runs: [{ name: 'test', app: { id: 1 }, status: 'completed', conclusion: 'success' }] });
+    }
+    if (path === repo + '/commits/' + 'a'.repeat(40) + '/statuses') return Response.json([]);
+    throw new Error(`unexpected ${path}`);
+  };
+  try {
+    const readiness = await inspectPilot(baseSettings, {
+      GH_TOKEN: 'fixture-github', JIRA_EMAIL: 'owner@example.test', JIRA_API_TOKEN: 'fixture-jira',
+      GITHUB_API_URL: 'https://ghe.example.test/api/v3/',
+    });
+    assert.equal(readiness.canAcceptWork, true);
+    assert.ok(requested.some((path) => path.startsWith('https://ghe.example.test/api/v3/repos/example/second')));
+    assert.ok(!requested.some((path) => path.startsWith('https://api.github.com')));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('project admission falls back to the legacy pilot while the lifecycle table is not yet deployed', async () => {

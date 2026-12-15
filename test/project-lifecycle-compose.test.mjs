@@ -12,10 +12,12 @@ test('postgres lifecycle store enforces project isolation and intake state trans
   const suffix = randomInt(100000, 1000000);
   const script = `
     import { createRequire } from 'node:module';
+    import { randomUUID } from 'node:crypto';
     const require = createRequire(import.meta.url);
     const { Pool } = require('pg');
     const { pgProjectLifecycleStore } = require('./dist/project-store.js');
     const { createProjectAdmissionReader } = require('./dist/project-intake.js');
+    const { jiraRunStore } = require('./dist/jira-runs.js');
     const key = 'LC${suffix}';
     const settings = {
       repository: 'example/' + key.toLowerCase(),
@@ -53,10 +55,17 @@ test('postgres lifecycle store enforces project isolation and intake state trans
       });
       const admitted = await createProjectAdmissionReader(pool, async () => null)({ jiraKey: key + '-1', run: 1 });
       if (admitted?.project?.jira?.projectKey !== key) throw new Error('ready project was not admitted from lifecycle settings');
+      const writer = new Pool({ connectionString: 'postgresql://event_writer:local-event-writer@postgres:5432/erwin' });
+      const runs = jiraRunStore(writer);
+      const readyClaim = await runs.claim({ jiraKey: key + '-1', run: 90, workflowId: 'jira-lead/' + key + '-1/90', executionId: randomUUID() });
+      if (!readyClaim) throw new Error('ready lifecycle project could not claim intake');
       const offboarding = await store.beginOffboarding(key, 'owner@example.com', 'drain');
       if (!offboarding.started || offboarding.record.intakeEnabled) throw new Error('offboarding did not disable intake');
       const stopped = await createProjectAdmissionReader(pool, async () => null)({ jiraKey: key + '-2', run: 1 });
       if (stopped !== null) throw new Error('offboarding project was still admitted');
+      const offboardClaim = await runs.claim({ jiraKey: key + '-2', run: 91, workflowId: 'jira-lead/' + key + '-2/91', executionId: randomUUID() });
+      if (offboardClaim) throw new Error('offboarding project could still claim intake');
+      await writer.end();
       const repeated = await store.beginOffboarding(key, 'owner@example.com', 'drain');
       if (repeated.started || repeated.record.offboarding.actor !== 'owner@example.com') {
         throw new Error('repeated offboarding was not idempotent');

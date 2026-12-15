@@ -32,8 +32,8 @@ export function createGitHubScaffoldingClient(options: GitHubScaffoldingOptions)
   }
   if (!options.token.trim()) throw new Error('A GitHub token is required.');
   const base = new URL(options.apiUrl ?? 'https://api.github.com');
-  if (!['https:', 'http:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
-    throw new Error('GitHub API URL must not contain credentials, query or fragment.');
+  if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) {
+    throw new Error('GitHub API URL must use HTTPS and must not contain credentials, query or fragment.');
   }
   const send = options.fetchImpl ?? fetch;
   const apiRoot = base.href.replace(/\/+$/, '');
@@ -138,13 +138,14 @@ export function createGitHubScaffoldingClient(options: GitHubScaffoldingOptions)
       const query = new URLSearchParams({ state: 'all', head: `${owner}:${branch}` }).toString();
       const pulls = await request(`${repoPath}/pulls?${query}`);
       if (!Array.isArray(pulls)) throw new Error('GitHub returned unexpected pull request list.');
-      const first = pulls[0];
-      if (!first) return null;
-      const summary = pullRequest(first);
-      if (summary.state === 'closed') {
-        return pullRequest(await request(`${repoPath}/pulls/${summary.number}`));
+      let closed: ScaffoldPullRequest | null = null;
+      for (const value of pulls) {
+        const summary = pullRequest(value);
+        if (summary.state === 'open') return summary;
+        closed ??= summary;
       }
-      return summary;
+      if (!closed) return null;
+      return pullRequest(await request(`${repoPath}/pulls/${closed.number}`));
     },
 
     async createPullRequest(input) {

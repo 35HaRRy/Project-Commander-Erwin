@@ -3,7 +3,7 @@ import type { RunIdentity } from './contracts';
 
 type PilotRecord = {
   version: number;
-  project: { jira: { baseUrl: string; projectKey: string } };
+  project: { jira: { baseUrl: string; projectKey: string; cloudId?: string | null } };
   readiness: { canAcceptWork: boolean };
 };
 
@@ -11,6 +11,9 @@ interface ProjectSettingsRow {
   settings: {
     jira?: { baseUrl?: string; projectKey?: string };
   };
+  lifecycle_status?: string;
+  intake_enabled?: boolean;
+  readiness?: { canAcceptWork?: boolean; jiraCloudId?: unknown };
 }
 
 export function createProjectAdmissionReader(
@@ -22,17 +25,21 @@ export function createProjectAdmissionReader(
     if (projectKey) {
       try {
         const { rows } = await pool.query<ProjectSettingsRow>(
-          `SELECT settings FROM project_lifecycle
-           WHERE project_key = $1 AND lifecycle_status = 'ready' AND intake_enabled
-             AND COALESCE(readiness->>'canAcceptWork', 'false') = 'true'`,
+          `SELECT settings, lifecycle_status, intake_enabled, readiness FROM project_lifecycle
+           WHERE project_key = $1`,
           [projectKey],
         );
         if (rows[0]) {
-          const jira = rows[0].settings?.jira;
+          const row = rows[0];
+          const admitted = row.lifecycle_status === 'ready' && row.intake_enabled === true
+            && row.readiness?.canAcceptWork === true;
+          if (!admitted) return null;
+          const jira = row.settings?.jira;
           if (!jira?.baseUrl || jira.projectKey !== projectKey) return null;
+          const cloudId = typeof row.readiness?.jiraCloudId === 'string' ? row.readiness.jiraCloudId : null;
           const record: PilotRecord = {
             version: 1,
-            project: { jira: { baseUrl: jira.baseUrl, projectKey } },
+            project: { jira: { baseUrl: jira.baseUrl, projectKey, cloudId } },
             readiness: { canAcceptWork: true },
           };
           return record;

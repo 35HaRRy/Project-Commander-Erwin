@@ -40,7 +40,7 @@ Fresh Docker Compose databases mount `db/013-project-lifecycle.sql` automaticall
 
 ## Onboard
 
-Supply already-authorized GitHub and Jira credentials in the environment (`GH_TOKEN` or `GITHUB_TOKEN`, `JIRA_EMAIL`, and `JIRA_API_TOKEN`). GitHub Enterprise uses `PROJECT_LIFECYCLE_GITHUB_API_URL` or `GITHUB_API_URL`. Then run:
+Supply already-authorized GitHub and Jira credentials in the environment (`GH_TOKEN` or `GITHUB_TOKEN`, `JIRA_EMAIL`, and `JIRA_API_TOKEN`). GitHub Enterprise uses an HTTPS `PROJECT_LIFECYCLE_GITHUB_API_URL` or `GITHUB_API_URL`. Then run:
 
 ```sh
 node dist/project-lifecycle-command.js onboard /path/to/project-settings.json
@@ -49,7 +49,7 @@ node dist/project-lifecycle-command.js onboard /path/to/project-settings.json
 The command:
 
 1. Registers or re-reads the lifecycle row with intake disabled.
-2. Creates the branch `pc-erwin/onboard/<project-key>` and one reviewable pull request for missing `AGENTS.md`, `CLAUDE.md`, `docs/standards/`, `memory/`, and `specs/` scaffolding. Files already present on the default branch are project overrides and are never overwritten. Re-running the command reuses the branch and pull request. It also moves a ready project back to `scaffolding` and disables intake until verification completes.
+2. Creates the branch `pc-erwin/onboard/<project-key>` and one reviewable pull request for missing `AGENTS.md`, `CLAUDE.md`, `docs/standards/`, `memory/`, and `specs/` scaffolding. Files already present on the default branch are project overrides and are never overwritten. Re-running the command reuses the branch and open pull request; if an old scaffold pull request merged but required files later disappeared, it opens a replacement pull request instead of treating the old merge as sufficient. It also moves a ready project back to `scaffolding` and disables intake until verification completes.
 3. Re-checks repository access, default-branch protection, required checks, current CI results, and the applicable merge path.
 4. Enables intake only when the scaffolding pull request is merged (or no scaffolding was missing) and readiness allows work.
 
@@ -86,4 +86,4 @@ It must revoke or disable every short-lived credential issuance path in that nam
 
 ## Intake behavior
 
-The worker first looks for a `ready` lifecycle row with `intake_enabled=true`, passing readiness, matching the Jira key prefix. Offboarding, blocked, scaffolding, retired, and missing projects are not admitted. If no database-backed project matches, the legacy single-pilot record remains supported as a fallback.
+The worker first looks for a lifecycle row matching the Jira key prefix. A managed project is admitted only when that row is `ready`, has `intake_enabled=true`, and has passing readiness; offboarding, blocked, scaffolding, and retired rows never fall back to another pilot record. The final Jira Run claim applies the same lifecycle predicate in PostgreSQL, so an issue lookup already in flight cannot register new work after offboarding stops intake. Managed projects route Jira API calls to the cloud ID discovered during readiness, or directly to their configured site when direct authentication succeeded. If no lifecycle row exists for the key, the legacy single-pilot record remains supported as a fallback.

@@ -60,7 +60,7 @@ export interface SchedulerMetrics {
 export interface TaskSchedulerStore {
   enqueue(input: SchedulerEnqueueInput): Promise<{ task: SchedulerTask; created: boolean }>;
   updatePlan(key: RunKey, update: SchedulerPlanUpdate): Promise<SchedulerTask>;
-  recordJiraBlocker(jiraKey: string, status: JiraTaskStatus, actor: string): Promise<void>;
+  recordJiraBlocker(jiraKey: string, status: JiraTaskStatus, actor: string, occurredAt?: Date): Promise<void>;
   configureLimit(input: SchedulerConfigureInput): Promise<SchedulerConfigEntry>;
   leaseEligible(options?: SchedulerLeaseOptions): Promise<SchedulerTask[]>;
   markStarted(key: RunKey, leaseToken: string, executionId: string, startedAt?: Date): Promise<boolean>;
@@ -100,6 +100,7 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
   const tasks = new Map<string, SchedulerTask>();
   const config = new Map<string, SchedulerConfigEntry>();
   const blockerStates = new Map<string, JiraTaskStatus>();
+  const blockerUpdatedAt = new Map<string, number>();
   const eventLog: SchedulerEvent[] = [];
   let nextEventId = 1;
   for (const entry of startingConfig(startedAt)) config.set(`${entry.scope}:${entry.key}`, entry);
@@ -196,10 +197,15 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
       return clone(task);
     },
 
-    async recordJiraBlocker(jiraKey, status, actor) {
+    async recordJiraBlocker(jiraKey, status, actor, occurredAt = clock()) {
       if (!/^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/.test(jiraKey)) throw new Error(`Invalid Jira blocker key ${jiraKey}`);
+      if (!Number.isFinite(occurredAt.getTime())) throw new Error('Jira blocker occurrence time must be a valid date');
+      const at = occurredAt.getTime();
+      const existing = blockerUpdatedAt.get(jiraKey);
+      if (existing !== undefined && at < existing) return;
+      blockerUpdatedAt.set(jiraKey, at);
       blockerStates.set(jiraKey, status);
-      append(null, 'jira-blocker-updated', { jiraKey, status, actor });
+      append(null, 'jira-blocker-updated', { jiraKey, status, actor, occurredAt: occurredAt.toISOString() });
     },
 
     async configureLimit(input) {
@@ -526,17 +532,25 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
       });
     },
 
-    async recordJiraBlocker(jiraKey, status, actor) {
+    async recordJiraBlocker(jiraKey, status, actor, occurredAt = new Date()) {
       if (!/^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/.test(jiraKey)) throw new Error(`Invalid Jira blocker key ${jiraKey}`);
       if (!actor?.trim()) throw new Error('Recording a Jira blocker requires an actor');
+      if (!Number.isFinite(occurredAt.getTime())) throw new Error('Jira blocker occurrence time must be a valid date');
       await transact(pool, async (client) => {
-        await client.query(
-          `INSERT INTO task_scheduler_jira_blockers (jira_key, status, updated_by)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (jira_key) DO UPDATE SET status = EXCLUDED.status, updated_by = EXCLUDED.updated_by, updated_at = clock_timestamp()`,
-          [jiraKey, status, actor.trim()],
+        const updated = await client.query(
+          `INSERT INTO task_scheduler_jira_blockers (jira_key, status, updated_by, source_event_at)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (jira_key) DO UPDATE
+             SET status = EXCLUDED.status, updated_by = EXCLUDED.updated_by, updated_at = clock_timestamp(),
+               source_event_at = EXCLUDED.source_event_at
+           WHERE EXCLUDED.source_event_at >= task_scheduler_jira_blockers.source_event_at`,
+          [jiraKey, status, actor.trim(), occurredAt.toISOString()],
         );
-        await insertSchedulerEvent(client, null, 'jira-blocker-updated', { jiraKey, status, actor: actor.trim() });
+        if (updated.rowCount === 1) {
+          await insertSchedulerEvent(client, null, 'jira-blocker-updated', {
+            jiraKey, status, actor: actor.trim(), occurredAt: occurredAt.toISOString(),
+          });
+        }
       });
     },
 

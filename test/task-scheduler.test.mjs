@@ -122,6 +122,21 @@ test('waits for Jira blockers and uses scheduler completion to re-evaluate eligi
   assert.deepEqual((await store.leaseEligible()).map(({ jiraKey }) => jiraKey), ['ALPHA-1']);
 });
 
+test('stale Jira blocker updates do not overwrite a newer status', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-15T12:00:00.000Z') });
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-1', blockedBy: ['BETA-1'] }));
+  await store.recordJiraBlocker('BETA-1', 'done', 'jira-webhook', new Date('2026-12-15T12:05:00.000Z'));
+  await store.recordJiraBlocker('BETA-1', 'blocked', 'jira-webhook', new Date('2026-12-15T12:04:00.000Z'));
+  assert.deepEqual((await store.leaseEligible()).map(({ jiraKey }) => jiraKey), ['ALPHA-1']);
+
+  const current = (await store.readTask({ jiraKey: 'ALPHA-1', run: 1 }));
+  await store.finishLease(current, current.leaseToken, 'completed');
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-2', blockedBy: ['BETA-1'] }));
+  await store.recordJiraBlocker('BETA-1', 'blocked', 'jira-webhook', new Date('2026-12-15T12:06:00.000Z'));
+  assert.deepEqual(await store.leaseEligible(), []);
+});
+
 test('failure and cancellation release capacity exactly once and expose queue-time calibration metrics', async () => {
   const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
   const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-15T12:00:00.000Z') });

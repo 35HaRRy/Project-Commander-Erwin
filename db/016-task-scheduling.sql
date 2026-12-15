@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS task_scheduler_jira_blockers (
     jira_key text PRIMARY KEY,
     status text NOT NULL CHECK (status IN ('ready', 'in-progress', 'awaiting-human', 'waiting', 'blocked', 'failed', 'done', 'cancelled')),
     updated_by text NOT NULL,
-    updated_at timestamptz(3) NOT NULL DEFAULT clock_timestamp()
+    updated_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
+    source_event_at timestamptz(3) NOT NULL DEFAULT clock_timestamp()
 );
 
 CREATE TABLE IF NOT EXISTS task_scheduler_events (

@@ -179,8 +179,8 @@ async function main() {
     await app.register(registerJiraWebhook, {
       secret: JIRA_WEBHOOK_SECRET,
       runField: JIRA_RUN_FIELD,
-      async recordStatus(jiraKey, status) {
-        await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook');
+      async recordStatus(jiraKey, status, occurredAt) {
+        await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook', occurredAt);
       },
       async routeRun(input) {
         if (await findJiraExecution(pool, input)) return;

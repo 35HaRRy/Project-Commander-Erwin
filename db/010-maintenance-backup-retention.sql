@@ -73,6 +73,33 @@ UNION ALL
 SELECT jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail
 FROM maintenance_audit_archive;
 
+CREATE OR REPLACE FUNCTION lead_events_retention_expired(target_execution_id uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+    SELECT EXISTS (
+        SELECT 1
+        FROM lead_events
+        WHERE execution_id = target_execution_id
+        GROUP BY execution_id
+        HAVING bool_or(step = 'close' AND outcome <> 'started')
+           AND max(occurred_at) < clock_timestamp() - interval '365 days'
+    )
+$$;
+
+ALTER TABLE lead_events ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS maintenance_read_lead_events ON lead_events;
+CREATE POLICY maintenance_read_lead_events ON lead_events
+    FOR SELECT TO maintenance_reader, maintenance_writer
+    USING (true);
+DROP POLICY IF EXISTS maintenance_writer_delete_expired_lead_events ON lead_events;
+CREATE POLICY maintenance_writer_delete_expired_lead_events ON lead_events
+    FOR DELETE TO maintenance_writer
+    USING (lead_events_retention_expired(execution_id));
+
 GRANT CREATE ON DATABASE erwin TO maintenance_writer;
 
 DO $$

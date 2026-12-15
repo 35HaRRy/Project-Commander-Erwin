@@ -58,6 +58,37 @@ test('postgres scheduler store persists configuration, leases atomically and rel
       }
       const persisted = await store.readTask(leased[0]);
       if (persisted.status !== 'failed' || persisted.queueTimeMs !== 300000) throw new Error('terminal task state or queue time was not persisted');
+      const fixturePayload = (name, file) => ({
+        dispatch: {
+          type: 'simulated',
+          input: { jiraKey: key(name), run: 1, scenario: 'success', plan: { subtasks: [{ id: 'fixture', files: [file] }] } },
+        },
+      });
+      await store.enqueue({
+        run: 1,
+        priority: 'high',
+        readyAt: '2026-12-15T10:00:00.000Z',
+        jiraKey: key('3'),
+        projectKey: 'S${suffix}A',
+        payload: fixturePayload('3', 'src/payments/ledger.ts'),
+      });
+      const fixtureTask = await store.readTask({ jiraKey: key('3'), run: 1 });
+      if (fixtureTask.modules.join(',') !== 'src/payments') throw new Error('fixture files did not derive scheduler modules');
+      let rejected = false;
+      try {
+        await store.updatePlan({ jiraKey: key('3'), run: 1 }, { plannedFiles: ['src/reporting/report.ts'], planRevision: 'plan-2' });
+      } catch {
+        rejected = true;
+      }
+      if (!rejected) throw new Error('mismatched fixture plan update was not rejected');
+      const updated = await store.updatePlan({ jiraKey: key('3'), run: 1 }, {
+        plannedFiles: ['src/reporting/report.ts'],
+        planRevision: 'plan-2',
+        payload: fixturePayload('3', 'src/reporting/report.ts'),
+      });
+      if (updated.payload.dispatch.input.plan.subtasks[0].files[0] !== 'src/reporting/report.ts') {
+        throw new Error('replacement dispatch payload was not persisted');
+      }
       await store.finish(leased[1], 'cancelled', 'compose test cleanup');
       console.log('ok');
     } finally {

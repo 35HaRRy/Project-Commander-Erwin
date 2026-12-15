@@ -1100,26 +1100,26 @@ async function runSandboxedCommand(
       await writeFile(envFile, envContent, { encoding: 'utf8', mode: 0o600 });
       const envHandle = await open(envFile, 'r');
       await rm(envFile, { force: true });
-      const gitConfigFile = join(envDirectory, 'gitconfig');
-      await writeFile(gitConfigFile, '# Repository configuration is hidden inside the isolated build.\n', { encoding: 'utf8', mode: 0o600 });
-      const dockerArgs = [
-        'run', '--rm', '--init', '--pull', 'never', '--name', containerName,
-        ...network.dockerArgs,
-        '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-        '--pids-limit', '256', '--memory', '1g', '--cpus', '1',
-        '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m',
-        '--workdir', '/workspace',
-        '--mount', `type=bind,source=${worktree},target=/workspace${write ? '' : ',readonly'}`,
-        '--mount', `type=bind,source=${gitMetadata.commonDir},target=/pc-erwin-git,readonly`,
-        '--mount', `type=bind,source=${gitConfigFile},target=/pc-erwin-git/config,readonly`,
-        '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
-        '--env-file', process.platform === 'linux' ? '/proc/self/fd/3' : '/dev/fd/3',
-        '--entrypoint', command.run[0],
-        image,
-        ...command.run.slice(1),
-      ];
-      let result;
+      let result: ProcessResult;
       try {
+        const gitConfigFile = join(envDirectory, 'gitconfig');
+        await writeFile(gitConfigFile, '# Repository configuration is hidden inside the isolated build.\n', { encoding: 'utf8', mode: 0o600 });
+        const dockerArgs = [
+          'run', '--rm', '--init', '--pull', 'never', '--name', containerName,
+          ...network.dockerArgs,
+          '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+          '--pids-limit', '256', '--memory', '1g', '--cpus', '1',
+          '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m',
+          '--workdir', '/workspace',
+          '--mount', `type=bind,source=${worktree},target=/workspace${write ? '' : ',readonly'}`,
+          '--mount', `type=bind,source=${gitMetadata.commonDir},target=/pc-erwin-git,readonly`,
+          '--mount', `type=bind,source=${gitConfigFile},target=/pc-erwin-git/config,readonly`,
+          '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
+          '--env-file', process.platform === 'linux' ? '/proc/self/fd/3' : '/dev/fd/3',
+          '--entrypoint', command.run[0],
+          image,
+          ...command.run.slice(1),
+        ];
         result = await runProcess(dockerBinary, dockerArgs, {
           timeoutMs: command.timeoutSeconds * 1000 + 10_000,
           maxOutput: 256_000,
@@ -1128,22 +1128,22 @@ async function runSandboxedCommand(
       } finally {
         await envHandle.close().catch(() => undefined);
       }
-    const stdout = redact(result.stdout, secrets).slice(-8_000);
-    const stderr = redact(result.stderr, secrets).slice(-8_000);
-    if (result.code === 125) {
-      throw new Error(`Docker could not start the isolated command container: ${stderr || stdout}`);
-    }
-    return {
-      phase,
-      name: command.name,
-      command: command.run.map((part) => redact(part, secrets)),
-      status: result.code === 0 && !result.timedOut ? 'succeeded' : 'failed',
-      exitCode: result.code,
-      timedOut: result.timedOut,
-      durationMs: Date.now() - started,
-      network: { mode: command.network, allowHosts: command.allowHosts },
-      sandbox: { image, writeWorkspace: write },
-      stdout,
+      const stdout = redact(result.stdout, secrets).slice(-8_000);
+      const stderr = redact(result.stderr, secrets).slice(-8_000);
+      if (result.code === 125) {
+        throw new Error(`Docker could not start the isolated command container: ${stderr || stdout}`);
+      }
+      return {
+        phase,
+        name: command.name,
+        command: command.run.map((part) => redact(part, secrets)),
+        status: result.code === 0 && !result.timedOut ? 'succeeded' : 'failed',
+        exitCode: result.code,
+        timedOut: result.timedOut,
+        durationMs: Date.now() - started,
+        network: { mode: command.network, allowHosts: command.allowHosts },
+        sandbox: { image, writeWorkspace: write },
+        stdout,
         stderr: result.error ? redact(`${stderr}${stderr ? '\n' : ''}${result.error.message}`, secrets) : stderr,
       };
     } finally {

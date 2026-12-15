@@ -116,19 +116,19 @@ async function activate(change, pr) {
 }
 
 test('agent assignment defaults, validation, PR activation, inheritance and run pinning', async (t) => {
-  t.after(() => execFileSync(process.execPath, ['test/fixtures/bootstrap-test-accounts.mjs'], { stdio: 'inherit' }));
   copyFixture();
   const foreignAccounts = Number(psql(`SELECT count(*) FROM subscription_accounts WHERE account_alias NOT LIKE '${fixtureAliasPattern}' AND account_alias NOT LIKE 'test-bootstrap-%'`));
   const foreignActiveGlobal = Number(psql(`SELECT count(*) FROM agent_assignment_versions WHERE scope_type = 'global' AND status = 'active' AND assignments::text NOT LIKE '%erwin-assignment-test-%'`));
   if (foreignAccounts > 0 || foreignActiveGlobal > 0) {
-    t.skip('requires an isolated assignment test database; refusing to erase operator subscription accounts');
+    t.skip('requires an isolated assignment test database; refusing to alter operator subscription accounts');
     return;
   }
-  const fixtureAccountPredicate = `(account_alias LIKE '${fixtureAliasPattern}' OR account_alias LIKE 'test-bootstrap-%')`;
-  psql(`DELETE FROM run_agent_assignment_pins WHERE account_alias LIKE '${fixtureAliasPattern}' OR account_alias LIKE 'test-bootstrap-%'`);
-  psql(`DELETE FROM run_subscription_account_references WHERE account_id IN (SELECT account_id FROM subscription_accounts WHERE ${fixtureAccountPredicate})`);
-  psql(`DELETE FROM subscription_accounts WHERE ${fixtureAccountPredicate}`);
-  psql(`DELETE FROM agent_assignment_versions WHERE assignments::text LIKE '%erwin-assignment-test-%'`);
+  t.after(() => {
+    psql("UPDATE subscription_accounts SET validation_status = 'available' WHERE account_alias LIKE 'test-bootstrap-%'");
+    execFileSync(process.execPath, ['test/fixtures/bootstrap-test-accounts.mjs'], { stdio: 'inherit' });
+  });
+  psql(`UPDATE subscription_accounts SET validation_status = 'unavailable' WHERE account_alias LIKE '${fixtureAliasPattern}' OR account_alias LIKE 'test-bootstrap-%'`);
+  psql(`UPDATE agent_assignment_versions SET status = 'superseded', superseded_at = clock_timestamp() WHERE assignments::text LIKE '%erwin-assignment-test-%' AND status <> 'superseded'`);
   const claudeAlias = fixtureAlias('claude');
   const codexAlias = fixtureAlias('codex');
 

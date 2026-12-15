@@ -233,6 +233,8 @@ test('supports hosts that default new git repositories to reftable', async (t) =
   }
 
   assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  const metadataConfig = readFileSync(join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer', 'git-metadata', 'config'), 'utf8');
+  assert.doesNotMatch(metadataConfig, /refstorage\s*=\s*reftable/);
 });
 
 test('accepts a repository path inside a checkout', async (t) => {

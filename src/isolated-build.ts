@@ -876,7 +876,7 @@ async function prepareGitMetadata(repositoryPath: string, worktree: string, head
   const temporary = `${metadataDirectory}.${process.pid}.${randomUUID()}.tmp`;
   await rm(temporary, { recursive: true, force: true }).catch(() => undefined);
   try {
-    const init = await runProcess('git', ['init', '-q', '--bare', `--object-format=${objectFormat}`, temporary], { timeoutMs: 20_000, maxOutput: 20_000 });
+    const init = await runProcess('git', ['-c', 'init.defaultRefFormat=files', 'init', '-q', '--bare', `--object-format=${objectFormat}`, temporary], { timeoutMs: 20_000, maxOutput: 20_000 });
     if (init.code !== 0) throw new Error(`git metadata initialization failed: ${init.stderr.trim() || init.stdout.trim()}`);
     const fetch = await runProcess('git', ['--git-dir', temporary, 'fetch', '-q', '--depth=1', '--no-tags', sourceRepository, head], { timeoutMs: 60_000, maxOutput: 50_000 });
     if (fetch.code !== 0) throw new Error(`git metadata fetch failed: ${fetch.stderr.trim() || fetch.stdout.trim()}`);

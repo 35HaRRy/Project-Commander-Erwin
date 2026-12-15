@@ -72,6 +72,12 @@ const {
     retry: { initialInterval: '1 second', maximumAttempts: 3 },
   });
 
+const { watchNativePrApprovalRevision } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 days',
+  heartbeatTimeout: '20 seconds',
+  retry: { initialInterval: '1 second', maximumInterval: '1 minute' },
+});
+
 const { correctHumanRejectedNativeChange } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 minutes',
   heartbeatTimeout: '30 seconds',
@@ -163,41 +169,67 @@ async function resolveNativePrApprovalDecision(
   const dayMs = 24 * 60 * 60 * 1000;
   let reminder = 0;
   let nextReminderAt = Date.now();
-  for (;;) {
-    const existing = gate.current();
-    if (existing) {
-      await registry.recording(request);
-      await condition(allHandlersFinished);
-      const validation = await validateNativePrApprovalRevision(run, request.revision);
-      if (validation.status === 'current') return { status: 'decided', outcome: existing };
-      registry.invalidate(request);
-      return {
-        status: 'stale',
-        detail: validation.status === 'stale'
-          ? validation.detail
-          : `The PR approval decision is no longer current: ${validation.detail}`,
-      };
+  const watcherScope = new CancellationScope();
+  const watcher = watcherScope.run(() => watchNativePrApprovalRevision(run, request.revision));
+  const stopWatcher = async () => {
+    watcherScope.cancel();
+    try {
+      await watcher;
+    } catch (error) {
+      if (!isCancellation(error)) throw error;
     }
-    const now = Date.now();
-    if (now >= nextReminderAt) {
-      void notifyHumanDecision({ run, request, supervisor, reminder }).catch(() => {
-        log.warn('Could not deliver PR approval notification; the decision remains pending', { reminder });
-      });
-      reminder += 1;
-      nextReminderAt = now + (reminder === 1 ? dayMs : 7 * dayMs);
+  };
+  try {
+    for (;;) {
+      const existing = gate.current();
+      if (existing) {
+        await registry.recording(request);
+        await condition(allHandlersFinished);
+        const validation = await validateNativePrApprovalRevision(run, request.revision);
+        if (validation.status === 'current') return { status: 'decided', outcome: existing };
+        registry.invalidate(request);
+        return {
+          status: 'stale',
+          detail: validation.status === 'stale'
+            ? validation.detail
+            : `The PR approval decision is no longer current: ${validation.detail}`,
+        };
+      }
+      const now = Date.now();
+      if (now >= nextReminderAt) {
+        void notifyHumanDecision({ run, request, supervisor, reminder }).catch(() => {
+          log.warn('Could not deliver PR approval notification; the decision remains pending', { reminder });
+        });
+        reminder += 1;
+        nextReminderAt = now + (reminder === 1 ? dayMs : 7 * dayMs);
+      }
+      const waitScope = new CancellationScope();
+      const waited = waitScope.run(async () => ({
+        type: 'decision' as const,
+        decided: await condition(() => gate.current() !== null, Math.max(1, nextReminderAt - Date.now())),
+      }));
+      const watched = watcher.then((validation) => ({ type: 'watcher' as const, validation }));
+      const result = await Promise.race([waited, watched]);
+      waitScope.cancel();
+      try {
+        await waited;
+      } catch (error) {
+        if (!isCancellation(error)) throw error;
+      }
+      if (result.type === 'watcher') {
+        if (gate.current()) continue;
+        registry.invalidate(request);
+        return {
+          status: 'stale',
+          detail: 'detail' in result.validation
+            ? result.validation.detail
+            : 'The pending PR approval watcher ended before a decision',
+        };
+      }
+      if (result.decided) continue;
     }
-    const decided = await condition(() => gate.current() !== null, Math.max(1, nextReminderAt - Date.now()));
-    if (decided) continue;
-    const validation = await validateNativePrApprovalRevision(run, request.revision);
-    if (validation.status === 'current') continue;
-    if (gate.current()) continue;
-    registry.invalidate(request);
-    return {
-      status: 'stale',
-      detail: validation.status === 'stale'
-        ? validation.detail
-        : `The pending PR approval is no longer current: ${validation.detail}`,
-    };
+  } finally {
+    await stopWatcher();
   }
 }
 

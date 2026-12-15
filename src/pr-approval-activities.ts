@@ -1,4 +1,4 @@
-import { Context } from '@temporalio/activity';
+import { Context, sleep as activitySleep } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { recordOutcome, recordStart } from './events';
@@ -66,6 +66,11 @@ function missingEvidenceDetail(parts: string[]): string {
   return `PR approval evidence is unavailable: ${parts.join(', ')}`;
 }
 
+export type ValidateNativePrApprovalRevisionResult =
+  | { status: 'current'; currentHeadSha: string }
+  | { status: 'stale'; currentHeadSha: string; detail: string }
+  | { status: 'not-pending'; detail: string };
+
 export function createPrApprovalActivities(pool: Pool, implementationConfig: VerificationActivityConfig = {}) {
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
@@ -73,6 +78,33 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
   const reviewStore = pgIndependentReviewStore(pool);
   const planStore = pgTaskPlanStore(pool);
   const approvalStore = pgPrApprovalStore(pool);
+
+  const validateRevision = async (
+    run: RunIdentity,
+    revision: string,
+  ): Promise<ValidateNativePrApprovalRevisionResult> => {
+    const record = await approvalStore.read(run);
+    if (!record) return { status: 'not-pending', detail: 'No PR approval record exists.' };
+    const pending = record.rounds.find((round) => round.revision === revision && round.status === 'awaiting-decision');
+    if (!pending) return { status: 'not-pending', detail: `No awaiting PR approval round exists for revision ${revision}` };
+    const github = implementationConfig.github;
+    if (!github) return { status: 'not-pending', detail: 'GitHub CI verification is not configured.' };
+    const currentHeadSha = await githubCiVerificationProvider(github).getCurrentHeadSha(record.target);
+    if (currentHeadSha === revision) return { status: 'current', currentHeadSha };
+    const invalidated = invalidatePendingPrApprovalRound(record, revision, currentHeadSha, new Date());
+    if (invalidated) await approvalStore.save(run, invalidated);
+    return {
+      status: 'stale',
+      currentHeadSha,
+      detail: `The PR head changed from approval revision ${revision} to ${currentHeadSha} before the supervisor decided`,
+    };
+  };
+
+  const activityPause = async (milliseconds: number) => {
+    const context = currentActivityContext();
+    if (context) return activitySleep(milliseconds);
+    await new Promise((resolve) => setTimeout(resolve, milliseconds));
+  };
 
   return {
     async prepareNativePrApproval(
@@ -295,26 +327,23 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
     async validateNativePrApprovalRevision(
       run: RunIdentity,
       revision: string,
-    ): Promise<
-      | { status: 'current'; currentHeadSha: string }
-      | { status: 'stale'; currentHeadSha: string; detail: string }
-      | { status: 'not-pending'; detail: string }
-    > {
-      const record = await approvalStore.read(run);
-      if (!record) return { status: 'not-pending', detail: 'No PR approval record exists.' };
-      const pending = record.rounds.find((round) => round.revision === revision && round.status === 'awaiting-decision');
-      if (!pending) return { status: 'not-pending', detail: `No awaiting PR approval round exists for revision ${revision}` };
-      const github = implementationConfig.github;
-      if (!github) return { status: 'not-pending', detail: 'GitHub CI verification is not configured.' };
-      const currentHeadSha = await githubCiVerificationProvider(github).getCurrentHeadSha(record.target);
-      if (currentHeadSha === revision) return { status: 'current', currentHeadSha };
-      const invalidated = invalidatePendingPrApprovalRound(record, revision, currentHeadSha, new Date());
-      if (invalidated) await approvalStore.save(run, invalidated);
-      return {
-        status: 'stale',
-        currentHeadSha,
-        detail: `The PR head changed from approval revision ${revision} to ${currentHeadSha} before the supervisor decided`,
-      };
+    ): Promise<ValidateNativePrApprovalRevisionResult> {
+      return validateRevision(run, revision);
+    },
+
+    async watchNativePrApprovalRevision(
+      run: RunIdentity,
+      revision: string,
+    ): Promise<ValidateNativePrApprovalRevisionResult> {
+      for (;;) {
+        const validation = await validateRevision(run, revision);
+        if (validation.status !== 'current') return validation;
+        const context = currentActivityContext();
+        for (let elapsed = 0; elapsed < 60_000; elapsed += 5_000) {
+          context?.heartbeat('Watching the PR head while approval is pending');
+          await activityPause(5_000);
+        }
+      }
     },
 
     async validateNativePrApproval(run: RunIdentity): Promise<ValidatePrApprovalResult> {

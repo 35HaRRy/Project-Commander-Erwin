@@ -4,7 +4,7 @@ import dns from 'node:dns/promises';
 import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 
 export const isolatedBuildRoles = ['implementer', 'test-writer', 'reviewer'] as const;
 export type IsolatedBuildRole = (typeof isolatedBuildRoles)[number];
@@ -331,7 +331,7 @@ function parseCredential(value: unknown, context: string): CredentialRequest {
   const name = requireString(value.name, `${context}.name`, 100);
   const env = requireString(value.env, `${context}.env`, 100);
   if (!/^[A-Z_][A-Z0-9_]*$/.test(env)) throw new Error(`${context}.env must be an environment variable name.`);
-  if (['HOME', 'PATH', 'PC_ERWIN_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'].includes(env)) {
+  if (['HOME', 'PATH', 'PC_ERWIN_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL'].includes(env)) {
     throw new Error(`${context}.env must not replace sandbox runtime or proxy controls.`);
   }
   const scopes = stringList(value.scopes, `${context}.scopes`, 20);
@@ -852,7 +852,30 @@ async function git(repositoryPath: string, args: string[]): Promise<ProcessResul
 
 class WorkspaceRefMismatchError extends Error {}
 
-async function ensureWorktree(repositoryPath: string, worktree: string, ref: string): Promise<{ reused: boolean; head: string }> {
+interface WorktreeGitMetadata {
+  commonDir: string;
+  containerGitDir: string;
+}
+
+async function worktreeGitMetadata(worktree: string): Promise<WorktreeGitMetadata> {
+  const gitDirResult = await git(worktree, ['rev-parse', '--path-format=absolute', '--git-dir']);
+  const commonResult = await git(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (gitDirResult.code !== 0 || commonResult.code !== 0) {
+    throw new Error('The worktree git metadata is not readable.');
+  }
+  const gitDir = await realpath(gitDirResult.stdout.trim());
+  const commonDir = await realpath(commonResult.stdout.trim());
+  let containerGitDir = '/pc-erwin-git';
+  if (gitDir !== commonDir) {
+    if (!gitDir.startsWith(commonDir + sep)) throw new Error('The worktree git metadata is outside its common git directory.');
+    const nested = relative(commonDir, gitDir).split(sep).join('/');
+    containerGitDir = `${containerGitDir}/${nested}`;
+  }
+  if (commonDir.includes(',')) throw new Error('The repository git metadata path must not contain a comma.');
+  return { commonDir, containerGitDir };
+}
+
+async function ensureWorktree(repositoryPath: string, worktree: string, ref: string): Promise<{ reused: boolean; head: string; git: WorktreeGitMetadata }> {
   if (await pathExists(worktree)) {
     const top = await git(worktree, ['rev-parse', '--show-toplevel']);
     const common = await git(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
@@ -869,7 +892,7 @@ async function ensureWorktree(repositoryPath: string, worktree: string, ref: str
     if (head.stdout.trim() !== expected.stdout.trim()) {
       throw new WorkspaceRefMismatchError(`The existing worktree is at ${head.stdout.trim()}, but ${ref} resolves to ${expected.stdout.trim()}.`);
     }
-    return { reused: true, head: head.stdout.trim() };
+    return { reused: true, head: head.stdout.trim(), git: await worktreeGitMetadata(worktree) };
   }
   const added = await git(repositoryPath, ['worktree', 'add', '--force', '--detach', worktree, ref]);
   if (added.code !== 0) {
@@ -877,7 +900,7 @@ async function ensureWorktree(repositoryPath: string, worktree: string, ref: str
   }
   const head = await git(worktree, ['rev-parse', 'HEAD']);
   if (head.code !== 0) throw new Error('The new worktree does not have a readable HEAD.');
-  return { reused: false, head: head.stdout.trim() };
+  return { reused: false, head: head.stdout.trim(), git: await worktreeGitMetadata(worktree) };
 }
 
 async function writeJsonAtomic(path: string, value: unknown): Promise<string> {
@@ -1044,6 +1067,7 @@ async function runSandboxedCommand(
   credentialEnv: Record<string, string>,
   secrets: readonly string[],
   workspaceKey: string,
+  gitMetadata: WorktreeGitMetadata,
 ): Promise<StepEvidence> {
   const started = Date.now();
   let network: NetworkContext | undefined;
@@ -1056,6 +1080,10 @@ async function runSandboxedCommand(
       PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
       ...command.env,
       ...network.env,
+      GIT_DIR: gitMetadata.containerGitDir,
+      GIT_WORK_TREE: '/workspace',
+      GIT_CONFIG_SYSTEM: '/dev/null',
+      GIT_CONFIG_GLOBAL: '/dev/null',
       ...credentialEnv,
     };
     const envDirectory = await mkdtemp(join(tmpdir(), 'erwin-build-env-'));
@@ -1066,6 +1094,8 @@ async function runSandboxedCommand(
         return `${key}=${value}`;
       }).join('\n') + '\n';
       await writeFile(envFile, envContent, { encoding: 'utf8', mode: 0o600 });
+      const gitConfigFile = join(envDirectory, 'gitconfig');
+      await writeFile(gitConfigFile, '# Repository configuration is hidden inside the isolated build.\n', { encoding: 'utf8', mode: 0o600 });
       const dockerArgs = [
         'run', '--rm', '--init', '--pull', 'never', '--name', containerName,
         ...network.dockerArgs,
@@ -1074,6 +1104,8 @@ async function runSandboxedCommand(
         '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m',
         '--workdir', '/workspace',
         '--mount', `type=bind,source=${worktree},target=/workspace${write ? '' : ',readonly'}`,
+        '--mount', `type=bind,source=${gitMetadata.commonDir},target=/pc-erwin-git,readonly`,
+        '--mount', `type=bind,source=${gitConfigFile},target=/pc-erwin-git/config,readonly`,
         '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
         '--env-file', envFile,
         '--entrypoint', command.run[0],
@@ -1267,7 +1299,7 @@ export async function runIsolatedBuild(
       return report;
     }
 
-    let worktree: { reused: boolean; head: string };
+    let worktree: { reused: boolean; head: string; git: WorktreeGitMetadata };
     try {
       worktree = await ensureWorktree(resolve(input.repositoryPath), paths.worktree, input.ref ?? 'HEAD');
     } catch (error) {
@@ -1356,7 +1388,7 @@ export async function runIsolatedBuild(
       try {
         step = await runSandboxedCommand(
           dockerBinary, environment.image, paths.worktree, role, phase, command,
-          mergedCredentials, credentialSecrets, `${input.jiraKey}/${input.run}/${role}`,
+          mergedCredentials, credentialSecrets, `${input.jiraKey}/${input.run}/${role}`, worktree.git,
         );
       } catch (error) {
         report.status = 'blocked';

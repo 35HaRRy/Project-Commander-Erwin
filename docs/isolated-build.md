@@ -83,7 +83,7 @@ Every command runs in a fresh container with:
 - `no-new-privileges`;
 - CPU, memory and process-count limits;
 - a bounded `/tmp` mounted `nosuid,nodev`;
-- the project worktree mounted at `/workspace`;
+- the project worktree mounted at `/workspace`, plus its git object metadata read-only at `/pc-erwin-git` with repository-local config hidden;
 - no inherited host environment variables; only minimal runtime values, declared command `env` values, proxy settings and validated short-lived credentials.
 
 The role controls both workspace writes and executables:

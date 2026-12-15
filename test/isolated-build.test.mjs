@@ -9,7 +9,7 @@ import http from 'node:http';
 const image = process.env.ERWIN_TEST_SANDBOX_IMAGE ?? 'erwin-simulation:local';
 
 const environmentScript = `import net from 'node:net';
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 
 const mode = process.argv[2];
 const detail = process.argv[3] ?? '';
@@ -79,6 +79,14 @@ if (mode === 'initialize') {
         process.exit(1);
       }
     });
+  } else if (detail === 'git-metadata') {
+    if (existsSync('/pc-erwin-git/HEAD') && existsSync(process.env.GIT_DIR + '/commondir')) {
+      console.log('git metadata mounted');
+      console.log('tests: 1 passed');
+    } else {
+      console.error('git metadata missing');
+      process.exit(1);
+    }
   } else {
     writeFileSync('build-output.txt', 'implementation output\\n');
     console.log('tests: 3 passed');
@@ -310,6 +318,16 @@ test('recovers a stale workspace lock left by an interrupted build', async (t) =
 
   assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
   assert.equal(existsSync(join(workspaceBase, '.lock')), false);
+});
+
+test('mounts git metadata read-only inside the sandbox for repository-aware build commands', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, git-metadata');
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites) + readFileSync(report.evidence.path, 'utf8'));
+  assert.match(readFileSync(report.evidence.path, 'utf8'), /git metadata mounted/);
 });
 
 test('denies commands outside the role permission policy before they execute', async (t) => {

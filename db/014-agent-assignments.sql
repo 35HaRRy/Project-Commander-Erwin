@@ -62,29 +62,54 @@ ON CONFLICT (decision_key) DO NOTHING;
 
 -- Older 014 previews offered reverse provider pairs, but Claude reviewer sessions do not
 -- have enforced read-only sandbox metadata and a Codex implementer therefore has no
--- independent executable reviewer. Remove only those role overrides from active versions
--- before removing the rows, preserving unrelated approved overrides such as a global
--- planner used by projects that already override Implementer and Reviewer.
+-- independent executable reviewer. Supersede those approved versions unchanged, then
+-- activate migration-derived copies with only the unexecutable role overrides removed.
+-- This preserves both the original approval history and unrelated approved overrides
+-- such as a global planner used by projects that already override Implementer and Reviewer.
+BEGIN;
+
+CREATE TEMPORARY TABLE agent_assignment_migration_removed_roles ON COMMIT DROP AS
 WITH removed_options(role, agent, model) AS (
     VALUES
         ('implementer'::text, 'codex'::text, 'gpt-5.1-codex'::text),
         ('reviewer'::text, 'claude-code'::text, 'Sonnet'::text),
         ('reviewer'::text, 'claude-code'::text, 'Opus'::text)
-), affected_versions AS (
-    SELECT versions.version_id, array_agg(DISTINCT removed.role) AS removed_roles
-    FROM agent_assignment_versions versions
-    JOIN removed_options removed
-      ON versions.assignments ? removed.role
-     AND jsonb_typeof(versions.assignments -> removed.role) = 'object'
-     AND versions.assignments -> removed.role ->> 'agent' = removed.agent
-     AND versions.assignments -> removed.role ->> 'model' = removed.model
-    WHERE versions.status = 'active'
-    GROUP BY versions.version_id
 )
+SELECT versions.version_id, array_agg(DISTINCT removed.role) AS removed_roles
+FROM agent_assignment_versions versions
+JOIN removed_options removed
+  ON versions.assignments ? removed.role
+ AND jsonb_typeof(versions.assignments -> removed.role) = 'object'
+ AND versions.assignments -> removed.role ->> 'agent' = removed.agent
+ AND versions.assignments -> removed.role ->> 'model' = removed.model
+WHERE versions.status = 'active'
+GROUP BY versions.version_id;
+
 UPDATE agent_assignment_versions versions
-SET assignments = versions.assignments - affected_versions.removed_roles
-FROM affected_versions
-WHERE versions.version_id = affected_versions.version_id;
+SET status = 'superseded', superseded_at = clock_timestamp()
+WHERE version_id IN (SELECT version_id FROM agent_assignment_migration_removed_roles);
+
+INSERT INTO agent_assignment_versions (
+    version_id, scope_type, project_key, status, assignments, project_policy, pull_request,
+    summary, created_by, created_at, approved_by, approved_at, activated_at, activated_by, superseded_at
+)
+SELECT
+    gen_random_uuid(), versions.scope_type, versions.project_key, 'active',
+    versions.assignments - removed.removed_roles,
+    versions.project_policy,
+    versions.pull_request || jsonb_build_object(
+        'migration', jsonb_build_object(
+            'id', 'db/014-agent-assignments',
+            'sourceVersionId', versions.version_id,
+            'removedRoles', to_jsonb(removed.removed_roles)
+        )
+    ),
+    versions.summary, versions.created_by, clock_timestamp(), versions.approved_by, versions.approved_at,
+    clock_timestamp(), 'db/014-agent-assignments', NULL
+FROM agent_assignment_versions versions
+JOIN agent_assignment_migration_removed_roles removed USING (version_id);
+
+COMMIT;
 
 DELETE FROM agent_assignment_decision_options
 WHERE decision_key IN (

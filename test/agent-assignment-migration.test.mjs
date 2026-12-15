@@ -35,7 +35,9 @@ test('rerunning migration 014 removes only unexecutable roles from active assign
 
   t.after(() => {
     psql(`UPDATE agent_assignment_versions SET status = 'superseded', superseded_at = clock_timestamp()
-      WHERE version_id IN ('${globalVersionId}', '${projectVersionId}') AND status = 'active'`);
+      WHERE (version_id IN ('${globalVersionId}', '${projectVersionId}')
+        OR pull_request->'migration'->>'sourceVersionId' IN ('${globalVersionId}', '${projectVersionId}'))
+        AND status = 'active'`);
   });
 
   psql(`INSERT INTO agent_assignment_decision_options (decision_key, role, agent, model, model_provider, tier, default_rank, execution) VALUES
@@ -61,10 +63,19 @@ test('rerunning migration 014 removes only unexecutable roles from active assign
 
   compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-v', 'ON_ERROR_STOP=1', '-f', '/docker-entrypoint-initdb.d/014-agent-assignments.sql');
 
-  const migratedGlobal = JSON.parse(psql(`SELECT jsonb_build_object(
+  const originalGlobal = JSON.parse(psql(`SELECT jsonb_build_object(
     'status', status,
     'assignments', assignments
   ) FROM agent_assignment_versions WHERE version_id = '${globalVersionId}'`));
+  assert.equal(originalGlobal.status, 'superseded');
+  assert.deepEqual(originalGlobal.assignments, globalAssignments);
+
+  const migratedGlobal = JSON.parse(psql(`SELECT jsonb_build_object(
+    'status', status,
+    'assignments', assignments
+  ) FROM agent_assignment_versions
+  WHERE scope_type = 'global' AND status = 'active'
+    AND pull_request->'migration'->>'sourceVersionId' = '${globalVersionId}'`));
   assert.equal(migratedGlobal.status, 'active');
   assert.deepEqual(migratedGlobal.assignments, {
     planner: globalAssignments.planner,

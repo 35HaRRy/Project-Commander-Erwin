@@ -911,17 +911,15 @@ function sameScopes(actual: readonly string[], expected: readonly string[]): boo
 }
 
 async function refreshCredentials(
-  commands: { phase: StepEvidence['phase']; command: EnvironmentCommand }[],
+  command: EnvironmentCommand,
   options: IsolatedBuildOptions,
   now: Date,
 ): Promise<{ credentials: Map<string, Record<string, string>>; secrets: string[]; problem: Prerequisite | null }> {
   const credentials = new Map<string, Record<string, string>>();
   const secrets: string[] = [];
   const unique = new Map<string, CredentialRequest>();
-  for (const { command } of commands) {
-    for (const request of command.credentials) {
-      unique.set(credentialKey(request), request);
-    }
+  for (const request of command.credentials) {
+    unique.set(credentialKey(request), request);
   }
   if (!unique.size) return { credentials, secrets, problem: null };
   if (!options.credentialBroker) {
@@ -1276,14 +1274,15 @@ export async function runIsolatedBuild(
       }
     }
 
-    const credentialResult = await refreshCredentials(commands, options, now);
-    if (credentialResult.problem) {
-      report.prerequisites.push(credentialResult.problem);
-      await finalizeEvidence(report, paths.evidenceDirectory, environment);
-      return report;
-    }
-
+    const credentialSecrets: string[] = [];
     for (const [commandIndex, { phase, command }] of commands.entries()) {
+      const credentialResult = await refreshCredentials(command, options, options.now?.() ?? new Date());
+      if (credentialResult.problem) {
+        report.prerequisites.push(credentialResult.problem);
+        await finalizeEvidence(report, paths.evidenceDirectory, environment);
+        return report;
+      }
+      credentialSecrets.push(...credentialResult.secrets);
       const mergedCredentials: Record<string, string> = {};
       for (const request of command.credentials) {
         Object.assign(mergedCredentials, credentialResult.credentials.get(credentialKey(request)) ?? {});
@@ -1292,7 +1291,7 @@ export async function runIsolatedBuild(
       try {
         step = await runSandboxedCommand(
           dockerBinary, environment.image, paths.worktree, role, phase, command,
-          mergedCredentials, credentialResult.secrets, `${input.jiraKey}/${input.run}/${role}`,
+          mergedCredentials, credentialSecrets, `${input.jiraKey}/${input.run}/${role}`,
         );
       } catch (error) {
         report.status = 'blocked';
@@ -1318,7 +1317,7 @@ export async function runIsolatedBuild(
         report.failure = {
           step: phase,
           exitCode: step.exitCode,
-          detail: redact(`${step.stdout}\n${step.stderr}`.split('\n').filter(Boolean).slice(-3).join('\n'), credentialResult.secrets),
+          detail: redact(`${step.stdout}\n${step.stderr}`.split('\n').filter(Boolean).slice(-3).join('\n'), credentialSecrets),
         };
         await finalizeEvidence(report, paths.evidenceDirectory, environment);
         return report;

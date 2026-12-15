@@ -101,7 +101,7 @@ function git(cwd, ...args) {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-function environmentYaml(buildCommand, { initialize = true, network = '', credentials = '' } = {}) {
+function environmentYaml(buildCommand, { initialize = true, network = '', credentials = '', maintenanceCredentials = '' } = {}) {
   return `image: ${image}
 ${initialize ? `initialize:
   - name: prepare workspace
@@ -111,7 +111,7 @@ ${initialize ? `initialize:
   - name: refresh project setup
     run: [node, scripts/environment.mjs, maintenance]
     timeoutSeconds: 20
-knowledge:
+${maintenanceCredentials}knowledge:
   build:
     name: project build
     run: [${buildCommand}]
@@ -352,6 +352,36 @@ test('refreshes narrowly scoped short-lived credentials for each command and red
   assert.match(readFileSync(report.evidence.path, 'utf8'), /credential present/);
   assert.doesNotMatch(JSON.stringify(report), /fixture-short-token/);
   assert.doesNotMatch(readFileSync(report.evidence.path, 'utf8'), /fixture-short-token/);
+});
+
+test('refreshes credentials again at the start of each credentialed step', async (t) => {
+  const credentialBlock = `    credentials:
+      - name: fixture-token
+        env: FIXTURE_TOKEN
+        scopes: [fixture:read]
+        ttlSeconds: 300
+`;
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, credential', {
+    credentials: credentialBlock,
+    maintenanceCredentials: credentialBlock,
+  });
+  const { runIsolatedBuild } = await builder();
+  const requests = [];
+  const report = await runIsolatedBuild(inputFor(fixture), {
+    credentialBroker: async (request) => {
+      requests.push({ ...request, sequence: requests.length });
+      return {
+        env: { FIXTURE_TOKEN: 'fixture-short-token' },
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        scopes: ['fixture:read'],
+      };
+    },
+  });
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.map((request) => request.name), ['fixture-token', 'fixture-token']);
+  assert.doesNotMatch(JSON.stringify(report), /fixture-short-token/);
 });
 
 test('blocks the step when credential refresh fails, expires or exceeds the approved scope', async (t) => {

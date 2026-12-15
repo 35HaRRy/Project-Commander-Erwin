@@ -6,13 +6,9 @@ import {
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { Pool } from 'pg';
 import {
-  createMaintenanceActivities, maintenanceTaskQueue, type MemoryRepositorySource,
+  createMaintenanceActivities, maintenanceDatabaseConfig, maintenanceRolePassword, maintenanceTaskQueue,
+  type MemoryRepositorySource,
 } from './maintenance';
-
-function required(value: string | undefined, name: string): string {
-  if (!value) throw new Error(`${name} is required for maintenance.`);
-  return value;
-}
 
 function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
   if (!env.MAINTENANCE_MEMORY_REPOSITORIES) return [];
@@ -25,20 +21,10 @@ function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
   return parsed as MemoryRepositorySource[];
 }
 
-function maintenanceRoleCredentials(connectionString: string | undefined, expectedRole: string): { password: string } {
-  if (!connectionString) throw new Error(`${expectedRole} connection string is required for maintenance.`);
-  const url = new URL(connectionString);
-  const role = decodeURIComponent(url.username);
-  const password = decodeURIComponent(url.password);
-  if (role !== expectedRole) throw new Error(`${expectedRole} connection string must authenticate as ${expectedRole}.`);
-  if (!password) throw new Error(`${expectedRole} connection string must include a password.`);
-  return { password };
-}
-
 async function synchronizeMaintenanceRolePasswords(pool: Pool, env: NodeJS.ProcessEnv): Promise<void> {
   const roles = [
-    ['maintenance_reader', maintenanceRoleCredentials(env.MAINTENANCE_READER_DATABASE_URL, 'maintenance_reader').password],
-    ['maintenance_writer', maintenanceRoleCredentials(env.MAINTENANCE_WRITER_DATABASE_URL, 'maintenance_writer').password],
+    ['maintenance_reader', maintenanceRolePassword(env, 'MAINTENANCE_READER', 'maintenance_reader')],
+    ['maintenance_writer', maintenanceRolePassword(env, 'MAINTENANCE_WRITER', 'maintenance_writer')],
   ] as const;
   for (const [role, password] of roles) {
     const { rows } = await pool.query<{ literal: string }>('SELECT quote_literal($1) AS literal', [password]);
@@ -111,8 +97,8 @@ async function ensureSchedules(client: ScheduleClient): Promise<void> {
 async function main(): Promise<void> {
   await applyMigration(process.env);
   const temporalAddress = process.env.TEMPORAL_ADDRESS;
-  const writerPool = new Pool({ connectionString: required(process.env.MAINTENANCE_WRITER_DATABASE_URL, 'MAINTENANCE_WRITER_DATABASE_URL') });
-  const readerPool = new Pool({ connectionString: required(process.env.MAINTENANCE_READER_DATABASE_URL, 'MAINTENANCE_READER_DATABASE_URL') });
+  const writerPool = new Pool(maintenanceDatabaseConfig(process.env, 'MAINTENANCE_WRITER', 'maintenance_writer'));
+  const readerPool = new Pool(maintenanceDatabaseConfig(process.env, 'MAINTENANCE_READER', 'maintenance_reader'));
   writerPool.on('error', (error: Error) => console.error('Idle maintenance writer connection lost', error));
   readerPool.on('error', (error: Error) => console.error('Idle maintenance reader connection lost', error));
   const nativeConnection = await NativeConnection.connect({ address: temporalAddress });

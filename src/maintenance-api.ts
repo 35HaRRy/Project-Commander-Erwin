@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Client, Connection, ScheduleClient } from '@temporalio/client';
 import Fastify from 'fastify';
 import { Pool } from 'pg';
-import { maintenanceTaskQueue } from './maintenance';
+import { maintenanceDatabaseConfig, maintenanceTaskQueue } from './maintenance';
 
 type JobRow = {
   backup_id?: string;
@@ -41,7 +41,7 @@ function required(value: string | undefined, name: string): string {
 }
 
 async function main(): Promise<void> {
-  const pool = new Pool({ connectionString: required(process.env.MAINTENANCE_WRITER_DATABASE_URL, 'MAINTENANCE_WRITER_DATABASE_URL') });
+  const pool = new Pool(maintenanceDatabaseConfig(process.env, 'MAINTENANCE_WRITER', 'maintenance_writer'));
   pool.on('error', (error: Error) => console.error('Idle maintenance API PostgreSQL connection lost', error));
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });

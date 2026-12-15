@@ -14,6 +14,43 @@ export const maintenanceRetention = {
   restoreEvidenceDays: 397,
 } as const;
 
+export function maintenanceDatabaseConfig(
+  env: NodeJS.ProcessEnv,
+  prefix: 'MAINTENANCE_READER' | 'MAINTENANCE_WRITER',
+  role: 'maintenance_reader' | 'maintenance_writer',
+) {
+  const password = env[`${prefix}_PASSWORD`];
+  if (password) {
+    return {
+      host: env.MAINTENANCE_DATABASE_HOST ?? 'postgres',
+      port: Number(env.MAINTENANCE_DATABASE_PORT ?? '5432'),
+      database: env.MAINTENANCE_DATABASE_NAME ?? 'erwin',
+      user: role,
+      password,
+    };
+  }
+  const connectionString = env[`${prefix}_DATABASE_URL`];
+  if (!connectionString) throw new Error(`${prefix}_PASSWORD or ${prefix}_DATABASE_URL is required for maintenance.`);
+  return { connectionString };
+}
+
+export function maintenanceRolePassword(
+  env: NodeJS.ProcessEnv,
+  prefix: 'MAINTENANCE_READER' | 'MAINTENANCE_WRITER',
+  expectedRole: 'maintenance_reader' | 'maintenance_writer',
+): string {
+  const direct = env[`${prefix}_PASSWORD`];
+  if (direct) return direct;
+  const connectionString = env[`${prefix}_DATABASE_URL`];
+  if (!connectionString) throw new Error(`${expectedRole} connection configuration is required for maintenance.`);
+  const url = new URL(connectionString);
+  const role = decodeURIComponent(url.username);
+  const password = decodeURIComponent(url.password);
+  if (role !== expectedRole) throw new Error(`${prefix}_DATABASE_URL must authenticate as ${expectedRole}.`);
+  if (!password) throw new Error(`${prefix}_DATABASE_URL must include a password.`);
+  return password;
+}
+
 export interface MemoryRepositorySource {
   name: string;
   path: string;

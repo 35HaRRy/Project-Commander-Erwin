@@ -538,7 +538,7 @@ test('an old merged scaffold PR does not complete onboarding while required file
   const repeat = await onboardProject(project, deps);
   assert.equal(state.createPrCalls, 2);
   assert.equal(state.pullRequests['pc-erwin/onboard/second'].merged, true);
-  assert.equal(state.pullRequests['pc-erwin/onboard/second/17'].state, 'open');
+  assert.equal(state.pullRequests['pc-erwin/onboard/second-r17'].state, 'open');
   assert.equal(repeat.status, 'scaffolding');
   assert.equal(repeat.intakeEnabled, false);
   assert.equal(records.get('SECOND').intakeEnabled, false);

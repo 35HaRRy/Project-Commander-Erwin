@@ -298,7 +298,7 @@ export async function ensureScaffoldingPullRequest(
   let pullRequest = await client.findPullRequest(branch);
   const replacementBranches = new Set([branch]);
   while (pullRequest?.merged) {
-    branch = `${baseBranch}/${pullRequest.number}`;
+    branch = `${baseBranch}-r${pullRequest.number}`;
     if (replacementBranches.has(branch)) throw new Error('Scaffolding pull request replacement did not produce a new branch.');
     replacementBranches.add(branch);
     pullRequest = await client.findPullRequest(branch);

@@ -252,7 +252,8 @@ async function main() {
           if (!(error instanceof WorkflowNotFoundError)) throw error;
           const current = await readHumanDecision(input);
           if (current && current.actor !== input.actor) return { status: 'unauthorized' };
-          const exact = current?.gate === input.gate && current.revision === input.revision;
+          const exact = current?.gate === input.gate && current.revision === input.revision
+            && (current.decisionRound ?? 1) === (input.decisionRound ?? 1);
           return { status: exact ? 'duplicate' : 'stale', current };
         }
       },

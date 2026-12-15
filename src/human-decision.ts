@@ -7,6 +7,7 @@ export const decisionUpdateName = 'submitHumanDecision';
 export interface DecisionRequest {
   gate: string;
   revision: string;
+  decisionRound?: number;
   reason: string;
   evidenceUrl: string;
   actions: DecisionAction[];
@@ -16,6 +17,7 @@ export interface DecisionBinding extends RunKey {
   executionId: string;
   gate: string;
   revision: string;
+  decisionRound?: number;
 }
 
 export interface DecisionNotification {
@@ -34,6 +36,7 @@ export interface DecisionReply extends DecisionBinding {
 export interface DecisionOutcome {
   gate: string;
   revision: string;
+  decisionRound?: number;
   actor: string;
   action: DecisionAction;
   reason?: string;
@@ -51,7 +54,8 @@ export function createDecisionGate(run: RunIdentity, request: DecisionRequest, s
     submit(reply: DecisionReply): DecisionResult {
       if (reply.actor !== supervisor) return { status: 'unauthorized' };
       if (reply.jiraKey !== run.jiraKey || reply.run !== run.run || reply.executionId !== run.executionId
-        || reply.gate !== request.gate || reply.revision !== request.revision) return { status: 'stale', current };
+        || reply.gate !== request.gate || reply.revision !== request.revision
+        || (reply.decisionRound ?? 1) !== (request.decisionRound ?? 1)) return { status: 'stale', current };
       if (current) return { status: 'duplicate', current };
       const reason = reply.reason?.trim();
       const reasonRequired = reply.action === 'reject' || reply.action === 'grill';
@@ -61,6 +65,7 @@ export function createDecisionGate(run: RunIdentity, request: DecisionRequest, s
       }
       current = {
         gate: request.gate, revision: request.revision,
+        ...(request.decisionRound !== undefined ? { decisionRound: request.decisionRound } : {}),
         actor: reply.actor, action: reply.action, decidedAt: new Date(now()).toISOString(),
         ...(reasonRequired && { reason }),
       };

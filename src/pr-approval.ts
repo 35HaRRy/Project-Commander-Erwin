@@ -144,13 +144,14 @@ export function createPrApprovalEvidence(input: {
   };
 }
 
-export function createPrApprovalRequest(run: RunKey, evidence: PrApprovalEvidence, evidenceBaseUrl: string): DecisionRequest {
+export function createPrApprovalRequest(run: RunKey, evidence: PrApprovalEvidence, evidenceBaseUrl: string, decisionRound = 1): DecisionRequest {
   const base = evidenceBaseUrl.trim().replace(/\/+$/, '');
   if (!base) throw new Error('PR approval evidence requires a public API base URL.');
   const shortRevision = evidence.pullRequest.headSha.slice(0, 7);
   return {
     gate: prApprovalGate,
     revision: evidence.pullRequest.headSha,
+    decisionRound,
     reason: `Reviewed PR #${evidence.pullRequest.number} (${evidence.pullRequest.title}) at ${shortRevision} passed CI and independent review. Approve merge readiness or reject it with a reason.`.slice(0, 500),
     evidenceUrl: `${base}/runs/${encodeURIComponent(run.jiraKey)}/${run.run}/pr-approval`,
     actions: ['approve', 'reject'],

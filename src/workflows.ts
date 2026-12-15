@@ -101,7 +101,7 @@ type DecisionGate = ReturnType<typeof createDecisionGate>;
 
 function installDecisionHandler(run: RunIdentity) {
   const decisions = new Map<string, { gate: DecisionGate; recording?: Promise<void> }>();
-  const key = (request: { gate: string; revision: string }) => `${request.gate}/${request.revision}`;
+  const key = (request: { gate: string; revision: string; decisionRound?: number }) => `${request.gate}/${request.revision}/${request.decisionRound ?? 1}`;
   setHandler(submitHumanDecision, async (reply) => {
     const registration = decisions.get(key(reply));
     if (!registration) return { status: 'stale' as const, current: null };

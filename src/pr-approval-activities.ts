@@ -141,7 +141,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
         target,
         revision: currentHeadSha,
         round: upserted.round.round,
-        request: createPrApprovalRequest(run, evidence, evidenceBaseUrl),
+        request: createPrApprovalRequest(run, evidence, evidenceBaseUrl, upserted.round.round),
         record,
       };
     },

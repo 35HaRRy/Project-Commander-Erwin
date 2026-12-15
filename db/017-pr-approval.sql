@@ -20,3 +20,9 @@ CREATE TABLE pr_approval_runs (
 GRANT SELECT, INSERT ON pr_approval_runs TO event_writer;
 GRANT UPDATE (status, current_round, pull_request, rounds, approved_revision, approved_by, detail, updated_at) ON pr_approval_runs TO event_writer;
 GRANT SELECT ON pr_approval_runs TO event_reader;
+
+ALTER TABLE human_decisions
+    ADD COLUMN decision_round integer NOT NULL DEFAULT 1 CHECK (decision_round > 0);
+
+ALTER TABLE human_decisions DROP CONSTRAINT human_decisions_pkey;
+ALTER TABLE human_decisions ADD PRIMARY KEY (execution_id, gate, revision, decision_round);

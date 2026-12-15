@@ -76,3 +76,28 @@ test('clarity decisions require grill answers and persist the selected missing-i
   assert.equal(started.current.action, 'start-as-is');
   assert.equal(started.current.reason, undefined);
 });
+
+
+test('the same revision can receive a fresh decision in a later decision round', async () => {
+  const { createDecisionGate } = require('../dist/human-decision');
+  const first = createDecisionGate(identity, { ...request, decisionRound: 1 }, actor, () => 1000);
+  const second = createDecisionGate(identity, { ...request, decisionRound: 2 }, actor, () => 2000);
+  assert.equal(first.submit({ ...choice, decisionRound: 1 }).status, 'accepted');
+  assert.equal(second.submit({ ...choice, decisionRound: 1 }).status, 'stale');
+  const fresh = second.submit({ ...choice, decisionRound: 2, action: 'reject', reason: 'Review it again' });
+  assert.equal(fresh.status, 'accepted');
+  assert.equal(fresh.current.decisionRound, 2);
+
+  const { decisionStore } = require('../dist/decision-store');
+  const inserts = [];
+  const store = decisionStore({
+    async query(sql, values) {
+      if (String(sql).includes('INSERT INTO human_decisions')) inserts.push({ sql: String(sql), values });
+      return { rows: [], rowCount: 1 };
+    },
+  });
+  await store.recordHumanDecision(identity, { ...fresh.current, decisionRound: 2 });
+  assert.equal(inserts.length, 1);
+  assert.match(inserts[0].sql, /decision_round/);
+  assert.equal(inserts[0].values[9], 2);
+});

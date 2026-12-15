@@ -206,3 +206,32 @@ test('Slack independent review escalation sends blocking findings and PR evidenc
   assert.match(JSON.stringify(calls[0].body.message.blocks), /https:\/\/github.com\/example\/repo\/pull\/12/);
   assert.match(JSON.stringify(calls[0].body.message.blocks), /top tier implementation approach was rejected/);
 });
+
+
+test('Slack decision buttons and callbacks preserve the decision round', async (t) => {
+  const { createSlackActivities, registerSlackDecision } = require('../dist/slack-decision');
+  const calls = [];
+  const roundedBinding = { ...binding, decisionRound: 2 };
+  const { notifyHumanDecision } = createSlackActivities({ url: 'http://n8n/webhook/decision', token: 'synthetic' },
+    async (url, options) => {
+      calls.push({ url, ...options, body: JSON.parse(options.body) });
+      return new Response(null, { status: 204 });
+    });
+  await notifyHumanDecision({
+    run: { ...binding, workflowId: 'lead/DEMO-7/2' }, supervisor, reminder: 0,
+    request: { ...binding, decisionRound: 2, reason: 'Review again', evidenceUrl: 'https://example.com/evidence', actions: ['approve', 'reject'] },
+  });
+  const button = calls[0].body.message.blocks.find((block) => block.type === 'actions').elements[0];
+  assert.deepEqual(JSON.parse(button.value), roundedBinding);
+
+  const app = Fastify();
+  t.after(() => app.close());
+  const submissions = [];
+  await app.register(registerSlackDecision, { secret, supervisor, team, now: () => now * 1000,
+    submit: async (reply) => { submissions.push(reply); return { status: 'accepted', current: outcome }; } });
+  const payload = interaction();
+  payload.actions[0].value = JSON.stringify(roundedBinding);
+  const response = await inject(app, payload);
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(submissions, [{ ...roundedBinding, actor: supervisor, action: 'approve' }]);
+});

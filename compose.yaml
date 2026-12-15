@@ -2,6 +2,7 @@ include:
   - compose.maintenance.yaml
   - compose.project-lifecycle.yaml
   - compose.scheduler.yaml
+  - compose.acceptance-tests.yaml
 
 services:
   postgres:

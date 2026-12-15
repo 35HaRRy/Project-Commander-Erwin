@@ -112,6 +112,12 @@ function handle(message) {
       rpcError(message.id, -32000, 'reviewer client capabilities are not read-only');
       return;
     }
+    if (profile === 'test-writer' && (message.params?.clientCapabilities?.fs?.readTextFile !== true
+      || message.params?.clientCapabilities?.fs?.writeTextFile !== true
+      || message.params?.clientCapabilities?.terminal !== false)) {
+      rpcError(message.id, -32000, 'test writer client capabilities do not expose scoped filesystem access');
+      return;
+    }
     result(message.id, {
       protocolVersion: 1,
       agentCapabilities: {
@@ -217,6 +223,44 @@ function handle(message) {
           content: 'reviewer mutation must be impossible',
         }, (writeReply) => {
           if (!writeReply.error) fail('reviewer host allowed a write');
+          else finish();
+        });
+      });
+      return;
+    }
+    if (profile === 'test-writer') {
+      const testFile = process.env.FAKE_ACP_TEST_FILE ?? 'test/acceptance/RISK-32/webhook.test.mjs';
+      const testContent = process.env.FAKE_ACP_TEST_CONTENT
+        ?? 'import test from "node:test";\ntest("acceptance fixture", () => { throw new Error("not implemented"); });\n';
+      const output = process.env.FAKE_ACP_TEST_OUTPUT ?? JSON.stringify({
+        failingTests: [{
+          name: 'acceptance fixture',
+          file: testFile,
+          criterion: 'fixture criterion',
+          detail: 'Expected to fail before implementation.',
+        }],
+      });
+      const finish = () => {
+        sessionUpdate(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: output },
+        });
+        result(message.id, { stopReason: 'end_turn' });
+      };
+      const fail = (text) => rpcError(message.id, -32000, text);
+      sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
+        path: `${process.cwd()}/${testFile}`,
+        content: testContent,
+      }, (allowedReply) => {
+        if (allowedReply.error) {
+          fail(`test writer host rejected the scoped acceptance test: ${allowedReply.error.message}`);
+          return;
+        }
+        sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
+          path: `${process.cwd()}/src/evil.ts`,
+          content: 'production mutation must be impossible',
+        }, (writeReply) => {
+          if (!writeReply.error) fail('test writer host allowed a production write');
           else finish();
         });
       });

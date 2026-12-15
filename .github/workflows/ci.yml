@@ -21,6 +21,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint
+      - run: npm run test:slack-compose
       - run: docker compose up --build --wait
       - run: npm test
       - run: npm run test:replay

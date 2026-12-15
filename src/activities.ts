@@ -27,6 +27,7 @@ import { createIndependentReviewActivities, type IndependentReviewActivityConfig
 import { createVerificationActivities, type VerificationActivityConfig } from './verification-activities';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
+import { createTestWriterActivities, type TestWriterActivityConfig } from './test-writer-activities';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -82,6 +83,7 @@ export function createActivities(
   getCurrentBundle: () => Stage1Bundle | Promise<Stage1Bundle> = () => defaultStage1Bundle(),
   plannerConfig: PlannerActivityConfig = {},
   implementationConfig: ImplementationActivityConfig = {},
+  testWriterConfig: TestWriterActivityConfig = {},
 ) {
   const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
   const budgetStore = pgBudgetStore(pool);
@@ -89,6 +91,10 @@ export function createActivities(
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
   return {
+    ...createTestWriterActivities(pool, {
+      ...testWriterConfig,
+      artifactRegistrar: (artifact) => cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail),
+    }),
     ...createVerificationActivities(pool, implementationConfig),
     async cleanupCancelledRun(
       run: RunIdentity,

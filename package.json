@@ -5,6 +5,7 @@
   "type": "commonjs",
   "engines": { "node": ">=24" },
   "scripts": {
+    "pretest": "npm run test:acceptance-tests",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src test",
@@ -18,6 +19,7 @@
     "test:replay": "REPLAY_CHECK=1 node --test test/compose.test.mjs",
     "test:slack-compose": "node --test test/slack-compose.test.mjs",
     "test:budget": "npm run build && node --test test/budget.test.mjs",
+    "test:acceptance-tests": "npm run build && node --test test/risk-gate.test.mjs test/test-writer.test.mjs",
     "test:cancellation": "node --test test/cancellation.test.mjs test/maintenance.test.mjs test/project-lifecycle-compose.test.mjs",
     "posttest": "npm run test:review-approval",
     "test:scheduler": "npm run build && node --test test/task-scheduler.test.mjs test/task-scheduler-compose.test.mjs",

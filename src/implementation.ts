@@ -830,6 +830,12 @@ export async function runNativeImplementation(
   throwIfImplementerCancelled(input.cancellationSignal);
   const remote = input.github.pushRemote ?? 'origin';
   await (options.pushBranch ?? defaultPushBranch)(workspace, branch, remote, input.github.token);
+  await options.artifactRegistrar?.({
+    run: { jiraKey: input.run.jiraKey, run: input.run.run },
+    artifactType: 'branch',
+    artifactKey: branch,
+    detail: { commitSha, remote },
+  });
   throwIfImplementerCancelled(input.cancellationSignal);
   const client = options.pullRequestClient ?? githubPullRequestClient(input.github);
   const pullRequest = input.resume?.pullRequest ?? await createOrFindPullRequest(client, {

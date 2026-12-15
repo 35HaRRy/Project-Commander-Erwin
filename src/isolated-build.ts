@@ -53,7 +53,7 @@ export interface CredentialMaterial {
 
 export interface IsolatedRunArtifact {
   run: { jiraKey: string; run: number };
-  artifactType: 'worktree';
+  artifactType: 'worktree' | 'branch' | 'pull-request';
   artifactKey: string;
   detail: Record<string, unknown>;
 }

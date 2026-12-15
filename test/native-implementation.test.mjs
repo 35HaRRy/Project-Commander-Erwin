@@ -399,14 +399,17 @@ test('cancellation after push stops before pull request publication', async () =
   const verify = verification();
   const pr = prClient();
   const controller = new AbortController();
+  const artifacts = [];
   await assert.rejects(() => runNativeImplementation(inputFor(repo, workspaceRoot, writes, {
     cancellationSignal: controller.signal,
   }), {
     verificationRunner: verify.runner,
     pullRequestClient: pr.client,
     pushBranch: async () => controller.abort(),
+    artifactRegistrar: async (artifact) => artifacts.push(artifact),
   }), /implementer cancelled/i);
   assert.equal(pr.state.createAttempts, 0);
+  assert.ok(artifacts.some((artifact) => artifact.artifactType === 'branch' && artifact.artifactKey.startsWith('pc-erwin/pilot-13/')));
 });
 
 test('staging treats planned filenames as literals rather than glob patterns', async () => {

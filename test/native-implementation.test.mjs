@@ -137,6 +137,18 @@ const writes = {
   },
 };
 
+test('native implementation validates the pinned implementer model provider', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const input = inputFor(repo, workspaceRoot, writes);
+  input.acp.modelProvider = 'openai';
+  await assert.rejects(
+    () => runNativeImplementation(input, { verificationRunner: verification().runner }),
+    /does not permit openai for pinned implementation/,
+  );
+});
+
 test('native implementer records red and green TDD checkpoints, model usage and one traceable PR', async () => {
   const { runNativeImplementation } = await import('../dist/implementation.js');
   const repo = await repository();

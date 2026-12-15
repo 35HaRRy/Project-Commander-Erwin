@@ -25,6 +25,27 @@ function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
   return parsed as MemoryRepositorySource[];
 }
 
+function maintenanceRoleCredentials(connectionString: string | undefined, expectedRole: string): { password: string } {
+  if (!connectionString) throw new Error(`${expectedRole} connection string is required for maintenance.`);
+  const url = new URL(connectionString);
+  const role = decodeURIComponent(url.username);
+  const password = decodeURIComponent(url.password);
+  if (role !== expectedRole) throw new Error(`${expectedRole} connection string must authenticate as ${expectedRole}.`);
+  if (!password) throw new Error(`${expectedRole} connection string must include a password.`);
+  return { password };
+}
+
+async function synchronizeMaintenanceRolePasswords(pool: Pool, env: NodeJS.ProcessEnv): Promise<void> {
+  const roles = [
+    ['maintenance_reader', maintenanceRoleCredentials(env.MAINTENANCE_READER_DATABASE_URL, 'maintenance_reader').password],
+    ['maintenance_writer', maintenanceRoleCredentials(env.MAINTENANCE_WRITER_DATABASE_URL, 'maintenance_writer').password],
+  ] as const;
+  for (const [role, password] of roles) {
+    const { rows } = await pool.query<{ literal: string }>('SELECT quote_literal($1) AS literal', [password]);
+    await pool.query(`ALTER ROLE ${role} PASSWORD ${rows[0].literal}`);
+  }
+}
+
 async function applyMigration(env: NodeJS.ProcessEnv): Promise<void> {
   const databaseUrl = env.MAINTENANCE_MIGRATION_DATABASE_URL;
   if (!databaseUrl) return;
@@ -35,6 +56,7 @@ async function applyMigration(env: NodeJS.ProcessEnv): Promise<void> {
     for (let attempt = 0; ; attempt++) {
       try {
         await pool.query(sql);
+        await synchronizeMaintenanceRolePasswords(pool, env);
         return;
       } catch (error) {
         if (attempt === 20) throw error;

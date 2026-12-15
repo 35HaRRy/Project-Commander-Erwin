@@ -1,12 +1,12 @@
 DO $$
 BEGIN
-    CREATE ROLE maintenance_reader LOGIN PASSWORD 'local-maintenance-reader';
+    CREATE ROLE maintenance_reader LOGIN;
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
 DO $$
 BEGIN
-    CREATE ROLE maintenance_writer LOGIN PASSWORD 'local-maintenance-writer';
+    CREATE ROLE maintenance_writer LOGIN;
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 

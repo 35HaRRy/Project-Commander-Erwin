@@ -11,8 +11,8 @@ services:
     environment:
       TEMPORAL_ADDRESS: temporal:7233
       MAINTENANCE_MIGRATION_DATABASE_URL: postgresql://erwin:local-postgres@postgres:5432/erwin
-      MAINTENANCE_WRITER_DATABASE_URL: postgresql://maintenance_writer:local-maintenance-writer@postgres:5432/erwin
-      MAINTENANCE_READER_DATABASE_URL: postgresql://maintenance_reader:local-maintenance-reader@postgres:5432/erwin
+      MAINTENANCE_WRITER_DATABASE_URL: postgresql://maintenance_writer:${MAINTENANCE_WRITER_PASSWORD:-local-maintenance-writer}@postgres:5432/erwin
+      MAINTENANCE_READER_DATABASE_URL: postgresql://maintenance_reader:${MAINTENANCE_READER_PASSWORD:-local-maintenance-reader}@postgres:5432/erwin
       MAINTENANCE_BACKUP_ROOT: /backups
       MAINTENANCE_MEMORY_REPOSITORIES: '[{"name":"orchestrator-docs","path":"/memory-repos/orchestrator"}]'
       MAINTENANCE_MIGRATION_PATH: /app/db/010-maintenance-backup-retention.sql
@@ -35,7 +35,7 @@ services:
       - "127.0.0.1:3001:3001"
     environment:
       TEMPORAL_ADDRESS: temporal:7233
-      MAINTENANCE_WRITER_DATABASE_URL: postgresql://maintenance_writer:local-maintenance-writer@postgres:5432/erwin
+      MAINTENANCE_WRITER_DATABASE_URL: postgresql://maintenance_writer:${MAINTENANCE_WRITER_PASSWORD:-local-maintenance-writer}@postgres:5432/erwin
       MAINTENANCE_BACKUP_ROOT: /backups
       MAINTENANCE_API_TOKEN: ${MAINTENANCE_API_TOKEN:-local-maintenance-token}
     volumes:

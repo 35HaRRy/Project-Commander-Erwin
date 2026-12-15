@@ -113,6 +113,8 @@ test('smoke: validates intake and completes the eleven simulated steps once per 
   ]);
   assert.equal(planResponse.body.clarity.status, 'complete');
   assert.equal(planResponse.body.clarity.action, null);
+  const implementationResponse = await request(`/runs/${first.jiraKey}/${first.run}/implementation`);
+  assert.equal(implementationResponse.status, 404);
   await temporalWorkflowResult('exec', '-T', 'temporal', 'temporal', 'workflow', 'result', '--address', 'temporal:7233',
     '--workflow-id', first.workflowId, '--run-id', first.executionId, '--command-timeout', '15s');
   assert.deepEqual(await start(jiraKey, 1), first);

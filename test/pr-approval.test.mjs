@@ -149,6 +149,201 @@ test('pending approval rounds are idempotent for retries and superseded when the
 });
 
 
+
+test('renewed merge readiness keeps requesting approval after repeated stale heads', async () => {
+  const { resolvePrApprovalMergeReadiness } = await import('../dist/pr-approval.js');
+  const validations = [
+    { status: 'stale', detail: 'first approval is stale' },
+    { status: 'stale', detail: 'second approval is stale' },
+    { status: 'merge-ready', approvedRevision: nextHeadSha, approvedBy: 'U123456' },
+  ];
+  let renewals = 0;
+  const result = await resolvePrApprovalMergeReadiness({
+    validate: async () => validations.shift(),
+    renewApproval: async () => {
+      renewals += 1;
+      return { status: 'approved', detail: `approval ${renewals}` };
+    },
+  });
+  assert.equal(result.status, 'merge-ready');
+  assert.equal(result.approvedRevision, nextHeadSha);
+  assert.equal(renewals, 2);
+  assert.equal(validations.length, 0);
+
+  const staleThenRejected = await resolvePrApprovalMergeReadiness({
+    validate: async () => ({ status: 'stale', detail: 'stale' }),
+    renewApproval: async () => ({ status: 'rejected', detail: 'correction was rejected' }),
+  });
+  assert.deepEqual(staleThenRejected, { status: 'rejected', detail: 'correction was rejected' });
+});
+
+function approvalRow(roundOverrides = {}, recordOverrides = {}) {
+  const round = {
+    round: 1,
+    revision: headSha,
+    requestedAt: '2026-12-15T20:00:00.000Z',
+    status: 'rejected',
+    evidence: {},
+    decision: {
+      gate: 'pr-approval', revision: headSha, actor: 'U123456', action: 'reject', reason: 'Fix the rollback', decidedAt: '2026-12-15T20:04:00.000Z',
+    },
+    invalidatedAt: null,
+    invalidationReason: null,
+    ...roundOverrides,
+  };
+  return {
+    workflow_id: run.workflowId,
+    execution_id: run.executionId,
+    status: 'correcting',
+    current_round: 1,
+    pull_request: target,
+    rounds: [round],
+    approved_revision: null,
+    approved_by: null,
+    detail: 'rejected',
+    created_at: new Date(),
+    updated_at: new Date(),
+    ...recordOverrides,
+  };
+}
+
+function implementationRow(overrides = {}) {
+  return {
+    workflow_id: run.workflowId,
+    execution_id: run.executionId,
+    status: 'succeeded',
+    plan_sha256: 'plan-sha',
+    base_ref: 'base-sha',
+    branch: target.branch,
+    detail: 'Native implementation opened PR #42 with red/green TDD evidence',
+    checkpoints: {},
+    dependency: {},
+    model_usage: {},
+    pull_request: { number: target.number, url: target.url, title: target.title },
+    created_at: new Date(),
+    updated_at: new Date(),
+    ...overrides,
+  };
+}
+
+function prApprovalTestPool({ approval = approvalRow(), implementation = implementationRow(), onApprovalSave = null } = {}) {
+  let storedApproval = approval;
+  return {
+    get storedApproval() { return storedApproval; },
+    async query(sql, values = []) {
+      const text = String(sql);
+      if (text.includes('FROM pr_approval_runs')) return { rows: storedApproval ? [storedApproval] : [], rowCount: storedApproval ? 1 : 0 };
+      if (text.includes('FROM implementation_runs')) return { rows: implementation ? [implementation] : [], rowCount: implementation ? 1 : 0 };
+      if (text.includes('INSERT INTO pr_approval_runs')) {
+        storedApproval = {
+          ...storedApproval,
+          status: values[4],
+          current_round: values[5],
+          pull_request: JSON.parse(values[6]),
+          rounds: JSON.parse(values[7]),
+          approved_revision: values[8],
+          approved_by: values[9],
+          detail: values[10],
+        };
+        onApprovalSave?.(storedApproval);
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 1 };
+    },
+  };
+}
+
+async function withGitHubHead(head, callback) {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/pulls/42')) return Response.json({ head: { sha: head } });
+    return new Response('not found', { status: 404 });
+  };
+  try {
+    return await callback();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+test('an unrelated PR push before a rejection correction is not mistaken for the correction', async () => {
+  const { createPrApprovalActivities } = await import('../dist/pr-approval-activities.js');
+  const pool = prApprovalTestPool();
+  const activities = createPrApprovalActivities(pool, {
+    command: process.execPath,
+    repositoryPath: '/definitely/missing-repository',
+    workspaceRoot: '/definitely/missing-workspaces',
+    github: { repository: 'example/project', baseBranch: 'master', token: 'token', apiUrl: 'https://github.example.test/api' },
+  });
+  const outcome = {
+    gate: 'pr-approval', revision: headSha, actor: 'U123456', action: 'reject', reason: 'Fix the rollback', decidedAt: '2026-12-15T20:04:00.000Z',
+  };
+  const result = await withGitHubHead(nextHeadSha, () => activities.correctHumanRejectedNativeChange(
+    run,
+    8,
+    undefined,
+    { record: planRecord() },
+    outcome,
+    'medium',
+  ));
+  assert.notEqual(result.status, 'corrected');
+  assert.match(result.detail, /missing|failed|repository/i);
+});
+
+test('a pending approval round is invalidated when the PR head changes before the supervisor replies', async () => {
+  const { createPrApprovalActivities } = await import('../dist/pr-approval-activities.js');
+  const pendingRound = {
+    round: 1,
+    revision: headSha,
+    requestedAt: '2026-12-15T20:00:00.000Z',
+    status: 'awaiting-decision',
+    evidence: {},
+    decision: null,
+    invalidatedAt: null,
+    invalidationReason: null,
+  };
+  const pool = prApprovalTestPool({
+    approval: approvalRow(pendingRound, { status: 'awaiting-decision', detail: 'awaiting supervisor' }),
+  });
+  const activities = createPrApprovalActivities(pool, {
+    github: { repository: 'example/project', baseBranch: 'master', token: 'token', apiUrl: 'https://github.example.test/api' },
+  });
+  const result = await withGitHubHead(nextHeadSha, () => activities.validateNativePrApprovalRevision(run, headSha));
+  assert.equal(result.status, 'stale');
+  assert.equal(result.currentHeadSha, nextHeadSha);
+  assert.equal(pool.storedApproval.rounds[0].status, 'invalidated');
+  assert.match(pool.storedApproval.rounds[0].invalidationReason, new RegExp(nextHeadSha));
+});
+
+test('validateNativePrApproval invalidates an approved round through the real activity before merge', async () => {
+  const { createPrApprovalActivities } = await import('../dist/pr-approval-activities.js');
+  const approvedRound = {
+    round: 1,
+    revision: headSha,
+    requestedAt: '2026-12-15T20:00:00.000Z',
+    status: 'approved',
+    evidence: {},
+    decision: {
+      gate: 'pr-approval', revision: headSha, actor: 'U123456', action: 'approve', decidedAt: '2026-12-15T20:04:00.000Z',
+    },
+    invalidatedAt: null,
+    invalidationReason: null,
+  };
+  const pool = prApprovalTestPool({
+    approval: approvalRow(approvedRound, {
+      status: 'approved', approved_revision: headSha, approved_by: 'U123456', detail: 'approved',
+    }),
+  });
+  const activities = createPrApprovalActivities(pool, {
+    github: { repository: 'example/project', baseBranch: 'master', token: 'token', apiUrl: 'https://github.example.test/api' },
+  });
+  const result = await withGitHubHead(nextHeadSha, () => activities.validateNativePrApproval(run));
+  assert.equal(result.status, 'stale');
+  assert.equal(result.record.rounds[0].status, 'invalidated');
+  assert.equal(result.record.approvedRevision, headSha);
+  assert.equal(result.record.approvedBy, 'U123456');
+});
+
 test('recording the same accepted approval decision twice is idempotent for activity retries', async () => {
   const {
     createPrApprovalEvidence,

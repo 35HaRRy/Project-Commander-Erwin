@@ -17,6 +17,7 @@ import type { DependencyChange } from './implementation-store';
 import type { NativeImplementationResult } from './implementation';
 import { triageTaskForScheduledFiles } from './scheduler-scope';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
+import { resolvePrApprovalMergeReadiness } from './pr-approval';
 
 const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -62,7 +63,10 @@ const { reviewNativeChange } = proxyActivities<ReturnType<typeof createActivitie
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
-const { prepareNativePrApproval, recordNativePrApprovalDecision, finishNativePrApproval, validateNativePrApproval } =
+const {
+  prepareNativePrApproval, recordNativePrApprovalDecision, finishNativePrApproval, validateNativePrApproval,
+  validateNativePrApprovalRevision,
+} =
   proxyActivities<ReturnType<typeof createActivities>>({
     startToCloseTimeout: '60 seconds',
     retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -123,6 +127,9 @@ function installDecisionHandler(run: RunIdentity) {
     async recording(request: DecisionRequest) {
       await decisions.get(key(request))?.recording;
     },
+    invalidate(request: DecisionRequest) {
+      decisions.delete(key(request));
+    },
   };
 }
 
@@ -142,6 +149,49 @@ async function resolveHumanDecision(
   await registry.recording(request);
   await condition(allHandlersFinished);
   return outcome;
+}
+
+
+async function resolveNativePrApprovalDecision(
+  run: RunIdentity,
+  request: DecisionRequest,
+  supervisor: string,
+  registry: ReturnType<typeof installDecisionHandler>,
+): Promise<{ status: 'decided'; outcome: DecisionOutcome } | { status: 'stale'; detail: string }> {
+  const gate = createDecisionGate(run, request, supervisor, Date.now);
+  registry.register(request, gate);
+  const dayMs = 24 * 60 * 60 * 1000;
+  const pollMs = 5 * 60 * 1000;
+  let reminder = 0;
+  let nextReminderAt = Date.now();
+  for (;;) {
+    const existing = gate.current();
+    if (existing) {
+      await registry.recording(request);
+      await condition(allHandlersFinished);
+      return { status: 'decided', outcome: existing };
+    }
+    const now = Date.now();
+    if (now >= nextReminderAt) {
+      void notifyHumanDecision({ run, request, supervisor, reminder }).catch(() => {
+        log.warn('Could not deliver PR approval notification; the decision remains pending', { reminder });
+      });
+      reminder += 1;
+      nextReminderAt = now + (reminder === 1 ? dayMs : 7 * dayMs);
+    }
+    const decided = await condition(() => gate.current() !== null, pollMs);
+    if (decided) continue;
+    const validation = await validateNativePrApprovalRevision(run, request.revision);
+    if (validation.status === 'current') continue;
+    if (gate.current()) continue;
+    registry.invalidate(request);
+    return {
+      status: 'stale',
+      detail: validation.status === 'stale'
+        ? validation.detail
+        : `The pending PR approval is no longer current: ${validation.detail}`,
+    };
+  }
 }
 
 async function failUnstartedStep(
@@ -368,7 +418,9 @@ async function runNativePrApprovalLoop(
       continue;
     }
 
-    const decision = await resolveHumanDecision(identity, prepared.request, supervisor, registry);
+    const decisionWait = await resolveNativePrApprovalDecision(identity, prepared.request, supervisor, registry);
+    if (decisionWait.status === 'stale') continue;
+    const decision = decisionWait.outcome;
     const recorded = await recordNativePrApprovalDecision(identity, decision);
     if (decision.action === 'approve') {
       return { status: 'approved', detail: recorded.detail };
@@ -565,9 +617,9 @@ async function runBudgetedStep(
     }
 
     if (prApprovalEnabled && step === 'merge-and-deploy' && planning.implementation?.pullRequest) {
-      let readiness = await validateNativePrApproval(identity);
-      if (readiness.status === 'stale') {
-        const renewed = await runNativePrApprovalLoop(
+      const readiness = await resolvePrApprovalMergeReadiness({
+        validate: () => validateNativePrApproval(identity),
+        renewApproval: () => runNativePrApprovalLoop(
           input,
           identity,
           steps.indexOf('human-approval') + 1,
@@ -575,17 +627,14 @@ async function runBudgetedStep(
           registry,
           planning,
           evidenceBaseUrl,
-        );
-        if (renewed.status === 'rejected') {
-          await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
-          return { status: 'rejected' };
-        }
-        readiness = await validateNativePrApproval(identity);
+        ),
+      });
+      if (readiness.status === 'rejected') {
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        return { status: 'rejected' };
       }
       if (readiness.status !== 'merge-ready') {
-        const detail = readiness.status === 'not-approved'
-          ? readiness.detail
-          : 'The approved PR revision is not merge-ready';
+        const detail = readiness.detail || 'The approved PR revision is not merge-ready';
         await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
         throw ApplicationFailure.nonRetryable(detail, 'PrApprovalNotMergeReady');
       }

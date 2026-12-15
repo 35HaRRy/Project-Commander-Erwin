@@ -268,6 +268,37 @@ export type PrApprovalMergeReadiness =
   | { status: 'stale'; approvedRevision: string; approvedBy: string; currentHeadSha: string; detail: string }
   | { status: 'not-approved'; detail: string };
 
+
+export function invalidatePendingPrApprovalRound(
+  record: PrApprovalLoopRecord,
+  revision: string,
+  currentHeadSha: string,
+  now: Date,
+): PrApprovalLoopRecord | null {
+  const round = record.rounds.find((candidate) => candidate.revision === revision && candidate.status === 'awaiting-decision');
+  if (!round) return null;
+  const next = structuredClone(record);
+  const pending = next.rounds.find((candidate) => candidate.round === round.round)!;
+  pending.status = 'invalidated';
+  pending.invalidatedAt = now.toISOString();
+  pending.invalidationReason = `The PR head changed to ${currentHeadSha} before the supervisor decided`;
+  next.status = 'stale';
+  next.detail = `PR approval revision ${revision} was invalidated because the head changed to ${currentHeadSha} before a decision`;
+  return next;
+}
+
+export async function resolvePrApprovalMergeReadiness(input: {
+  validate: () => Promise<PrApprovalMergeReadiness>;
+  renewApproval: () => Promise<{ status: 'approved' | 'rejected'; detail: string }>;
+}): Promise<PrApprovalMergeReadiness | { status: 'rejected'; detail: string }> {
+  for (;;) {
+    const readiness = await input.validate();
+    if (readiness.status !== 'stale') return readiness;
+    const renewed = await input.renewApproval();
+    if (renewed.status === 'rejected') return { status: 'rejected', detail: renewed.detail };
+  }
+}
+
 export function assessPrApprovalMergeReadiness(record: PrApprovalLoopRecord, currentHeadSha: string): PrApprovalMergeReadiness {
   if (record.status === 'stale' && record.approvedRevision && record.approvedBy) {
     return {

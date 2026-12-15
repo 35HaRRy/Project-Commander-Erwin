@@ -20,6 +20,7 @@ import {
   createPrApprovalRequest,
   independentReviewHeadSha,
   invalidateApprovedRevision,
+  invalidatePendingPrApprovalRound,
   latestVerificationHeadSha,
   recordPrApprovalDecision,
   rejectionHandoff,
@@ -195,13 +196,16 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
         reason,
       });
       const currentHeadSha = await githubCiVerificationProvider(github).getCurrentHeadSha(approvalRecord.target);
-      if (currentHeadSha !== outcome.revision) {
+      const correctionMarker = `Human rejection correction for revision ${outcome.revision}`;
+      const correctionStarted = implementation.detail.includes(correctionMarker);
+      if (currentHeadSha !== outcome.revision && correctionStarted) {
         return {
           status: 'corrected',
           headSha: currentHeadSha,
           detail: `The PR head already advanced from rejected revision ${outcome.revision} to ${currentHeadSha}; verification and review will assess it`,
         };
       }
+      const correctionBaseSha = currentHeadSha === outcome.revision || correctionStarted ? outcome.revision : currentHeadSha;
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('Human rejection correction'), 1_000);
       heartbeats.unref();
@@ -227,7 +231,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
           repositoryPath,
           workspaceRoot,
           ref: implementationConfig.ref,
-          correctionHeadSha: outcome.revision,
+          correctionHeadSha: correctionBaseSha,
           environmentFile: implementationConfig.environmentFile,
           protectedBranches: implementationConfig.protectedBranches,
           github,
@@ -261,7 +265,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
               planSha256: produced.record.planSha256,
               baseRef: state.baseRef,
               branch: state.branch,
-              detail: `Human rejection correction ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
+              detail: `${correctionMarker}: ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
               checkpoints: { ...(current?.checkpoints ?? {}), ...state.checkpoints },
               dependency: current?.dependency ?? {},
               modelUsage: { ...(current?.modelUsage ?? {}), ...state.modelUsage },
@@ -274,13 +278,13 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
           planSha256: produced.record.planSha256,
           baseRef: correction.baseRef,
           branch: correction.branch,
-          detail: correction.detail,
+          detail: `${correctionMarker}: ${correction.detail}`,
           checkpoints: correction.checkpoints,
           dependency: correction.dependency,
           modelUsage: correction.modelUsage,
           pullRequest: correction.pullRequest,
         });
-        return correction.status === 'succeeded' && correction.commitSha && correction.commitSha !== outcome.revision
+        return correction.status === 'succeeded' && correction.commitSha && correction.commitSha !== correctionBaseSha
           ? { status: 'corrected', headSha: correction.commitSha, detail: correction.detail }
           : { status: 'not-corrected', headSha: null, detail: 'The human rejection correction did not produce a new PR head commit' };
       } catch (error) {
@@ -290,6 +294,31 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
       } finally {
         clearInterval(heartbeats);
       }
+    },
+
+    async validateNativePrApprovalRevision(
+      run: RunIdentity,
+      revision: string,
+    ): Promise<
+      | { status: 'current'; currentHeadSha: string }
+      | { status: 'stale'; currentHeadSha: string; detail: string }
+      | { status: 'not-pending'; detail: string }
+    > {
+      const record = await approvalStore.read(run);
+      if (!record) return { status: 'not-pending', detail: 'No PR approval record exists.' };
+      const pending = record.rounds.find((round) => round.revision === revision && round.status === 'awaiting-decision');
+      if (!pending) return { status: 'not-pending', detail: `No awaiting PR approval round exists for revision ${revision}` };
+      const github = implementationConfig.github;
+      if (!github) return { status: 'not-pending', detail: 'GitHub CI verification is not configured.' };
+      const currentHeadSha = await githubCiVerificationProvider(github).getCurrentHeadSha(record.target);
+      if (currentHeadSha === revision) return { status: 'current', currentHeadSha };
+      const invalidated = invalidatePendingPrApprovalRound(record, revision, currentHeadSha, new Date());
+      if (invalidated) await approvalStore.save(run, invalidated);
+      return {
+        status: 'stale',
+        currentHeadSha,
+        detail: `The PR head changed from approval revision ${revision} to ${currentHeadSha} before the supervisor decided`,
+      };
     },
 
     async validateNativePrApproval(run: RunIdentity): Promise<ValidatePrApprovalResult> {

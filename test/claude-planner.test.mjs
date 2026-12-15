@@ -35,7 +35,10 @@ test('Claude Code ACP planner reads project code and writes only scoped plan art
   assert.equal(result.sessionId, 'sess-fake-acp-agent');
   assert.equal(result.stopReason, 'end_turn');
   assert.deepEqual(result.output, plan);
-  assert.equal(await readFile(join(cwd, 'specs/PILOT-11/specification.md'), 'utf8'), '# Scoped specification\n');
+  assert.equal(await readFile(join(cwd, 'specs/PILOT-11/specification.md'), 'utf8'), `${plan.specification}\n`);
+  assert.equal(await readFile(join(cwd, 'specs/PILOT-11/acceptance-criteria.md'), 'utf8'), '- A validated plan is stored\n');
+  assert.equal(await readFile(join(cwd, 'specs/PILOT-11/subtasks.md'), 'utf8'), '- implement: src/feature.ts\n');
+  assert.equal(await readFile(join(cwd, 'specs/PILOT-11/intended-files.json'), 'utf8'), '[\n  "src/feature.ts"\n]\n');
   await assert.rejects(() => stat(join(cwd, 'src/evil.ts')));
 });
 

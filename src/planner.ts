@@ -114,13 +114,19 @@ export function validatePlannerOutput(candidate: unknown): TaskPlan {
 }
 
 export function assertPlanUsesStandards(plan: TaskPlan, standards: PlanningStandards): TaskPlan {
+  const headings = plan.specification.split('\n').map((line) => line.trim());
   for (const section of standards.requiredSpecificationSections) {
-    const heading = new RegExp(`(?:^|\n)## ${section.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\s*\n|\s*$)`);
-    if (!heading.test(plan.specification)) {
+    if (!headings.includes(`## ${section}`)) {
       throw new Error(`The Planner specification is missing required specification section ${section}.`);
     }
   }
   return plan;
+}
+
+export function claudePlannerPermitted(task: SimulatedTaskInput | undefined): boolean {
+  const permitted = task?.project?.permittedProviders;
+  if (!permitted) return true;
+  return permitted.some((provider) => provider.trim().toLowerCase() === 'anthropic');
 }
 
 export function plannerWriteScope(jiraKey: string): string[] {
@@ -210,7 +216,8 @@ export function createClaudePlannerPrompt(input: CreateTaskPlanInput): string {
     `Produce a Claude Code implementation plan for Jira Task ${input.jiraKey}.`,
     'Return exactly one JSON object and no Markdown fence or commentary.',
     'The object must contain exactly these keys: specification, acceptanceCriteria, subtasks, intendedFiles.',
-    'Project code is read-only. Do not inspect credentials, do not edit files, and do not run commands.',
+    'Project code is read-only except for the scoped plan artifacts. Do not inspect credentials or run commands.',
+    `Write exactly the four scoped planning artifacts before returning: specs/${input.jiraKey}/specification.md, specs/${input.jiraKey}/acceptance-criteria.md, specs/${input.jiraKey}/subtasks.md and specs/${input.jiraKey}/intended-files.json. Do not edit any other file.`,
     'The specification must include every required section named in standards.requiredSpecificationSections.',
     `Standards: ${stableJson(input.standards)}`,
     `Task: ${stableJson({
@@ -224,6 +231,16 @@ export function createClaudePlannerPrompt(input: CreateTaskPlanInput): string {
     `Clarity resolution: ${stableJson(input.clarity ?? { action: null, answer: null })}`,
     input.planFixture ? `Required subtask fixture: ${stableJson(input.planFixture)}` : 'No subtask fixture was supplied.',
   ].join('\n');
+}
+
+
+export function taskPlanArtifactContents(plan: TaskPlan): Record<string, string> {
+  return {
+    'specification.md': `${plan.specification.trim()}\n`,
+    'acceptance-criteria.md': `${plan.acceptanceCriteria.map((item) => `- ${item}`).join('\n')}\n`,
+    'subtasks.md': `${plan.subtasks.map((subtask) => `- ${subtask.id}: ${(subtask.files ?? []).join(', ')}`).join('\n')}\n`,
+    'intended-files.json': `${JSON.stringify(plan.intendedFiles, null, 2)}\n`,
+  };
 }
 
 export function stableJson(value: unknown): string {

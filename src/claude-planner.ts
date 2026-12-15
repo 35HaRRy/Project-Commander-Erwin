@@ -1,7 +1,7 @@
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
-import { plannerWriteScope, validatePlannerOutput, type TaskPlan } from './planner';
+import { plannerWriteScope, taskPlanArtifactContents, validatePlannerOutput, type TaskPlan } from './planner';
 
 export interface ClaudeCodePlannerOptions {
   command: string;
@@ -67,6 +67,24 @@ function lineWindow(content: string, params: Record<string, unknown>): string {
   return lines.slice(line - 1, limit === undefined ? undefined : line - 1 + limit).join('\n');
 }
 
+
+async function writeScopedPlanFile(cwd: string, jiraKey: string, rel: string, content: string): Promise<void> {
+  const root = await realpath(cwd);
+  if (!plannerWriteScope(jiraKey).includes(rel)) {
+    throw new Error(`${rel} is outside the Planner write scope for specs/${jiraKey}/.`);
+  }
+  const path = resolve(cwd, rel);
+  const parent = dirname(path);
+  await mkdir(parent, { recursive: true });
+  const realParent = await realpath(parent);
+  if (!insidePath(root, realParent)) throw new Error('The Planner write parent escapes the project workspace.');
+  const existing = await lstat(path).catch(() => null);
+  if (existing?.isSymbolicLink() || (existing?.nlink ?? 0) > 1) {
+    throw new Error('The Planner write target must not be a link.');
+  }
+  await writeFile(path, content, 'utf8');
+}
+
 function plannerFileSystemHandlers(cwd: string, jiraKey: string, currentSessionId: () => string) {
   return {
     async 'fs/read_text_file'(params: unknown) {
@@ -81,25 +99,17 @@ function plannerFileSystemHandlers(cwd: string, jiraKey: string, currentSessionI
       return { content: lineWindow(content, isObject(params) ? params : {}) };
     },
     async 'fs/write_text_file'(params: unknown) {
-      const root = await realpath(cwd);
       const requested = requestPath(params, currentSessionId());
       if (!isObject(params) || typeof params.content !== 'string' || params.content.length > 100_000) {
         throw new AcpRpcError(-32602, 'A planner file write needs text content of at most 100000 characters.');
       }
       const path = resolve(requested);
       const rel = relative(resolve(cwd), path).split(sep).join('/');
-      if (!plannerWriteScope(jiraKey).includes(rel)) {
-        throw new AcpRpcError(-32000, `${rel} is outside the Planner write scope for specs/${jiraKey}/.`);
+      try {
+        await writeScopedPlanFile(cwd, jiraKey, rel, params.content);
+      } catch (error) {
+        throw new AcpRpcError(-32000, error instanceof Error ? error.message : String(error));
       }
-      const parent = dirname(path);
-      await mkdir(parent, { recursive: true });
-      const realParent = await realpath(parent);
-      if (!insidePath(root, realParent)) throw new AcpRpcError(-32000, 'The Planner write parent escapes the project workspace.');
-      const existing = await lstat(path).catch(() => null);
-      if (existing?.isSymbolicLink() || (existing?.nlink ?? 0) > 1) {
-        throw new AcpRpcError(-32000, 'The Planner write target must not be a link.');
-      }
-      await writeFile(path, params.content, 'utf8');
       return {};
     },
   };
@@ -152,6 +162,9 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
       prompt: [{ type: 'text', text: options.prompt }],
     }, options.timeoutMs ?? 120_000);
     const output = validatePlannerOutput(parsePlanJson(responseText));
+    for (const [file, content] of Object.entries(taskPlanArtifactContents(output))) {
+      await writeScopedPlanFile(options.cwd, options.jiraKey, `specs/${options.jiraKey}/${file}`, content);
+    }
     return {
       output,
       sessionId,

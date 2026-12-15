@@ -9,7 +9,7 @@ import { TriageRoutingError } from './triage';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import { createTriageRunner, pgTriageStore } from './triage-store';
 import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment } from './readiness';
-import { assertPlanUsesStandards, createClaudePlannerPrompt, createTaskPlan, type ClarityResolution } from './planner';
+import { assertPlanUsesStandards, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { runClaudeCodePlanner } from './claude-planner';
 import type { ExecutionModeDecision, TriageOutcome } from './triage';
@@ -100,6 +100,11 @@ export function createActivities(
           : null,
         answer: clarity.decision?.action === 'grill' ? clarity.decision.reason ?? null : null,
       };
+      if (plannerConfig.command && !claudePlannerPermitted(task)) {
+        const detail = "The project does not permit anthropic for Claude Code planning";
+        await recordOutcome(pool, run, index, 'failed', detail);
+        throw ApplicationFailure.nonRetryable(detail, 'PlannerProviderNotPermitted');
+      }
       const input = { jiraKey: run.jiraKey, task, standards, clarity: resolution, planFixture };
       let plan;
       let plannerMode: 'acp' | 'simulated' = 'simulated';

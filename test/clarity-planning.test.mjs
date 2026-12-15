@@ -133,6 +133,50 @@ test('task plan store persists one immutable validated plan per Run with applied
 });
 
 
+test('planner standards enforcement accepts heading whitespace and rejects plural lookalikes', async () => {
+  const { assertPlanUsesStandards, createTaskPlan } = await import('../dist/planner.js');
+  const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const standards = resolvePlanningStandards();
+  const plan = createTaskPlan({ jiraKey, task: completeTask, standards });
+  const spaced = { ...plan, specification: plan.specification.replace('## Goal\n', '## Goal   \n') };
+  assert.equal(assertPlanUsesStandards(spaced, standards), spaced);
+  assert.throws(() => assertPlanUsesStandards({
+    ...plan,
+    specification: plan.specification.replace('## Goal\n', '## Goals\n'),
+  }, standards), /missing required specification section Goal/);
+});
+
+test('Claude planning is refused when the project excludes anthropic', async () => {
+  const { createActivities } = await import('../dist/activities.js');
+  const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const standards = resolvePlanningStandards();
+  const queries = [];
+  const pool = { query: async (text, params) => { queries.push({ text, params }); return { rows: [] }; } };
+  const activities = createActivities(pool, undefined, { command: '/definitely/not/a/planner' });
+  const task = { ...completeTask, project: { permittedProviders: ['openai'] } };
+  const run = { jiraKey, run: 2, workflowId: `lead/${jiraKey}/2`, executionId: 'exec-provider' };
+  const clarity = { assessment: { status: 'complete', missing: [], standards, summary: 'complete' } };
+
+  await assert.rejects(
+    () => activities.produceTaskPlan(run, 3, task, undefined, clarity),
+    (error) => error.type === 'PlannerProviderNotPermitted',
+  );
+  assert.equal(queries.length, 2);
+  assert.match(String(queries[1].params.at(-1)), /does not permit anthropic/i);
+});
+
+test('the Claude planner prompt requires the four scoped artifacts without forbidding them', async () => {
+  const { createClaudePlannerPrompt } = await import('../dist/planner.js');
+  const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const prompt = createClaudePlannerPrompt({ jiraKey, task: completeTask, standards: resolvePlanningStandards() });
+  assert.match(prompt, /write exactly the four scoped planning artifacts/i);
+  assert.match(prompt, /specs\/PILOT-11\/specification\.md/);
+  assert.match(prompt, /specs\/PILOT-11\/acceptance-criteria\.md/);
+  assert.match(prompt, /specs\/PILOT-11\/subtasks\.md/);
+  assert.match(prompt, /specs\/PILOT-11\/intended-files\.json/);
+  assert.doesNotMatch(prompt, /do not edit files/i);
+});
+
 test('planner standards enforcement rejects output missing a project-required specification section', async () => {
   const { assertPlanUsesStandards, createTaskPlan } = await import('../dist/planner.js');
   const { resolvePlanningStandards } = await import('../dist/readiness.js');

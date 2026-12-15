@@ -109,15 +109,18 @@ function memoryStore(initial = []) {
 }
 
 function scaffoldClient({ baseFiles = {}, branchFiles = {}, pullRequest = null } = {}) {
+  const baseBranch = 'pc-erwin/onboard/second';
   const state = {
     baseFiles: { ...baseFiles },
     branchFiles: { ...branchFiles },
     pullRequest,
+    pullRequests: {},
+    nextPrNumber: 17,
     createBranchCalls: 0,
     upsertCalls: [],
     createPrCalls: 0,
-    resetCalls: 0,
   };
+  if (pullRequest) state.pullRequests[baseBranch] = pullRequest;
   const client = {
     async defaultBranch() {
       return { name: 'main', sha: 'a'.repeat(40) };
@@ -129,24 +132,23 @@ function scaffoldClient({ baseFiles = {}, branchFiles = {}, pullRequest = null }
       state.createBranchCalls++;
       return 'created';
     },
-    async resetBranch() {
-      state.resetCalls = (state.resetCalls ?? 0) + 1;
-      state.branchFiles = {};
-    },
     async upsertFile(path, content) {
       state.upsertCalls.push(path);
       state.branchFiles[path] = content;
       return 'created';
     },
-    async findPullRequest() {
-      return state.pullRequest;
+    async findPullRequest(branch) {
+      return state.pullRequests[branch] ?? null;
     },
     async createPullRequest({ branch, title }) {
       state.createPrCalls++;
-      state.pullRequest = {
-        number: 17, url: 'https://github.example/pr/17', state: 'open', merged: false, branch, title,
+      const number = state.nextPrNumber++;
+      const created = {
+        number, url: `https://github.example/pr/${number}`, state: 'open', merged: false, branch, title,
       };
-      return state.pullRequest;
+      state.pullRequests[branch] = created;
+      state.pullRequest ??= created;
+      return created;
     },
   };
   return { client, state };
@@ -272,7 +274,7 @@ test('repeated onboarding reuses the scaffolding PR and enables intake only afte
   assert.equal(state.upsertCalls.length, Object.keys(state.branchFiles).length);
 
   state.baseFiles = { ...state.branchFiles };
-  state.pullRequest = { ...state.pullRequest, state: 'closed', merged: true };
+  Object.assign(state.pullRequest, { state: 'closed', merged: true });
   const ready = await onboardProject(project, deps);
   assert.equal(ready.status, 'ready');
   assert.equal(ready.intakeEnabled, true);
@@ -451,10 +453,6 @@ test('GitHub scaffolding client uses repository-scoped idempotent API operations
     if (path === '/repos/example/second/git/refs' && options.method === 'POST') {
       return Response.json({ ref: options.body ? JSON.parse(options.body).ref : undefined }, { status: 201 });
     }
-    if (path === '/repos/example/second/git/refs/heads/pc-erwin/onboard/second' && options.method === 'PATCH') {
-      assert.deepEqual(JSON.parse(options.body), { sha: 'a'.repeat(40), force: true });
-      return Response.json({ ref: 'refs/heads/pc-erwin/onboard/second' });
-    }
     if (path.startsWith('/repos/example/second/pulls') && options.method === 'GET') {
       return Response.json(pulls);
     }
@@ -473,7 +471,6 @@ test('GitHub scaffolding client uses repository-scoped idempotent API operations
   assert.deepEqual(await client.defaultBranch(), { name: 'main', sha: 'a'.repeat(40) });
   assert.equal(await client.getFile('docs/standards/workflow.md', 'main'), null);
   assert.equal(await client.createBranch('pc-erwin/onboard/second', 'a'.repeat(40)), 'created');
-  await client.resetBranch('pc-erwin/onboard/second', 'a'.repeat(40));
   await client.createPullRequest({ branch: 'pc-erwin/onboard/second', base: 'main', title: 'Onboard', body: 'Body' });
   assert.equal(JSON.stringify(requests).includes('fixture-token'), false);
 });
@@ -486,7 +483,7 @@ test('onboarding keeps the reviewable PR in the lifecycle record after its files
   const deps = { store, scaffold: client, inspect: async () => readyResult(true) };
   await onboardProject(project, deps);
   state.baseFiles = { ...state.branchFiles };
-  state.pullRequest = { ...state.pullRequest, state: 'closed', merged: true };
+  Object.assign(state.pullRequest, { state: 'closed', merged: true });
   const ready = await onboardProject(project, deps);
   assert.equal(ready.status, 'ready');
   assert.equal(ready.scaffoldState, 'already-present');
@@ -537,10 +534,11 @@ test('an old merged scaffold PR does not complete onboarding while required file
   const project = parseProjectLifecycleSettings(baseSettings);
   const deps = { store, scaffold: client, inspect: async () => readyResult(true) };
   await onboardProject(project, deps);
-  state.pullRequest = { ...state.pullRequest, state: 'closed', merged: true };
+  Object.assign(state.pullRequest, { state: 'closed', merged: true });
   const repeat = await onboardProject(project, deps);
   assert.equal(state.createPrCalls, 2);
-  assert.equal(state.resetCalls, 1);
+  assert.equal(state.pullRequests['pc-erwin/onboard/second'].merged, true);
+  assert.equal(state.pullRequests['pc-erwin/onboard/second/17'].state, 'open');
   assert.equal(repeat.status, 'scaffolding');
   assert.equal(repeat.intakeEnabled, false);
   assert.equal(records.get('SECOND').intakeEnabled, false);

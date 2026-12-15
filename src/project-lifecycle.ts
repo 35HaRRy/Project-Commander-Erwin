@@ -67,7 +67,6 @@ export interface ScaffoldClient {
   defaultBranch(): Promise<{ name: string; sha: string }>;
   getFile(path: string, ref: string): Promise<string | null>;
   createBranch(branch: string, sha: string): Promise<'created' | 'exists'>;
-  resetBranch(branch: string, sha: string): Promise<void>;
   upsertFile(path: string, content: string, branch: string, message: string): Promise<'created' | 'updated' | 'unchanged'>;
   findPullRequest(branch: string): Promise<ScaffoldPullRequest | null>;
   createPullRequest(input: {
@@ -294,10 +293,17 @@ export async function ensureScaffoldingPullRequest(
   }
   if (!missingFiles.length) return { state: 'already-present', pullRequest: null, missingFiles };
 
-  const branch = scaffoldBranch(project);
+  const baseBranch = scaffoldBranch(project);
+  let branch = baseBranch;
   let pullRequest = await client.findPullRequest(branch);
+  const replacementBranches = new Set([branch]);
+  while (pullRequest?.merged) {
+    branch = `${baseBranch}/${pullRequest.number}`;
+    if (replacementBranches.has(branch)) throw new Error('Scaffolding pull request replacement did not produce a new branch.');
+    replacementBranches.add(branch);
+    pullRequest = await client.findPullRequest(branch);
+  }
   await client.createBranch(branch, base.sha);
-  if (pullRequest?.merged) await client.resetBranch(branch, base.sha);
   for (const path of missingFiles) {
     if (await client.getFile(path, base.name) !== null) continue;
     const branchContent = await client.getFile(path, branch);
@@ -315,12 +321,7 @@ export async function ensureScaffoldingPullRequest(
       'Existing project files are preserved; this PR creates only files absent from the default branch.',
     ].join('\n'),
   };
-  if (pullRequest?.merged) {
-    pullRequest = await client.createPullRequest(pullRequestInput);
-    if (pullRequest.merged) throw new Error('A replacement scaffolding pull request could not be opened.');
-  } else if (!pullRequest) {
-    pullRequest = await client.createPullRequest(pullRequestInput);
-  }
+  if (!pullRequest) pullRequest = await client.createPullRequest(pullRequestInput);
   if (pullRequest.state === 'open') return { state: 'open', pullRequest, missingFiles };
   if (pullRequest.merged) throw new Error('A replacement scaffolding pull request could not be opened.');
   return { state: 'closed-unmerged', pullRequest, missingFiles };

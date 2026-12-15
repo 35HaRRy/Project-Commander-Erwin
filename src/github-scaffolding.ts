@@ -121,10 +121,6 @@ export function createGitHubScaffoldingClient(options: GitHubScaffoldingOptions)
       }
     },
 
-    async resetBranch(branch, sha) {
-      await request(`${repoPath}/git/refs/heads/${branch}`, 'PATCH', { sha, force: true });
-    },
-
     async upsertFile(path, content, branch, message) {
       const existing = await readContent(path, branch);
       if (existing?.content === content) return 'unchanged';

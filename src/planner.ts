@@ -194,6 +194,28 @@ export function createTaskPlan(input: CreateTaskPlanInput): TaskPlan {
   return validatePlannerOutput({ specification, acceptanceCriteria, subtasks, intendedFiles });
 }
 
+export function createClaudePlannerPrompt(input: CreateTaskPlanInput): string {
+  const task = input.task ?? {};
+  return [
+    `Produce a Claude Code implementation plan for Jira Task ${input.jiraKey}.`,
+    'Return exactly one JSON object and no Markdown fence or commentary.',
+    'The object must contain exactly these keys: specification, acceptanceCriteria, subtasks, intendedFiles.',
+    'Project code is read-only. Do not inspect credentials, do not edit files, and do not run commands.',
+    'The specification must include every required section named in standards.requiredSpecificationSections.',
+    `Standards: ${stableJson(input.standards)}`,
+    `Task: ${stableJson({
+      title: task.title ?? null,
+      description: task.description ?? null,
+      acceptanceCriteria: task.acceptanceCriteria ?? [],
+      labels: task.labels ?? [],
+      workType: task.workType ?? null,
+      affectedPaths: task.affectedPaths ?? [],
+    })}`,
+    `Clarity resolution: ${stableJson(input.clarity ?? { action: null, answer: null })}`,
+    input.planFixture ? `Required subtask fixture: ${stableJson(input.planFixture)}` : 'No subtask fixture was supplied.',
+  ].join('\n');
+}
+
 export function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
   if (isObject(value)) {

@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { Pool } from 'pg';
-import { createActivities } from './activities';
+import { createActivities, type PlannerActivityConfig } from './activities';
 import { taskQueue } from './contracts';
 import { decisionStore } from './decision-store';
 import { createJiraActivities } from './jira-activities';
@@ -46,6 +46,33 @@ function slackActivities({ N8N_DECISION_URL, N8N_DECISION_TOKEN }: NodeJS.Proces
   return createSlackActivities({ url: url.href, token: N8N_DECISION_TOKEN });
 }
 
+function plannerConfig(env: NodeJS.ProcessEnv): PlannerActivityConfig {
+  const command = env.CLAUDE_CODE_ACP_COMMAND;
+  if (!command) return {};
+  let args: string[] = [];
+  if (env.CLAUDE_CODE_ACP_ARGS) {
+    const parsed = JSON.parse(env.CLAUDE_CODE_ACP_ARGS) as unknown;
+    if (!Array.isArray(parsed) || parsed.some((arg) => typeof arg !== 'string')) {
+      throw new Error('CLAUDE_CODE_ACP_ARGS must be a JSON array of strings.');
+    }
+    args = parsed;
+  }
+  const childEnv: NodeJS.ProcessEnv = {
+    PATH: env.PATH ?? '',
+    HOME: env.HOME ?? '/tmp',
+  };
+  for (const key of (env.CLAUDE_CODE_ACP_ENV ?? '').split(',').map((item) => item.trim()).filter(Boolean)) {
+    if (!/^[A-Z][A-Z0-9_]{0,99}$/.test(key)) throw new Error(`Invalid CLAUDE_CODE_ACP_ENV entry ${key}.`);
+    if (env[key] !== undefined) childEnv[key] = env[key];
+  }
+  return {
+    command,
+    args,
+    cwd: env.CLAUDE_CODE_ACP_WORKSPACE ?? process.cwd(),
+    env: childEnv,
+  };
+}
+
 async function main() {
   const connection = await NativeConnection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -57,7 +84,8 @@ async function main() {
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       activities: {
-        ...createActivities(pool, bundleLoader(process.env)), ...jiraActivities(pool, process.env), recordHumanDecision,
+        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env)),
+        ...jiraActivities(pool, process.env), recordHumanDecision,
         ...slackActivities(process.env),
       },
     });

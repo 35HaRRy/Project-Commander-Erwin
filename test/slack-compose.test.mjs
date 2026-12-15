@@ -63,18 +63,19 @@ async function until(read, predicate) {
 }
 
 const json = async (url) => (await fetch(url, { signal: AbortSignal.timeout(5_000) })).json();
-const start = async (run) => {
+const startRun = async (body) => {
   const response = await fetch(`${api}/simulated-runs`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jiraKey: 'DEMO-7', run, decision: {
-      gate: 'human-approval', revision: 'rev-new', reason: 'Review revised evidence',
-      evidenceUrl: 'https://example.com/decision', actions: ['approve', 'reject'],
-    } }),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(5_000),
   });
   assert.equal(response.status, 202, await response.clone().text());
   return response.json();
 };
+const start = async (run) => startRun({ jiraKey: 'DEMO-7', run, decision: {
+  gate: 'human-approval', revision: 'rev-new', reason: 'Review revised evidence',
+  evidenceUrl: 'https://example.com/decision', actions: ['approve', 'reject'],
+} });
 
 async function interact(payload) {
   const raw = new URLSearchParams({ payload: JSON.stringify({
@@ -222,4 +223,82 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   assert.equal(intakeReservation.reservedCostMicros, 7_500);
   assert.equal(intakeReservation.actualCostMicros, 7_500);
   assert.ok(budgetRun.executionId);
+
+  const missingTask = {
+    title: 'Add a planner readiness probe',
+    workType: 'standard-feature',
+  };
+  const startAsIsRun = await startRun({ jiraKey: 'CLARIFY-S', run: 1, task: missingTask });
+  assert.ok(startAsIsRun.executionId);
+  state = await until(() => json(fake), (row) => row.deliveries.length >= 6);
+  const clarityDelivery = state.deliveries.at(-1);
+  assert.match(clarityDelivery.text, /CLARIFY-S.*Definition of Ready is missing description, acceptanceCriteria/);
+  const clarityButtons = clarityDelivery.blocks.find(({ type }) => type === 'actions').elements;
+  assert.deepEqual(clarityButtons.map(({ action_id }) => action_id), ['decision:grill', 'decision:start-as-is']);
+  const clarityEvents = () => json(`${api}/simulated-runs/CLARIFY-S/1/events`);
+  assert.equal((await clarityEvents()).at(-1).step, 'clarity-gate');
+  assert.equal((await clarityEvents()).at(-1).outcome, 'started');
+  const startAsIs = await click(clarityButtons[1]);
+  assert.equal(startAsIs.status, 200, await startAsIs.text());
+  const startAsIsPlan = await until(() => json(`${api}/runs/CLARIFY-S/1/plan`), (row) => row.jiraKey === 'CLARIFY-S');
+  assert.equal(startAsIsPlan.clarity.status, 'missing-information');
+  assert.equal(startAsIsPlan.clarity.action, 'start-as-is');
+  assert.equal(startAsIsPlan.clarity.answer, null);
+  assert.match(startAsIsPlan.plan.specification, /start as is/i);
+  await until(clarityEvents, (rows) => rows.at(-1)?.step === 'close' && rows.at(-1)?.outcome === 'succeeded');
+
+  const grilledRun = await startRun({ jiraKey: 'CLARIFY-G', run: 1, task: missingTask });
+  state = await until(() => json(fake), (row) => row.deliveries.length >= 7);
+  const grillButton = state.deliveries.at(-1).blocks.find(({ type }) => type === 'actions').elements[0];
+  const openedGrill = await click(grillButton);
+  assert.equal(openedGrill.status, 200, await openedGrill.text());
+  state = await until(() => json(fake), (row) => row.modals.length === 2);
+  const grillView = {
+    ...state.modals[1].view,
+    state: { values: { reason: { reason: { value: 'Scope: readiness only. Acceptance: a validated plan is stored.' } } } },
+  };
+  const grilled = await interact({ type: 'view_submission', view: grillView });
+  assert.equal(grilled.status, 200, await grilled.text());
+  const grilledPlan = await until(() => json(`${api}/runs/CLARIFY-G/1/plan`), (row) => row.jiraKey === 'CLARIFY-G');
+  assert.equal(grilledPlan.clarity.action, 'grill');
+  assert.equal(grilledPlan.clarity.answer, 'Scope: readiness only. Acceptance: a validated plan is stored.');
+  assert.match(grilledPlan.plan.specification, /readiness only/);
+  const grillAudit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT actor, action, reason FROM human_decisions WHERE jira_key = 'CLARIFY-G' AND gate = 'clarity-gate'");
+  assert.equal(grillAudit.trim(), 'U123456|grill|Scope: readiness only. Acceptance: a validated plan is stored.');
+  assert.ok(grilledRun.executionId);
+
+  const riskyRun = await startRun({
+    jiraKey: 'RISK-PLAN', run: 1,
+    task: {
+      title: 'Rotate payment webhook secret',
+      description: 'Plan the secret rotation without exposing credential material.',
+      acceptanceCriteria: ['The risky plan waits for supervisor approval before implementation'],
+      labels: ['risk'],
+      affectedPaths: ['src/payments/webhook.ts'],
+      workType: 'standard-feature',
+    },
+  });
+  state = await until(() => json(fake), (row) => row.deliveries.length >= 8);
+  const planDelivery = state.deliveries.at(-1);
+  assert.match(planDelivery.text, /RISK-PLAN.*Risk-labelled Task plan/);
+  const riskEvents = () => json(`${api}/simulated-runs/RISK-PLAN/1/events`);
+  const waitingRows = await until(riskEvents, (rows) =>
+    rows.some(({ step, outcome }) => step === 'plan' && outcome === 'started'));
+  assert.ok(!waitingRows.some(({ step }) => step === 'implement'));
+  const approvePlan = planDelivery.blocks.find(({ type }) => type === 'actions').elements[0];
+  const approvedPlan = await click(approvePlan);
+  assert.equal(approvedPlan.status, 200, await approvedPlan.text());
+  await until(riskEvents, (rows) => rows.at(-1)?.step === 'close' && rows.at(-1)?.outcome === 'succeeded');
+  const riskRows = await riskEvents();
+  const implementIndex = riskRows.findIndex(({ step }) => step === 'implement');
+  const planApprovalAudit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT actor, action FROM human_decisions WHERE jira_key = 'RISK-PLAN' AND gate = 'plan-approval'");
+  assert.equal(planApprovalAudit.trim(), 'U123456|approve');
+  assert.ok(implementIndex >= 0);
+  assert.ok(riskRows.slice(0, implementIndex).every(({ step }) => step !== 'implement'));
+  const riskPlan = await json(`${api}/runs/RISK-PLAN/1/plan`);
+  assert.equal(riskPlan.plannerAgent, 'claude-code');
+  assert.equal(riskPlan.appliedStandards.requireAcceptanceCriteria, true);
+  assert.ok(riskyRun.executionId);
 });

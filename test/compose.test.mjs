@@ -98,6 +98,21 @@ test('smoke: validates intake and completes the eleven simulated steps once per 
   assert.deepEqual(first, second);
   const rows = await until(() => events(first), (timeline) => timeline.length >= 22);
   verifyTimeline(rows, first);
+  const planResponse = await request(`/runs/${first.jiraKey}/${first.run}/plan`);
+  assert.equal(planResponse.status, 200);
+  assert.equal(planResponse.body.plannerAgent, 'claude-code');
+  assert.equal(planResponse.body.plannerMode, 'simulated');
+  assert.deepEqual(Object.keys(planResponse.body.plan).sort(), [
+    'acceptanceCriteria', 'intendedFiles', 'specification', 'subtasks',
+  ]);
+  assert.deepEqual(planResponse.body.writeScope, [
+    `specs/${first.jiraKey}/specification.md`,
+    `specs/${first.jiraKey}/acceptance-criteria.md`,
+    `specs/${first.jiraKey}/subtasks.md`,
+    `specs/${first.jiraKey}/intended-files.json`,
+  ]);
+  assert.equal(planResponse.body.clarity.status, 'complete');
+  assert.equal(planResponse.body.clarity.action, null);
   await temporalWorkflowResult('exec', '-T', 'temporal', 'temporal', 'workflow', 'result', '--address', 'temporal:7233',
     '--workflow-id', first.workflowId, '--run-id', first.executionId, '--command-timeout', '15s');
   assert.deepEqual(await start(jiraKey, 1), first);
@@ -206,7 +221,10 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
     plan: { subtasks: [{ id: 's1', files: ['src/payments/webhook.ts'] }] },
   });
   assert.equal(riskyRun.status, 202);
-  await until(() => events(riskyRun.body), (timeline) => timeline.length >= 22);
+  const riskyRows = await until(() => events(riskyRun.body), (timeline) =>
+    timeline.some(({ step, outcome }) => step === 'plan' && outcome === 'failed'));
+  assert.ok(!riskyRows.some(({ step }) => step === 'implement'));
+  assert.match(riskyRows.at(-1).detail, /requires human approval.*no supervisor/i);
 
   const riskyTriage = await request(`/runs/${riskyRun.body.jiraKey}/${riskyRun.body.run}/triage`);
   assert.equal(riskyTriage.status, 200);

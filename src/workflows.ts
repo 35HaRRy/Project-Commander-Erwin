@@ -2,16 +2,20 @@ import {
   allHandlersFinished, ApplicationFailure, condition, defineSignal, defineUpdate, log, patched, proxyActivities,
   setHandler, workflowInfo,
 } from '@temporalio/workflow';
-import type { createActivities } from './activities';
+import type { createActivities, ProducedTaskPlan } from './activities';
 import { jiraDeliverySignal, steps, type RunIdentity, type RunKey, type Simulation, type Step } from './contracts';
 import type { decisionStore } from './decision-store';
 import {
-  createDecisionGate, decisionUpdateName, waitForDecision, type DecisionNotification, type DecisionReply,
-  type DecisionRequest, type DecisionResult,
+  createDecisionGate, decisionUpdateName, waitForDecision, type DecisionNotification, type DecisionOutcome,
+  type DecisionReply, type DecisionRequest, type DecisionResult,
 } from './human-decision';
 import type { createJiraActivities } from './jira-activities';
+import type { ReadinessAssessment } from './readiness';
+import type { TriageOutcome } from './triage';
 
-const { simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
+const {
+  evaluateClarity, failClarity, failTaskPlan, finishClarity, finishTaskPlan, produceTaskPlan, simulateStep,
+} = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
   heartbeatTimeout: '20 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -151,6 +155,42 @@ async function reserveWithBudgetApproval(
   }
 }
 
+interface PlanningState {
+  clarity?: { assessment: ReadinessAssessment; decision?: DecisionOutcome };
+  triageOutcome?: TriageOutcome;
+  plan?: ProducedTaskPlan;
+}
+
+type StepExecution = {
+  status: 'continue' | 'rejected';
+  clarity?: PlanningState['clarity'];
+  triageOutcome?: TriageOutcome;
+  plan?: ProducedTaskPlan;
+};
+
+function clarityDecisionRequest(identity: RunIdentity, assessment: ReadinessAssessment): DecisionRequest {
+  const fields = assessment.missing.map(({ field }) => field);
+  const questions = assessment.missing.map(({ question }) => question).join(' ');
+  const reason = `Definition of Ready is missing ${fields.join(', ')}. Choose Grill to answer the readiness questions or Start as is. Questions: ${questions}`;
+  return {
+    gate: 'clarity-gate',
+    revision: fields.join('-').slice(0, 120) || 'complete',
+    reason: reason.slice(0, 500),
+    evidenceUrl: `https://example.com/pc-erwin/clarity/${encodeURIComponent(identity.jiraKey)}/${identity.run}`,
+    actions: ['grill', 'start-as-is'],
+  };
+}
+
+function planApprovalRequest(identity: RunIdentity, produced: ProducedTaskPlan): DecisionRequest {
+  return {
+    gate: 'plan-approval',
+    revision: produced.record.planSha256,
+    reason: `Risk-labelled Task plan ${produced.record.planSha256.slice(0, 12)} is ready. Approval is required before implementation.`,
+    evidenceUrl: `https://example.com/pc-erwin/plans/${encodeURIComponent(identity.jiraKey)}/${identity.run}/${produced.record.planSha256}`,
+    actions: ['approve', 'reject'],
+  };
+}
+
 async function runBudgetedStep(
   input: Simulation,
   identity: RunIdentity,
@@ -158,7 +198,9 @@ async function runBudgetedStep(
   step: Step,
   supervisor: string | undefined,
   registry: ReturnType<typeof installDecisionHandler>,
-): Promise<'continue' | 'rejected'> {
+  planningEnabled: boolean,
+  planning: PlanningState,
+): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
   await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry);
   try {
@@ -167,15 +209,57 @@ async function runBudgetedStep(
       const decision = await resolveHumanDecision(identity, input.decision, supervisor, registry);
       await finishSimulatedDecision(identity, index, decision);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
-      return decision.action === 'reject' ? 'rejected' : 'continue';
+      return { status: decision.action === 'reject' ? 'rejected' : 'continue' };
     }
-    await simulateStep(identity, index, step, scenario, input.task, input.plan);
+
+    if (planningEnabled && step === 'clarity-gate') {
+      const evaluated = await evaluateClarity(identity, index, input.task);
+      if (!evaluated.waiting) {
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        return { status: 'continue', clarity: { assessment: evaluated.assessment } };
+      }
+      if (!supervisor) {
+        const detail = 'Definition of Ready is incomplete and no supervisor is configured to choose grilling or starting as is';
+        await failClarity(identity, index, detail);
+        throw ApplicationFailure.nonRetryable(detail, 'ClaritySupervisorUnavailable');
+      }
+      const decision = await resolveHumanDecision(
+        identity, clarityDecisionRequest(identity, evaluated.assessment), supervisor, registry,
+      );
+      const clarity = await finishClarity(identity, index, evaluated.assessment, decision);
+      await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+      return { status: 'continue', clarity };
+    }
+
+    if (planningEnabled && step === 'plan') {
+      if (!planning.clarity) {
+        throw ApplicationFailure.nonRetryable('The clarity gate did not produce a planning context', 'PlanningContextMissing');
+      }
+      const produced = await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity);
+      let approval: DecisionOutcome | undefined;
+      if (planning.triageOutcome?.risk.requiresPlanApproval === true) {
+        if (!supervisor) {
+          const detail = 'Risk-labelled Task plan requires human approval, but no supervisor is configured';
+          await failTaskPlan(identity, index, detail);
+          throw ApplicationFailure.nonRetryable(detail, 'PlanApprovalSupervisorUnavailable');
+        }
+        approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced), supervisor, registry);
+      }
+      await finishTaskPlan(identity, index, produced, approval);
+      await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+      return {
+        status: approval?.action === 'reject' ? 'rejected' : 'continue',
+        plan: produced,
+      };
+    }
+
+    const output = await simulateStep(identity, index, step, scenario, input.task, input.plan);
+    await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+    return { status: 'continue', triageOutcome: output?.triageOutcome };
   } catch (error) {
     await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
     throw error;
   }
-  await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
-  return 'continue';
 }
 
 async function runUnbudgetedStep(
@@ -201,12 +285,17 @@ export async function lead(input: Simulation, supervisor?: string): Promise<void
   const identity = { jiraKey: input.jiraKey, run: input.run, workflowId, executionId: runId };
   const registry = installDecisionHandler(identity);
   const budgeted = patched('task-step-budget-reservations');
+  const planningEnabled = patched('clarity-gate-and-task-planning');
+  const planning: PlanningState = {};
   for (const [index, step] of steps.entries()) {
     const stepNumber = index + 1;
-    const result = budgeted
-      ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry)
-      : await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry);
-    if (result === 'rejected') return;
+    const execution = budgeted
+      ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, planning)
+      : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
+    if (execution.clarity) planning.clarity = execution.clarity;
+    if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
+    if (execution.plan) planning.plan = execution.plan;
+    if (execution.status === 'rejected') return;
   }
 }
 

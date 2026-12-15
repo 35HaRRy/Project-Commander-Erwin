@@ -12,6 +12,7 @@ import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
 import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, slackUserId } from './slack-decision';
 import { pgBudgetStore } from './budget-store';
 import { pgTriageStore } from './triage-store';
+import { pgTaskPlanStore } from './planner-store';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9}$' };
@@ -34,6 +35,7 @@ const taskSchema = {
   properties: {
     title: { type: 'string', minLength: 1, maxLength: 500 },
     description: { type: 'string', maxLength: 10_000 },
+    acceptanceCriteria: { type: 'array', maxItems: 100, items: { type: 'string', minLength: 1, maxLength: 1000 } },
     labels: { type: 'array', maxItems: 50, items: { type: 'string', minLength: 1, maxLength: 100 } },
     workType: { type: 'string', minLength: 1, maxLength: 100 },
     affectedPaths: { type: 'array', maxItems: 200, items: { type: 'string', minLength: 1, maxLength: 500 } },
@@ -44,6 +46,16 @@ const taskSchema = {
       properties: {
         confidential: { type: 'boolean' },
         permittedProviders: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 100 } },
+        standardsOverrides: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            requireAcceptanceCriteria: { type: 'boolean' },
+            requireAffectedPaths: { type: 'boolean' },
+            additionalSpecificationSections: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 100 } },
+            additionalPlannerInstructions: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 300 } },
+          },
+        },
       },
     },
   },
@@ -149,6 +161,7 @@ async function main() {
   }
 
   const triageStore = pgTriageStore(pool);
+  const taskPlanStore = pgTaskPlanStore(pool);
   const budgetStore = pgBudgetStore(pool);
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   if (SLACK_SIGNING_SECRET || SLACK_TEAM_ID || SLACK_SUPERVISOR_ID) {
@@ -182,6 +195,7 @@ async function main() {
       pool.query('SELECT 1 FROM lead_events LIMIT 0'),
       pool.query('SELECT 1 FROM run_pinned_versions LIMIT 0'),
       pool.query('SELECT 1 FROM triage_decisions LIMIT 0'),
+      pool.query('SELECT 1 FROM task_plans LIMIT 0'),
       pool.query('SELECT 1 FROM budget_accounts LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
@@ -252,6 +266,16 @@ async function main() {
     if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
     const record = await triageStore.readRunTriage({ jiraKey: request.params.jiraKey, run: runNumber });
     if (!record) return reply.code(404).send({ message: 'No triage record found for this Run' });
+    return record;
+  });
+
+  app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/plan', {
+    schema: { params: { type: 'object', properties: { jiraKey, run: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } } } },
+  }, async (request, reply) => {
+    const runNumber = Number(request.params.run);
+    if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
+    const record = await taskPlanStore.readPlan({ jiraKey: request.params.jiraKey, run: runNumber });
+    if (!record) return reply.code(404).send({ message: 'No Task plan found for this Run' });
     return record;
   });
 

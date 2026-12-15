@@ -13,6 +13,7 @@ services:
       - ./db/004-human-decisions.sql:/docker-entrypoint-initdb.d/004-human-decisions.sql:ro
       - ./db/005-lead-event-duration.sql:/docker-entrypoint-initdb.d/005-lead-event-duration.sql:ro
       - ./db/006-budgets.sql:/docker-entrypoint-initdb.d/006-budgets.sql:ro
+      - ./db/007-clarity-task-plans.sql:/docker-entrypoint-initdb.d/007-clarity-task-plans.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s

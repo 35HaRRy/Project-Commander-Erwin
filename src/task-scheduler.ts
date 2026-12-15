@@ -204,7 +204,8 @@ export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSch
     throw new Error('planRevision must be a nonempty string of at most 200 characters');
   }
   const payload = input.payload ? structuredClone(input.payload) : {};
-  if (!planFilesMatchPayload(input.plannedFiles ?? [], payload)) {
+  const plannedFiles = input.plannedFiles ?? payloadPlanFixtureFiles(payload);
+  if (!planFilesMatchPayload(plannedFiles, payload)) {
     throw new Error('plannedFiles must match the dispatch plan fixture files');
   }
   return {
@@ -214,7 +215,7 @@ export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSch
     priority,
     readyAt: new Date(readyTime).toISOString(),
     blockedBy,
-    plannedFiles: [...new Set(input.plannedFiles ?? [])],
+    plannedFiles: [...new Set(plannedFiles)],
     planRevision: input.planRevision?.trim() ?? null,
     payload,
   };

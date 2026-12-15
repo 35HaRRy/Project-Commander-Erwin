@@ -30,6 +30,11 @@ export interface IndependentReviewRequest extends IndependentReviewContext {
   securitySensitive: boolean;
 }
 
+export interface IndependentReviewEvidence {
+  ciEvidence: Record<string, unknown>;
+  changeEvidence?: Record<string, unknown>;
+}
+
 export interface IndependentReviewResult {
   status: 'approved' | 'rejected';
   summary: string;
@@ -38,6 +43,7 @@ export interface IndependentReviewResult {
   provider: string;
   readOnly: boolean;
   freshSession: boolean;
+  evidence?: IndependentReviewEvidence;
 }
 
 export interface IndependentReviewer {
@@ -174,7 +180,7 @@ function correctionHandoff(findings: ReviewFinding[], round: number, toTier: Tie
     'Blocking findings:',
     ...lines,
     'After correction, CI must verify the new head before a fresh independent review session reassesses it.',
-  ].join('\n').slice(0, 4_000);
+  ].join('\n');
 }
 
 function escalationHandoff(reason: IndependentReviewEscalationReason, findings: ReviewFinding[], round: number): string {
@@ -354,6 +360,13 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     }
     if (!review.readOnly || !review.freshSession) {
       throw new Error('The independent reviewer must run read-only in a fresh session.');
+    }
+    if (review.evidence) {
+      record.context = {
+        ...record.context,
+        ciEvidence: review.evidence.ciEvidence,
+        ...(review.evidence.changeEvidence ? { changeEvidence: review.evidence.changeEvidence } : {}),
+      };
     }
     const blocking = review.findings.filter(isBlockingFinding);
     const roundRecord: IndependentReviewRoundRecord = {

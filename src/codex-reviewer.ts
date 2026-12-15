@@ -228,6 +228,10 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
       provider: 'codex',
       readOnly: true,
       freshSession: true,
+      evidence: {
+        ciEvidence: options.request.ciEvidence,
+        ...(options.request.changeEvidence ? { changeEvidence: options.request.changeEvidence } : {}),
+      },
     };
   } catch (error) {
     if (options.cancellationSignal?.aborted || error instanceof ReviewerCancelledError) throw cancellation;

@@ -119,6 +119,50 @@ export async function collectIndependentReviewChangeEvidence(input: {
   };
 }
 
+export async function fetchRemoteBranchHead(input: {
+  repositoryPath: string;
+  remote: string;
+  branch: string;
+}): Promise<string> {
+  await gitOutput([
+    'fetch', '--no-tags', input.remote,
+    `refs/heads/${input.branch}:refs/remotes/${input.remote}/${input.branch}`,
+  ], input.repositoryPath);
+  return (await gitOutput(['rev-parse', '--verify', `${input.remote}/${input.branch}^{commit}`], input.repositoryPath)).trim();
+}
+
+export async function resolveIndependentReviewBaseRef(input: {
+  repositoryPath: string;
+  remote: string;
+  baseBranch: string;
+  fallbackBaseRef: string;
+}): Promise<string> {
+  try {
+    return await fetchRemoteBranchHead({
+      repositoryPath: input.repositoryPath,
+      remote: input.remote,
+      branch: input.baseBranch,
+    });
+  } catch {
+    return input.fallbackBaseRef;
+  }
+}
+
+function tierForEffort(effort: Effort): Tier {
+  return effort === 'low' ? 'cheap' : effort === 'medium' ? 'mid' : 'top';
+}
+
+function anthropicModelForTier(tier: Tier): 'haiku' | 'sonnet' | 'opus' {
+  return tier === 'cheap' ? 'haiku' : tier === 'mid' ? 'sonnet' : 'opus';
+}
+
+export function independentCorrectionAcpEnv(baseEnv: NodeJS.ProcessEnv | undefined, tier: Tier): NodeJS.ProcessEnv {
+  return {
+    ...correctionAcpEnv(baseEnv, effortForTier(tier)),
+    ANTHROPIC_MODEL: anthropicModelForTier(tier),
+  };
+}
+
 export function createIndependentReviewActivities(pool: Pool, implementationConfig: IndependentReviewActivityConfig = {}) {
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
@@ -163,6 +207,12 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         title: implementation.pullRequest.title,
         branch: implementation.branch,
       };
+      const reviewBaseRef = await resolveIndependentReviewBaseRef({
+        repositoryPath,
+        remote: github.pushRemote ?? 'origin',
+        baseBranch: github.baseBranch,
+        fallbackBaseRef: implementation.baseRef,
+      });
       const requiredChecks = implementationConfig.requiredVerificationChecks?.length
         ? implementationConfig.requiredVerificationChecks
         : defaultRequiredVerificationChecks;
@@ -217,12 +267,20 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           return { status: 'not-corrected' as const, headSha: null, summary: 'native implementation state is missing its branch or PR' };
         }
         const currentHead = await gitOutput(['rev-parse', 'HEAD'], workspace).catch(() => null);
-        if (currentHead?.trim() && currentHead.trim() !== input.headSha) {
-          return {
-            status: 'corrected' as const,
-            headSha: currentHead.trim(),
-            summary: 'The branch already advanced past the reviewed head before this correction retry',
-          };
+        const correctionStarted = Boolean(currentHead?.trim() && currentHead.trim() !== input.headSha);
+        if (correctionStarted) {
+          const remoteHead = await fetchRemoteBranchHead({
+            repositoryPath,
+            remote: github.pushRemote ?? 'origin',
+            branch: latest.branch,
+          });
+          if (remoteHead !== input.headSha) {
+            return {
+              status: 'corrected' as const,
+              headSha: remoteHead,
+              summary: 'The pushed branch already advanced past the reviewed head before this correction retry',
+            };
+          }
         }
         const approval = latest.dependency.approval;
         const correction = await runNativeImplementation({
@@ -240,7 +298,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           acp: {
             command,
             args: implementationConfig.args,
-            env: correctionAcpEnv(implementationConfig.env, input.effort),
+            env: independentCorrectionAcpEnv(implementationConfig.env, tierForEffort(input.effort)),
           },
           repositoryPath,
           workspaceRoot,
@@ -263,7 +321,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           resume: {
             branch: latest.branch,
             baseRef: latest.baseRef,
-            checkpoints: {},
+            checkpoints: correctionStarted ? latest.checkpoints : {},
             dependency: latest.dependency,
             modelUsage: latest.modelUsage,
             pullRequest: latest.pullRequest,
@@ -324,7 +382,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         }
         const initialChangeEvidence = await collectIndependentReviewChangeEvidence({
           workspace,
-          baseRef: implementation.baseRef,
+          baseRef: reviewBaseRef,
           headSha: initialHeadSha,
           intendedFiles: produced.record.plan.intendedFiles,
         });
@@ -343,16 +401,28 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               const latestVerification = await verificationStore.read(run);
               const latestImplementation = await implementationStore.read(run);
               const headSha = latestVerificationHead(latestVerification);
-              if (!latestVerification || !latestImplementation?.baseRef || !headSha) {
+              if (!latestVerification || !latestImplementation?.baseRef || !latestImplementation.branch || !headSha) {
                 throw new Error('Review evidence is missing the implementation base ref or verified PR head.');
               }
+              const implementationBranch = latestImplementation.branch;
+              const assertReviewedHeadCurrent = async () => {
+                const remoteHead = await fetchRemoteBranchHead({
+                  repositoryPath,
+                  remote: github.pushRemote ?? 'origin',
+                  branch: implementationBranch,
+                });
+                if (remoteHead !== headSha) {
+                  throw new Error(`The PR head changed to ${remoteHead} after CI verified ${headSha}; independent review cannot use stale evidence.`);
+                }
+              };
+              await assertReviewedHeadCurrent();
               const changeEvidence = await collectIndependentReviewChangeEvidence({
                 workspace,
-                baseRef: latestImplementation.baseRef,
+                baseRef: reviewBaseRef,
                 headSha,
                 intendedFiles: produced.record.plan.intendedFiles,
               });
-              return runCodexReviewer({
+              const reviewed = await runCodexReviewer({
                 command: reviewerCommand,
                 args: implementationConfig.reviewerArgs,
                 cwd: workspace,
@@ -371,6 +441,8 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 },
                 cancellationSignal: activity?.cancellationSignal,
               });
+              await assertReviewedHeadCurrent();
+              return reviewed;
             },
           },
           corrector: async (request) => {

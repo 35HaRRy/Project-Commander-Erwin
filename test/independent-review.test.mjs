@@ -279,6 +279,114 @@ test('an activity retry resumes an incomplete correction and CI before the next 
   assert.equal(resumed.rounds[1].review.sessionId, 'fresh-retry-review');
 });
 
+
+test('correction handoff preserves every blocking finding even when it is long', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  const firstDetail = `first-${'x'.repeat(3_900)}`;
+  const lastDetail = `last-${'z'.repeat(300)}`;
+  const corrections = [];
+  await runIndependentReviewLoop(reviewInput({
+    reviewer: {
+      async review() {
+        return reviewResult([
+          finding('critical', firstDetail),
+          finding('major', lastDetail),
+        ]);
+      },
+    },
+    corrector: async (request) => {
+      corrections.push(request);
+      return { status: 'corrected', headSha: 'sha-corrected-long', summary: 'corrected' };
+    },
+    verifier: async () => ({ status: 'verified', detail: 'CI passed' }),
+  }));
+
+  assert.match(corrections[0].handoff, new RegExp(firstDetail.slice(0, 80)));
+  assert.match(corrections[0].handoff, new RegExp(lastDetail.slice(0, 80)));
+});
+
+test('latest review evidence replaces the initially rejected diff in the persisted context', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  const updatedEvidence = {
+    ciEvidence: { status: 'verified', detail: 'CI passed on the corrected head' },
+    changeEvidence: { baseRef: 'sha-base', headSha: 'sha-corrected', diff: 'diff --git corrected' },
+  };
+  let calls = 0;
+  const result = await runIndependentReviewLoop(reviewInput({
+    reviewer: {
+      async review() {
+        calls += 1;
+        return calls === 1
+          ? reviewResult([finding('critical', 'Wrong approach')])
+          : reviewResult([], { evidence: updatedEvidence });
+      },
+    },
+    corrector: async () => ({ status: 'corrected', headSha: 'sha-corrected', summary: 'corrected' }),
+    verifier: async () => ({ status: 'verified', detail: 'CI passed' }),
+  }));
+
+  assert.equal(result.status, 'approved');
+  assert.equal(result.context.ciEvidence.detail, 'CI passed on the corrected head');
+  assert.equal(result.context.changeEvidence.headSha, 'sha-corrected');
+});
+
+test('independent correction env selects the escalated Claude tier model', async () => {
+  const { independentCorrectionAcpEnv } = await import('../dist/independent-review-activities.js');
+  assert.deepEqual(independentCorrectionAcpEnv({}, 'cheap'), {
+    CLAUDE_CODE_EFFORT_LEVEL: 'low',
+    ANTHROPIC_MODEL: 'haiku',
+  });
+  assert.deepEqual(independentCorrectionAcpEnv({}, 'mid'), {
+    CLAUDE_CODE_EFFORT_LEVEL: 'medium',
+    ANTHROPIC_MODEL: 'sonnet',
+  });
+  assert.deepEqual(independentCorrectionAcpEnv({}, 'top'), {
+    CLAUDE_CODE_EFFORT_LEVEL: 'high',
+    ANTHROPIC_MODEL: 'opus',
+  });
+});
+
+test('remote branch head and review base resolution use the GitHub target refs', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-remote-'));
+  const remote = mkdtempSync(join(tmpdir(), 'erwin-review-bare-'));
+  try {
+    execFileSync('git', ['init', '--bare'], { cwd: remote });
+    const git = (...args) => execFileSync('git', args, { cwd: workspace, encoding: 'utf8' });
+    git('init');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    writeFileSync(join(workspace, 'feature.ts'), 'base\n');
+    git('add', 'feature.ts');
+    git('commit', '-m', 'base');
+    git('branch', '-M', 'master');
+    git('remote', 'add', 'origin', remote);
+    git('push', '-u', 'origin', 'master');
+    const baseHead = git('rev-parse', 'master').trim();
+    git('checkout', '-b', 'pc-erwin/pilot-15/run-1');
+    writeFileSync(join(workspace, 'feature.ts'), 'changed\n');
+    git('add', 'feature.ts');
+    git('commit', '-m', 'change');
+    git('push', 'origin', 'pc-erwin/pilot-15/run-1');
+    const branchHead = git('rev-parse', 'HEAD').trim();
+
+    const { fetchRemoteBranchHead, resolveIndependentReviewBaseRef } = await import('../dist/independent-review-activities.js');
+    assert.equal(await fetchRemoteBranchHead({
+      repositoryPath: workspace,
+      remote: 'origin',
+      branch: 'pc-erwin/pilot-15/run-1',
+    }), branchHead);
+    assert.equal(await resolveIndependentReviewBaseRef({
+      repositoryPath: workspace,
+      remote: 'origin',
+      baseBranch: 'master',
+      fallbackBaseRef: branchHead,
+    }), baseHead);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+    rmSync(remote, { recursive: true, force: true });
+  }
+});
+
 test('Codex review output requires severity, location and detail for every finding', async () => {
   const { reviewerEffortForTier, validateCodexReviewOutput } = await import('../dist/codex-reviewer.js');
   assert.equal(reviewerEffortForTier('mid'), 'medium');
@@ -328,6 +436,8 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
   assert.equal(result.freshSession, true);
   assert.equal(result.status, 'approved');
   assert.equal(result.findings[0].severity, 'note');
+  assert.equal(result.evidence.ciEvidence.detail, 'CI verified in round 2');
+  assert.equal(result.evidence.changeEvidence.headSha, 'sha-reviewed');
   const prompt = readFileSync(capture, 'utf8');
   assert.equal(JSON.parse(readFileSync(sessionCapture, 'utf8')).config.model_reasoning_effort, 'medium');
   assert.match(prompt, /Implement the approved slice/);

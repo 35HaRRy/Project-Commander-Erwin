@@ -212,11 +212,15 @@ export async function inspectPilot(project: PilotProject, env: NodeJS.ProcessEnv
       if (githubBase.protocol !== 'https:' || githubBase.username || githubBase.password || githubBase.search || githubBase.hash) {
         throw new ProbeError({ code: 'github-access', category: 'configuration', detail: 'GITHUB_API_URL must use HTTPS without credentials, query or fragment.' });
       }
-      const github = api(githubBase.href.replace(/\/+$/, ''), {
+      const githubHeaders = {
         Authorization: 'Bearer ' + token,
         Accept: 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28',
-      });
+      };
+      const github = api(githubBase.href.replace(/\/+$/, ''), githubHeaders);
+      const graphqlBase = new URL(githubBase.href);
+      graphqlBase.pathname = graphqlBase.pathname.replace(/\/api\/v3\/?$/, '/api');
+      const githubGraphql = api(graphqlBase.href.replace(/\/+$/, ''), githubHeaders);
       const repo = '/repos/' + project.repository;
       const repository = await github(repo, 'github-access');
       const defaultBranch: unknown = repository?.default_branch;
@@ -251,7 +255,7 @@ export async function inspectPilot(project: PilotProject, env: NodeJS.ProcessEnv
       const requirements = await branchRequirements(github, repo, branchName);
       requiredChecks = requirements.checks;
       const native = requirements.native || (repository.owner?.type === 'Organization' && eligibility !== 'ineligible'
-        && await hasClassicMergeQueue(github, project.repository, defaultBranch));
+        && await hasClassicMergeQueue(githubGraphql, project.repository, defaultBranch));
       if (native && repository.owner?.type === 'Organization') eligibility = 'eligible';
       if (eligibility === 'unknown') {
         recordError(eligibilityError ?? new ProbeError({

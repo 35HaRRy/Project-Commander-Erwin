@@ -122,7 +122,7 @@ export function createGitHubScaffoldingClient(options: GitHubScaffoldingOptions)
     },
 
     async resetBranch(branch, sha) {
-      await request(`${repoPath}/git/ref/heads/${branch}`, 'PATCH', { sha, force: true });
+      await request(`${repoPath}/git/refs/heads/${branch}`, 'PATCH', { sha, force: true });
     },
 
     async upsertFile(path, content, branch, message) {

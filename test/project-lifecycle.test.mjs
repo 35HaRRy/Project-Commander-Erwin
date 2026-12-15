@@ -451,7 +451,7 @@ test('GitHub scaffolding client uses repository-scoped idempotent API operations
     if (path === '/repos/example/second/git/refs' && options.method === 'POST') {
       return Response.json({ ref: options.body ? JSON.parse(options.body).ref : undefined }, { status: 201 });
     }
-    if (path === '/repos/example/second/git/ref/heads/pc-erwin/onboard/second' && options.method === 'PATCH') {
+    if (path === '/repos/example/second/git/refs/heads/pc-erwin/onboard/second' && options.method === 'PATCH') {
       assert.deepEqual(JSON.parse(options.body), { sha: 'a'.repeat(40), force: true });
       return Response.json({ ref: 'refs/heads/pc-erwin/onboard/second' });
     }
@@ -558,12 +558,15 @@ test('readiness inspection uses the configured GitHub Enterprise API root', asyn
       if (parsed.pathname === '/rest/api/3/project/SECOND') return Response.json({ key: 'SECOND' });
     }
     assert.equal(parsed.origin, 'https://ghe.example.test');
+    if (parsed.pathname === '/api/graphql') {
+      return Response.json({ data: { repository: { mergeQueue: { id: 'queue' } } } });
+    }
     assert.ok(parsed.pathname.startsWith('/api/v3/'));
     const path = parsed.pathname.slice('/api/v3'.length);
     const repo = '/repos/example/second';
     if (path === repo) {
       return Response.json({
-        default_branch: 'main', visibility: 'public', owner: { type: 'User', login: 'example' }, permissions: { push: true },
+        default_branch: 'main', visibility: 'public', owner: { type: 'Organization', login: 'example' }, permissions: { push: true },
       });
     }
     if (path === repo + '/branches/main') return Response.json({ protected: true, commit: { sha: 'a'.repeat(40) } });
@@ -585,6 +588,8 @@ test('readiness inspection uses the configured GitHub Enterprise API root', asyn
     assert.equal(readiness.canAcceptWork, true);
     assert.ok(requested.some((path) => path.startsWith('https://ghe.example.test/api/v3/repos/example/second')));
     assert.ok(!requested.some((path) => path.startsWith('https://api.github.com')));
+    assert.ok(requested.includes('https://ghe.example.test/api/graphql'));
+    assert.ok(!requested.includes('https://ghe.example.test/api/v3/graphql'));
   } finally {
     globalThis.fetch = originalFetch;
   }

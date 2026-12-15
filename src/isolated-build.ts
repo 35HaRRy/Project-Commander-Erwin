@@ -1136,8 +1136,8 @@ async function runSandboxedCommand(
       const envHandle = await open(envFile, 'r');
       await rm(envFile, { force: true });
       let result: ProcessResult;
+      const gitDirFile = join(dirname(worktree), `.sandbox-gitdir-${randomUUID()}`);
       try {
-        const gitDirFile = join(envDirectory, 'gitdir');
         await writeFile(gitDirFile, `gitdir: ${gitMetadata.containerGitDir}\n`, { encoding: 'utf8', mode: 0o600 });
         const dockerArgs = [
           'run', '--rm', '--init', '--pull', 'never', '--name', containerName,
@@ -1162,6 +1162,7 @@ async function runSandboxedCommand(
         });
       } finally {
         await envHandle.close().catch(() => undefined);
+        await rm(gitDirFile, { force: true }).catch(() => undefined);
       }
       const stdout = redact(result.stdout, secrets).slice(-8_000);
       const stderr = redact(result.stderr, secrets).slice(-8_000);

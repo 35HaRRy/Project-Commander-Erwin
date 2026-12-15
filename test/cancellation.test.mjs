@@ -52,7 +52,32 @@ function psql(sql) {
 
 function temporalCli(args, input) {
   return execFileSync('docker', ['compose', 'exec', '-T', 'temporal', 'temporal', ...args,
-    '--address', 'temporal:7233'], { encoding: 'utf8', timeout: 20_000, ...(input && { input }) }).trim();
+    '--address', 'temporal:7233', '--command-timeout', '15s'],
+  { encoding: 'utf8', timeout: 20_000, stdio: ['pipe', 'pipe', 'pipe'], ...(input && { input }) }).trim();
+}
+
+function temporalCliOrEmpty(args) {
+  try {
+    return temporalCli(args);
+  } catch {
+    return '';
+  }
+}
+
+async function startTemporalWorkflow(args, workflowId) {
+  let lastError;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      temporalCli(args);
+      return;
+    } catch (error) {
+      lastError = error;
+      await delay(250);
+      const description = temporalCliOrEmpty(['workflow', 'describe', '--workflow-id', workflowId]);
+      if (/\bRUNNING\b/.test(description)) return;
+    }
+  }
+  throw lastError;
 }
 
 function workerNode(script) {
@@ -251,9 +276,9 @@ test('kill switch escalates an existing single cancellation without losing recov
 test('kill switch cancels Jira intake Runs whose project keys contain underscores', async () => {
   const jiraKey = `JRA_C-${suffix}`;
   const workflowId = `jira-lead/${jiraKey}/1`;
-  temporalCli(['workflow', 'start', '--task-queue', 'simulated-lead', '--type', 'jiraLead',
-    '--workflow-id', workflowId, '--input', JSON.stringify({ jiraKey, run: 1 })]);
-  await until(() => temporalCli(['workflow', 'list', '--query', `WorkflowId="${workflowId}"`]),
+  await startTemporalWorkflow(['workflow', 'start', '--task-queue', 'simulated-lead', '--type', 'jiraLead',
+    '--workflow-id', workflowId, '--input', JSON.stringify({ jiraKey, run: 1 })], workflowId);
+  await until(() => temporalCliOrEmpty(['workflow', 'list', '--query', `WorkflowId="${workflowId}"`]),
     (output) => output.includes('Running'));
 
   const kill = await request('/kill-switch', {
@@ -310,7 +335,7 @@ test('kill switch does not require recovery for a Run already ended by rejection
   const rows = await until(() => events(rejectedRun), (timeline) =>
     timeline.some(({ step, outcome }) => step === 'human-approval' && outcome === 'rejected') && timeline);
   assert.ok(!rows.some(({ step }) => step === 'merge-and-deploy'));
-  await until(() => temporalCli(['workflow', 'describe', '--workflow-id', rejectedRun.workflowId]),
+  await until(() => temporalCliOrEmpty(['workflow', 'describe', '--workflow-id', rejectedRun.workflowId]),
     (output) => /\bCOMPLETED\b/.test(output));
 
   const kill = await request('/kill-switch', {

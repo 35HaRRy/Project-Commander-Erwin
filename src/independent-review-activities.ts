@@ -259,23 +259,25 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       }
       const workspace = join(workspaceRoot, run.jiraKey, String(run.run), 'implementer', 'worktree');
       await recordStart(pool, run, index, 'independent-review', false);
+      const pullRequestNumber = implementation.pullRequest.number;
       const target = {
-        number: implementation.pullRequest.number,
+        number: pullRequestNumber,
         url: implementation.pullRequest.url,
         title: implementation.pullRequest.title,
         branch: implementation.branch,
       };
-      const reviewBaseRef = await resolveIndependentReviewBaseRef({
+      const resolveCurrentReviewBaseRef = async () => resolveIndependentReviewBaseRef({
         repositoryPath,
         remote: github.pushRemote ?? 'origin',
         baseBranch: await fetchGitHubPullRequestBaseBranch({
           apiUrl: github.apiUrl,
           repository: github.repository,
           token: github.token,
-          pullRequestNumber: implementation.pullRequest.number,
+          pullRequestNumber,
         }),
         secret: github.token,
       });
+      const reviewBaseRef = await resolveCurrentReviewBaseRef();
       const requiredChecks = implementationConfig.requiredVerificationChecks?.length
         ? implementationConfig.requiredVerificationChecks
         : defaultRequiredVerificationChecks;
@@ -487,9 +489,10 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 }
               };
               await assertReviewedHeadCurrent();
+              const roundBaseRef = await resolveCurrentReviewBaseRef();
               const changeEvidence = await collectIndependentReviewChangeEvidence({
                 workspace,
-                baseRef: reviewBaseRef,
+                baseRef: roundBaseRef,
                 headSha,
                 intendedFiles: produced.record.plan.intendedFiles,
               });
@@ -513,6 +516,10 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 cancellationSignal: activity?.cancellationSignal,
               });
               await assertReviewedHeadCurrent();
+              const postReviewBaseRef = await resolveCurrentReviewBaseRef();
+              if (postReviewBaseRef !== roundBaseRef) {
+                throw new Error(`The PR target branch advanced to ${postReviewBaseRef} while ${roundBaseRef} was being reviewed; independent review cannot use stale evidence.`);
+              }
               return reviewed;
             },
           },

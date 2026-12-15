@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
 
-const profile = process.env.FAKE_ACP_PROFILE ?? 'full';
+const profile = process.argv[2] ?? process.env.FAKE_ACP_PROFILE ?? 'full';
 const name = process.env.FAKE_ACP_NAME ?? 'fake-acp-agent';
 const limited = profile === 'limited';
 const secretError = profile === 'secret-error';
+const nullCapabilities = profile === 'null-capabilities';
+const apiAccount = profile === 'api-account';
+const spawnError = profile === 'spawn-error';
 const pendingPermissions = new Map();
+
+if (profile === 'exit-immediately') process.exit(0);
 let nextPermissionId = 100;
 
 function send(message) {
@@ -36,8 +41,12 @@ function finishPermissionRequest(message) {
     rpcError(pending.promptId, -32000, `provider failed with token ${process.env.OPENAI_API_KEY ?? 'missing'}`);
     return;
   }
+  if (spawnError) {
+    rpcError(pending.promptId, -32000, 'spawn helper failed');
+    return;
+  }
   sessionUpdate(pending.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });
-  result(pending.promptId, { stopReason: 'end_turn' });
+  result(pending.promptId, { stopReason: profile === 'max-tokens' ? 'max_tokens' : 'end_turn' });
 }
 
 function handle(message) {
@@ -53,17 +62,17 @@ function handle(message) {
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { embeddedContext: true },
-        ...(profile === 'no-auth-status' ? {} : { auth: { status: {} } }),
-        ...(limited ? {} : { sessionCapabilities: { close: {} } }),
+        ...(profile === 'no-auth-status' ? {} : { auth: { status: nullCapabilities ? null : {} } }),
+        ...(limited ? {} : { sessionCapabilities: { close: nullCapabilities ? null : {} } }),
       },
       agentInfo: {
         name,
         title: secretError ? `Fake ${name} token ${process.env.OPENAI_API_KEY ?? 'missing'}` : `Fake ${name}`,
         version: '1.0.0',
       },
-      authMethods: [
-        { id: `${name}-login`, name: `Log in with ${name}`, type: 'terminal' },
-      ],
+      authMethods: message.params?.clientCapabilities?.auth?.terminal === true
+        ? [{ id: `${name}-login`, name: `Log in with ${name}`, type: 'terminal' }]
+        : [],
     });
     return;
   }
@@ -74,7 +83,11 @@ function handle(message) {
     }
     result(message.id, {
       state: 'authenticated',
-      accounts: [{ label: `Fake ${name}`, active: true, email: `${name}@fixture.example` }],
+      accounts: [{
+        label: apiAccount ? 'OpenAI API key' : 'Claude Max subscription',
+        active: true,
+        email: `${name}@fixture.example`,
+      }],
     });
     return;
   }
@@ -143,4 +156,8 @@ lines.on('line', (line) => {
     console.error('invalid fixture input', error.message);
   }
 });
-process.stdin.on('end', () => process.exit(profile === 'exit-error' ? 7 : 0));
+if (profile === 'ignore-stdin') {
+  setInterval(() => {}, 1000);
+} else {
+  process.stdin.on('end', () => process.exit(profile === 'exit-error' ? 7 : 0));
+}

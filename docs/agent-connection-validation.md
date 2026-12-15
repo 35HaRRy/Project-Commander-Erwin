@@ -49,7 +49,7 @@ Use `claude-code` or `codex` as the provider. `command` and `args` are optional;
 
 Billing is explicit:
 
-- `subscription` requires the operator's dated `subscriptionAutomation` confirmation and reference. The validator removes that provider's API-key environment variable from the child process so a subscription validation cannot silently use paid API access.
+- `subscription` requires the operator's dated `subscriptionAutomation` confirmation and reference. The validator removes that provider's API-key environment variable from the child process. Because ACP has no stable billing-type identifier, it also uses the read-only `auth/status` account labels as a fail-closed safeguard: an active API credential stops validation before the sample prompt, a recognizable subscription account may proceed, and an unsupported or ambiguous status makes the connection unavailable rather than risking the wrong billing choice. Account labels are never written to the record.
 - `paid-api` requires `paidApiOptIn: true`, a dated `paidApiOptInAt`, and the provider credential already present in the environment. Supply credentials only through the environment or the provider's own credential store, never in the JSON files.
 
 ## 3. Build and run
@@ -72,11 +72,11 @@ Each connection receives a `validationId`, `validatedAt`, `status`, capability s
 2. `session/new` in the harmless workspace.
 3. A short `session/prompt`, designed to request one harmless `printf` command through the agent's normal tool flow, and streamed `session/update` notifications.
 4. `session/request_permission` handling. The validator rejects permission requests for the harmless validation rather than allowing tool execution; an agent already configured to auto-approve may execute only that harmless `printf` command.
-5. `usage_update` capture for session token and cost visibility when the agent provides it.
-6. `session/close` when advertised, followed by stdin shutdown and an unforced process exit where possible.
+5. `usage_update` capture for session token and cost visibility when the agent provides it. This is `sessionUsage`, not provider quota: ACP v1 does not expose remaining five-hour or weekly account quota, so `quota` is recorded as unsupported and ADR-0009's own-counter fallback applies.
+6. `session/close` when advertised, followed by stdin shutdown and an unforced exit code `0` where possible.
 7. Heartbeats around long-running ACP requests.
 
-A connection is `available` only when billing is explicit and respected, authentication and the sample session succeed, streaming, permission handling and usage visibility are observed, and shutdown is clean. Unsupported or unverified cases remain in the dated record: for example missing subscription automation terms, missing paid-API opt-in, unauthenticated accounts, missing `session/close`, missing `usage_update`, no observed permission request, protocol mismatch, or a command that cannot start.
+A connection is `available` when billing is explicit and respected, authentication and the sample session succeed, streaming and permission handling are observed, the turn completes with `end_turn`, and shutdown is clean. Optional capability limitations are still usable but visible in the dated record: for example missing `session/close`, missing `usage_update`, or no `auth/status` advertisement on a paid-API connection. Hard validation failures make the connection `unavailable`: for example missing subscription automation terms, an unconfirmed subscription billing source, an active API credential despite subscription billing, missing paid-API opt-in, unauthenticated accounts, no observed permission request, an incomplete sample turn, protocol mismatch, or a command that cannot start.
 
 The log correlates events by validation, connection, method, and session where applicable. It records usage and error details but not credential values, credential-like fields, command-line environment values, or account display fields such as email, name, or organization. Keep the record outside version control because it still describes account aliases and provider capabilities.
 

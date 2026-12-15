@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { validateAgentConnections } from './acp-validation.js';
 
 function heartbeatInterval(): number | undefined {
@@ -13,9 +13,26 @@ function heartbeatInterval(): number | undefined {
   return value;
 }
 
+async function pathsAlias(left: string, right: string): Promise<boolean> {
+  if (resolve(left) === resolve(right)) return true;
+  try {
+    const [leftInfo, rightInfo] = await Promise.all([stat(left), stat(right)]);
+    if (leftInfo.dev === rightInfo.dev && leftInfo.ino === rightInfo.ino) return true;
+  } catch {
+    // One path may not exist yet; canonical parent resolution below still applies.
+  }
+  try {
+    const leftReal = await realpath(left);
+    const rightReal = await realpath(right).catch(async () => join(await realpath(dirname(right)), basename(right)));
+    return leftReal === rightReal;
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
   const [configPath, recordPath, ...rest] = process.argv.slice(2);
-  if (!configPath || !recordPath || rest.length || resolve(configPath) === resolve(recordPath)) {
+  if (!configPath || !recordPath || rest.length || await pathsAlias(configPath, recordPath)) {
     throw new Error('Usage: node dist/validate-agent-connections.js <connections.json> <validation-record.json> (use different files).');
   }
   let input: unknown;

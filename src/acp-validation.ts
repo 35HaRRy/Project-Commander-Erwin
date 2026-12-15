@@ -7,7 +7,7 @@ export const agentProviders = ['claude-code', 'codex'] as const;
 export type AgentProvider = (typeof agentProviders)[number];
 
 type BillingChoice = 'subscription' | 'paid-api';
-type CapabilityStatus = 'verified' | 'supported' | 'partial' | 'unsupported' | 'unverified' | 'not-applicable';
+type CapabilityStatus = 'verified' | 'operator-attested' | 'supported' | 'partial' | 'unsupported' | 'unverified' | 'not-applicable';
 
 export interface SubscriptionAutomationInput {
   confirmed?: boolean;
@@ -246,6 +246,18 @@ function agentText(value: unknown, secrets: readonly string[]): string | undefin
   return typeof value === 'string' ? sanitizeText(value, secrets).slice(0, 200) : undefined;
 }
 
+function accountBillingSource(accounts: unknown): 'subscription' | 'api-credential' | 'unverified' {
+  if (!Array.isArray(accounts)) return 'unverified';
+  const activeText = accounts.filter(isObject)
+    .filter((account) => account.active === true)
+    .map((account) => [account.label, account.description].filter((part) => typeof part === 'string').join(' '))
+    .filter(Boolean);
+  if (!activeText.length) return 'unverified';
+  if (activeText.some((text) => /\bapi[- ]?key\b|\bvertex(?:\s+ai)?\b|\bbedrock\b/i.test(text))) return 'api-credential';
+  if (activeText.every((text) => /\bsubscription\b|\bclaude\s+(?:pro|max|team|enterprise)\b|\bchatgpt\b/i.test(text))) return 'subscription';
+  return 'unverified';
+}
+
 function authMethods(value: unknown, secrets: readonly string[]): { id?: string; name?: string; type?: string }[] {
   if (!Array.isArray(value)) return [];
   return value.slice(0, 20).map((method) => {
@@ -309,6 +321,7 @@ async function validateOne(
       statusProbe: 'not-probed' as 'not-probed' | 'supported' | 'unsupported',
       state: null as string | null,
       accountCount: 0,
+      billingSource: 'unverified' as 'subscription' | 'api-credential' | 'unverified' | 'not-applicable',
       detail: 'The harmless sample session has not authenticated yet.',
     },
     subscriptionAutomation: {
@@ -325,7 +338,12 @@ async function validateOne(
     quota: {
       status: 'unsupported' as CapabilityStatus,
       checkedAt,
-      detail: 'No ACP usage update has been observed.',
+      detail: 'ACP v1 does not expose provider account quota remaining. ADR-0009 requires PC Erwin to estimate usage with its own counter and treat provider limit errors as full until reset.',
+    },
+    sessionUsage: {
+      status: 'unsupported' as CapabilityStatus,
+      checkedAt,
+      detail: 'No ACP session usage update has been observed.',
     },
     acp: {
       protocolVersion: null as number | null,
@@ -353,9 +371,9 @@ async function validateOne(
     const terms = billing.subscriptionAutomation;
     if (terms?.confirmed === true && terms.confirmedAt && terms.reference) {
       capabilities.subscriptionAutomation = {
-        status: 'verified',
+        status: 'operator-attested',
         checkedAt,
-        detail: 'Operator recorded that subscription automation terms support this account use.',
+        detail: 'Operator attested that subscription automation terms support this account use; the validator records but cannot independently verify legal terms.',
         confirmedAt: terms.confirmedAt,
         reference: terms.reference,
       };
@@ -368,6 +386,7 @@ async function validateOne(
       checkedAt,
       detail: 'Subscription automation terms do not apply because the operator chose paid API access.',
     };
+    capabilities.authentication.billingSource = 'not-applicable';
     if (billing.paidApiOptIn !== true || !billing.paidApiOptInAt) {
       reason('paid-api-opt-in-required', 'Paid API access requires explicit opt-in with a date.');
     } else if (!profile.apiCredentialKeys.some((key) => typeof options.env[key] === 'string' && options.env[key])) {
@@ -472,7 +491,6 @@ async function validateOne(
       const initialize = await requestWithHeartbeat(client, 'initialize', {
         protocolVersion: 1,
         clientCapabilities: {
-          auth: { terminal: true },
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
         },
@@ -496,7 +514,7 @@ async function validateOne(
           ...(agentVersion ? { version: agentVersion } : {}),
         },
         loadSession: agentCapabilities.loadSession === true ? 'supported' : 'unsupported',
-        sessionClose: 'close' in sessionCapabilities ? 'supported' : 'unsupported',
+        sessionClose: isObject(sessionCapabilities.close) ? 'supported' : 'unsupported',
       };
       capabilities.authentication.methods = authMethods(init.authMethods, secrets);
       closeSupported = capabilities.acp.sessionClose === 'supported';
@@ -507,14 +525,16 @@ async function validateOne(
       if (protocolVersion !== 1) reason('unsupported-acp-protocol', 'The agent did not agree to ACP protocol version 1.');
 
       const authCapabilities = isObject(agentCapabilities.auth) ? agentCapabilities.auth : {};
-      if ('status' in authCapabilities) {
+      if (isObject(authCapabilities.status)) {
         try {
           stage = 'auth/status';
           const authStatus = await requestWithHeartbeat(client, 'auth/status', {});
           const statusObject = isObject(authStatus) ? authStatus : {};
           const rawState = typeof statusObject.state === 'string' ? statusObject.state : 'unknown';
           const state = ['authenticated', 'unauthenticated', 'not_required', 'unknown'].includes(rawState) ? rawState : 'unknown';
-          const accountCount = Array.isArray(statusObject.accounts) ? statusObject.accounts.length : 0;
+          const accounts = Array.isArray(statusObject.accounts) ? statusObject.accounts : [];
+          const accountCount = accounts.length;
+          if (billing.choice === 'subscription') capabilities.authentication.billingSource = accountBillingSource(accounts);
           capabilities.authentication = {
             ...capabilities.authentication,
             statusProbe: 'supported',
@@ -562,6 +582,18 @@ async function validateOne(
         });
       }
 
+      if (billing.choice === 'subscription') {
+        stage = 'billing-source';
+        if (capabilities.authentication.billingSource === 'api-credential') {
+          reason('subscription-billing-source-mismatch', 'ACP reports an active API credential while the operator chose subscription billing.');
+          throw new Error('Subscription validation stopped before using an API credential.');
+        }
+        if (capabilities.authentication.billingSource !== 'subscription') {
+          reason('subscription-billing-source-unverified', 'ACP could not confirm that the active account uses subscription billing.');
+          throw new Error('Subscription validation stopped because the billing source is unverified.');
+        }
+      }
+
       stage = 'session/new';
       const created = await requestWithHeartbeat(client, 'session/new', { cwd: workspace, mcpServers: [] });
       if (!isObject(created) || typeof created.sessionId !== 'string' || !created.sessionId) {
@@ -592,10 +624,10 @@ async function validateOne(
     } catch (error) {
       const method = stage;
       const details = recordError(method, error);
-      if (method === 'spawn' || /spawn|ENOENT/i.test(details.message)) {
+      if (method === 'spawn' || (method === 'initialize' && /spawn|ENOENT|input is closed|exited before answering|EPIPE/i.test(details.message))) {
         reason('agent-command-unavailable', 'The configured ACP adapter command could not be started.');
-      } else if (method === 'auth/status') {
-        // The nested auth/status handler already recorded the precise authentication failure.
+      } else if (method === 'auth/status' || method === 'billing-source') {
+        // The nested authentication and billing-source checks already recorded the precise failure.
       } else if (method === 'session/new' && /auth/i.test(details.message)) {
         reason('authentication-unverified', 'ACP rejected the sample session because authentication is missing or expired.');
       } else if (method === 'session/prompt') {
@@ -622,13 +654,12 @@ async function validateOne(
         }
       }
     } else if (sessionId && !closeSupported) {
-      reason('session-close-unsupported', 'The agent does not advertise the ACP session close capability.');
       log('session-close-unsupported', { detail: 'session/close was not called because the agent did not advertise it.' });
     }
     const shutdown = await client.shutdown();
     shutdownForced = shutdown.forced;
     processExited = shutdown.exit.code !== null || shutdown.exit.signal !== null;
-    const gracefulExit = shutdown.exit.code === 0 || shutdown.exit.signal === 'SIGTERM';
+    const gracefulExit = shutdown.exit.code === 0 && shutdown.exit.signal === null;
     sample.cleanShutdown = processExited && gracefulExit && !shutdownForced && (!sessionId || !closeSupported || closeSucceeded);
     log('process-shutdown', {
       correlation: {
@@ -640,26 +671,31 @@ async function validateOne(
     });
   }
 
+  capabilities.quota = {
+    ...capabilities.quota,
+    checkedAt: at(),
+  };
   if (sample.usage) {
-    capabilities.quota = {
+    capabilities.sessionUsage = {
       status: 'supported',
       checkedAt: at(),
       detail: 'ACP streams session token usage and cost. This is session usage visibility, not provider account quota remaining.',
     };
   } else if (sample.processStarted) {
-    capabilities.quota = {
+    capabilities.sessionUsage = {
       status: 'unsupported',
       checkedAt: at(),
       detail: 'The sample session did not expose usage_update.',
     };
-    reason('quota-capability-unsupported', 'The connection did not expose ACP session usage or cost information.');
   }
   if (sample.processStarted && !sample.streaming) reason('streaming-not-observed', 'The sample session did not stream an agent message update.');
   if (sample.stopReason && sample.permissionRequest === 'not-requested') {
     reason('permission-request-not-observed', 'The sample session completed without exercising an ACP permission request.');
   }
-  if (sample.processStarted && !sample.stopReason && !reasons.some(({ code }) => code === 'sample-prompt-failed')) {
-    reason('sample-prompt-incomplete', 'The sample prompt did not return a stop reason.');
+  if (sample.processStarted && sample.stopReason !== 'end_turn' && !reasons.some(({ code }) => code === 'sample-prompt-failed')) {
+    reason('sample-prompt-incomplete', sample.stopReason
+      ? `The sample prompt stopped with ${sample.stopReason} rather than completing the turn.`
+      : 'The sample prompt did not return a stop reason.');
   }
   if (sample.processStarted && !sample.cleanShutdown) reason('clean-shutdown-failed', 'The validation session or agent process did not shut down cleanly.');
   if (sample.sessionCreated && capabilities.authentication.status !== 'verified') {

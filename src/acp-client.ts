@@ -63,6 +63,9 @@ export class AcpClient {
       child.once('close', (code, signal) => settle({ code, signal }));
     });
 
+    child.stdin.on('error', (error) => {
+      this.rejectAll(error instanceof Error ? error : new Error(String(error)));
+    });
     createInterface({ input: child.stdout, terminal: false }).on('line', (line) => this.receive(line));
     let stderr = '';
     child.stderr.on('data', (chunk: Buffer | string) => {
@@ -181,7 +184,11 @@ export class AcpClient {
       this.send({ jsonrpc: '2.0', id, result: { outcome } });
     } catch (error) {
       const rpc = error instanceof AcpRpcError ? error : new AcpRpcError(-32603, 'Client method failed.');
-      this.send({ jsonrpc: '2.0', id, error: { code: rpc.code, message: rpc.message } });
+      try {
+        this.send({ jsonrpc: '2.0', id, error: { code: rpc.code, message: rpc.message } });
+      } catch {
+        // The agent may already have exited; its exit rejects any pending client requests.
+      }
     }
   }
 

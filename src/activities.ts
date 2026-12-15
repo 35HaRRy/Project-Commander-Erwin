@@ -1,7 +1,7 @@
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, SimulationBudget, Step } from './contracts';
-import { recordOutcome, recordStart } from './events';
+import { recordOutcome, recordStart, recordUnstartedFailure } from './events';
 import type { DecisionOutcome } from './human-decision';
 import { BudgetInputError, costForStep, reservationCostForStep } from './budget';
 import { pgBudgetStore } from './budget-store';
@@ -66,6 +66,9 @@ export function createActivities(
         increaseMicros, reason: outcome.reason, decisionId: `${run.executionId}/${outcome.gate}/${outcome.revision}`,
         decidedAt: outcome.decidedAt, budget,
       }));
+    },
+    async recordUnstartedStepFailure(run: RunIdentity, index: number, step: Step, detail: string) {
+      await recordUnstartedFailure(pool, run, index, step, detail);
     },
     async startSimulatedDecision(run: RunIdentity, index: number) {
       await recordStart(pool, run, index, 'human-approval');

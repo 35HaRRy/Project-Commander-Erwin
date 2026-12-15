@@ -110,6 +110,19 @@ test('smoke: validates intake and completes the eleven simulated steps once per 
   console.table(rows.filter(({ outcome }) => outcome !== 'started').map(({ step, outcome, occurredAt, durationMs }) => ({ step, outcome, occurredAt, durationMs })));
 });
 
+test('budget denial before intake preserves the Run identity', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
+  const jiraKey = `BUDGET-DENIED-${suffix}`;
+  const input = { jiraKey, run: 1, budget: { taskCeilingMicros: 1 } };
+  const first = (await request('/simulated-runs', input)).body;
+  const rows = await until(() => events(first), (timeline) => timeline.length === 1);
+  assert.equal(rows[0].step, 'intake');
+  assert.equal(rows[0].outcome, 'failed');
+  assert.equal(rows[0].durationMs, 0);
+  assert.match(rows[0].detail, /Task budget is explicitly increased/);
+  const duplicate = (await request('/simulated-runs', input)).body;
+  assert.deepEqual(duplicate, first);
+});
+
 test('smoke: returns the original execution after Temporal removes its history', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
   const original = await start(`EXPIRED-${suffix}`, 1);
   const rows = await until(() => events(original), (timeline) => timeline.length >= 22);

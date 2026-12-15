@@ -17,8 +17,8 @@ const { simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
-// Budget mutations are idempotent; retry transient infrastructure failures rather than orphaning a reservation.
-const { reserveStepBudget, settleStepBudget, recordTaskBudgetDecision } = proxyActivities<ReturnType<typeof createActivities>>({
+// Ledger and terminal timeline mutations are idempotent; retry transient infrastructure failures rather than losing them.
+const { reserveStepBudget, settleStepBudget, recordTaskBudgetDecision, recordUnstartedStepFailure } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
   retry: { initialInterval: '1 second', maximumInterval: '1 minute' },
 });
@@ -82,6 +82,17 @@ async function resolveHumanDecision(
   return outcome;
 }
 
+async function failUnstartedStep(
+  identity: RunIdentity,
+  index: number,
+  step: Step,
+  detail: string,
+  type: string,
+): Promise<never> {
+  await recordUnstartedStepFailure(identity, index, step, detail);
+  throw ApplicationFailure.nonRetryable(detail, type);
+}
+
 async function reserveWithBudgetApproval(
   input: Simulation,
   identity: RunIdentity,
@@ -103,7 +114,8 @@ async function reserveWithBudgetApproval(
       return;
     }
     if (reservation.status === 'blocked') {
-      throw ApplicationFailure.nonRetryable(
+      return await failUnstartedStep(
+        identity, index, step,
         `Step ${step} cannot start: ${reservation.blockedScope} budget ceiling would be exceeded`,
         'ParentBudgetExceeded',
       );
@@ -111,7 +123,8 @@ async function reserveWithBudgetApproval(
 
     const evidenceUrl = input.budget?.approvalEvidenceUrl;
     if (!supervisor || !evidenceUrl) {
-      throw ApplicationFailure.nonRetryable(
+      return await failUnstartedStep(
+        identity, index, step,
         `Step ${step} cannot start until the Task budget is explicitly increased by ${reservation.requiredIncreaseMicros} micro-USD`,
         'TaskBudgetApprovalRequired',
       );
@@ -129,7 +142,8 @@ async function reserveWithBudgetApproval(
     }, supervisor, registry);
     await recordTaskBudgetDecision(identity, index, decision, increaseMicros, input.budget);
     if (decision.action === 'reject') {
-      throw ApplicationFailure.nonRetryable(
+      return await failUnstartedStep(
+        identity, index, step,
         `Task budget increase of ${increaseMicros} micro-USD was refused by ${decision.actor}`,
         'TaskBudgetIncreaseRefused',
       );

@@ -5,7 +5,7 @@ export async function findRecordedExecution(pool: Pool, run: RunKey, workflowId:
   const { rows } = await pool.query<{ executionId: string }>(
     `SELECT execution_id AS "executionId" FROM lead_events
      WHERE jira_key = $1 AND run = $2 AND workflow_id = $3
-       AND step_number = 1 AND outcome = 'started'`,
+       AND step_number = 1`,
     [run.jiraKey, run.run, workflowId],
   );
   return rows[0]?.executionId;
@@ -18,6 +18,17 @@ export function recordStart(pool: Pool, run: RunIdentity, index: number, step: S
      VALUES ($1, $2, $3, $4, $5, $6, 'started', clock_timestamp(), true, 'Simulation started')
      ON CONFLICT DO NOTHING`,
     [run.jiraKey, run.run, run.workflowId, run.executionId, index, step],
+  );
+}
+
+
+export function recordUnstartedFailure(pool: Pool, run: RunIdentity, index: number, step: Step, detail: string) {
+  return pool.query(
+    `INSERT INTO lead_events
+       (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
+     VALUES ($1, $2, $3, $4, $5, $6, 'failed', clock_timestamp(), 0, true, $7)
+     ON CONFLICT DO NOTHING`,
+    [run.jiraKey, run.run, run.workflowId, run.executionId, index, step, detail],
   );
 }
 

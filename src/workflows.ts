@@ -161,7 +161,6 @@ async function resolveNativePrApprovalDecision(
   const gate = createDecisionGate(run, request, supervisor, Date.now);
   registry.register(request, gate);
   const dayMs = 24 * 60 * 60 * 1000;
-  const pollMs = 5 * 60 * 1000;
   let reminder = 0;
   let nextReminderAt = Date.now();
   for (;;) {
@@ -179,7 +178,7 @@ async function resolveNativePrApprovalDecision(
       reminder += 1;
       nextReminderAt = now + (reminder === 1 ? dayMs : 7 * dayMs);
     }
-    const decided = await condition(() => gate.current() !== null, pollMs);
+    const decided = await condition(() => gate.current() !== null, Math.max(1, nextReminderAt - Date.now()));
     if (decided) continue;
     const validation = await validateNativePrApprovalRevision(run, request.revision);
     if (validation.status === 'current') continue;

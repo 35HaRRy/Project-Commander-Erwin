@@ -4,11 +4,14 @@ import { jiraPriorities, schedulerTerminalOutcomes, type SchedulerTask } from '.
 
 export type SchedulerDispatchResult = string | { executionId: string };
 export type SchedulerDispatcher = (task: SchedulerTask) => Promise<SchedulerDispatchResult>;
+export type SchedulerExecutionState = 'active' | 'terminal' | 'missing';
+export type SchedulerExecutionProbe = (task: SchedulerTask) => Promise<SchedulerExecutionState>;
 
 export interface TaskSchedulerRoutesOptions {
   store: TaskSchedulerStore;
   dispatch: SchedulerDispatcher;
   defaultLeaseMs?: number;
+  executionProbe?: SchedulerExecutionProbe;
 }
 
 const jiraKeySchema = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -228,6 +231,14 @@ export async function registerTaskScheduler(
     async (request, reply) => {
       const key = parseRunParams(request.params);
       if (!key) return reply.code(400).send({ message: 'Run number is out of range' });
+      const existing = await store.readTask(key);
+      if (!existing) return reply.code(404).send({ message: 'No scheduled Task found for this Run' });
+      if (existing.status === 'leased' || existing.status === 'running') {
+        const executionState = options.executionProbe ? await options.executionProbe(existing) : 'active';
+        if (executionState === 'active') {
+          return reply.code(409).send({ message: 'Cancel or wait for the active Lead before manually finishing this Task' });
+        }
+      }
       const result = await store.finish(key, request.body.outcome, request.body.reason);
       return result;
     },

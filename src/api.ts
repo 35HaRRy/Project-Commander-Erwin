@@ -20,7 +20,7 @@ import { registerSubscriptionAccounts } from './subscription-accounts';
 import { pgIndependentReviewStore } from './independent-review-store';
 import { pgVerificationStore } from './verification-store';
 import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-api';
-import { createTaskSchedulerDispatcher } from './task-scheduler-dispatch';
+import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import type { jiraLead, lead } from './workflows';
 
@@ -214,6 +214,7 @@ async function main() {
   await app.register(registerTaskScheduler, {
     store: taskSchedulerStore,
     dispatch: taskSchedulerDispatch,
+    executionProbe: createTaskSchedulerExecutionProbe({ temporal }),
   });
   const schedulerPollMs = Number(process.env.SCHEDULER_POLL_MS ?? '5000');
   if (!Number.isInteger(schedulerPollMs) || schedulerPollMs < 1000 || schedulerPollMs > 60_000) {

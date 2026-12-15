@@ -52,7 +52,7 @@ All routes are registered on the Fastify control plane:
 - `POST /scheduler/tasks/:jiraKey/:run/plan` replaces planner files for re-evaluation.
 - `POST /scheduler/blockers/:jiraKey` records blocker status.
 - `POST /scheduler/evaluate` leases eligible work and starts executions.
-- `POST /scheduler/tasks/:jiraKey/:run/finish` is the operator/manual completion path for externally coordinated runs.
+- `POST /scheduler/tasks/:jiraKey/:run/finish` is the operator/manual completion path after the Lead is terminal or missing; it returns 409 while that Lead is active, so cancel or wait first.
 - `GET /scheduler/tasks/:jiraKey/:run` returns the Task; `GET /scheduler/events` returns scheduler events.
 - `GET /scheduler/config` and `GET /scheduler/metrics` expose configuration and calibration state.
 

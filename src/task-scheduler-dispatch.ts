@@ -3,7 +3,7 @@ import {
 } from '@temporalio/client';
 import { taskQueue, workflowIdFor, type RunKey, type Simulation } from './contracts';
 import type { pgCancellationStore } from './cancellation-store';
-import type { SchedulerDispatcher } from './task-scheduler-api';
+import type { SchedulerDispatcher, SchedulerExecutionProbe } from './task-scheduler-api';
 import type { SchedulerTask } from './task-scheduler';
 import type { lead } from './workflows';
 
@@ -55,6 +55,23 @@ async function cancellationRace(
   } catch (error) {
     if (!(error instanceof WorkflowNotFoundError)) throw error;
   }
+}
+
+export function createTaskSchedulerExecutionProbe(
+  options: Pick<TaskSchedulerDispatcherOptions, 'temporal'>,
+): SchedulerExecutionProbe {
+  return async (task) => {
+    try {
+      const handle = task.executionId
+        ? options.temporal.workflow.getHandle(workflowIdFor(task), task.executionId)
+        : options.temporal.workflow.getHandle(workflowIdFor(task));
+      const description = await handle.describe();
+      return description.status.name === 'RUNNING' || description.status.name === 'PAUSED' ? 'active' : 'terminal';
+    } catch (error) {
+      if (error instanceof WorkflowNotFoundError) return 'missing';
+      throw error;
+    }
+  };
 }
 
 export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOptions): SchedulerDispatcher {

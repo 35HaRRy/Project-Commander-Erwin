@@ -243,12 +243,14 @@ test('HTTP scheduler API enqueues, dispatches, finishes and reports calibration 
   let now = new Date('2026-12-15T12:00:00.000Z');
   const store = inMemoryTaskSchedulerStore({ clock: () => now });
   const dispatched = [];
+  let executionState = 'active';
   await app.register(registerTaskScheduler, {
     store,
     async dispatch(task) {
       dispatched.push(task.jiraKey);
       return `execution-${task.jiraKey}`;
     },
+    async executionProbe() { return executionState; },
   });
 
   const enqueue = await app.inject({
@@ -268,6 +270,14 @@ test('HTTP scheduler API enqueues, dispatches, finishes and reports calibration 
   assert.deepEqual(evaluate.json().started.map(({ jiraKey }) => jiraKey), ['ALPHA-1']);
   assert.deepEqual(dispatched, ['ALPHA-1']);
   assert.equal((await store.readTask({ jiraKey: 'ALPHA-1', run: 1 })).status, 'running');
+
+  const activeFinish = await app.inject({
+    method: 'POST', url: '/scheduler/tasks/ALPHA-1/1/finish',
+    payload: { outcome: 'failed', reason: 'premature operator finish' },
+  });
+  assert.equal(activeFinish.statusCode, 409);
+  assert.equal((await store.readTask({ jiraKey: 'ALPHA-1', run: 1 })).status, 'running');
+  executionState = 'terminal';
 
   const finish = await app.inject({
     method: 'POST', url: '/scheduler/tasks/ALPHA-1/1/finish',

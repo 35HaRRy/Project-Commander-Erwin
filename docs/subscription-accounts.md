@@ -20,7 +20,7 @@ If validation reports `authentication-unverified`, inspect `capabilities.authent
 
 Optionally pass `methodId` when the provider advertises more than one method. For a protocol-driven `agent` method, PC Erwin calls ACP `authenticate`; the provider performs the sign-in flow and no credential material enters PC Erwin. After the flow, PC Erwin reruns validation and stores the new dated capability report. A terminal-only method cannot be embedded in this API; complete the provider's own terminal flow, then retest.
 
-The Compose API image does not embed provider CLI adapters. For a real provider installation, mount or install the adapter commands and persistent writable configuration directories in the API container (or use a native installation), then configure `command` and `configHome` with paths inside that environment. Do not mount or copy credential files into the repository.
+The Compose API image does not embed provider CLI adapters. For a real provider installation, mount or install the adapter commands and persistent writable configuration directories in the API container (or use a native installation), then configure `command` and `configHome` with paths inside that environment. The command must be the provider adapter name (`claude-agent-acp` or `codex-acp`) or a path ending in that exact name; put any wrapper-specific arguments in an operator-controlled wrapper rather than supplying an unrelated executable through the API. Do not mount or copy credential files into the repository.
 
 ## Test, disconnect and remove
 

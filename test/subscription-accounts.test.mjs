@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const baseUrl = process.env.SIMULATION_URL ?? 'http://127.0.0.1:3000';
 const suffix = randomInt(1, 1_000_000_000);
-const fixture = '/tmp/fake-acp-agent.mjs';
+const fixture = '/tmp/claude-agent-acp';
 const terms = {
   confirmed: true,
   confirmedAt: '2026-12-15T00:00:00.000Z',
@@ -32,7 +32,8 @@ function compose(...args) {
 }
 
 function copyFixture() {
-  compose('cp', 'test/fixtures/fake-acp-agent.mjs', 'api:/tmp/fake-acp-agent.mjs');
+  compose('cp', 'test/fixtures/fake-acp-agent.mjs', `api:${fixture}`);
+  compose('exec', '-T', 'api', 'chmod', '+x', fixture);
 }
 
 function psql(sql) {
@@ -44,8 +45,8 @@ function connectionPayload(accountAlias, overrides = {}) {
     provider: 'claude-code',
     accountAlias,
     actor: 'operator@example.test',
-    command: 'node',
-    args: [fixture],
+    command: fixture,
+    args: [],
     workspace: '/tmp',
     configHome: `/tmp/erwin-acp-${accountAlias.replace(/[^A-Za-z0-9]/g, '-')}`,
     billing: {
@@ -165,7 +166,7 @@ test('connect, test, disconnect, reconnect, referenced removal and same-provider
 test('provider validation receives only the nonsecret environment allowlist', async () => {
   copyFixture();
   const probe = await request('/subscription-accounts', connectionPayload(`env-probe-${suffix}@example.test`, {
-    args: [fixture, 'env-probe'],
+    args: ['env-probe'],
   }));
   assert.equal(probe.status, 201, JSON.stringify(probe.body));
   assert.equal(probe.body.connectionState, 'available');
@@ -187,7 +188,7 @@ test('reports unsupported plan terms, authentication failure, quota visibility a
   assert.equal(noTerms.body.capabilities.quota.status, 'unsupported');
 
   const authFailure = await request('/subscription-accounts', connectionPayload(`auth-${suffix}@example.test`, {
-    args: [fixture, 'auth-required'],
+    args: ['auth-required'],
   }));
   assert.equal(authFailure.status, 201, JSON.stringify(authFailure.body));
   assert.equal(authFailure.body.connectionState, 'unavailable');
@@ -198,6 +199,7 @@ test('reports unsupported plan terms, authentication failure, quota visibility a
 
   const paidWithoutChoice = await request('/subscription-accounts', connectionPayload(`paid-${suffix}@example.test`, {
     provider: 'codex',
+    command: 'codex-acp',
     billing: { choice: 'paid-api' },
   }));
   assert.equal(paidWithoutChoice.status, 201, JSON.stringify(paidWithoutChoice.body));
@@ -212,7 +214,7 @@ test('provider-managed sign-in and sign-out revalidate and disconnect the linked
   const statePath = `/tmp/fake-acp-auth-${suffix}`;
   const alias = `signin-${suffix}@example.test`;
   const created = await request('/subscription-accounts', connectionPayload(alias, {
-    args: [fixture, 'auth-required', statePath],
+    args: ['auth-required', statePath],
   }));
   assert.equal(created.status, 201, JSON.stringify(created.body));
   assert.equal(created.body.connectionState, 'unavailable');
@@ -249,7 +251,7 @@ test('a validation already in flight cannot reconnect a disconnected account', a
   const progressPath = `/tmp/fake-acp-slow-${suffix}`;
   const alias = `slow-${suffix}@example.test`;
   const created = await request('/subscription-accounts', connectionPayload(alias, {
-    args: [fixture, 'slow-validation', '/dev/null', progressPath],
+    args: ['slow-validation', '/dev/null', progressPath],
   }));
   assert.equal(created.status, 201, JSON.stringify(created.body));
   assert.equal(created.body.connectionState, 'available');
@@ -285,15 +287,21 @@ test('a validation already in flight cannot reconnect a disconnected account', a
 });
 
 test('rejects credential-shaped connection configuration without storing it', async () => {
+  const arbitrary = await request('/subscription-accounts', connectionPayload(`arbitrary-${suffix}@example.test`, {
+    command: 'node',
+  }));
+  assert.equal(arbitrary.status, 400);
+  assert.equal(arbitrary.body.code, 'provider-command-rejected');
+
   const secret = 'sk-testsecret123456789';
   const inline = await request('/subscription-accounts', connectionPayload(`secret-${suffix}@example.test`, {
-    args: [fixture, `--api-key=${secret}`],
+    args: [`--api-key=${secret}`],
   }));
   assert.equal(inline.status, 400);
   assert.doesNotMatch(JSON.stringify(inline.body), new RegExp(secret));
 
   const split = await request('/subscription-accounts', connectionPayload(`split-secret-${suffix}@example.test`, {
-    args: [fixture, '--auth-token', 'opaque-password-without-a-known-prefix'],
+    args: ['--auth-token', 'opaque-password-without-a-known-prefix'],
   }));
   assert.equal(split.status, 400);
   assert.doesNotMatch(JSON.stringify(split.body), /opaque-password-without-a-known-prefix/);

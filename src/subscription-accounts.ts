@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import {
+  providerProfiles,
   parseAgentConnectionValidationConfig,
   validateAgentConnections,
   type AgentConnectionInput,
@@ -53,6 +54,18 @@ function userControlledStrings(value: unknown): string[] {
   return [];
 }
 
+function assertProviderAdapterCommand(input: SubscriptionConnectionInput): void {
+  const expected = providerProfiles[input.provider].defaultCommand;
+  const command = input.command ?? expected;
+  if (command !== expected && !command.endsWith(`/${expected}`)) {
+    throw new SubscriptionAccountError(
+      `Connection command must be the provider adapter ${expected}; use an operator-controlled adapter installation instead of an arbitrary executable.`,
+      400,
+      'provider-command-rejected',
+    );
+  }
+}
+
 function assertCredentialFree(input: SubscriptionConnectionInput): void {
   if (userControlledStrings(input).some(containsCredentialMaterial) || (input.args ?? []).some(isSensitiveOption)) {
     throw new SubscriptionAccountError(
@@ -94,6 +107,7 @@ function parseConnectInput(body: unknown): SubscriptionConnectionInput {
     billing: parsed.billing,
   };
   assertCredentialFree(input);
+  assertProviderAdapterCommand(input);
   return input;
 }
 

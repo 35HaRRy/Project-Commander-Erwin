@@ -124,7 +124,7 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
   function combinedBlockerStates(): Record<string, JiraTaskStatus> {
     const states = Object.fromEntries(blockerStates) as Record<string, JiraTaskStatus>;
     for (const task of tasks.values()) {
-      if (task.status === 'completed') states[task.jiraKey] = 'done';
+      if (!(task.jiraKey in states) && task.status === 'completed') states[task.jiraKey] = 'done';
     }
     return states;
   }
@@ -590,7 +590,7 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
         const tasks = taskRows.map(rowToTask);
         const blockerStates = Object.fromEntries(blockerRows.map(({ jiraKey, status }) => [jiraKey, status])) as Record<string, JiraTaskStatus>;
         for (const task of tasks) {
-          if (task.status === 'completed') blockerStates[task.jiraKey] = 'done';
+          if (!(task.jiraKey in blockerStates) && task.status === 'completed') blockerStates[task.jiraKey] = 'done';
         }
         const result = chooseEligibleTasks(tasks, blockerStates, resolveSchedulerLimits(configRows.map(rowToConfig)), options.batchSize, now);
         const leased: SchedulerTask[] = [];

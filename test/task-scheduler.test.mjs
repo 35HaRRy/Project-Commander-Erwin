@@ -169,6 +169,23 @@ test('failure and cancellation release capacity exactly once and expose queue-ti
   assert.equal(metrics.oldestQueueTimeMs, 300000);
 });
 
+test('a stale lease cannot release capacity owned by a newer lease', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  let now = new Date('2026-12-15T12:00:00.000Z');
+  const store = inMemoryTaskSchedulerStore({ clock: () => now });
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-1', plannedFiles: ['src/payments/ledger.ts'] }));
+
+  const stale = (await store.leaseEligible({ leaseMs: 1000 }))[0];
+  now = new Date('2026-12-15T12:00:02.000Z');
+  const current = (await store.leaseEligible({ leaseMs: 1000 }))[0];
+  assert.notEqual(stale.leaseToken, current.leaseToken);
+
+  assert.equal(await store.finishLease(stale, stale.leaseToken, 'failed', 'stale workflow'), 'stale');
+  assert.equal((await store.readTask(stale)).status, 'leased');
+  assert.equal(await store.finishLease(current, current.leaseToken, 'cancelled', 'current workflow'), 'finished');
+  assert.equal((await store.events()).filter(({ event }) => event === 'capacity-released').length, 1);
+});
+
 test('project and module concurrency limits are configurable', async () => {
   const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
   const store = inMemoryTaskSchedulerStore();

@@ -48,13 +48,13 @@ Configure limits with `PUT /scheduler/config`:
 
 All routes are registered on the Fastify control plane:
 
-- `PUT /task-scheduler/tasks/:jiraKey/:run` enqueues or idempotently updates a queued Task.
-- `PATCH /task-scheduler/tasks/:jiraKey/:run/plan` replaces planner files and blocked keys.
-- `PUT /task-scheduler/jira/:jiraKey/status` records blocker status (`todo`, `in-progress`, or `done`).
+- `POST /scheduler/tasks` enqueues a Task; repeating the same Run is idempotent.
+- `POST /scheduler/tasks/:jiraKey/:run/plan` replaces planner files for re-evaluation.
+- `POST /scheduler/blockers/:jiraKey` records blocker status.
 - `POST /scheduler/evaluate` leases eligible work and starts executions.
-- `POST /task-scheduler/tasks/:jiraKey/:run/finish` is the operator/manual completion path for externally coordinated runs.
-- `GET /task-scheduler/tasks/:jiraKey/:run` returns the Task plus its event history.
-- `GET /task-scheduler/config` and `GET /scheduler/metrics` expose configuration and calibration state.
+- `POST /scheduler/tasks/:jiraKey/:run/finish` is the operator/manual completion path for externally coordinated runs.
+- `GET /scheduler/tasks/:jiraKey/:run` returns the Task; `GET /scheduler/events` returns scheduler events.
+- `GET /scheduler/config` and `GET /scheduler/metrics` expose configuration and calibration state.
 
 A simulated scheduler payload names the same input shape as the existing simulated Run endpoint:
 

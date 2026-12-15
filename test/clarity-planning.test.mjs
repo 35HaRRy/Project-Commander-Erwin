@@ -292,7 +292,7 @@ test('scheduler planned files replace the synthetic fallback as the planner file
 });
 
 
-test('large scheduler reservations are split across valid simulated subtasks', async () => {
+test('large scheduler reservations are split into sequenced valid simulated subtasks', async () => {
   const { createTaskPlan } = await import('../dist/planner.js');
   const { resolvePlanningStandards } = await import('../dist/readiness.js');
   const requiredFiles = Array.from({ length: 101 }, (_, index) => `src/reporting/report-${index + 1}.ts`);
@@ -301,4 +301,13 @@ test('large scheduler reservations are split across valid simulated subtasks', a
   assert.equal(plan.subtasks.length, 2);
   assert.equal(plan.subtasks[0].files.length, 100);
   assert.deepEqual(plan.subtasks[1].files, ['src/reporting/report-101.ts']);
+  assert.deepEqual(plan.subtasks[1].dependsOn, ['implement-task']);
+
+  const { defaultStage1Bundle, pinStage1Bundle } = await import('../dist/triage-rules.js');
+  const { reassessExecutionMode, triageTask } = await import('../dist/triage.js');
+  const table = defaultStage1Bundle();
+  table.rules.executionMode.minIndependentSubtasks = 1;
+  const pinned = pinStage1Bundle(table);
+  const triageOutcome = triageTask({ jiraKey, title: 'Large reporting update', workType: 'standard-feature' }, pinned).outcome;
+  assert.equal(reassessExecutionMode(triageOutcome, { subtasks: plan.subtasks }, pinned).outcome.mode, 'native');
 });

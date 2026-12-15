@@ -184,9 +184,12 @@ export function createTaskPlan(input: CreateTaskPlanInput): TaskPlan {
   if (!intendedFiles.length) intendedFiles.push(defaultIntendedFile(input.jiraKey));
   if (!subtasks.length) {
     for (let start = 0; start < intendedFiles.length; start += 100) {
+      const batch = Math.floor(start / 100) + 1;
+      const id = batch === 1 ? 'implement-task' : `implement-task-${batch}`;
       subtasks.push({
-        id: start === 0 ? 'implement-task' : `implement-task-${Math.floor(start / 100) + 1}`,
+        id,
         files: intendedFiles.slice(start, start + 100),
+        ...(batch > 1 ? { dependsOn: [batch === 2 ? 'implement-task' : `implement-task-${batch - 1}`] } : {}),
       });
     }
   }

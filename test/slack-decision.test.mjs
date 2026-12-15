@@ -76,6 +76,21 @@ test('Slack verifies the raw signature, freshness, workspace and supervisor befo
   assert.deepEqual(calls, [{ ...binding, actor: supervisor, action: 'approve' }]);
 });
 
+test('Slack decisions accept underscore-bearing Jira keys', async (t) => {
+  const { registerSlackDecision } = require('../dist/slack-decision');
+  const app = Fastify();
+  t.after(() => app.close());
+  const calls = [];
+  const underscoreBinding = { ...binding, jiraKey: 'DEMO_TEST-7' };
+  await app.register(registerSlackDecision, { secret, supervisor, team, now: () => now * 1000,
+    submit: async (reply) => { calls.push(reply); return { status: 'accepted', current: outcome }; } });
+  const payload = interaction();
+  payload.actions[0].value = JSON.stringify(underscoreBinding);
+  const result = await inject(app, payload);
+  assert.equal(result.statusCode, 200, result.body);
+  assert.deepEqual(calls, [{ ...underscoreBinding, actor: supervisor, action: 'approve' }]);
+});
+
 test('Slack rejection uses a reason modal and stale submissions show the current outcome', async (t) => {
   const { registerSlackDecision } = require('../dist/slack-decision');
   const app = Fastify();

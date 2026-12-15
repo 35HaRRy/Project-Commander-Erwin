@@ -87,7 +87,7 @@ function parseJson<T>(text: string | null): T | null {
 function parseBinding(value: unknown): DecisionBinding | null {
   if (typeof value !== 'string') return null;
   const binding = parseJson<DecisionBinding>(value);
-  if (!binding || typeof binding.jiraKey !== 'string' || !/^[A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9}$/.test(binding.jiraKey)
+  if (!binding || typeof binding.jiraKey !== 'string' || !/^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/.test(binding.jiraKey)
     || !Number.isInteger(binding.run) || binding.run < 1 || binding.run > 2_147_483_647
     || typeof binding.executionId !== 'string' || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(binding.executionId)
     || typeof binding.gate !== 'string' || !gateId.test(binding.gate)

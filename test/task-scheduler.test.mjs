@@ -60,6 +60,22 @@ test('orders equal-priority ready work by queue age', async () => {
   assert.deepEqual(leased.map(({ jiraKey }) => jiraKey), ['ALPHA-2', 'ALPHA-1']);
 });
 
+test('serializes a shared module across projects while independent work proceeds', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-15T12:00:00.000Z') });
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-1', priority: 'high', plannedFiles: ['src/shared/service.ts'] }));
+  await store.enqueue(enqueueInput({
+    jiraKey: 'BETA-1', projectKey: 'BETA', priority: 'high', plannedFiles: ['src/shared/client.ts'],
+  }));
+  await store.enqueue(enqueueInput({
+    jiraKey: 'GAMMA-1', projectKey: 'GAMMA', priority: 'medium', plannedFiles: ['src/independent/worker.ts'],
+  }));
+
+  const leased = await store.leaseEligible({ now: new Date('2026-12-15T12:00:00.000Z'), batchSize: 3 });
+  assert.deepEqual(leased.map(({ jiraKey }) => jiraKey), ['ALPHA-1', 'GAMMA-1']);
+  assert.equal((await store.readTask({ jiraKey: 'BETA-1', run: 1 })).status, 'queued');
+});
+
 test('re-evaluates module eligibility when the planner file list changes', async () => {
   const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
   const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-15T12:00:00.000Z') });

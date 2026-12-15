@@ -201,8 +201,7 @@ export function resolveSchedulerLimits(entries: SchedulerConfigEntry[]): Schedul
 
 function overlappingActiveCount(task: SchedulerTask, active: SchedulerTask[]): number {
   if (!task.modules.length) return 0;
-  return active.filter((candidate) => candidate.projectKey === task.projectKey
-    && candidate.modules.some((module) => task.modules.some((other) => modulesOverlap(module, other)))).length;
+  return active.filter((candidate) => candidate.modules.some((module) => task.modules.some((other) => modulesOverlap(module, other)))).length;
 }
 
 function configuredModuleLimit(module: string, limits: SchedulerLimits): number {

@@ -8,7 +8,7 @@ Queued work is ordered by Jira priority (`highest` first, `lowest` last), then b
 
 - `readyAt` has passed.
 - Every key in `blockedBy` is recorded as `done`; a scheduler Task that completed also satisfies a same-key blocker. Signed Jira issue webhooks refresh this state automatically, and `POST /scheduler/blockers/:jiraKey` is the manual reconciliation path.
-- Active leased or running Tasks in the same project do not overlap any planner module. Module overlap is hierarchical: `src/api` conflicts with `src/api/routes` but not with `src/worker`. Module conflicts are scoped to a project so independent projects can run together.
+- Active leased or running Tasks do not overlap any planner module. Module overlap is hierarchical and crosses project boundaries because two Jira projects can share a module: `src/api` conflicts with `src/api/routes` but not with `src/worker`. Independent modules still run together.
 - Global, project, and module active counts are below their configured limits.
 
 Changing the planner file list updates the queued Task and re-evaluates it on the next scheduling pass. Terminal Tasks do not re-enter the queue.

@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
+import { Pool } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   isolatedBuildRoles, runIsolatedBuild, type CredentialMaterial, type CredentialRequest, type IsolatedBuildInput,
 } from './isolated-build.js';
+import { pgCancellationStore } from './cancellation-store.js';
 
 function splitCommandLine(value: string): string[] {
   const parts: string[] = [];
@@ -120,9 +122,21 @@ async function main() {
     throw new Error('Could not read the isolated build request as JSON.');
   }
   const brokerCommand = process.env.PC_ERWIN_CREDENTIAL_BROKER_COMMAND;
-  const record = await runIsolatedBuild(parseInput(input), {
-    credentialBroker: brokerCommand ? (request) => invokeBroker(brokerCommand, request) : undefined,
-  });
+  const artifactPool = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL }) : null;
+  let record;
+  try {
+    const cancellationStore = artifactPool ? pgCancellationStore(artifactPool) : null;
+    record = await runIsolatedBuild(parseInput(input), {
+      credentialBroker: brokerCommand ? (request) => invokeBroker(brokerCommand, request) : undefined,
+      artifactRegistrar: cancellationStore
+        ? (artifact) => cancellationStore.registerRunArtifact(
+          artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail,
+        )
+        : undefined,
+    });
+  } finally {
+    await artifactPool?.end();
+  }
   const temporary = join(dirname(recordPath), `.isolated-build-${randomUUID()}.json`);
   try {
     await writeFile(temporary, JSON.stringify(record, null, 2) + '\n', { flag: 'wx', mode: 0o600 });

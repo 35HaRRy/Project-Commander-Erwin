@@ -18,6 +18,7 @@ export interface RunArtifact {
   artifactKey: string;
   status: ArtifactStatus;
   detail: Record<string, unknown>;
+  cleanupDetail: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
 }
@@ -53,6 +54,7 @@ interface ArtifactRow {
   artifact_key: string;
   status: ArtifactStatus;
   detail: Record<string, unknown>;
+  cleanup_detail: Record<string, unknown>;
   created_at: Date;
   updated_at: Date;
 }
@@ -65,6 +67,7 @@ function artifact(row: ArtifactRow): RunArtifact {
     artifactKey: row.artifact_key,
     status: row.status,
     detail: row.detail ?? {},
+    cleanupDetail: row.cleanup_detail ?? {},
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -106,7 +109,7 @@ async function transact<T>(pool: Pool, work: (client: PoolClient) => Promise<T>)
 
 async function artifactsFor(db: Queryable, run: RunKey): Promise<RunArtifact[]> {
   const { rows } = await db.query<ArtifactRow>(
-    `SELECT artifact_type, artifact_key, status, detail, created_at, updated_at
+    `SELECT artifact_type, artifact_key, status, detail, cleanup_detail, created_at, updated_at
      FROM run_artifacts WHERE jira_key = $1 AND run = $2
      ORDER BY artifact_type, artifact_key`,
     [run.jiraKey, run.run],
@@ -121,15 +124,14 @@ async function cleanupActiveArtifacts(
   actor?: string,
 ): Promise<RunArtifact[]> {
   const { rows } = await client.query<ArtifactRow & { jira_key: string; run: number }>(
-    `SELECT jira_key, run, artifact_type, artifact_key, status, detail, created_at, updated_at
+    `SELECT jira_key, run, artifact_type, artifact_key, status, detail, cleanup_detail, created_at, updated_at
      FROM run_artifacts WHERE jira_key = $1 AND run = $2 AND status = 'active'
      ORDER BY artifact_type, artifact_key FOR UPDATE`,
     [run.jiraKey, run.run],
   );
   for (const row of rows) {
     const status: Exclude<ArtifactStatus, 'active'> = 'marked';
-    const detail = {
-      ...(row.detail ?? {}),
+    const cleanupDetail = {
       evidencePreserved: true,
       cleanupCause: cause,
       cleanupActor: actor ?? null,
@@ -137,9 +139,9 @@ async function cleanupActiveArtifacts(
     };
     await client.query(
       `UPDATE run_artifacts
-       SET status = $4, detail = $5::jsonb, updated_at = clock_timestamp()
+       SET status = $4, cleanup_detail = COALESCE(cleanup_detail, '{}'::jsonb) || $5::jsonb, updated_at = clock_timestamp()
        WHERE jira_key = $1 AND run = $2 AND artifact_type = $3 AND artifact_key = $6 AND status = 'active'`,
-      [run.jiraKey, run.run, row.artifact_type, status, JSON.stringify(detail), row.artifact_key],
+      [run.jiraKey, run.run, row.artifact_type, status, JSON.stringify(cleanupDetail), row.artifact_key],
     );
   }
   return artifactsFor(client, run);
@@ -159,18 +161,53 @@ export function pgCancellationStore(pool: Pool) {
   return {
     async requestCancellation(input: CancellationInput): Promise<{ record: RunCancellation; duplicate: boolean }> {
       if (!input.actor.trim()) throw new Error('Cancellation requires a human actor');
-      const inserted = await pool.query<CancellationRow>(
-        `INSERT INTO run_cancellations
-           (jira_key, run, workflow_id, execution_id, actor, reason, scope)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (jira_key, run) DO NOTHING RETURNING *`,
-        [input.jiraKey, input.run, input.workflowId, input.executionId, input.actor,
-          input.reason?.trim() || null, input.scope],
+      return transact(pool, async (client) => {
+        // Budget reservations use the same short-lived Run lock, so a reservation either commits before
+        // cancellation is visible (and cleanup settles it) or observes the cancellation and never commits.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1), $2)', [input.jiraKey, input.run]);
+        const inserted = await client.query<CancellationRow>(
+          `INSERT INTO run_cancellations
+             (jira_key, run, workflow_id, execution_id, actor, reason, scope)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (jira_key, run) DO NOTHING RETURNING *`,
+          [input.jiraKey, input.run, input.workflowId, input.executionId, input.actor,
+            input.reason?.trim() || null, input.scope],
+        );
+        if (inserted.rows[0]) {
+          return { record: cancellation(inserted.rows[0], await artifactsFor(client, input)), duplicate: false };
+        }
+        const existing = await client.query<CancellationRow>(
+          'SELECT * FROM run_cancellations WHERE jira_key = $1 AND run = $2',
+          [input.jiraKey, input.run],
+        );
+        if (!existing.rows[0]) throw new Error('Cancellation conflict could not be read');
+        return { record: cancellation(existing.rows[0], await artifactsFor(client, input)), duplicate: true };
+      });
+    },
+
+    async escalateCancellationToKillSwitch(run: RunKey): Promise<RunCancellation> {
+      await pool.query(
+        `UPDATE run_cancellations SET scope = 'kill-switch'
+         WHERE jira_key = $1 AND run = $2 AND scope = 'run'`,
+        [run.jiraKey, run.run],
       );
-      if (inserted.rows[0]) return { record: cancellation(inserted.rows[0], await artifactsFor(pool, input)), duplicate: false };
-      const existing = await readCancellationRecord(pool, input);
-      if (!existing) throw new Error('Cancellation conflict could not be read');
-      return { record: existing, duplicate: true };
+      const record = await readCancellationRecord(pool, run);
+      if (!record) throw new Error('Cancellation escalation could not be read');
+      return record;
+    },
+
+    async attachCancellationExecution(run: RunKey, executionId: string): Promise<void> {
+      await pool.query(
+        'UPDATE run_cancellations SET execution_id = $3 WHERE jira_key = $1 AND run = $2',
+        [run.jiraKey, run.run, executionId],
+      );
+    },
+
+    async escalateIncompleteRunCancellationsToKillSwitch(): Promise<void> {
+      await pool.query(
+        `UPDATE run_cancellations SET scope = 'kill-switch'
+         WHERE scope = 'run' AND cleanup_completed_at IS NULL AND recovered_at IS NULL`,
+      );
     },
 
     async deleteCancellation(run: RunKey): Promise<void> {
@@ -196,7 +233,7 @@ export function pgCancellationStore(pool: Pool) {
       const { rowCount } = await pool.query(
         `UPDATE run_cancellations
          SET recovered_at = clock_timestamp(), recovery_actor = $2, recovery_reason = $3
-         WHERE jira_key = $1 AND recovered_at IS NULL`,
+         WHERE jira_key = $1 AND scope = 'kill-switch' AND recovered_at IS NULL`,
         [jiraKey, actor, reason?.trim() || null],
       );
       return rowCount ?? 0;
@@ -215,15 +252,15 @@ export function pgCancellationStore(pool: Pool) {
       );
     },
 
-    async activeLeadRuns(): Promise<RunIdentity[]> {
+    async activeLeadRuns(): Promise<Array<RunKey & { workflowId: string }>> {
       const { rows } = await pool.query<{
-        jira_key: string; run: number; workflow_id: string; execution_id: string;
+        jira_key: string; run: number; workflow_id: string;
       }>(
-        `SELECT starts.jira_key, starts.run, starts.workflow_id, starts.execution_id
+        `SELECT starts.jira_key, starts.run, starts.workflow_id
          FROM (
-           SELECT DISTINCT ON (jira_key, run) jira_key, run, workflow_id, execution_id
-           FROM lead_events WHERE step_number = 1
-           ORDER BY jira_key, run, occurred_at
+           SELECT jira_key, run, workflow_id FROM lead_dispatches
+           UNION
+           SELECT jira_key, run, workflow_id FROM lead_events WHERE step_number = 1
          ) starts
          WHERE NOT EXISTS (
            SELECT 1 FROM lead_events terminal
@@ -236,8 +273,20 @@ export function pgCancellationStore(pool: Pool) {
         jiraKey: row.jira_key,
         run: row.run,
         workflowId: row.workflow_id,
-        executionId: row.execution_id,
       }));
+    },
+
+    async registerLeadDispatch(run: RunKey & { workflowId: string }): Promise<void> {
+      await pool.query(
+        `INSERT INTO lead_dispatches (jira_key, run, workflow_id)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (jira_key, run) DO NOTHING`,
+        [run.jiraKey, run.run, run.workflowId],
+      );
+    },
+
+    async deleteLeadDispatch(run: RunKey): Promise<void> {
+      await pool.query('DELETE FROM lead_dispatches WHERE jira_key = $1 AND run = $2', [run.jiraKey, run.run]);
     },
 
     async registerRunArtifact(

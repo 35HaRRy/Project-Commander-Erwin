@@ -1,0 +1,90 @@
+DO $$
+BEGIN
+    CREATE ROLE maintenance_reader LOGIN PASSWORD 'local-maintenance-reader';
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$
+BEGIN
+    CREATE ROLE maintenance_writer LOGIN PASSWORD 'local-maintenance-writer';
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+CREATE TABLE IF NOT EXISTS maintenance_backup_runs (
+    backup_id text PRIMARY KEY,
+    workflow_id text NOT NULL UNIQUE,
+    trigger text NOT NULL,
+    status text NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
+    started_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
+    completed_at timestamptz(3),
+    destination text,
+    details jsonb NOT NULL DEFAULT '{}'::jsonb,
+    error text,
+    CHECK (completed_at IS NULL OR status <> 'running')
+);
+
+CREATE TABLE IF NOT EXISTS maintenance_restore_rehearsals (
+    rehearsal_id text PRIMARY KEY,
+    workflow_id text NOT NULL UNIQUE,
+    backup_id text,
+    trigger text NOT NULL,
+    status text NOT NULL CHECK (status IN ('running', 'verified', 'failed')),
+    started_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
+    completed_at timestamptz(3),
+    details jsonb NOT NULL DEFAULT '{}'::jsonb,
+    error text,
+    CHECK (completed_at IS NULL OR status <> 'running')
+);
+
+CREATE TABLE IF NOT EXISTS maintenance_cleanup_runs (
+    cleanup_id text PRIMARY KEY,
+    workflow_id text NOT NULL UNIQUE,
+    trigger text NOT NULL,
+    status text NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
+    started_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
+    completed_at timestamptz(3),
+    details jsonb NOT NULL DEFAULT '{}'::jsonb,
+    error text,
+    CHECK (completed_at IS NULL OR status <> 'running')
+);
+
+CREATE TABLE IF NOT EXISTS maintenance_audit_archive (
+    jira_key text NOT NULL,
+    run integer NOT NULL,
+    workflow_id text NOT NULL,
+    execution_id uuid NOT NULL,
+    step_number smallint NOT NULL,
+    step text NOT NULL,
+    outcome text NOT NULL,
+    occurred_at timestamptz(3) NOT NULL,
+    duration_ms integer,
+    simulated boolean,
+    detail text NOT NULL,
+    archived_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (execution_id, step_number, outcome, occurred_at)
+);
+
+GRANT CREATE ON DATABASE erwin TO maintenance_writer;
+
+DO $$
+DECLARE
+    table_name text;
+BEGIN
+    FOR table_name IN
+        SELECT tablename FROM pg_tables WHERE schemaname = 'public'
+    LOOP
+        EXECUTE format('GRANT SELECT ON %I TO maintenance_reader', table_name);
+    END LOOP;
+END $$;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE erwin IN SCHEMA public GRANT SELECT ON TABLES TO maintenance_reader;
+
+GRANT SELECT, INSERT, UPDATE ON maintenance_backup_runs TO maintenance_writer;
+GRANT SELECT, INSERT, UPDATE ON maintenance_restore_rehearsals TO maintenance_writer;
+GRANT SELECT, INSERT, UPDATE ON maintenance_cleanup_runs TO maintenance_writer;
+GRANT SELECT, INSERT ON maintenance_audit_archive TO maintenance_writer;
+GRANT SELECT, DELETE ON lead_events TO maintenance_writer;
+GRANT SELECT ON maintenance_backup_runs TO maintenance_reader;
+GRANT SELECT ON maintenance_restore_rehearsals TO maintenance_reader;
+GRANT SELECT ON maintenance_cleanup_runs TO maintenance_reader;
+GRANT SELECT ON maintenance_audit_archive TO maintenance_reader;

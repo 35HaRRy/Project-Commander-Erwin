@@ -280,7 +280,7 @@ export function pgCancellationStore(pool: Pool) {
       await pool.query(
         `INSERT INTO lead_dispatches (jira_key, run, workflow_id)
          VALUES ($1, $2, $3)
-         ON CONFLICT (jira_key, run) DO NOTHING`,
+         ON CONFLICT DO NOTHING`,
         [run.jiraKey, run.run, run.workflowId],
       );
     },

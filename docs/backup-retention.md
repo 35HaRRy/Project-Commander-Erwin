@@ -20,7 +20,7 @@ The initial cleanup implementation only expires data covered by this table. Canc
 - **Recovery point objective (RPO):** 24 hours, because protected data is exported by daily backups.
 - **Recovery time objective (RTO):** 4 hours for service restoration work after a verified backup is selected.
 - **Restore assurance:** monthly restore rehearsals restore the latest successful backup into an isolated PostgreSQL schema and an isolated filesystem directory. Representative PostgreSQL rows, Temporal workflow histories and memory files are hash-verified. A failed rehearsal is stored in `maintenance_restore_rehearsals` with status `failed` and is returned by the maintenance API in `failedRestores`.
-- **Isolation:** rehearsals never overwrite live tables, live workflow history or memory repositories.
+- **Isolation:** rehearsals never overwrite live tables, live workflow history or memory repositories. Temporary restore schemas are dropped after verification; hash-verified memory copies remain only in the isolated rehearsal evidence directory.
 
 ## Backup destinations
 

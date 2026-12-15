@@ -99,6 +99,14 @@ function quoteIdentifier(value: string): string {
   return `"${value}"`;
 }
 
+function requireSafeRelativePath(value: string, name: string): string {
+  const segments = value.split('/');
+  if (value.startsWith('/') || segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    throw new Error(`${name} is not a safe relative artifact path.`);
+  }
+  return value;
+}
+
 async function exists(target: string): Promise<boolean> {
   try {
     await stat(target);
@@ -328,6 +336,7 @@ async function runBackup(config: MaintenanceActivityConfig, input: MaintenanceJo
     requireSafeId(backupId, 'Backup id');
     await rm(destination, { recursive: true, force: true });
     await mkdir(destination, { recursive: true });
+    const startedAt = new Date().toISOString();
     const postgres = await exportPostgres(config.readerPool, path.join(destination, 'postgres'));
     const temporal = await exportTemporal(config.temporal, path.join(destination, 'temporal'));
     const repositories = await copyMemoryRepositories(config.memoryRepositories, path.join(destination, 'memory'));
@@ -336,7 +345,7 @@ async function runBackup(config: MaintenanceActivityConfig, input: MaintenanceJo
       policyVersion: maintenancePolicyVersion,
       backupId,
       trigger,
-      startedAt: completedAt,
+      startedAt,
       completedAt,
       retention: maintenanceRetention,
       postgres: { tables: postgres },
@@ -415,9 +424,11 @@ async function verifyMemoryRestore(
 ): Promise<number> {
   let checked = 0;
   for (const repository of manifest.memory.repositories) {
+    requireSafeId(repository.name, 'Memory repository name');
     for (const file of repository.files) {
-      const source = path.join(backupDirectory, 'memory', repository.name, ...file.path.split('/'));
-      const target = path.join(restoreDirectory, 'memory', repository.name, ...file.path.split('/'));
+      const relative = requireSafeRelativePath(file.path, 'Memory repository file');
+      const source = path.join(backupDirectory, 'memory', repository.name, ...relative.split('/'));
+      const target = path.join(restoreDirectory, 'memory', repository.name, ...relative.split('/'));
       await mkdir(path.dirname(target), { recursive: true });
       await copyFile(source, target);
       const content = await readFile(target);
@@ -466,7 +477,11 @@ async function rehearseRestore(config: MaintenanceActivityConfig, input: Mainten
         )`,
       );
       for (const [table, metadata] of Object.entries(manifest.postgres.tables)) {
-        const rows = await readJsonl(path.join(backupDirectory, metadata.file));
+        quoteIdentifier(table);
+        if (metadata.file !== `postgres/${table}.jsonl`) {
+          throw new Error(`Backup artifact path for PostgreSQL table ${table} is invalid.`);
+        }
+        const rows = await readJsonl(path.join(backupDirectory, requireSafeRelativePath(metadata.file, 'PostgreSQL backup artifact')));
         const sourceDigest = digestRows(rows);
         if (rows.length !== metadata.rowCount || sourceDigest !== metadata.sha256) {
           throw new Error(`Backup artifact for PostgreSQL table ${table} failed verification before restore.`);
@@ -507,7 +522,11 @@ async function rehearseRestore(config: MaintenanceActivityConfig, input: Mainten
       );
       return details;
     } finally {
-      client.release();
+      try {
+        await client.query(`DROP SCHEMA IF EXISTS ${quoteIdentifier(schema)} CASCADE`);
+      } finally {
+        client.release();
+      }
     }
   } catch (error) {
     await completeJob(

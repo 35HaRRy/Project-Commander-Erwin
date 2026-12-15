@@ -807,3 +807,31 @@ test('independent review store persists rounds, context and escalation by Run id
   assert.equal(stored.createdAt, created.createdAt);
   assert.equal(await store.read({ jiraKey: 'PILOT-15', run: 2 }), null);
 });
+
+test('preserved review rounds survive a later activity retry', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  const staleRound = {
+    round: 1,
+    implementationTier: 'mid',
+    reviewerTier: 'mid',
+    review: reviewResult([], { sessionId: 'stale-approved-review' }),
+    blockingFindings: [],
+    handoff: null,
+    correction: null,
+    verification: null,
+  };
+  const reviewer = { async review() { return reviewResult([], { sessionId: 'fresh-head-review' }); } };
+  const input = (resume = null) => reviewInput({
+    preservedRounds: resume ? [] : [staleRound],
+    resume,
+    reviewer,
+    corrector: async () => ({ status: 'not-corrected', headSha: null, summary: 'not needed' }),
+    verifier: async () => ({ status: 'failed', detail: 'not needed' }),
+  });
+  const first = await runIndependentReviewLoop(input());
+  assert.equal(first.rounds[0].superseded, true);
+  const retried = await runIndependentReviewLoop(input({ ...first, status: 'in-progress' }));
+  assert.equal(retried.rounds.length >= 2, true);
+  assert.equal(retried.rounds[0].review.sessionId, 'stale-approved-review');
+  assert.equal(retried.rounds[0].superseded, true);
+});

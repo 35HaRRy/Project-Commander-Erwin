@@ -738,3 +738,34 @@ test('an in-progress native verification retry preserves completed correction ro
     globalThis.fetch = originalFetch;
   }
 });
+
+test('preserved verification rounds survive a later activity retry', async () => {
+  const { runVerificationLoop } = await import('../dist/verification.js');
+  const oldRound = {
+    round: 1,
+    effort: 'medium',
+    assessment: { headSha: 'sha-old', status: 'passed', checks: [], failures: [], retryReasons: [], staleIgnored: 0 },
+    handoff: null,
+    correction: null,
+  };
+  const input = (resume = null) => ({
+    target: target(),
+    baseEffort: 'medium',
+    requiredChecks,
+    provider: {
+      async getCurrentHeadSha() { return 'sha-current'; },
+      async listChecks() { return passingChecks('sha-current'); },
+    },
+    corrector: async () => ({ status: 'not-corrected', headSha: null, summary: 'not needed' }),
+    supervisor: { async surface() {} },
+    maxCiAttempts: 1,
+    preservedRounds: resume ? [] : [oldRound],
+    resume,
+  });
+  const first = await runVerificationLoop(input());
+  assert.equal(first.rounds[0].superseded, true);
+  const retried = await runVerificationLoop(input({ ...first, status: 'in-progress' }));
+  assert.equal(retried.rounds.length >= 2, true);
+  assert.equal(retried.rounds[0].assessment.headSha, 'sha-old');
+  assert.equal(retried.rounds[0].superseded, true);
+});

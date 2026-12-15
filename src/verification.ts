@@ -298,6 +298,7 @@ export interface VerificationRoundRecord {
   assessment: VerificationAssessment;
   handoff: string | null;
   correction: VerificationCorrectionResult | null;
+  superseded?: boolean;
 }
 
 export interface VerificationEscalation {
@@ -335,9 +336,9 @@ export async function runVerificationLoop(input: {
   preservedRounds?: readonly VerificationRoundRecord[];
 }): Promise<VerificationLoopRecord> {
   const completedRounds = [
-    ...(input.preservedRounds ?? []).map((round) => structuredClone(round)),
+    ...(input.preservedRounds ?? []).map((round) => ({ ...structuredClone(round), superseded: true })),
     ...(input.resume?.rounds ?? [])
-      .filter((round) => round.correction)
+      .filter((round) => round.correction || round.superseded)
       .map((round) => structuredClone(round)),
   ];
   const firstRound = (completedRounds.at(-1)?.round ?? 0) + 1;

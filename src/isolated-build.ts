@@ -882,11 +882,18 @@ async function prepareGitMetadata(repositoryPath: string, worktree: string, head
   }
   const sourceRepository = commonDirResult.stdout.trim();
   const temporary = `${metadataDirectory}.${process.pid}.${randomUUID()}.tmp`;
+  const safeGitConfig = `${temporary}.gitconfig`;
   await rm(temporary, { recursive: true, force: true }).catch(() => undefined);
+  await rm(safeGitConfig, { force: true }).catch(() => undefined);
   try {
-    const init = await runProcess('git', ['-c', 'init.defaultRefFormat=files', 'init', '-q', '--bare', `--object-format=${objectFormat}`, temporary], { timeoutMs: 20_000, maxOutput: 20_000 });
+    for (const directory of new Set([resolve(repositoryPath), sourceRepository])) {
+      const configured = await runProcess('git', ['config', '--file', safeGitConfig, '--add', 'safe.directory', directory], { timeoutMs: 20_000, maxOutput: 20_000 });
+      if (configured.code !== 0) throw new Error(`git safe-directory preparation failed: ${configured.stderr.trim() || configured.stdout.trim()}`);
+    }
+    const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: safeGitConfig };
+    const init = await runProcess('git', ['-c', 'init.defaultRefFormat=files', 'init', '-q', '--bare', `--object-format=${objectFormat}`, temporary], { env: gitEnv, timeoutMs: 20_000, maxOutput: 20_000 });
     if (init.code !== 0) throw new Error(`git metadata initialization failed: ${init.stderr.trim() || init.stdout.trim()}`);
-    const fetch = await runProcess('git', ['--git-dir', temporary, 'fetch', '-q', '--depth=1', '--no-tags', sourceRepository, head], { timeoutMs: 60_000, maxOutput: 50_000 });
+    const fetch = await runProcess('git', ['--git-dir', temporary, 'fetch', '-q', '--depth=1', '--no-tags', sourceRepository, head], { env: gitEnv, timeoutMs: 60_000, maxOutput: 50_000 });
     if (fetch.code !== 0) throw new Error(`git metadata fetch failed: ${fetch.stderr.trim() || fetch.stdout.trim()}`);
     const updateRef = await runProcess('git', ['--git-dir', temporary, 'update-ref', 'refs/heads/pc-erwin-build', 'FETCH_HEAD'], { timeoutMs: 20_000, maxOutput: 20_000 });
     const symbolicRef = updateRef.code === 0
@@ -907,7 +914,10 @@ async function prepareGitMetadata(repositoryPath: string, worktree: string, head
     return { directory: metadataDirectory, containerGitDir: '/pc-erwin-git' };
   } catch (error) {
     await rm(temporary, { recursive: true, force: true }).catch(() => undefined);
+    await rm(safeGitConfig, { force: true }).catch(() => undefined);
     throw error;
+  } finally {
+    await rm(safeGitConfig, { force: true }).catch(() => undefined);
   }
 }
 

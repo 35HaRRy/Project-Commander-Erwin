@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS subscription_accounts (
     provider text NOT NULL CHECK (provider IN ('claude-code', 'codex')),
     account_alias text NOT NULL CHECK (length(account_alias) BETWEEN 1 AND 200),
     connection_state text NOT NULL CHECK (connection_state IN ('available', 'unavailable', 'disconnected')),
+    connection_revision uuid NOT NULL DEFAULT gen_random_uuid(),
     validation_status text NOT NULL CHECK (validation_status IN ('available', 'unavailable')),
     billing jsonb NOT NULL,
     connection_config jsonb NOT NULL,
@@ -50,6 +51,9 @@ CREATE INDEX IF NOT EXISTS run_subscription_account_references_account
     ON run_subscription_account_references (account_id);
 CREATE INDEX IF NOT EXISTS subscription_account_validations_account
     ON subscription_account_validations (account_id, validated_at DESC);
+
+ALTER TABLE subscription_accounts
+    ADD COLUMN IF NOT EXISTS connection_revision uuid NOT NULL DEFAULT gen_random_uuid();
 
 DROP INDEX IF EXISTS subscription_accounts_provider_config_home_active;
 CREATE UNIQUE INDEX subscription_accounts_provider_config_home_active

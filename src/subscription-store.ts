@@ -29,6 +29,7 @@ interface AccountRow {
   provider: AgentProvider;
   account_alias: string;
   connection_state: SubscriptionConnectionState;
+  connection_revision: string;
   validation_status: SubscriptionValidationStatus;
   billing: AgentConnectionInput['billing'];
   connection_config: StoredConnectionConfig;
@@ -247,6 +248,14 @@ export function pgSubscriptionStore(pool: Pool) {
       return rows[0]?.account_id ?? randomUUID();
     },
 
+    async connectionRevision(accountId: string): Promise<string | null> {
+      const { rows } = await pool.query<{ connection_revision: string }>(
+        'SELECT connection_revision FROM subscription_accounts WHERE account_id = $1',
+        [accountId],
+      );
+      return rows[0]?.connection_revision ?? null;
+    },
+
     async configHomeInUse(
       provider: AgentProvider,
       accountAlias: string,
@@ -269,6 +278,7 @@ export function pgSubscriptionStore(pool: Pool) {
       input: SubscriptionConnectionInput,
       result: ValidationConnection,
       actor: string,
+      priorRevision: string | null,
     ): Promise<PublicSubscriptionAccount> {
       try {
         return await transact(pool, async (client) => {
@@ -285,7 +295,12 @@ export function pgSubscriptionStore(pool: Pool) {
              validation_id, validated_at
            ) VALUES ($1, $2, $3, $4, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11)
            ON CONFLICT (provider, account_alias) DO UPDATE SET
-             connection_state = EXCLUDED.connection_state,
+             connection_state = CASE
+               WHEN subscription_accounts.connection_state = 'disconnected'
+                 AND subscription_accounts.connection_revision IS DISTINCT FROM $12::uuid
+               THEN subscription_accounts.connection_state
+               ELSE EXCLUDED.connection_state
+             END,
              validation_status = EXCLUDED.validation_status,
              billing = EXCLUDED.billing,
              connection_config = EXCLUDED.connection_config,
@@ -294,10 +309,31 @@ export function pgSubscriptionStore(pool: Pool) {
              unavailable_reasons = EXCLUDED.unavailable_reasons,
              validation_id = EXCLUDED.validation_id,
              validated_at = EXCLUDED.validated_at,
-             connected_at = clock_timestamp(),
-             disconnected_at = NULL,
-             disconnect_actor = NULL,
-             disconnect_reason = NULL,
+             connected_at = CASE
+               WHEN subscription_accounts.connection_state = 'disconnected'
+                 AND subscription_accounts.connection_revision IS DISTINCT FROM $12::uuid
+               THEN subscription_accounts.connected_at
+               ELSE clock_timestamp()
+             END,
+             disconnected_at = CASE
+               WHEN subscription_accounts.connection_state = 'disconnected'
+                 AND subscription_accounts.connection_revision IS DISTINCT FROM $12::uuid
+               THEN subscription_accounts.disconnected_at
+               ELSE NULL
+             END,
+             disconnect_actor = CASE
+               WHEN subscription_accounts.connection_state = 'disconnected'
+                 AND subscription_accounts.connection_revision IS DISTINCT FROM $12::uuid
+               THEN subscription_accounts.disconnect_actor
+               ELSE NULL
+             END,
+             disconnect_reason = CASE
+               WHEN subscription_accounts.connection_state = 'disconnected'
+                 AND subscription_accounts.connection_revision IS DISTINCT FROM $12::uuid
+               THEN subscription_accounts.disconnect_reason
+               ELSE NULL
+             END,
+             connection_revision = gen_random_uuid(),
              updated_at = clock_timestamp()
            RETURNING *`,
           [
@@ -312,6 +348,7 @@ export function pgSubscriptionStore(pool: Pool) {
             JSON.stringify(result.unavailableReasons),
             result.validationId,
             result.validatedAt,
+            priorRevision,
           ],
         );
         const row = rows[0];
@@ -412,6 +449,7 @@ export function pgSubscriptionStore(pool: Pool) {
              disconnected_at = COALESCE(disconnected_at, clock_timestamp()),
              disconnect_actor = COALESCE(disconnect_actor, $2),
              disconnect_reason = COALESCE(disconnect_reason, $3),
+             connection_revision = gen_random_uuid(),
              updated_at = clock_timestamp()
            WHERE account_id = $1`,
           [accountId, actor, reason ?? null],
@@ -447,6 +485,7 @@ export function pgSubscriptionStore(pool: Pool) {
                disconnected_at = COALESCE(disconnected_at, clock_timestamp()),
                disconnect_actor = COALESCE(disconnect_actor, $2),
                disconnect_reason = COALESCE(disconnect_reason, $3),
+               connection_revision = gen_random_uuid(),
                updated_at = clock_timestamp()
              WHERE account_id = $1`,
             [accountId, actor, reason ?? null],

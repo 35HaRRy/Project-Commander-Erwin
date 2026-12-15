@@ -40,6 +40,18 @@ function psql(sql) {
   return compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc', sql).trim();
 }
 
+async function waitForProgress(path) {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    try {
+      compose('exec', '-T', 'api', 'test', '-f', path);
+      return;
+    } catch {
+      await delay(100);
+    }
+  }
+  assert.fail('slow validation did not reach the sample prompt');
+}
+
 function connectionPayload(accountAlias, overrides = {}) {
   return {
     provider: 'claude-code',
@@ -263,16 +275,7 @@ test('a validation already in flight cannot reconnect a disconnected account', a
     body: '{}',
     signal: AbortSignal.timeout(10_000),
   });
-  let promptStarted = false;
-  for (let attempt = 0; attempt < 50 && !promptStarted; attempt += 1) {
-    try {
-      compose('exec', '-T', 'api', 'test', '-f', progressPath);
-      promptStarted = true;
-    } catch {
-      await delay(100);
-    }
-  }
-  assert.equal(promptStarted, true, 'slow validation did not reach the sample prompt');
+  await waitForProgress(progressPath);
 
   const disconnected = await request(`/subscription-accounts/${created.body.accountId}/disconnect`, {
     actor: 'operator@example.test',
@@ -284,6 +287,34 @@ test('a validation already in flight cannot reconnect a disconnected account', a
   assert.equal(tested.status, 200, JSON.stringify(tested.body));
   assert.equal(tested.body.connectionState, 'disconnected');
   assert.equal(tested.body.validation.status, 'available');
+});
+
+test('disconnect during a pending reconnect remains effective', async () => {
+  copyFixture();
+  const progressPath = `/tmp/fake-acp-connect-${suffix}`;
+  const alias = `connect-race-${suffix}@example.test`;
+  const created = await request('/subscription-accounts', connectionPayload(alias));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  compose('exec', '-T', 'api', 'rm', '-f', progressPath);
+
+  const pendingConnect = fetch(`${baseUrl}/subscription-accounts`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(connectionPayload(alias, {
+      args: ['slow-validation', '/dev/null', progressPath],
+    })),
+    signal: AbortSignal.timeout(10_000),
+  });
+  await waitForProgress(progressPath);
+  const disconnected = await request(`/subscription-accounts/${created.body.accountId}/disconnect`, {
+    actor: 'operator@example.test',
+    reason: 'connect race test',
+  });
+  assert.equal(disconnected.status, 200, JSON.stringify(disconnected.body));
+  const response = await pendingConnect;
+  const reconnected = { status: response.status, body: await response.json() };
+  assert.equal(reconnected.status, 201, JSON.stringify(reconnected.body));
+  assert.equal(reconnected.body.connectionState, 'disconnected');
 });
 
 test('rejects credential-shaped connection configuration without storing it', async () => {

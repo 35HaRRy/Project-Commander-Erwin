@@ -211,8 +211,9 @@ export async function registerSubscriptionAccounts(
         code: 'credential-store-not-isolated',
       });
     }
+    const priorRevision = await store.connectionRevision(accountId);
     const result = await validate(connectionInputForValidation(accountId, input));
-    const account = await store.upsertValidation(accountId, input, result, actor);
+    const account = await store.upsertValidation(accountId, input, result, actor, priorRevision);
     return reply.code(201).send(account);
   });
 

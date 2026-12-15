@@ -10,7 +10,7 @@ function enqueueInput(overrides) {
     readyAt: '2026-12-15T10:00:00.000Z',
     plannedFiles: ['src/payments/ledger.ts'],
     planRevision: 'plan-1',
-    payload: { dispatch: { type: 'simulated' } },
+    payload: { dispatch: { type: 'simulated', input: { jiraKey: 'ALPHA-1', run: 1 } } },
     ...overrides,
   };
 }
@@ -35,12 +35,16 @@ test('orders ready work by Jira priority and age while serializing overlapping p
     jiraKey: 'ALPHA-3', priority: 'low', readyAt: '2026-12-15T08:00:00.000Z',
     plannedFiles: ['src/reporting/report.ts'],
   }));
+  await store.enqueue(enqueueInput({
+    jiraKey: 'ALPHA-4', priority: 'highest', readyAt: '2026-12-15T13:00:00.000Z',
+    plannedFiles: ['src/notifications/email.ts'],
+  }));
 
   const leased = await store.leaseEligible({ now: new Date('2026-12-15T12:00:00.000Z'), batchSize: 10 });
 
   assert.deepEqual(leased.map(({ jiraKey }) => jiraKey), ['ALPHA-2', 'BETA-1']);
   const waiting = (await store.listTasks()).filter(({ status }) => status === 'queued').map(({ jiraKey }) => jiraKey).sort();
-  assert.deepEqual(waiting, ['ALPHA-1', 'ALPHA-3']);
+  assert.deepEqual(waiting, ['ALPHA-1', 'ALPHA-3', 'ALPHA-4']);
 });
 
 test('re-evaluates module eligibility when the planner file list changes', async () => {

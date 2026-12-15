@@ -14,10 +14,12 @@ test('the private webhook verifies raw Jira bytes before routing a Run to Tempor
   const app = Fastify();
   t.after(() => app.close());
   const routes = [];
+  const statuses = [];
   await app.register(registerJiraWebhook, {
     secret,
     runField: 'customfield_10001',
     async routeRun(run) { routes.push(run); },
+    async recordStatus(jiraKey, status) { statuses.push([jiraKey, status]); },
   });
   const send = (payload, signed) => app.inject({
     method: 'POST', url: '/webhooks/jira', payload,
@@ -31,7 +33,13 @@ test('the private webhook verifies raw Jira bytes before routing a Run to Tempor
   assert.equal((await send(ignored, signature(ignored))).statusCode, 204);
   const invalid = raw.replace(': 1', ': "1"');
   assert.equal((await send(invalid, signature(invalid))).statusCode, 204);
+  const doneWithoutRun = JSON.stringify({
+    webhookEvent: 'jira:issue_updated',
+    issue: { key: 'PILOT-2', fields: { status: { name: 'Done', statusCategory: { key: 'done' } } } },
+  });
+  assert.equal((await send(doneWithoutRun, signature(doneWithoutRun))).statusCode, 204);
   assert.deepEqual(routes, [{ jiraKey: 'PILOT-1', run: 1 }]);
+  assert.deepEqual(statuses, [['PILOT-2', 'done']]);
 });
 
 test('the importable n8n workflow routes only the named POST webhook and forwards unmodified bytes', async () => {

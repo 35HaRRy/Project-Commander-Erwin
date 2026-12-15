@@ -19,6 +19,9 @@ import { pgImplementationStore } from './implementation-store';
 import { registerSubscriptionAccounts } from './subscription-accounts';
 import { pgIndependentReviewStore } from './independent-review-store';
 import { pgVerificationStore } from './verification-store';
+import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-api';
+import { createTaskSchedulerDispatcher } from './task-scheduler-dispatch';
+import { pgTaskSchedulerStore } from './task-scheduler-store';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -166,6 +169,7 @@ async function main() {
   await app.register(registerSubscriptionAccounts, { pool });
   const independentReviewStore = pgIndependentReviewStore(pool);
   const verificationStore = pgVerificationStore(pool);
+  const taskSchedulerStore = pgTaskSchedulerStore(pool);
 
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
@@ -175,6 +179,9 @@ async function main() {
     await app.register(registerJiraWebhook, {
       secret: JIRA_WEBHOOK_SECRET,
       runField: JIRA_RUN_FIELD,
+      async recordStatus(jiraKey, status) {
+        await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook');
+      },
       async routeRun(input) {
         if (await findJiraExecution(pool, input)) return;
         if (await cancellationStore.readCancellation(input)) return;
@@ -198,6 +205,31 @@ async function main() {
 
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
+  const taskSchedulerDispatch = createTaskSchedulerDispatcher({
+    temporal,
+    cancellationStore,
+    supervisor: SLACK_SUPERVISOR_ID,
+    decisionEvidenceBaseUrl,
+  });
+  await app.register(registerTaskScheduler, {
+    store: taskSchedulerStore,
+    dispatch: taskSchedulerDispatch,
+  });
+  const schedulerPollMs = Number(process.env.SCHEDULER_POLL_MS ?? '5000');
+  if (!Number.isInteger(schedulerPollMs) || schedulerPollMs < 1000 || schedulerPollMs > 60_000) {
+    throw new Error('SCHEDULER_POLL_MS must be an integer between 1000 and 60000.');
+  }
+  let schedulerEvaluationRunning = false;
+  const schedulerTimer = setInterval(() => {
+    if (schedulerEvaluationRunning) return;
+    schedulerEvaluationRunning = true;
+    void evaluateSchedulerTasks(taskSchedulerStore, taskSchedulerDispatch)
+      .catch((error: unknown) => {
+        app.log.error({ err: error }, 'Scheduled Task evaluation failed');
+      })
+      .finally(() => { schedulerEvaluationRunning = false; });
+  }, schedulerPollMs);
+  app.addHook('onClose', async () => clearInterval(schedulerTimer));
   if (SLACK_SIGNING_SECRET || SLACK_TEAM_ID || SLACK_SUPERVISOR_ID) {
     if (!SLACK_SIGNING_SECRET || !SLACK_TEAM_ID || !slackTeamId.test(SLACK_TEAM_ID)
       || !SLACK_SUPERVISOR_ID || !slackUserId.test(SLACK_SUPERVISOR_ID)) {
@@ -240,6 +272,10 @@ async function main() {
       pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),
       pool.query('SELECT 1 FROM independent_review_runs LIMIT 0'),
       pool.query('SELECT 1 FROM verification_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM task_scheduler_tasks LIMIT 0'),
+      pool.query('SELECT 1 FROM task_scheduler_config LIMIT 0'),
+      pool.query('SELECT 1 FROM task_scheduler_jira_blockers LIMIT 0'),
+      pool.query('SELECT 1 FROM task_scheduler_events LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
       ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
       ...(SLACK_SIGNING_SECRET ? [pool.query('SELECT 1 FROM human_decisions LIMIT 0')] : []),

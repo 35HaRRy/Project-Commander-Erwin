@@ -99,6 +99,7 @@ export interface Simulation extends RunKey {
   decision?: DecisionRequest;
   budget?: SimulationBudget;
   supervisor?: string;
+  schedulerCapacity?: { leaseToken: string };
 }
 
 export interface RunIdentity extends RunKey {

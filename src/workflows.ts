@@ -15,6 +15,7 @@ import type { ReadinessAssessment } from './readiness';
 import type { TriageOutcome } from './triage';
 import type { DependencyChange } from './implementation-store';
 import type { NativeImplementationResult } from './implementation';
+import type { SchedulerTerminalOutcome } from './task-scheduler';
 
 const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -42,6 +43,11 @@ const { runSimulatedVerification, verifyNativeChange } = proxyActivities<ReturnT
   startToCloseTimeout: '2 hours',
   heartbeatTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { finishScheduledRun, startScheduledRun } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumInterval: '1 minute' },
 });
 
 const { notifyVerificationEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
@@ -465,7 +471,11 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const planning: PlanningState = {};
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
+  let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
   try {
+    if (input.schedulerCapacity) {
+      await startScheduledRun(identity, input.schedulerCapacity.leaseToken);
+    }
     for (const [index, step] of steps.entries()) {
       const stepNumber = index + 1;
       currentStepNumber = stepNumber;
@@ -477,9 +487,13 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
       if (execution.plan) planning.plan = execution.plan;
       if (execution.implementation) planning.implementation = execution.implementation;
-      if (execution.status === 'rejected') return;
+      if (execution.status === 'rejected') {
+        schedulerOutcome = 'failed';
+        return;
+      }
     }
   } catch (error) {
+    schedulerOutcome = isCancellation(error) ? 'cancelled' : 'failed';
     if (isCancellation(error)) {
       await CancellationScope.nonCancellable(async () => {
         await cleanupCancelledRun(identity, currentStepNumber, currentStep, input.budget, input.scenario ?? 'success');
@@ -490,6 +504,12 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       });
     }
     throw error;
+  } finally {
+    if (input.schedulerCapacity) {
+      await CancellationScope.nonCancellable(async () => {
+        await finishScheduledRun(identity, input.schedulerCapacity!.leaseToken, schedulerOutcome, `Lead workflow finished as ${schedulerOutcome}`);
+      });
+    }
   }
 }
 

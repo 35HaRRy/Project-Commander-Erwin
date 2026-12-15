@@ -177,6 +177,7 @@ export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSch
 
 export function compareQueuedTasks(left: SchedulerTask, right: SchedulerTask): number {
   return left.priorityRank - right.priorityRank
+    || Date.parse(left.enqueuedAt) - Date.parse(right.enqueuedAt)
     || Date.parse(left.readyAt) - Date.parse(right.readyAt)
     || left.jiraKey.localeCompare(right.jiraKey)
     || left.run - right.run;
@@ -221,6 +222,7 @@ export function chooseEligibleTasks(
   blockerStates: Record<string, JiraTaskStatus>,
   limits: SchedulerLimits,
   batchSize = Number.POSITIVE_INFINITY,
+  now = new Date(),
 ): SchedulerEligibilityResult {
   const active = tasks.filter(({ status }) => status === 'leased' || status === 'running');
   const queued = tasks.filter(({ status }) => status === 'queued').sort(compareQueuedTasks);
@@ -234,6 +236,7 @@ export function chooseEligibleTasks(
       continue;
     }
     const reasons: string[] = [];
+    if (Date.parse(task.readyAt) > now.getTime()) reasons.push('not-ready');
     const blockers = task.blockedBy.filter((key) => blockerStates[key] !== 'done');
     if (blockers.length) reasons.push(`jira-blockers:${blockers.join(',')}`);
     const globalUsed = effectiveActive.length;

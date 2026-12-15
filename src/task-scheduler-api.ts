@@ -18,7 +18,7 @@ const actorSchema = { type: 'string', minLength: 1, maxLength: 200, pattern: '\\
 
 const enqueueSchema = {
   type: 'object',
-  required: ['jiraKey', 'run', 'projectKey', 'priority', 'readyAt'],
+  required: ['jiraKey', 'run', 'projectKey', 'priority', 'readyAt', 'payload'],
   additionalProperties: false,
   properties: {
     jiraKey: jiraKeySchema,
@@ -29,9 +29,66 @@ const enqueueSchema = {
     blockedBy: { type: 'array', maxItems: 100, uniqueItems: true, items: jiraKeySchema },
     plannedFiles: { type: 'array', maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
     planRevision: { type: 'string', minLength: 1, maxLength: 200 },
-    payload: { type: 'object' },
+    payload: {
+      type: 'object',
+      required: ['dispatch'],
+      properties: {
+        dispatch: {
+          type: 'object',
+          required: ['type', 'input'],
+          additionalProperties: false,
+          properties: {
+            type: { type: 'string', enum: ['simulated'] },
+            input: {
+              type: 'object',
+              required: ['jiraKey', 'run'],
+              properties: { jiraKey: jiraKeySchema, run: runSchema },
+            },
+          },
+        },
+      },
+    },
   },
 };
+
+export interface SchedulerEvaluationOptions {
+  batchSize?: number;
+  leaseMs?: number;
+}
+
+export interface SchedulerEvaluationResult {
+  started: SchedulerTask[];
+  dispatchErrors: { jiraKey: string; run: number; message: string }[];
+}
+
+export async function evaluateSchedulerTasks(
+  store: TaskSchedulerStore,
+  dispatch: SchedulerDispatcher,
+  options: SchedulerEvaluationOptions = {},
+): Promise<SchedulerEvaluationResult> {
+  const leases = await store.leaseEligible(options);
+  const started: SchedulerTask[] = [];
+  const dispatchErrors: { jiraKey: string; run: number; message: string }[] = [];
+  for (const lease of leases) {
+    try {
+      const executionId = dispatchExecutionId(await dispatch(lease));
+      const marked = await store.markStarted(lease, lease.leaseToken ?? '', executionId);
+      const task = await store.readTask(lease);
+      const completedBeforeMark = task
+        && schedulerTerminalOutcomes.includes(task.status as typeof schedulerTerminalOutcomes[number]);
+      if (!marked && !completedBeforeMark) throw new Error('Scheduler lease expired before dispatch completion');
+      if (task) started.push(task);
+    } catch (error) {
+      await store.abortLease(lease, lease.leaseToken ?? '', error instanceof Error ? error.message : 'dispatch failed');
+      dispatchErrors.push({
+        jiraKey: lease.jiraKey,
+        run: lease.run,
+        message: error instanceof Error ? error.message.slice(0, 300) : 'dispatch failed',
+      });
+    }
+  }
+  return { started, dispatchErrors };
+}
 
 function parseRunParams(params: { jiraKey: string; run: string }) {
   const run = Number(params.run);
@@ -176,29 +233,11 @@ export async function registerTaskScheduler(
       },
     },
   }, async (request, reply) => {
-    const leases = await store.leaseEligible({
+    const result = await evaluateSchedulerTasks(store, options.dispatch, {
       batchSize: request.body?.batchSize,
       leaseMs: request.body?.leaseMs ?? options.defaultLeaseMs,
     });
-    const started: SchedulerTask[] = [];
-    const dispatchErrors: { jiraKey: string; run: number; message: string }[] = [];
-    for (const lease of leases) {
-      try {
-        const executionId = dispatchExecutionId(await options.dispatch(lease));
-        const marked = await store.markStarted(lease, lease.leaseToken ?? '', executionId);
-        if (!marked) throw new Error('Scheduler lease expired before dispatch completion');
-        const task = await store.readTask(lease);
-        if (task) started.push(task);
-      } catch (error) {
-        await store.abortLease(lease, lease.leaseToken ?? '', error instanceof Error ? error.message : 'dispatch failed');
-        dispatchErrors.push({
-          jiraKey: lease.jiraKey,
-          run: lease.run,
-          message: error instanceof Error ? error.message.slice(0, 300) : 'dispatch failed',
-        });
-      }
-    }
-    return reply.code(202).send({ started, dispatchErrors });
+    return reply.code(202).send(result);
   });
 
   app.get('/scheduler/metrics', async () => store.metrics());

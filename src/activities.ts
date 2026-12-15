@@ -24,6 +24,8 @@ import { ImplementerCancelledError } from './claude-implementer';
 import { pgImplementationStore } from './implementation-store';
 import { createIndependentReviewActivities, type IndependentReviewActivityConfig } from './independent-review-activities';
 import { createVerificationActivities, type VerificationActivityConfig } from './verification-activities';
+import { pgTaskSchedulerStore } from './task-scheduler-store';
+import type { SchedulerTerminalOutcome } from './task-scheduler';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -393,6 +395,16 @@ export function createActivities(
     },
     async recordUnstartedStepFailure(run: RunIdentity, index: number, step: Step, detail: string) {
       await recordUnstartedFailure(pool, run, index, step, detail);
+    },
+    async startScheduledRun(run: RunIdentity, leaseToken: string) {
+      const store = pgTaskSchedulerStore(pool);
+      if (await store.markStarted(run, leaseToken, run.executionId)) return;
+      const task = await store.readTask(run);
+      if (task?.status === 'running' && task.executionId === run.executionId && task.leaseToken === leaseToken) return;
+      throw ApplicationFailure.nonRetryable('Scheduled Task lease is stale or missing', 'SchedulerLeaseStale');
+    },
+    async finishScheduledRun(run: RunIdentity, leaseToken: string, outcome: SchedulerTerminalOutcome, reason?: string) {
+      await pgTaskSchedulerStore(pool).finishLease(run, leaseToken, outcome, reason);
     },
     async startSimulatedDecision(run: RunIdentity, index: number) {
       await recordStart(pool, run, index, 'human-approval');

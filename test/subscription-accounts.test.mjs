@@ -33,7 +33,6 @@ function compose(...args) {
 
 function copyFixture() {
   compose('cp', 'test/fixtures/fake-acp-agent.mjs', `api:${fixture}`);
-  compose('exec', '-T', 'api', 'chmod', '+x', fixture);
 }
 
 function psql(sql) {

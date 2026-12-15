@@ -152,3 +152,82 @@ test('project and module concurrency limits are configurable', async () => {
   assert.equal(config.find(({ scope, key }) => scope === 'project' && key === 'ALPHA')?.limit, 3);
   assert.equal(config.find(({ scope, key }) => scope === 'module' && key === 'src/payments')?.limit, 2);
 });
+
+test('HTTP scheduler API enqueues, dispatches, finishes and reports calibration state', async (t) => {
+  const { default: Fastify } = await import('fastify');
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { registerTaskScheduler } = await import('../dist/task-scheduler-api.js');
+  const app = Fastify();
+  t.after(() => app.close());
+  let now = new Date('2026-12-15T12:00:00.000Z');
+  const store = inMemoryTaskSchedulerStore({ clock: () => now });
+  const dispatched = [];
+  await app.register(registerTaskScheduler, {
+    store,
+    async dispatch(task) {
+      dispatched.push(task.jiraKey);
+      return `execution-${task.jiraKey}`;
+    },
+  });
+
+  const enqueue = await app.inject({
+    method: 'POST',
+    url: '/scheduler/tasks',
+    payload: enqueueInput({
+      jiraKey: 'ALPHA-1', priority: 'high', readyAt: '2026-12-15T11:55:00.000Z',
+      plannedFiles: ['src/payments/ledger.ts'], payload: { dispatch: { type: 'simulated', input: { jiraKey: 'ALPHA-1', run: 1 } } },
+    }),
+  });
+  assert.equal(enqueue.statusCode, 202, enqueue.body);
+  assert.equal(enqueue.json().created, true);
+
+  now = new Date('2026-12-15T12:05:00.000Z');
+  const evaluate = await app.inject({ method: 'POST', url: '/scheduler/evaluate', payload: { batchSize: 1 } });
+  assert.equal(evaluate.statusCode, 202, evaluate.body);
+  assert.deepEqual(evaluate.json().started.map(({ jiraKey }) => jiraKey), ['ALPHA-1']);
+  assert.deepEqual(dispatched, ['ALPHA-1']);
+  assert.equal((await store.readTask({ jiraKey: 'ALPHA-1', run: 1 })).status, 'running');
+
+  const finish = await app.inject({
+    method: 'POST', url: '/scheduler/tasks/ALPHA-1/1/finish',
+    payload: { outcome: 'failed', reason: 'implementation failed' },
+  });
+  assert.equal(finish.statusCode, 200, finish.body);
+  assert.equal(finish.json().capacityReleased, true);
+  const repeated = await app.inject({
+    method: 'POST', url: '/scheduler/tasks/ALPHA-1/1/finish',
+    payload: { outcome: 'failed', reason: 'uncertain retry' },
+  });
+  assert.equal(repeated.json().duplicate, true);
+  assert.equal(repeated.json().capacityReleased, false);
+
+  const metrics = await app.inject({ method: 'GET', url: '/scheduler/metrics' });
+  assert.equal(metrics.statusCode, 200);
+  assert.equal(metrics.json().startedCount, 1);
+  assert.deepEqual(metrics.json().queueTimesMs, [300000]);
+});
+
+test('HTTP scheduler API updates plans, Jira blockers and concurrency configuration', async (t) => {
+  const { default: Fastify } = await import('fastify');
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { registerTaskScheduler } = await import('../dist/task-scheduler-api.js');
+  const app = Fastify();
+  t.after(() => app.close());
+  const store = inMemoryTaskSchedulerStore();
+  await app.register(registerTaskScheduler, { store, async dispatch() { return 'execution-api'; } });
+
+  assert.equal((await app.inject({ method: 'PUT', url: '/scheduler/config', payload: { scope: 'project', key: 'ALPHA', limit: 2, actor: 'owner@example.com' } })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'POST', url: '/scheduler/blockers/BETA-1', payload: { status: 'done', actor: 'jira-reconcile' } })).statusCode, 202);
+  const invalid = await app.inject({ method: 'PUT', url: '/scheduler/config', payload: { scope: 'global', key: 'not-allowed', limit: 2, actor: 'owner@example.com' } });
+  assert.equal(invalid.statusCode, 400);
+
+  await app.inject({ method: 'POST', url: '/scheduler/tasks', payload: enqueueInput({ blockedBy: ['BETA-1'] }) });
+  const plan = await app.inject({
+    method: 'POST', url: '/scheduler/tasks/ALPHA-1/1/plan',
+    payload: { plannedFiles: ['src/reporting/report.ts'], planRevision: 'plan-2' },
+  });
+  assert.equal(plan.statusCode, 200, plan.body);
+  assert.deepEqual(plan.json().modules, ['src/reporting']);
+  const task = await app.inject({ method: 'GET', url: '/scheduler/tasks/ALPHA-1/1' });
+  assert.equal(task.json().planRevision, 'plan-2');
+});

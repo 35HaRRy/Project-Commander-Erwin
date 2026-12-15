@@ -1,0 +1,219 @@
+import type { FastifyInstance } from 'fastify';
+import type { TaskSchedulerStore } from './task-scheduler-store';
+import { jiraPriorities, schedulerTerminalOutcomes, type SchedulerTask } from './task-scheduler';
+
+export type SchedulerDispatchResult = string | { executionId: string };
+export type SchedulerDispatcher = (task: SchedulerTask) => Promise<SchedulerDispatchResult>;
+
+export interface TaskSchedulerRoutesOptions {
+  store: TaskSchedulerStore;
+  dispatch: SchedulerDispatcher;
+  defaultLeaseMs?: number;
+}
+
+const jiraKeySchema = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
+const runSchema = { type: 'integer', minimum: 1, maximum: 2_147_483_647 };
+const runParamSchema = { type: 'string', pattern: '^[1-9][0-9]{0,9}$' };
+const actorSchema = { type: 'string', minLength: 1, maxLength: 200, pattern: '\\S' };
+
+const enqueueSchema = {
+  type: 'object',
+  required: ['jiraKey', 'run', 'projectKey', 'priority', 'readyAt'],
+  additionalProperties: false,
+  properties: {
+    jiraKey: jiraKeySchema,
+    run: runSchema,
+    projectKey: { type: 'string', pattern: '^[A-Z][A-Z0-9_]+$' },
+    priority: { type: 'string', enum: [...jiraPriorities, ...jiraPriorities.map((priority) => priority.toUpperCase())] },
+    readyAt: { type: 'string', minLength: 1, maxLength: 100 },
+    blockedBy: { type: 'array', maxItems: 100, uniqueItems: true, items: jiraKeySchema },
+    plannedFiles: { type: 'array', maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
+    planRevision: { type: 'string', minLength: 1, maxLength: 200 },
+    payload: { type: 'object' },
+  },
+};
+
+function parseRunParams(params: { jiraKey: string; run: string }) {
+  const run = Number(params.run);
+  return Number.isInteger(run) && run >= 1 && run <= 2_147_483_647 ? { jiraKey: params.jiraKey, run } : null;
+}
+
+function dispatchExecutionId(result: SchedulerDispatchResult): string {
+  const executionId = typeof result === 'string' ? result : result.executionId;
+  if (!executionId?.trim()) throw new Error('Scheduler dispatcher returned no execution id');
+  return executionId;
+}
+
+export async function registerTaskScheduler(
+  app: FastifyInstance,
+  options: TaskSchedulerRoutesOptions,
+): Promise<void> {
+  const { store } = options;
+  app.setErrorHandler((error, request, reply) => {
+    const err = error as { statusCode?: number; message?: string };
+    const statusCode = err.statusCode && err.statusCode >= 400 ? err.statusCode : 400;
+    void reply.code(statusCode).send({ message: err.message ?? 'Invalid scheduler request' });
+  });
+
+  app.get('/scheduler/config', async () => ({ config: await store.readConfig() }));
+
+  app.put<{ Body: { scope: 'global' | 'project' | 'module'; key?: string; limit: number; actor: string } }>('/scheduler/config', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['scope', 'limit', 'actor'],
+        additionalProperties: false,
+        properties: {
+          scope: { type: 'string', enum: ['global', 'project', 'module'] },
+          key: { type: 'string', minLength: 1, maxLength: 200 },
+          limit: { type: 'integer', minimum: 1, maximum: 1000 },
+          actor: actorSchema,
+        },
+      },
+    },
+  }, async (request) => {
+    const entry = await store.configureLimit({ ...request.body, actor: request.body.actor.trim() });
+    return { status: 'configured', entry };
+  });
+
+  app.post<{ Body: Parameters<TaskSchedulerStore['enqueue']>[0] }>('/scheduler/tasks', {
+    schema: { body: enqueueSchema },
+  }, async (request, reply) => {
+    const result = await store.enqueue(request.body);
+    return reply.code(202).send(result);
+  });
+
+  app.get('/scheduler/tasks', async () => ({ tasks: await store.listTasks() }));
+
+  app.get<{ Params: { jiraKey: string; run: string } }>('/scheduler/tasks/:jiraKey/:run', {
+    schema: { params: { type: 'object', properties: { jiraKey: jiraKeySchema, run: runParamSchema } } },
+  }, async (request, reply) => {
+    const key = parseRunParams(request.params);
+    if (!key) return reply.code(400).send({ message: 'Run number is out of range' });
+    const task = await store.readTask(key);
+    if (!task) return reply.code(404).send({ message: 'No scheduled Task found for this Run' });
+    return task;
+  });
+
+  app.post<{ Params: { jiraKey: string; run: string }; Body: { plannedFiles: string[]; planRevision: string } }>(
+    '/scheduler/tasks/:jiraKey/:run/plan',
+    {
+      schema: {
+        params: { type: 'object', properties: { jiraKey: jiraKeySchema, run: runParamSchema } },
+        body: {
+          type: 'object',
+          required: ['plannedFiles', 'planRevision'],
+          additionalProperties: false,
+          properties: {
+            plannedFiles: { type: 'array', maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
+            planRevision: { type: 'string', minLength: 1, maxLength: 200 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const key = parseRunParams(request.params);
+      if (!key) return reply.code(400).send({ message: 'Run number is out of range' });
+      return store.updatePlan(key, request.body);
+    },
+  );
+
+  app.post<{ Params: { jiraKey: string } ; Body: { status: 'ready' | 'in-progress' | 'awaiting-human' | 'waiting' | 'blocked' | 'failed' | 'done' | 'cancelled'; actor: string } }>(
+    '/scheduler/blockers/:jiraKey',
+    {
+      schema: {
+        params: { type: 'object', properties: { jiraKey: jiraKeySchema } },
+        body: {
+          type: 'object',
+          required: ['status', 'actor'],
+          additionalProperties: false,
+          properties: {
+            status: { type: 'string', enum: ['ready', 'in-progress', 'awaiting-human', 'waiting', 'blocked', 'failed', 'done', 'cancelled'] },
+            actor: actorSchema,
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      await store.recordJiraBlocker(request.params.jiraKey, request.body.status, request.body.actor.trim());
+      return reply.code(202).send({ status: 'recorded' });
+    },
+  );
+
+  app.post<{ Params: { jiraKey: string; run: string }; Body: { outcome: 'completed' | 'failed' | 'cancelled'; reason?: string } }>(
+    '/scheduler/tasks/:jiraKey/:run/finish',
+    {
+      schema: {
+        params: { type: 'object', properties: { jiraKey: jiraKeySchema, run: runParamSchema } },
+        body: {
+          type: 'object',
+          required: ['outcome'],
+          additionalProperties: false,
+          properties: {
+            outcome: { type: 'string', enum: [...schedulerTerminalOutcomes] },
+            reason: { type: 'string', minLength: 1, maxLength: 500 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const key = parseRunParams(request.params);
+      if (!key) return reply.code(400).send({ message: 'Run number is out of range' });
+      const result = await store.finish(key, request.body.outcome, request.body.reason);
+      return result;
+    },
+  );
+
+  app.post<{ Body?: { batchSize?: number; leaseMs?: number } }>('/scheduler/evaluate', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          batchSize: { type: 'integer', minimum: 1, maximum: 100 },
+          leaseMs: { type: 'integer', minimum: 1000, maximum: 600_000 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const leases = await store.leaseEligible({
+      batchSize: request.body?.batchSize,
+      leaseMs: request.body?.leaseMs ?? options.defaultLeaseMs,
+    });
+    const started: SchedulerTask[] = [];
+    const dispatchErrors: { jiraKey: string; run: number; message: string }[] = [];
+    for (const lease of leases) {
+      try {
+        const executionId = dispatchExecutionId(await options.dispatch(lease));
+        const marked = await store.markStarted(lease, lease.leaseToken ?? '', executionId);
+        if (!marked) throw new Error('Scheduler lease expired before dispatch completion');
+        const task = await store.readTask(lease);
+        if (task) started.push(task);
+      } catch (error) {
+        await store.abortLease(lease, lease.leaseToken ?? '', error instanceof Error ? error.message : 'dispatch failed');
+        dispatchErrors.push({
+          jiraKey: lease.jiraKey,
+          run: lease.run,
+          message: error instanceof Error ? error.message.slice(0, 300) : 'dispatch failed',
+        });
+      }
+    }
+    return reply.code(202).send({ started, dispatchErrors });
+  });
+
+  app.get('/scheduler/metrics', async () => store.metrics());
+  app.get<{ Querystring: { jiraKey?: string; run?: string } }>('/scheduler/events', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { jiraKey: jiraKeySchema, run: runParamSchema },
+      },
+    },
+  }, async (request) => {
+    const key = request.query.jiraKey && request.query.run
+      ? parseRunParams({ jiraKey: request.query.jiraKey, run: request.query.run })
+      : undefined;
+    return { events: await store.events(key ?? undefined) };
+  });
+}

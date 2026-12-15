@@ -9,7 +9,7 @@ import http from 'node:http';
 const image = process.env.ERWIN_TEST_SANDBOX_IMAGE ?? 'erwin-simulation:local';
 
 const environmentScript = `import net from 'node:net';
-import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 const mode = process.argv[2];
 const detail = process.argv[3] ?? '';
@@ -80,7 +80,7 @@ if (mode === 'initialize') {
       }
     });
   } else if (detail === 'git-metadata') {
-    if (existsSync('/pc-erwin-git/HEAD') && existsSync(process.env.GIT_DIR + '/commondir')) {
+    if (existsSync('/pc-erwin-git/HEAD') && existsSync(process.env.GIT_DIR + '/commondir') && !readFileSync('/pc-erwin-git/config', 'utf8').includes('fixture@example.test')) {
       console.log('git metadata mounted');
       console.log('tests: 1 passed');
     } else {

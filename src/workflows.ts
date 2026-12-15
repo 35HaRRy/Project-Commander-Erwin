@@ -52,7 +52,11 @@ function installDecisionHandler(run: RunIdentity) {
   });
   return {
     register(request: DecisionRequest, gate: DecisionGate) {
-      decisions.set(key(request), { gate });
+      const bindingKey = key(request);
+      if (decisions.has(bindingKey)) {
+        throw ApplicationFailure.nonRetryable(`Duplicate human decision binding ${bindingKey}`, 'DuplicateDecisionBinding');
+      }
+      decisions.set(bindingKey, { gate });
     },
     async recording(request: DecisionRequest) {
       await decisions.get(key(request))?.recording;

@@ -128,7 +128,7 @@ test('cleanup expires closed workflow history while retaining live history and a
   const closedExecution = randomUUID();
   const recentClosedExecution = randomUUID();
   const liveExecution = randomUUID();
-  const marker = `RETENTION-${randomUUID().slice(0, 8).toUpperCase()}`;
+  const marker = `RETENTION-${Math.floor(100000 + Math.random() * 900000)}`;
   psql(`INSERT INTO lead_events
     (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
     VALUES

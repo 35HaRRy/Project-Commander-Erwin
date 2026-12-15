@@ -8,6 +8,7 @@ import { test } from 'node:test';
 const baseUrl = process.env.MAINTENANCE_URL ?? 'http://127.0.0.1:3001';
 const apiBaseUrl = process.env.API_URL ?? 'http://127.0.0.1:3000';
 const maintenanceToken = process.env.MAINTENANCE_API_TOKEN ?? 'local-maintenance-token';
+const maintenanceWriterPassword = process.env.MAINTENANCE_WRITER_PASSWORD ?? 'local-maintenance-writer';
 
 async function request(path, body) {
   const response = await fetch(baseUrl + path, {
@@ -46,7 +47,7 @@ function psql(sql) {
 
 function psqlAsMaintenanceWriter(sql) {
   return execFileSync('docker', ['compose', 'exec', '-T', 'postgres', 'psql',
-    'postgresql://maintenance_writer:local-maintenance-writer@localhost:5432/erwin',
+    `postgresql://maintenance_writer:${encodeURIComponent(maintenanceWriterPassword)}@localhost:5432/erwin`,
     '-v', 'ON_ERROR_STOP=1', '-Atc', sql], { encoding: 'utf8', timeout: 20_000 }).trim();
 }
 

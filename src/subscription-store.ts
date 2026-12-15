@@ -411,7 +411,6 @@ export function pgSubscriptionStore(pool: Pool) {
              unavailable_reasons = $5::jsonb,
              validation_id = $6,
              validated_at = $7,
-             connection_revision = gen_random_uuid(),
              updated_at = clock_timestamp()
            WHERE account_id = $1
              AND connection_config = $8::jsonb

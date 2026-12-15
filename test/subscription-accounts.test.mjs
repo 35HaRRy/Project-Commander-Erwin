@@ -317,6 +317,45 @@ test('disconnect during a pending reconnect remains effective', async () => {
   assert.equal(reconnected.body.connectionState, 'disconnected');
 });
 
+test('a pending test does not block reconnect after disconnect', async () => {
+  copyFixture();
+  const progressPath = `/tmp/fake-acp-pending-${suffix}`;
+  const alias = `pending-${suffix}@example.test`;
+  const payload = connectionPayload(alias, {
+    args: ['slow-validation', '/dev/null', progressPath],
+  });
+  const created = await request('/subscription-accounts', payload);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  compose('exec', '-T', 'api', 'rm', '-f', progressPath);
+
+  const pendingTest = fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/test`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+    signal: AbortSignal.timeout(10_000),
+  });
+  await waitForProgress(progressPath);
+  const disconnected = await request(`/subscription-accounts/${created.body.accountId}/disconnect`, {
+    actor: 'operator@example.test',
+    reason: 'pending test reconnect race',
+  });
+  assert.equal(disconnected.status, 200, JSON.stringify(disconnected.body));
+
+  const pendingConnect = fetch(`${baseUrl}/subscription-accounts`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const testResponse = await pendingTest;
+  const tested = { status: testResponse.status, body: await testResponse.json() };
+  assert.equal(tested.status, 200, JSON.stringify(tested.body));
+  const connectResponse = await pendingConnect;
+  const reconnected = { status: connectResponse.status, body: await connectResponse.json() };
+  assert.equal(reconnected.status, 201, JSON.stringify(reconnected.body));
+  assert.equal(reconnected.body.connectionState, 'available');
+});
+
 test('stale validation evidence does not overwrite replacement settings', async () => {
   copyFixture();
   const progressPath = `/tmp/fake-acp-stale-${suffix}`;

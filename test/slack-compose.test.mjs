@@ -245,6 +245,9 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   assert.equal(startAsIsPlan.clarity.action, 'start-as-is');
   assert.equal(startAsIsPlan.clarity.answer, null);
   assert.match(startAsIsPlan.plan.specification, /start as is/i);
+  const startAsIsAudit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT actor, action, coalesce(reason, '') FROM human_decisions WHERE jira_key = 'CLARIFY-1' AND gate = 'clarity-gate'");
+  assert.equal(startAsIsAudit.trim(), 'U123456|start-as-is|');
   await until(clarityEvents, (rows) => rows.at(-1)?.step === 'close' && rows.at(-1)?.outcome === 'succeeded');
 
   const grilledRun = await startRun({ jiraKey: 'CLARIFY-2', run: 1, task: missingTask });

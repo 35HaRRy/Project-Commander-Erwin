@@ -13,11 +13,14 @@ import type { createJiraActivities } from './jira-activities';
 import type { ReadinessAssessment } from './readiness';
 import type { TriageOutcome } from './triage';
 
-const {
-  evaluateClarity, failClarity, failTaskPlan, finishClarity, finishTaskPlan, produceTaskPlan, simulateStep,
-} = proxyActivities<ReturnType<typeof createActivities>>({
+const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
   heartbeatTimeout: '20 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { failTaskPlan, finishTaskPlan, produceTaskPlan } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '5 minutes',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 

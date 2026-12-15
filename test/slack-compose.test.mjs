@@ -293,6 +293,18 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
     rows.some(({ step, outcome }) => step === 'plan' && outcome === 'started'));
   assert.ok(!waitingRows.some(({ step }) => step === 'implement'));
   const approvePlan = planDelivery.blocks.find(({ type }) => type === 'actions').elements[0];
+  const acceptanceBeforeApproval = await fetch(`${api}/runs/RISK-11/1/acceptance-tests`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(acceptanceBeforeApproval.status, 404);
+  const feedbackBeforeStalePlan = state.feedback.length;
+  const planBinding = JSON.parse(approvePlan.value);
+  const stalePlanApproval = { ...approvePlan, value: JSON.stringify({ ...planBinding, revision: '0'.repeat(64) }) };
+  const stalePlanResponse = await click(stalePlanApproval);
+  assert.equal(stalePlanResponse.status, 200, await stalePlanResponse.text());
+  state = await until(() => json(fake), (row) => row.feedback.length === feedbackBeforeStalePlan + 1);
+  assert.match(state.feedback.at(-1).text, /stale.*No decision/i);
+  assert.ok(!(await riskEvents()).some(({ step }) => step === 'implement'),
+    'a superseded plan revision must not unlock implementation');
+
   const approvedPlan = await click(approvePlan);
   assert.equal(approvedPlan.status, 200, await approvedPlan.text());
   await until(riskEvents, (rows) => rows.at(-1)?.step === 'close' && rows.at(-1)?.outcome === 'succeeded');
@@ -306,5 +318,57 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   const riskPlan = await json(`${api}/runs/RISK-11/1/plan`);
   assert.equal(riskPlan.plannerAgent, 'claude-code');
   assert.equal(riskPlan.appliedStandards.requireAcceptanceCriteria, true);
+  const acceptanceTests = await json(`${api}/runs/RISK-11/1/acceptance-tests`);
+  assert.equal(acceptanceTests.planSha256, riskPlan.planSha256);
+  assert.equal(acceptanceTests.writerMode, 'simulated');
+  assert.deepEqual(acceptanceTests.writeScope, ['test/acceptance/RISK-11/']);
+  assert.equal(acceptanceTests.testFiles[0].path, 'test/acceptance/RISK-11/acceptance.test.mjs');
+  assert.equal(acceptanceTests.evidence.status, 'failing');
+  assert.equal(acceptanceTests.evidence.testsFailed, 1);
+  assert.equal(acceptanceTests.failingTests[0].criterion, 'The risky plan waits for supervisor approval before implementation');
+  const implementStart = riskRows.find(({ step, outcome }) => step === 'implement' && outcome === 'started');
+  assert.ok(Date.parse(acceptanceTests.createdAt) <= Date.parse(implementStart.occurredAt),
+    'failing acceptance tests must be recorded before implementation starts');
+  const nativeImplementation = await fetch(`${api}/runs/RISK-11/1/implementation`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(nativeImplementation.status, 404, 'risky subagent-driven work must not enter the native Implementer path');
+  const riskTriage = await json(`${api}/runs/RISK-11/1/triage`);
+  assert.equal(riskTriage.decisions.at(-1).outcome.mode, 'subagent-driven');
+  const ordinaryAcceptanceTests = await fetch(`${api}/runs/CLARIFY-2/1/acceptance-tests`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(ordinaryAcceptanceTests.status, 404, 'ordinary Tasks must stay on the standard path without the risk-only Test writer');
+
+  const deliveriesBeforeRejection = state.deliveries.length;
+  await startRun({
+    jiraKey: 'RISK-12', run: 1,
+    task: {
+      title: 'Rotate payment webhook secret with rejection',
+      description: 'Plan the secret rotation without exposing credential material.',
+      acceptanceCriteria: ['A rejected risky plan stops before tests and implementation'],
+      labels: ['risk'],
+      affectedPaths: ['src/payments/webhook.ts'],
+      workType: 'standard-feature',
+    },
+  });
+  state = await until(() => json(fake), (row) => row.deliveries.length === deliveriesBeforeRejection + 1);
+  const rejectionDelivery = state.deliveries.at(-1);
+  const rejectPlan = rejectionDelivery.blocks.find(({ type }) => type === 'actions').elements[1];
+  const modalsBeforeRejection = state.modals.length;
+  const openedRejection = await click(rejectPlan);
+  assert.equal(openedRejection.status, 200, await openedRejection.text());
+  state = await until(() => json(fake), (row) => row.modals.length === modalsBeforeRejection + 1);
+  const rejectionView = {
+    ...state.modals.at(-1).view,
+    state: { values: { reason: { reason: { value: 'Revise the risky plan' } } } },
+  };
+  const rejectedPlan = await interact({ type: 'view_submission', view: rejectionView });
+  assert.equal(rejectedPlan.status, 200, await rejectedPlan.text());
+  const rejectedEvents = () => json(`${api}/simulated-runs/RISK-12/1/events`);
+  const rejectedRows = await until(rejectedEvents, (rows) =>
+    rows.some(({ step, outcome }) => step === 'plan' && outcome === 'rejected'));
+  assert.ok(!rejectedRows.some(({ step }) => step === 'implement'));
+  const rejectedAcceptanceTests = await fetch(`${api}/runs/RISK-12/1/acceptance-tests`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(rejectedAcceptanceTests.status, 404);
+  const rejectionAudit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT actor, action, reason FROM human_decisions WHERE jira_key = 'RISK-12' AND gate = 'plan-approval'");
+  assert.equal(rejectionAudit.trim(), 'U123456|reject|Revise the risky plan');
   assert.ok(riskyRun.executionId);
 });

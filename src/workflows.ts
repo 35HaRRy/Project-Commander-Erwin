@@ -18,6 +18,7 @@ import type { NativeImplementationResult } from './implementation';
 import { triageTaskForScheduledFiles } from './scheduler-scope';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
 import { resolvePrApprovalMergeReadiness } from './pr-approval';
+import { nativeImplementationPermitted, planApprovalProblem, testWriterRequired } from './risk-gate';
 
 const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -32,6 +33,12 @@ const { cleanupCancelledRun, cleanupFailedRunArtifacts } = proxyActivities<Retur
 
 const { failTaskPlan, finishTaskPlan, produceTaskPlan } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '5 minutes',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { writeAcceptanceTests } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '2 hours',
+  heartbeatTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
@@ -305,6 +312,7 @@ interface PlanningState {
   clarity?: { assessment: ReadinessAssessment; decision?: DecisionOutcome };
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
+  planApproval?: DecisionOutcome;
   implementation?: { pullRequest: NativeImplementationResult['pullRequest'] };
 }
 
@@ -313,6 +321,7 @@ type StepExecution = {
   clarity?: PlanningState['clarity'];
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
+  planApproval?: DecisionOutcome;
   implementation?: { pullRequest: NativeImplementationResult['pullRequest'] };
 };
 
@@ -562,10 +571,28 @@ async function runBudgetedStep(
       return {
         status: approval?.action === 'reject' ? 'rejected' : 'continue',
         plan: produced,
+        planApproval: approval,
       };
     }
 
-    if (scenario === 'success' && planningEnabled && nativeImplementationEnabled && step === 'implement' && planning.plan?.reassessment.mode === 'native') {
+    const riskTestWriterEnabled = step === 'implement' && patched('risk-plan-test-writer');
+    if (riskTestWriterEnabled && planningEnabled && testWriterRequired(planning.triageOutcome)) {
+      const producedPlan = planning.plan;
+      if (!producedPlan) {
+        await failUnstartedStep(identity, index, step, 'The risk-labelled Task has no stored plan for acceptance testing', 'AcceptanceTestPlanMissing');
+      } else {
+        const approvalProblem = planApprovalProblem(producedPlan.record.planSha256, planning.planApproval);
+        if (approvalProblem) {
+          await failUnstartedStep(identity, index, step, approvalProblem, 'PlanApprovalRevisionInvalid');
+        }
+        await writeAcceptanceTests(identity, index, producedPlan);
+      }
+    }
+
+    if (scenario === 'success' && planningEnabled && nativeImplementationEnabled && step === 'implement' && planning.plan
+      && (riskTestWriterEnabled
+        ? nativeImplementationPermitted(planning.plan.reassessment.mode, planning.triageOutcome)
+        : planning.plan.reassessment.mode === 'native')) {
       let implementation = await implementNativeChange(identity, index, input.task, planning.plan);
       if (implementation.status !== 'unavailable') {
         if (implementation.status === 'dependency-approval-required') {
@@ -734,6 +761,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
       if (execution.plan) planning.plan = execution.plan;
+      if (execution.planApproval) planning.planApproval = execution.planApproval;
       if (execution.implementation) planning.implementation = execution.implementation;
       if (execution.status === 'rejected') {
         schedulerOutcome = 'failed';

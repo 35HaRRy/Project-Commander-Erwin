@@ -20,6 +20,7 @@ import { pgImplementationStore } from './implementation-store';
 import { registerSubscriptionAccounts } from './subscription-accounts';
 import { pgIndependentReviewStore } from './independent-review-store';
 import { pgVerificationStore } from './verification-store';
+import { pgAcceptanceTestStore } from './test-writer-store';
 import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-api';
 import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
@@ -171,6 +172,7 @@ async function main() {
   await app.register(registerSubscriptionAccounts, { pool });
   const independentReviewStore = pgIndependentReviewStore(pool);
   const verificationStore = pgVerificationStore(pool);
+  const acceptanceTestStore = pgAcceptanceTestStore(pool);
   const taskSchedulerStore = pgTaskSchedulerStore(pool);
 
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
@@ -277,6 +279,7 @@ async function main() {
       pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),
       pool.query('SELECT 1 FROM independent_review_runs LIMIT 0'),
       pool.query('SELECT 1 FROM verification_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM acceptance_test_runs LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_tasks LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_config LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_jira_blockers LIMIT 0'),
@@ -586,6 +589,16 @@ async function main() {
     if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
     const record = await taskPlanStore.readPlan({ jiraKey: request.params.jiraKey, run: runNumber });
     if (!record) return reply.code(404).send({ message: 'No Task plan found for this Run' });
+    return record;
+  });
+
+  app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/acceptance-tests', {
+    schema: { params: { type: 'object', properties: { jiraKey, run: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } } } },
+  }, async (request, reply) => {
+    const runNumber = Number(request.params.run);
+    if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
+    const record = await acceptanceTestStore.readLatestRun({ jiraKey: request.params.jiraKey, run: runNumber });
+    if (!record) return reply.code(404).send({ message: 'No acceptance test record found for this Run' });
     return record;
   });
 

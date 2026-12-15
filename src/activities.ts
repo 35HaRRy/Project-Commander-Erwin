@@ -90,7 +90,10 @@ export function createActivities(
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
   return {
-    ...createTestWriterActivities(pool, implementationConfig),
+    ...createTestWriterActivities(pool, {
+      ...implementationConfig,
+      artifactRegistrar: (artifact) => cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail),
+    }),
     ...createVerificationActivities(pool, implementationConfig),
     async cleanupCancelledRun(
       run: RunIdentity,

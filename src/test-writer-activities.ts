@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
 import { mkdir, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { ApplicationFailure } from '@temporalio/activity';
+import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity } from './contracts';
 import { invokeCredentialBroker } from './credential-broker';
-import { runIsolatedBuild, type IsolatedBuildInput } from './isolated-build';
+import { runIsolatedBuild, type IsolatedBuildInput, type IsolatedRunArtifact } from './isolated-build';
 import type { TaskPlanRecord } from './planner-store';
 import {
   acceptanceTestWriteScope,
@@ -13,7 +13,7 @@ import {
   createTestWriterPrompt,
   writeAcceptanceTestFiles,
 } from './test-writer';
-import { runClaudeCodeTestWriter } from './claude-test-writer';
+import { runClaudeCodeTestWriter, TestWriterCancelledError, throwIfTestWriterCancelled } from './claude-test-writer';
 import {
   pgAcceptanceTestStore,
   type AcceptanceTestEvidence,
@@ -41,6 +41,7 @@ export interface TestWriterActivityConfig {
   ref?: string;
   environmentFile?: string;
   credentialBrokerCommand?: string;
+  artifactRegistrar?: (artifact: IsolatedRunArtifact) => Promise<void> | void;
   buildRunner?: AcceptanceTestBuildRunner;
 }
 
@@ -111,6 +112,14 @@ export async function prepareTestWriterWorktree(
   return worktree;
 }
 
+function currentActivityContext(): Context | null {
+  try {
+    return Context.current();
+  } catch {
+    return null;
+  }
+}
+
 function simulatedEvidence(testsFailed: number): AcceptanceTestEvidence {
   return {
     kind: 'simulated',
@@ -152,6 +161,7 @@ export function createTestWriterActivities(
     credentialBroker: config.credentialBrokerCommand
       ? (request) => invokeCredentialBroker(config.credentialBrokerCommand!, request)
       : undefined,
+    artifactRegistrar: config.artifactRegistrar,
   }));
   return {
     async writeAcceptanceTests(
@@ -179,32 +189,46 @@ export function createTestWriterActivities(
         if (!config.repositoryPath || !config.workspaceRoot) {
           throw new Error('ACP acceptance test writing requires repositoryPath and workspaceRoot.');
         }
-        const worktree = await prepareTestWriterWorktree(
-          config.repositoryPath,
-          config.workspaceRoot,
-          run.jiraKey,
-          run.run,
-          config.ref,
-        );
-        const written = await runClaudeCodeTestWriter({
-          command: config.command,
-          args: config.args,
-          cwd: worktree,
-          env: config.env ?? {},
-          jiraKey: run.jiraKey,
-          prompt: createTestWriterPrompt(run.jiraKey, record.plan),
-        });
-        await writeAcceptanceTestFiles(worktree, run.jiraKey, written.writes);
-        const report = await buildRunner({
-          repositoryPath: config.repositoryPath,
-          ref: config.ref,
-          jiraKey: run.jiraKey,
-          run: run.run,
-          role: 'test-writer',
-          workspaceRoot: config.workspaceRoot,
-          environmentFile: config.environmentFile,
-          cleanup: false,
-        });
+        const activity = currentActivityContext();
+        const cancellationSignal = activity?.cancellationSignal;
+        const heartbeats = setInterval(() => activity?.heartbeat('Acceptance test writing'), 1_000);
+        heartbeats.unref();
+        let written;
+        let report;
+        try {
+          const worktree = await prepareTestWriterWorktree(
+            config.repositoryPath,
+            config.workspaceRoot,
+            run.jiraKey,
+            run.run,
+            config.ref,
+          );
+          written = await runClaudeCodeTestWriter({
+            command: config.command,
+            args: config.args,
+            cwd: worktree,
+            env: config.env ?? {},
+            jiraKey: run.jiraKey,
+            prompt: createTestWriterPrompt(run.jiraKey, record.plan),
+            cancellationSignal,
+          });
+          throwIfTestWriterCancelled(cancellationSignal);
+          await writeAcceptanceTestFiles(worktree, run.jiraKey, written.writes);
+          throwIfTestWriterCancelled(cancellationSignal);
+          report = await buildRunner({
+            repositoryPath: config.repositoryPath,
+            ref: config.ref,
+            jiraKey: run.jiraKey,
+            run: run.run,
+            role: 'test-writer',
+            workspaceRoot: config.workspaceRoot,
+            environmentFile: config.environmentFile,
+            cleanup: false,
+          });
+          throwIfTestWriterCancelled(cancellationSignal);
+        } finally {
+          clearInterval(heartbeats);
+        }
         const testsFailed = report.evidence.summary.testsFailed ?? 0;
         if (report.status !== 'failed' || testsFailed < 1) {
           throw new Error(`Acceptance tests must fail before implementation; isolated build status was ${report.status} with ${testsFailed} failing tests.`);
@@ -220,6 +244,7 @@ export function createTestWriterActivities(
           detail: `Acceptance tests written by the independent Test writer failed before implementation step ${index}.`,
         });
       } catch (error) {
+        if (error instanceof TestWriterCancelledError) throw error;
         nonRetryable(error);
       }
     },

@@ -1,0 +1,4 @@
+services:
+  postgres:
+    volumes:
+      - ./db/018-acceptance-tests.sql:/docker-entrypoint-initdb.d/018-acceptance-tests.sql:ro

@@ -202,6 +202,21 @@ test('blocks a reused workspace when the requested ref no longer matches its che
   assert.equal(retry.steps.length, 0);
 });
 
+test('runs initialize again when a missing worktree is recreated', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  const first = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(first.status, 'succeeded', JSON.stringify(first.prerequisites));
+
+  rmSync(first.workspace.path, { recursive: true, force: true });
+  const recreated = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(recreated.status, 'succeeded', JSON.stringify(recreated.prerequisites));
+  assert.equal(recreated.workspace.reused, false);
+  assert.deepEqual(recreated.steps.map((step) => step.phase), ['initialize', 'maintenance', 'build']);
+  assert.equal(lines(join(recreated.workspace.path, '.initialize-count')), 1);
+});
+
 test('reports initialize as not-run when the project has no initialize instructions', async (t) => {
   const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build', { initialize: false });
   const { runIsolatedBuild } = await builder();

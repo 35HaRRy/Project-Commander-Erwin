@@ -871,7 +871,7 @@ async function ensureWorktree(repositoryPath: string, worktree: string, ref: str
     }
     return { reused: true, head: head.stdout.trim() };
   }
-  const added = await git(repositoryPath, ['worktree', 'add', '--detach', worktree, ref]);
+  const added = await git(repositoryPath, ['worktree', 'add', '--force', '--detach', worktree, ref]);
   if (added.code !== 0) {
     throw new Error(`git worktree add failed: ${redact(added.stderr.trim() || added.stdout.trim(), [])}`);
   }
@@ -1006,9 +1006,20 @@ function credentialKey(request: CredentialRequest): string {
   return `${request.name}\0${request.env}\0${[...request.scopes].sort().join('\0')}\0${request.ttlSeconds}`;
 }
 
-function initializeHash(environment: ProjectEnvironment): string {
+function sandboxImageIdentity(inspectOutput: string): string {
+  try {
+    const id = (JSON.parse(inspectOutput) as { Id?: unknown }[])[0]?.Id;
+    if (typeof id === 'string' && id) return id;
+  } catch {
+    // Fall through to digesting the exact inspect payload.
+  }
+  return createHash('sha256').update(inspectOutput).digest('hex');
+}
+
+function initializeHash(environment: ProjectEnvironment, imageIdentity: string): string {
   return createHash('sha256').update(JSON.stringify({
     image: environment.image,
+    imageIdentity,
     initialize: environment.initialize,
   })).digest('hex');
 }
@@ -1300,10 +1311,11 @@ export async function runIsolatedBuild(
       return report;
     }
 
+    const imageIdentity = sandboxImageIdentity(imageCheck.stdout);
     let initialized = false;
     try {
       const state = JSON.parse(await readFile(paths.state, 'utf8')) as { initialized?: boolean; initializeHash?: string };
-      initialized = state.initialized === true && state.initializeHash === initializeHash(environment);
+      initialized = worktree.reused && state.initialized === true && state.initializeHash === initializeHash(environment, imageIdentity);
     } catch {
       initialized = false;
     }
@@ -1382,7 +1394,7 @@ export async function runIsolatedBuild(
             initialized: true,
             initializedAt: now.toISOString(),
             image: environment.image,
-            initializeHash: initializeHash(environment),
+            initializeHash: initializeHash(environment, imageIdentity),
             repositoryPath: resolve(input.repositoryPath),
           });
         } catch (error) {

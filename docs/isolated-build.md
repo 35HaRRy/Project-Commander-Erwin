@@ -57,7 +57,7 @@ knowledge:
     timeoutSeconds: 600
 ```
 
-`initialize` runs once for a reused workspace, `maintenance` runs on every attempt, and `knowledge.build` is the build command whose result becomes the step evidence. Changing the sandbox image or any initialize instruction invalidates the one-time initialization marker and runs initialize again. Each command is a direct executable invocation, not a shell string; no implicit shell expansion is available.
+`initialize` runs once for a reused workspace, `maintenance` runs on every attempt, and `knowledge.build` is the build command whose result becomes the step evidence. Changing the sandbox image content or any initialize instruction invalidates the one-time initialization marker and runs initialize again. Each command is a direct executable invocation, not a shell string; no implicit shell expansion is available.
 
 Command fields are:
 

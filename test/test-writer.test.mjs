@@ -271,3 +271,49 @@ test('the shared activity registry exposes the acceptance Test writer activity',
   const activities = createActivities(pool);
   assert.equal(typeof activities.writeAcceptanceTests, 'function');
 });
+
+test('Test writer registers its worktree artifact even when the ACP writer fails before the build', async () => {
+  const { createTestWriterActivities } = await import('../dist/test-writer-activities.js');
+  const { inMemoryAcceptanceTestStore } = await import('../dist/test-writer-store.js');
+  const { mkdtemp } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { execFileSync } = await import('node:child_process');
+  const repository = await mkdtemp(join(tmpdir(), 'erwin-test-writer-artifact-repo-'));
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-test-writer-artifact-workspaces-'));
+  execFileSync('git', ['init', '-q'], { cwd: repository });
+  execFileSync('git', ['config', 'user.email', 'fixture@example.test'], { cwd: repository });
+  execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: repository });
+  execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'initial'], { cwd: repository });
+  const artifacts = [];
+  const activities = createTestWriterActivities(null, {
+    command: '/definitely/missing-test-writer-acp',
+    repositoryPath: repository,
+    workspaceRoot,
+    artifactRegistrar: async (artifact) => { artifacts.push(artifact); },
+  }, inMemoryAcceptanceTestStore());
+  const produced = {
+    record: {
+      jiraKey,
+      run: 3,
+      workflowId: `lead/${jiraKey}/3`,
+      executionId: 'exec-test-writer-artifact',
+      plannerAgent: 'claude-code',
+      plannerMode: 'simulated',
+      planSha256: 'f'.repeat(64),
+      plan,
+      appliedStandards: {},
+      clarity: { status: 'complete', action: null, answer: null },
+      writeScope: [],
+      createdAt: new Date(0).toISOString(),
+    },
+    reassessment: { mode: 'subagent-driven' },
+  };
+
+  await assert.rejects(() => activities.writeAcceptanceTests({
+    jiraKey, run: 3, workflowId: `lead/${jiraKey}/3`, executionId: 'exec-test-writer-artifact',
+  }, 5, produced), /Acceptance test writer failed/);
+  assert.equal(artifacts.length, 1);
+  assert.equal(artifacts[0].artifactType, 'worktree');
+  assert.equal(artifacts[0].detail.role, 'test-writer');
+});

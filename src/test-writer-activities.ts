@@ -13,7 +13,12 @@ import {
   createTestWriterPrompt,
   writeAcceptanceTestFiles,
 } from './test-writer';
-import { runClaudeCodeTestWriter, TestWriterCancelledError, throwIfTestWriterCancelled } from './claude-test-writer';
+import {
+  runClaudeCodeTestWriter,
+  TestWriterCancelledError,
+  throwIfTestWriterCancelled,
+  type ClaudeCodeTestWriterResult,
+} from './claude-test-writer';
 import {
   pgAcceptanceTestStore,
   type AcceptanceTestEvidence,
@@ -193,9 +198,11 @@ export function createTestWriterActivities(
         const cancellationSignal = activity?.cancellationSignal;
         const heartbeats = setInterval(() => activity?.heartbeat('Acceptance test writing'), 1_000);
         heartbeats.unref();
-        let written;
-        let report;
+        let written: ClaudeCodeTestWriterResult | undefined;
+        let report: AcceptanceTestBuildReport | undefined;
         try {
+          const expectedWorktree = testWriterWorkspacePath(config.workspaceRoot, run.jiraKey, run.run);
+          const reused = await pathExists(expectedWorktree);
           const worktree = await prepareTestWriterWorktree(
             config.repositoryPath,
             config.workspaceRoot,
@@ -203,6 +210,13 @@ export function createTestWriterActivities(
             run.run,
             config.ref,
           );
+          const head = await gitOutput(worktree, ['rev-parse', 'HEAD']);
+          await config.artifactRegistrar?.({
+            run: { jiraKey: run.jiraKey, run: run.run },
+            artifactType: 'worktree',
+            artifactKey: worktree,
+            detail: { role: 'test-writer', head, reused },
+          });
           written = await runClaudeCodeTestWriter({
             command: config.command,
             args: config.args,
@@ -229,6 +243,7 @@ export function createTestWriterActivities(
         } finally {
           clearInterval(heartbeats);
         }
+        if (!written || !report) throw new Error('Acceptance test writing did not produce build evidence.');
         const testsFailed = report.evidence.summary.testsFailed ?? 0;
         if (report.status !== 'failed' || testsFailed < 1) {
           throw new Error(`Acceptance tests must fail before implementation; isolated build status was ${report.status} with ${testsFailed} failing tests.`);

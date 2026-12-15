@@ -497,3 +497,17 @@ test('scheduler requires a nonempty reservation and carries it into the Lead inp
     /after it leaves the queue/,
   );
 });
+
+
+test('scheduled reservations replace affected paths only for triage input', async () => {
+  const { triageTaskForScheduledFiles } = await import('../dist/scheduler-scope.js');
+  const task = { title: 'Existing task', affectedPaths: ['src/input-hint.ts'], labels: ['backend'] };
+  assert.deepEqual(triageTaskForScheduledFiles(task, ['src/reporting/report.ts']), {
+    title: 'Existing task',
+    affectedPaths: ['src/reporting/report.ts'],
+    labels: ['backend'],
+  });
+  assert.deepEqual(task.affectedPaths, ['src/input-hint.ts']);
+  assert.deepEqual(triageTaskForScheduledFiles(undefined, ['src/reporting/report.ts']), { affectedPaths: ['src/reporting/report.ts'] });
+  assert.equal(triageTaskForScheduledFiles(task, undefined), task);
+});

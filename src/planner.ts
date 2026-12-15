@@ -182,7 +182,14 @@ export function createTaskPlan(input: CreateTaskPlanInput): TaskPlan {
   const requiredFiles = input.requiredFiles?.map((path) => path.trim()).filter(Boolean) ?? [];
   const intendedFiles = requiredFiles.length ? [...new Set(requiredFiles)] : [...new Set([...affected, ...fixtureFiles])];
   if (!intendedFiles.length) intendedFiles.push(defaultIntendedFile(input.jiraKey));
-  if (!subtasks.length) subtasks.push({ id: 'implement-task', files: [...intendedFiles] });
+  if (!subtasks.length) {
+    for (let start = 0; start < intendedFiles.length; start += 100) {
+      subtasks.push({
+        id: start === 0 ? 'implement-task' : `implement-task-${Math.floor(start / 100) + 1}`,
+        files: intendedFiles.slice(start, start + 100),
+      });
+    }
+  }
 
   const clarity = input.clarity ?? { action: null, answer: null };
   const clarityText = clarity.action === 'grill'

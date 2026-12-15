@@ -79,7 +79,7 @@ A simulated enqueue request names the reservation and the same dispatch input sh
 }
 ```
 
-The dispatch input must match the queued Run. `plannedFiles` must contain at least one project-relative file and is authoritative: the simulated Planner uses it instead of its synthetic fallback, and a Claude Planner is instructed and validated to return exactly those intended files. Production dispatch is internal to the control plane; no external Jira credential is introduced by this migration.
+The dispatch input must match the queued Run. `plannedFiles` must contain at least one project-relative file and is authoritative: triage assesses those files, the simulated Planner uses them instead of its synthetic fallback, and a Claude Planner is instructed and validated to return exactly those intended files. Production dispatch is internal to the control plane; no external Jira credential is introduced by this migration.
 
 ## Applying migration 016 to an existing Compose volume
 

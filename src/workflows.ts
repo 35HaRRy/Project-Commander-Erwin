@@ -15,6 +15,7 @@ import type { ReadinessAssessment } from './readiness';
 import type { TriageOutcome } from './triage';
 import type { DependencyChange } from './implementation-store';
 import type { NativeImplementationResult } from './implementation';
+import { triageTaskForScheduledFiles } from './scheduler-scope';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
 
 const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
@@ -435,7 +436,7 @@ async function runBudgetedStep(
       return { status: approved ? 'continue' : 'rejected' };
     }
 
-    const output = await simulateStep(identity, index, step, scenario, input.task, input.plan);
+    const output = await simulateStep(identity, index, step, scenario, triageTaskForScheduledFiles(input.task, input.schedulerCapacity?.plannedFiles), input.plan);
     await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
     return { status: 'continue', triageOutcome: output?.triageOutcome };
   } catch (error) {
@@ -458,7 +459,7 @@ async function runUnbudgetedStep(
     await finishSimulatedDecision(identity, index, decision);
     return decision.action === 'reject' ? 'rejected' : 'continue';
   }
-  await simulateStep(identity, index, step, input.scenario ?? 'success', input.task, input.plan);
+  await simulateStep(identity, index, step, input.scenario ?? 'success', triageTaskForScheduledFiles(input.task, input.schedulerCapacity?.plannedFiles), input.plan);
   return 'continue';
 }
 

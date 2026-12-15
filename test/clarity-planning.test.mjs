@@ -290,3 +290,15 @@ test('scheduler planned files replace the synthetic fallback as the planner file
     /exactly match the scheduler plannedFiles/,
   );
 });
+
+
+test('large scheduler reservations are split across valid simulated subtasks', async () => {
+  const { createTaskPlan } = await import('../dist/planner.js');
+  const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const requiredFiles = Array.from({ length: 101 }, (_, index) => `src/reporting/report-${index + 1}.ts`);
+  const plan = createTaskPlan({ jiraKey, standards: resolvePlanningStandards(), requiredFiles });
+  assert.equal(plan.intendedFiles.length, 101);
+  assert.equal(plan.subtasks.length, 2);
+  assert.equal(plan.subtasks[0].files.length, 100);
+  assert.deepEqual(plan.subtasks[1].files, ['src/reporting/report-101.ts']);
+});

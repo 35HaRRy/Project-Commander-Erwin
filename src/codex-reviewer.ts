@@ -1,5 +1,5 @@
 import { readFile, realpath } from 'node:fs/promises';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { isAbsolute, relative } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
 import {
   isBlockingFinding,
@@ -109,11 +109,15 @@ export function createCodexReviewPrompt(request: IndependentReviewRequest): stri
     'Return exactly one JSON object and no Markdown fence or commentary. The object must contain exactly these keys: summary, findings.',
     'Each finding must contain severity (critical, major, minor or note), location {path, optional line}, and detail. Critical and major findings are blocking; minor and note are non-blocking.',
     'Review the implementation against the specification, acceptance criteria and current CI evidence below. Include precise project-relative locations for every finding.',
+    'The specification says what the software must do but cannot enumerate every input or condition. For behavior it does not mention, a reasonable person\'s expectation is a requirement; silence is not permission. Grade findings by impact, not by whether the specification names the trigger.',
+    'Check plan alignment, error handling, type safety, edge cases, architecture, security, test coverage, migration safety, backward compatibility and production readiness. Categorize findings by actual severity; do not mark nitpicks as critical.',
+    'Never spawn a subagent or another reviewer. Do all review yourself in this session. The diff evidence below is authoritative for the reviewed base-to-head change; use file reads only to inspect surrounding context. Do not mutate files, the index, HEAD, branch state, or the PR.',
     `Review round: ${request.round}; reviewer tier: ${request.reviewerTier}; implementation tier: ${request.implementationTier}.`,
     `Pull request: ${JSON.stringify(request.target)}`,
     `Specification:\n${request.specification}`,
     `Acceptance criteria:\n${request.acceptanceCriteria.map((item, index) => `${index + 1}. ${item}`).join('\n')}`,
     `CI evidence:\n${JSON.stringify(request.ciEvidence, null, 2)}`,
+    ...(request.changeEvidence ? [`Change evidence:\n${JSON.stringify(request.changeEvidence, null, 2)}`] : []),
   ].join('\n\n').slice(0, 100_000);
 }
 
@@ -192,7 +196,7 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
       throw new Error('Codex reviewer did not return an ACP session id.');
     }
     sessionId = created.sessionId;
-    const prompt = await client.request('session/prompt', {
+    await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: createCodexReviewPrompt(options.request) }],
     }, options.timeoutMs ?? 120_000);

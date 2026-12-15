@@ -38,13 +38,13 @@ const { failNativeImplementation, implementNativeChange } = proxyActivities<Retu
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
-const { runSimulatedVerification, verifyNativeChange } = proxyActivities<ReturnType<typeof createActivities>>({
+const { runSimulatedVerification, verifyNativeChange, reviewNativeChange } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '2 hours',
   heartbeatTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
-const { notifyVerificationEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
+const { notifyVerificationEscalation, notifyIndependentReviewEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
@@ -270,6 +270,7 @@ async function runBudgetedStep(
   planningEnabled: boolean,
   nativeImplementationEnabled: boolean,
   verificationLoopEnabled: boolean,
+  independentReviewEnabled: boolean,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
 ): Promise<StepExecution> {
@@ -394,6 +395,27 @@ async function runBudgetedStep(
       return { status: verified ? 'continue' : 'rejected' };
     }
 
+    if (independentReviewEnabled && step === 'independent-review' && planning.implementation?.pullRequest) {
+      const review = await reviewNativeChange(
+        identity,
+        index,
+        input.task,
+        planning.plan!,
+        planning.triageOutcome?.routing.tier ?? 'mid',
+      );
+      if (review.status === 'unavailable') {
+        const detail = 'Independent review became unavailable after implementation produced a verified PR';
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        throw ApplicationFailure.nonRetryable(detail, 'IndependentReviewUnavailable');
+      }
+      const approved = review.status === 'approved';
+      if (!approved && supervisor && review.supervisorEscalation) {
+        await notifyIndependentReviewEscalation({ run: identity, escalation: review.supervisorEscalation, supervisor });
+      }
+      await settleStepBudget(identity, index, step, input.budget, scenario, approved ? 'succeeded' : 'failed');
+      return { status: approved ? 'continue' : 'rejected' };
+    }
+
     const output = await simulateStep(identity, index, step, scenario, input.task, input.plan);
     await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
     return { status: 'continue', triageOutcome: output?.triageOutcome };
@@ -429,6 +451,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const planningEnabled = patched('clarity-gate-and-task-planning');
   const nativeImplementationEnabled = patched('native-implementation-pilot');
   const verificationLoopEnabled = patched('ci-verification-loop');
+  const independentReviewEnabled = patched('independent-review-loop');
   const planning: PlanningState = {};
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -438,7 +461,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       currentStepNumber = stepNumber;
       currentStep = step;
       const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, planning, evidenceBaseUrl)
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, independentReviewEnabled, planning, evidenceBaseUrl)
         : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;

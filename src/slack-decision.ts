@@ -5,6 +5,7 @@ import {
   type DecisionResult,
 } from './human-decision';
 import type { VerificationEscalation } from './verification';
+import type { IndependentReviewEscalation } from './independent-review';
 
 const actionPrefix = 'decision:';
 const textCallbacks: Partial<Record<DecisionAction, string>> = {
@@ -92,6 +93,37 @@ export function createSlackActivities(config: { url: string; token: string }, se
         }),
       });
       if (!response.ok) throw new Error(`n8n Slack verification escalation failed (HTTP ${response.status})`);
+    },
+    async notifyIndependentReviewEscalation({ run, escalation, supervisor }: {
+      run: { jiraKey: string; run: number };
+      escalation: IndependentReviewEscalation;
+      supervisor: string;
+    }) {
+      const findings = escalation.findings.length
+        ? escalation.findings.map((finding) => `${finding.severity} at ${finding.location.path}${finding.location.line ? `:${finding.location.line}` : ''}: ${finding.detail}`).join(' | ')
+        : 'No structured findings were returned';
+      const text = `${run.jiraKey} Run ${run.run} independent review is Blocked in round ${escalation.round}: ${findings}`;
+      const response = await send(config.url, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${config.token}` },
+        body: JSON.stringify({
+          recipient: supervisor,
+          message: {
+            text: `${text} | Evidence: ${escalation.target.url}`,
+            mrkdwn: false,
+            unfurl_links: false,
+            unfurl_media: false,
+            blocks: [
+              { type: 'section', text: plain(text) },
+              { type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [
+                { type: 'link', url: escalation.target.url, text: 'Open the PR' },
+              ] }] },
+              { type: 'section', text: plain(escalation.handoff.slice(0, 2_500)) },
+            ],
+          },
+        }),
+      });
+      if (!response.ok) throw new Error(`n8n Slack independent review escalation failed (HTTP ${response.status})`);
     },
   };
 }

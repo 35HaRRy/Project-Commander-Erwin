@@ -19,6 +19,7 @@ export interface IndependentReviewContext {
   specification: string;
   acceptanceCriteria: string[];
   ciEvidence: Record<string, unknown>;
+  changeEvidence?: Record<string, unknown>;
 }
 
 export interface IndependentReviewRequest extends IndependentReviewContext {
@@ -198,6 +199,7 @@ function baseRecord(input: IndependentReviewLoopInput, reviewerTier: Tier): Inde
       specification: input.specification,
       acceptanceCriteria: input.acceptanceCriteria,
       ciEvidence: input.ciEvidence,
+      ...(input.changeEvidence ? { changeEvidence: input.changeEvidence } : {}),
     },
     rounds: [],
     detail: 'Independent review started',
@@ -261,6 +263,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     specification: input.specification,
     acceptanceCriteria: input.acceptanceCriteria,
     ciEvidence: input.ciEvidence,
+    ...(input.changeEvidence ? { changeEvidence: input.changeEvidence } : {}),
   };
 
   let implementationTier = record.rounds.at(-1)?.correction?.tier ?? input.implementationTier;
@@ -276,6 +279,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
       specification: input.specification,
       acceptanceCriteria: input.acceptanceCriteria,
       ciEvidence: input.ciEvidence,
+      ...(input.changeEvidence ? { changeEvidence: input.changeEvidence } : {}),
     });
     if (review.provider.trim().toLowerCase() !== input.reviewerProvider.trim().toLowerCase()) {
       throw new Error('The reviewer returned evidence for the wrong provider.');
@@ -295,6 +299,8 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
       verification: null,
     };
     record.rounds.push(roundRecord);
+    record.detail = review.summary || `Independent review round ${round} returned ${blocking.length} blocking findings.`;
+    await persist(record, input);
 
     if (!blocking.length) {
       record.status = 'approved';

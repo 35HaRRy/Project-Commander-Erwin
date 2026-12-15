@@ -18,6 +18,7 @@ import { pgCancellationStore, type RunCancellation } from './cancellation-store'
 import { pgImplementationStore } from './implementation-store';
 import { registerSubscriptionAccounts } from './subscription-accounts';
 import { pgVerificationStore } from './verification-store';
+import { pgIndependentReviewStore } from './independent-review-store';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -164,6 +165,7 @@ async function main() {
   const implementationStore = pgImplementationStore(pool);
   await app.register(registerSubscriptionAccounts, { pool });
   const verificationStore = pgVerificationStore(pool);
+  const independentReviewStore = pgIndependentReviewStore(pool);
 
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
@@ -237,6 +239,7 @@ async function main() {
       pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),
       pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),
       pool.query('SELECT 1 FROM verification_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM independent_review_runs LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
       ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
       ...(SLACK_SIGNING_SECRET ? [pool.query('SELECT 1 FROM human_decisions LIMIT 0')] : []),
@@ -562,6 +565,16 @@ async function main() {
     if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
     const record = await verificationStore.read({ jiraKey: request.params.jiraKey, run: runNumber });
     if (!record) return reply.code(404).send({ message: 'No verification record found for this Run' });
+    return record;
+  });
+
+  app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/independent-review', {
+    schema: { params: { type: 'object', properties: { jiraKey, run: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } } } },
+  }, async (request, reply) => {
+    const runNumber = Number(request.params.run);
+    if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
+    const record = await independentReviewStore.read({ jiraKey: request.params.jiraKey, run: runNumber });
+    if (!record) return reply.code(404).send({ message: 'No independent review record found for this Run' });
     return record;
   });
 

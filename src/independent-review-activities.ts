@@ -1,0 +1,419 @@
+import { ApplicationFailure, Context } from '@temporalio/activity';
+import { spawn } from 'node:child_process';
+import { join } from 'node:path';
+import type { Pool } from 'pg';
+import type { RunIdentity, SimulatedTaskInput } from './contracts';
+import { recordOutcome, recordStart } from './events';
+import type { Tier, Effort } from './triage-rules';
+import type { TaskPlanRecord } from './planner-store';
+import { pgCancellationStore } from './cancellation-store';
+import { runNativeImplementation } from './implementation';
+import { ImplementerCancelledError } from './claude-implementer';
+import { pgImplementationStore } from './implementation-store';
+import { pgVerificationStore } from './verification-store';
+import { githubCiVerificationProvider } from './github-verification';
+import { defaultRequiredVerificationChecks } from './verification-simulation';
+import { correctionAcpEnv, type VerificationActivityConfig } from './verification-activities';
+import { runVerificationLoop, type VerificationLoopRecord } from './verification';
+import { runCodexReviewer } from './codex-reviewer';
+import {
+  runIndependentReviewLoop,
+  type IndependentReviewLoopRecord,
+} from './independent-review';
+import { pgIndependentReviewStore } from './independent-review-store';
+
+export interface IndependentReviewActivityConfig extends VerificationActivityConfig {
+  reviewerCommand?: string;
+  reviewerArgs?: string[];
+  reviewerEnv?: NodeJS.ProcessEnv;
+}
+
+export interface IndependentReviewProducedTaskPlan {
+  record: TaskPlanRecord;
+}
+
+function currentActivityContext(): Context | null {
+  try {
+    return Context.current();
+  } catch {
+    return null;
+  }
+}
+
+function effortForTier(tier: Tier): Effort {
+  return tier === 'cheap' ? 'low' : tier === 'mid' ? 'medium' : 'high';
+}
+
+function latestVerificationHead(record: VerificationLoopRecord | null): string | null {
+  return record?.rounds.at(-1)?.assessment.headSha ?? null;
+}
+
+function gitOutput(args: string[], cwd: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', args, { cwd, env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp' } });
+    let stdout = '';
+    let stderr = '';
+    let outputLimitHit = false;
+    const timeout = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error('git diff evidence collection timed out'));
+    }, 30_000);
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+      if (stdout.length > 120_000) {
+        outputLimitHit = true;
+        child.kill('SIGKILL');
+      }
+    });
+    child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+    child.on('error', (error) => {
+      clearTimeout(timeout);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timeout);
+      if (code === 0 || outputLimitHit) resolve(stdout);
+      else reject(new Error(`git ${args[0] ?? 'command'} failed: ${stderr.slice(0, 500)}`));
+    });
+  });
+}
+
+async function gitDiff(workspace: string, baseRef: string, headSha: string, paths: string[], extraArgs: string[]): Promise<string> {
+  const suffix = paths.length ? ['--', ...paths] : [];
+  try {
+    return await gitOutput(['diff', ...extraArgs, `${baseRef}...${headSha}`, ...suffix], workspace);
+  } catch {
+    return gitOutput(['diff', ...extraArgs, baseRef, headSha, ...suffix], workspace);
+  }
+}
+
+export async function collectIndependentReviewChangeEvidence(input: {
+  workspace: string;
+  baseRef: string;
+  headSha: string;
+  intendedFiles: string[];
+}): Promise<Record<string, unknown>> {
+  const stat = await gitDiff(input.workspace, input.baseRef, input.headSha, input.intendedFiles, ['--stat', '--no-ext-diff', '--no-color']);
+  const patch = await gitDiff(input.workspace, input.baseRef, input.headSha, input.intendedFiles, ['--no-ext-diff', '--no-color', '--unified=3']);
+  const truncated = patch.length > 50_000;
+  return {
+    baseRef: input.baseRef,
+    headSha: input.headSha,
+    intendedFiles: input.intendedFiles,
+    stat: stat.slice(0, 10_000),
+    diff: patch.slice(0, 50_000),
+    diffTruncated: truncated,
+  };
+}
+
+export function reviewCorrectionAcpEnv(baseEnv: NodeJS.ProcessEnv | undefined, tier: Tier): NodeJS.ProcessEnv {
+  return correctionAcpEnv(baseEnv, effortForTier(tier));
+}
+
+export function createIndependentReviewActivities(pool: Pool, implementationConfig: IndependentReviewActivityConfig = {}) {
+  const cancellationStore = pgCancellationStore(pool);
+  const implementationStore = pgImplementationStore(pool);
+  const verificationStore = pgVerificationStore(pool);
+  const reviewStore = pgIndependentReviewStore(pool);
+  return {
+    async reviewNativeChange(
+      run: RunIdentity,
+      index: number,
+      task: SimulatedTaskInput | undefined,
+      produced: IndependentReviewProducedTaskPlan,
+      implementationTier: Tier,
+    ): Promise<IndependentReviewLoopRecord | { status: 'unavailable' }> {
+      const command = implementationConfig.command;
+      const reviewerCommand = implementationConfig.reviewerCommand;
+      const repositoryPath = implementationConfig.repositoryPath;
+      const workspaceRoot = implementationConfig.workspaceRoot;
+      const github = implementationConfig.github;
+      if (!command || !reviewerCommand || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
+      const implementation = await implementationStore.read(run);
+      const verified = await verificationStore.read(run);
+      const initialHeadSha = latestVerificationHead(verified);
+      if (!implementation?.pullRequest || !implementation.branch || !implementation.baseRef || verified?.status !== 'verified' || verified.mode !== 'native' || !initialHeadSha) {
+        return { status: 'unavailable' };
+      }
+      const workspace = join(workspaceRoot, run.jiraKey, String(run.run), 'implementer', 'worktree');
+      await recordStart(pool, run, index, 'independent-review', false);
+      const target = {
+        number: implementation.pullRequest.number,
+        url: implementation.pullRequest.url,
+        title: implementation.pullRequest.title,
+        branch: implementation.branch,
+      };
+      const requiredChecks = implementationConfig.requiredVerificationChecks?.length
+        ? implementationConfig.requiredVerificationChecks
+        : defaultRequiredVerificationChecks;
+      const ciEvidence = {
+        status: verified.status,
+        detail: verified.detail,
+        currentRound: verified.currentRound,
+        requiredChecks: verified.requiredChecks,
+        target: verified.target,
+        rounds: verified.rounds.map((round) => ({
+          round: round.round,
+          effort: round.effort,
+          assessment: round.assessment,
+          correction: round.correction,
+        })),
+      };
+      const context = {
+        specification: produced.record.plan.specification,
+        acceptanceCriteria: produced.record.plan.acceptanceCriteria,
+        ciEvidence,
+      };
+      const persist = async (record: IndependentReviewLoopRecord) => {
+        await reviewStore.save(run, {
+          mode: 'native',
+          status: record.status,
+          currentRound: record.currentRound,
+          implementationProvider: record.implementationProvider,
+          implementationTier: record.implementationTier,
+          reviewerProvider: record.reviewerProvider,
+          reviewerTier: record.reviewerTier,
+          target: record.target,
+          context: record.context,
+          rounds: record.rounds,
+          detail: record.detail,
+          supervisorEscalation: record.supervisorEscalation,
+        });
+      };
+      const activity = currentActivityContext();
+      const heartbeats = setInterval(() => activity?.heartbeat('independent review loop'), 1_000);
+      heartbeats.unref();
+      let correctionTier: Tier = implementationTier;
+
+      const correctImplementation = async (input: {
+        round: number;
+        effort: Effort;
+        handoff: string;
+        headSha: string;
+        source: 'independent-review' | 'ci-verification';
+      }) => {
+        const latest = await implementationStore.read(run);
+        if (!latest?.pullRequest || !latest.branch) {
+          return { status: 'not-corrected' as const, headSha: null, summary: 'native implementation state is missing its branch or PR' };
+        }
+        const approval = latest.dependency.approval;
+        const correction = await runNativeImplementation({
+          run,
+          task: {
+            ...task,
+            title: `${task?.title ?? produced.record.plan.subtasks[0]?.id ?? run.jiraKey} — ${input.source} correction round ${input.round}`.slice(0, 500),
+            description: [
+              task?.description ?? '',
+              `You are correcting blocking ${input.source === 'independent-review' ? 'independent review' : 'CI verification'} findings at ${input.effort} effort. Read this handoff first, correct the same branch/PR in the same Run, and do not add dependencies or create a replacement Task.`,
+              input.handoff,
+            ].filter(Boolean).join('\n\n'),
+          },
+          plan: produced.record,
+          acp: {
+            command,
+            args: implementationConfig.args,
+            env: correctionAcpEnv(implementationConfig.env, input.effort),
+          },
+          repositoryPath,
+          workspaceRoot,
+          ref: implementationConfig.ref,
+          correctionHeadSha: input.headSha,
+          environmentFile: implementationConfig.environmentFile,
+          protectedBranches: implementationConfig.protectedBranches,
+          github,
+          evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
+          credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+          dependencyApproval: approval ? {
+            gate: 'dependency-approval',
+            revision: approval.revision,
+            actor: approval.actor,
+            action: approval.action,
+            reason: approval.reason ?? undefined,
+            decidedAt: approval.decidedAt,
+          } : undefined,
+          cancellationSignal: activity?.cancellationSignal,
+          resume: {
+            branch: latest.branch,
+            baseRef: latest.baseRef,
+            checkpoints: {},
+            dependency: latest.dependency,
+            modelUsage: latest.modelUsage,
+            pullRequest: latest.pullRequest,
+          },
+        }, {
+          artifactRegistrar: async (artifact) => {
+            await cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail);
+          },
+          onCheckpoint: async (checkpoint, state) => {
+            const current = await implementationStore.read(run);
+            await implementationStore.save(run, {
+              status: 'in-progress',
+              planSha256: produced.record.planSha256,
+              baseRef: state.baseRef,
+              branch: state.branch,
+              detail: `${input.source} correction ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
+              checkpoints: { ...(current?.checkpoints ?? {}), ...state.checkpoints },
+              dependency: current?.dependency ?? {},
+              modelUsage: { ...(current?.modelUsage ?? {}), ...state.modelUsage },
+              pullRequest: current?.pullRequest ?? null,
+            });
+          },
+        });
+        await implementationStore.save(run, {
+          status: correction.status,
+          planSha256: produced.record.planSha256,
+          baseRef: correction.baseRef,
+          branch: correction.branch,
+          detail: correction.detail,
+          checkpoints: correction.checkpoints,
+          dependency: correction.dependency,
+          modelUsage: correction.modelUsage,
+          pullRequest: correction.pullRequest,
+        });
+        return correction.status === 'succeeded' && correction.commitSha && correction.commitSha !== input.headSha
+          ? { status: 'corrected' as const, headSha: correction.commitSha, summary: correction.detail }
+          : { status: 'not-corrected' as const, headSha: null, summary: 'The correction did not produce a new PR head commit' };
+      };
+
+      const persistVerification = async (record: VerificationLoopRecord) => {
+        await verificationStore.save(run, {
+          mode: 'native',
+          status: record.status,
+          currentRound: record.currentRound,
+          baseEffort: record.baseEffort,
+          target: record.target,
+          requiredChecks: record.requiredChecks,
+          rounds: record.rounds,
+          detail: record.detail,
+          supervisorEscalation: record.supervisorEscalation,
+        });
+      };
+
+      try {
+        const previous = await reviewStore.read(run);
+        if (previous?.mode === 'native' && (previous.status === 'approved' || previous.status === 'blocked')) {
+          await recordOutcome(pool, run, index, previous.status === 'approved' ? 'succeeded' : 'failed', previous.detail, false);
+          return previous;
+        }
+        const initialChangeEvidence = await collectIndependentReviewChangeEvidence({
+          workspace,
+          baseRef: implementation.baseRef,
+          headSha: initialHeadSha,
+          intendedFiles: produced.record.plan.intendedFiles,
+        });
+        const result = await runIndependentReviewLoop({
+          implementationProvider: 'claude-code',
+          implementationTier,
+          reviewerProvider: 'codex',
+          securitySensitive: task?.labels?.includes('risk') === true,
+          target,
+          specification: context.specification,
+          acceptanceCriteria: context.acceptanceCriteria,
+          ciEvidence,
+          changeEvidence: initialChangeEvidence,
+          reviewer: {
+            review: async (request) => {
+              const latestVerification = await verificationStore.read(run);
+              const latestImplementation = await implementationStore.read(run);
+              const headSha = latestVerificationHead(latestVerification);
+              if (!latestVerification || !latestImplementation?.baseRef || !headSha) {
+                throw new Error('Review evidence is missing the implementation base ref or verified PR head.');
+              }
+              const changeEvidence = await collectIndependentReviewChangeEvidence({
+                workspace,
+                baseRef: latestImplementation.baseRef,
+                headSha,
+                intendedFiles: produced.record.plan.intendedFiles,
+              });
+              return runCodexReviewer({
+                command: reviewerCommand,
+                args: implementationConfig.reviewerArgs,
+                cwd: workspace,
+                env: implementationConfig.reviewerEnv ?? {},
+                request: {
+                  ...request,
+                  ciEvidence: {
+                    status: latestVerification.status,
+                    detail: latestVerification.detail,
+                    currentRound: latestVerification.currentRound,
+                    requiredChecks: latestVerification.requiredChecks,
+                    target: latestVerification.target,
+                    rounds: latestVerification.rounds,
+                  },
+                  changeEvidence,
+                },
+                cancellationSignal: activity?.cancellationSignal,
+              });
+            },
+          },
+          corrector: async (request) => {
+            correctionTier = request.toTier;
+            const headSha = latestVerificationHead(await verificationStore.read(run));
+            if (!headSha) return { status: 'not-corrected', headSha: null, summary: 'verified CI evidence is missing the reviewed PR head' };
+            return correctImplementation({
+              round: request.round,
+              effort: effortForTier(request.toTier),
+              handoff: request.handoff,
+              headSha,
+              source: 'independent-review',
+            });
+          },
+          verifier: async () => {
+            const result = await runVerificationLoop({
+              target,
+              baseEffort: effortForTier(correctionTier),
+              requiredChecks,
+              provider: githubCiVerificationProvider(github),
+              corrector: async (ciRequest) => correctImplementation({
+                round: ciRequest.round,
+                effort: ciRequest.effort,
+                handoff: ciRequest.handoff,
+                headSha: ciRequest.assessment.headSha,
+                source: 'ci-verification',
+              }),
+              supervisor: {
+                async surface() {
+                  // Durable escalation is stored in verification_runs and reflected in the independent review evidence.
+                },
+              },
+              persist: persistVerification,
+            });
+            await persistVerification(result);
+            return result.status === 'in-progress'
+              ? { status: 'failed' as const, detail: 'CI verification returned without a terminal result' }
+              : { status: result.status, detail: result.detail };
+          },
+          persist,
+          resume: previous,
+        });
+        await persist(result);
+        await recordOutcome(pool, run, index, result.status === 'approved' ? 'succeeded' : 'failed', result.detail, false);
+        return result;
+      } catch (error) {
+        if (error instanceof ImplementerCancelledError) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        const latest = await reviewStore.read(run).catch(() => null);
+        if (latest) {
+          await reviewStore.save(run, {
+            mode: latest.mode,
+            status: 'failed',
+            currentRound: latest.currentRound,
+            implementationProvider: latest.implementationProvider,
+            implementationTier: latest.implementationTier,
+            reviewerProvider: latest.reviewerProvider,
+            reviewerTier: latest.reviewerTier,
+            target: latest.target,
+            context: latest.context,
+            rounds: latest.rounds,
+            detail: `Independent review failed: ${message.slice(0, 500)}`,
+            supervisorEscalation: latest.supervisorEscalation,
+          }).catch(() => undefined);
+        }
+        await recordOutcome(pool, run, index, 'failed', `Independent review failed: ${message.slice(0, 500)}`, false);
+        throw ApplicationFailure.nonRetryable(`Independent review failed: ${message}`, 'IndependentReviewFailed');
+      } finally {
+        clearInterval(heartbeats);
+      }
+    },
+  };
+}

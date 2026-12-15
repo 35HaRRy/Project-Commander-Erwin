@@ -90,6 +90,7 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
   const keys = [
     'CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND', 'IMPLEMENTATION_REPOSITORY_PATH', 'IMPLEMENTATION_WORKSPACE_ROOT',
     'IMPLEMENTATION_GITHUB_REPOSITORY', 'IMPLEMENTATION_GITHUB_BASE_BRANCH',
+    'CODEX_REVIEWER_ACP_COMMAND',
   ];
   if (!keys.some((key) => env[key])) return {};
   const command = nonempty(env.CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND) ?? nonempty(env.CLAUDE_CODE_ACP_COMMAND);
@@ -118,10 +119,25 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
   const protectedBranches = env.IMPLEMENTATION_PROTECTED_BRANCHES
     ? jsonStringArray(env.IMPLEMENTATION_PROTECTED_BRANCHES, 'IMPLEMENTATION_PROTECTED_BRANCHES')
     : [baseBranch];
+  const reviewerArgs = jsonStringArray(
+    nonempty(env.CODEX_REVIEWER_ACP_ARGS),
+    'CODEX_REVIEWER_ACP_ARGS',
+  );
+  const reviewerEnv: NodeJS.ProcessEnv = {
+    PATH: env.PATH ?? '',
+    HOME: env.HOME ?? '/tmp',
+  };
+  for (const key of (env.CODEX_REVIEWER_ACP_ENV ?? '').split(',').map((item) => item.trim()).filter(Boolean)) {
+    if (!/^[A-Z][A-Z0-9_]{0,99}$/.test(key)) throw new Error(`Invalid CODEX_REVIEWER_ACP_ENV entry ${key}.`);
+    if (env[key] !== undefined) reviewerEnv[key] = env[key];
+  }
   return {
     command,
     args,
     env: childEnv,
+    reviewerCommand: nonempty(env.CODEX_REVIEWER_ACP_COMMAND) ?? 'codex-acp',
+    reviewerArgs,
+    reviewerEnv,
     repositoryPath,
     workspaceRoot,
     ref: nonempty(env.IMPLEMENTATION_REF),

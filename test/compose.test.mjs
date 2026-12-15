@@ -415,4 +415,9 @@ test('CI verification returns a corrected PR to verification and blocks a persis
   const canMutateVerification = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT has_table_privilege('event_writer', 'verification_runs', 'DELETE,TRUNCATE')").trim();
   assert.equal(canMutateVerification, 'f');
+  const canMutateIndependentReview = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT has_table_privilege('event_writer', 'independent_review_runs', 'DELETE,TRUNCATE')").trim();
+  assert.equal(canMutateIndependentReview, 'f');
+  const missingReview = await request(`/runs/${corrected.jiraKey}/${corrected.run}/independent-review`);
+  assert.equal(missingReview.status, 404);
 });

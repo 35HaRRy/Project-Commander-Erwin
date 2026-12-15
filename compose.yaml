@@ -22,6 +22,7 @@ services:
       - ./db/009-native-implementation.sql:/docker-entrypoint-initdb.d/009-native-implementation.sql:ro
       - ./db/011-subscription-accounts.sql:/docker-entrypoint-initdb.d/011-subscription-accounts.sql:ro
       - ./db/012-verification-loop.sql:/docker-entrypoint-initdb.d/012-verification-loop.sql:ro
+      - ./db/015-independent-review.sql:/docker-entrypoint-initdb.d/015-independent-review.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s
@@ -58,6 +59,10 @@ services:
       CLAUDE_CODE_IMPLEMENTER_ACP_ARGS: ${CLAUDE_CODE_IMPLEMENTER_ACP_ARGS:-}
       CLAUDE_CODE_IMPLEMENTER_ACP_ENV: ${CLAUDE_CODE_IMPLEMENTER_ACP_ENV:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CODEX_REVIEWER_ACP_COMMAND: ${CODEX_REVIEWER_ACP_COMMAND:-}
+      CODEX_REVIEWER_ACP_ARGS: ${CODEX_REVIEWER_ACP_ARGS:-}
+      CODEX_REVIEWER_ACP_ENV: ${CODEX_REVIEWER_ACP_ENV:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       IMPLEMENTATION_REPOSITORY_PATH: ${IMPLEMENTATION_REPOSITORY_PATH:-}
       IMPLEMENTATION_WORKSPACE_ROOT: ${IMPLEMENTATION_WORKSPACE_ROOT:-}
       IMPLEMENTATION_REF: ${IMPLEMENTATION_REF:-}

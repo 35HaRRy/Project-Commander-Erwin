@@ -18,7 +18,7 @@ CREATE TABLE independent_review_runs (
     created_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
     updated_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (jira_key, run),
-    CHECK (implementation_provider <> reviewer_provider),
+    CHECK (lower(implementation_provider) <> lower(reviewer_provider)),
     CHECK (reviewer_tier IN ('mid', 'top'))
 );
 

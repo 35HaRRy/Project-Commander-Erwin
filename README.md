@@ -42,6 +42,7 @@ Development follows a vertical-slice principle: **start with a single task, end-
 - [Clarity gate and Task planning](docs/clarity-task-planning.md) — readiness decisions, Slack grilling, constrained Claude Code plans and risk plan approval.
 - [Native implementation pilot](docs/native-implementation.md) — red/green TDD checkpoints, role permissions, dependency approval, budget settlement and traceable PR evidence.
 - [CI verification loop](docs/verification-loop.md) — stale-result filtering, transient retries, same-Run correction handoffs, effort escalation and three-round Blocked evidence.
+- [Independent review](docs/independent-review.md) — fresh read-only cross-provider review, severity-graded findings, same-Run tier escalation and durable evidence.
 - [Project Brief](docs/PC%20Erwin.md) — full scope, architecture, task lifecycle, roles, routing, budget, memory, and operations.
 - [Architecture Decision Records (ADRs)](docs/architecture/) — rationale behind key system design decisions.
 - [Detailed Roadmap (TR)](docs/02-pc-erwin-yol-haritasi.md) — phase-by-phase breakdown, exit criteria, and estimated timeline.

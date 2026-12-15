@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,6 +38,12 @@ function reviewInput(overrides = {}) {
     specification: '# Specification\n\nImplement the approved slice.',
     acceptanceCriteria: ['The behavior is covered by tests', 'CI evidence is current'],
     ciEvidence: ciEvidence(),
+    changeEvidence: {
+      baseRef: 'sha-base',
+      headSha: 'sha-reviewed',
+      intendedFiles: ['src/feature.ts'],
+      diff: 'diff --git a/src/feature.ts b/src/feature.ts\n+export const feature = true;',
+    },
     maxRounds: 3,
     ...overrides,
   };
@@ -257,7 +264,45 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
   assert.match(prompt, /Implement the approved slice/);
   assert.match(prompt, /The behavior is covered by tests/);
   assert.match(prompt, /CI verified in round 2/);
+  assert.match(prompt, /sha-base/);
+  assert.match(prompt, /diff --git a\/src\/feature\.ts/);
   assert.match(prompt, /read-only/i);
+  assert.match(prompt, /reasonable person/i);
+  assert.match(prompt, /Never spawn a subagent/i);
+});
+
+
+test('change evidence captures the reviewed base-to-head diff', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-diff-'));
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: workspace, encoding: 'utf8' });
+    git('init');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    writeFileSync(join(workspace, 'feature.ts'), 'export const feature = false;\n');
+    git('add', 'feature.ts');
+    git('commit', '-m', 'base');
+    const baseRef = git('rev-parse', 'HEAD').trim();
+    writeFileSync(join(workspace, 'feature.ts'), 'export const feature = true;\n');
+    git('add', 'feature.ts');
+    git('commit', '-m', 'implement feature');
+    const headSha = git('rev-parse', 'HEAD').trim();
+    const { collectIndependentReviewChangeEvidence } = await import('../dist/independent-review-activities.js');
+    const evidence = await collectIndependentReviewChangeEvidence({
+      workspace,
+      baseRef,
+      headSha,
+      intendedFiles: ['feature.ts'],
+    });
+    assert.equal(evidence.baseRef, baseRef);
+    assert.equal(evidence.headSha, headSha);
+    assert.deepEqual(evidence.intendedFiles, ['feature.ts']);
+    assert.match(evidence.diff, /-export const feature = false;/);
+    assert.match(evidence.diff, /\+export const feature = true;/);
+    assert.equal(evidence.diffTruncated, false);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
 });
 
 test('independent review store persists rounds, context and escalation by Run identity', async () => {

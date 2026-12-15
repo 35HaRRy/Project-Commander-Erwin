@@ -478,6 +478,11 @@ async function runNativePrApprovalLoop(
       decision,
       planning.triageOutcome?.routing.effort ?? 'medium',
     );
+    if (correction.status === 'stale') {
+      const staleRefresh = await refreshReviewedNativePr(input, identity, supervisor, planning);
+      if (staleRefresh.status === 'rejected') return staleRefresh;
+      continue;
+    }
     if (correction.status !== 'corrected') {
       return { status: 'rejected', detail: correction.detail };
     }

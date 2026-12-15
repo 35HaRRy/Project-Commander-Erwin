@@ -49,7 +49,7 @@ export type PreparePrApprovalResult =
 
 export type CorrectRejectedPrResult =
   | { status: 'corrected'; headSha: string; detail: string }
-  | { status: 'not-corrected' | 'unavailable'; headSha: string | null; detail: string };
+  | { status: 'stale' | 'not-corrected' | 'unavailable'; headSha: string | null; detail: string };
 
 export type ValidatePrApprovalResult = ReturnType<typeof assessPrApprovalMergeReadiness> & {
   record?: PrApprovalRunRecord;
@@ -243,7 +243,14 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
           detail: `The PR head already advanced from rejected revision ${outcome.revision} to ${currentHeadSha}; verification and review will assess it`,
         };
       }
-      const correctionBaseSha = currentHeadSha === outcome.revision || correctionStarted ? outcome.revision : currentHeadSha;
+      if (currentHeadSha !== outcome.revision && !correctionStarted) {
+        return {
+          status: 'stale',
+          headSha: currentHeadSha,
+          detail: `The PR head changed from rejected revision ${outcome.revision} to ${currentHeadSha} before the correction started; fresh verification and review are required`,
+        };
+      }
+      const correctionBaseSha = outcome.revision;
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('Human rejection correction'), 1_000);
       heartbeats.unref();

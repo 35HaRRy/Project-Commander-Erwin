@@ -216,8 +216,7 @@ export function upsertPrApprovalRound(
 function pendingRound(record: PrApprovalLoopRecord, revision: string, decisionRound?: number): PrApprovalRoundRecord {
   const round = record.rounds.find((candidate) => candidate.revision === revision
     && (decisionRound === undefined || candidate.round === decisionRound)
-    && (candidate.status === 'awaiting-decision'
-      || (candidate.status === 'invalidated' && candidate.invalidationReason?.startsWith('The PR head changed'))));
+    && candidate.status === 'awaiting-decision');
   if (!round) throw new Error(`No awaiting PR approval round exists for revision ${revision}`);
   return round;
 }
@@ -246,8 +245,6 @@ export function recordPrApprovalDecision(record: PrApprovalLoopRecord, outcome: 
     throw new Error(`PR approval does not accept ${outcome.action}`);
   }
   round.status = outcome.action === 'approve' ? 'approved' : 'rejected';
-  round.invalidatedAt = null;
-  round.invalidationReason = null;
   round.decision = { ...outcome, ...(outcome.action === 'reject' ? { reason } : {}) };
   next.currentRound = round.round;
   if (outcome.action === 'approve') {

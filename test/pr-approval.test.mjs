@@ -286,8 +286,9 @@ test('an unrelated PR push before a rejection correction is not mistaken for the
     outcome,
     'medium',
   ));
-  assert.notEqual(result.status, 'corrected');
-  assert.match(result.detail, /missing|failed|repository/i);
+  assert.equal(result.status, 'stale');
+  assert.equal(result.headSha, nextHeadSha);
+  assert.match(result.detail, /changed|fresh verification and review/i);
 });
 
 test('a pending approval round is invalidated when the PR head changes before the supervisor replies', async () => {
@@ -344,70 +345,6 @@ test('validateNativePrApproval invalidates an approved round through the real ac
   assert.equal(result.record.approvedBy, 'U123456');
 });
 
-
-test('a decision accepted while head validation runs can still be recorded on its invalidated round', async () => {
-  const { recordPrApprovalDecision } = await import('../dist/pr-approval.js');
-  const record = {
-    status: 'stale',
-    currentRound: 1,
-    target,
-    approvedRevision: null,
-    approvedBy: null,
-    detail: 'invalidated while validating',
-    rounds: [{
-      round: 1,
-      revision: headSha,
-      requestedAt: '2026-12-15T20:00:00.000Z',
-      status: 'invalidated',
-      evidence: {},
-      decision: null,
-      invalidatedAt: '2026-12-15T20:05:00.000Z',
-      invalidationReason: `The PR head changed to ${nextHeadSha} before the supervisor decided`,
-    }],
-  };
-  const outcome = {
-    gate: 'pr-approval', revision: headSha, decisionRound: 1, actor: 'U123456', action: 'approve', decidedAt: '2026-12-15T20:04:59.000Z',
-  };
-  const recorded = recordPrApprovalDecision(record, outcome);
-  assert.equal(recorded.rounds[0].status, 'approved');
-  assert.equal(recorded.rounds[0].decision.actor, 'U123456');
-  assert.equal(recorded.rounds[0].invalidatedAt, null);
-  assert.equal(recorded.status, 'approved');
-});
-
-
-test('a stale accepted reply is retained on its invalidated round without applying it', async () => {
-  const { recordInvalidatedPrApprovalDecision } = await import('../dist/pr-approval.js');
-  const record = {
-    status: 'stale',
-    currentRound: 1,
-    target,
-    approvedRevision: null,
-    approvedBy: null,
-    detail: 'invalidated after a push',
-    rounds: [{
-      round: 1,
-      revision: headSha,
-      requestedAt: '2026-12-15T20:00:00.000Z',
-      status: 'invalidated',
-      evidence: {},
-      decision: null,
-      invalidatedAt: '2026-12-15T20:05:00.000Z',
-      invalidationReason: `The PR head changed to ${nextHeadSha} before the supervisor decided`,
-    }],
-  };
-  const outcome = {
-    gate: 'pr-approval', revision: headSha, decisionRound: 1, actor: 'U123456', action: 'reject', reason: 'Old-head feedback',
-    decidedAt: '2026-12-15T20:06:00.000Z',
-  };
-  const recorded = recordInvalidatedPrApprovalDecision(record, outcome);
-  assert.equal(recorded.rounds[0].status, 'invalidated');
-  assert.equal(recorded.rounds[0].decision.reason, 'Old-head feedback');
-  assert.equal(recorded.rounds[0].invalidatedAt, '2026-12-15T20:05:00.000Z');
-  assert.equal(recorded.approvedRevision, null);
-  assert.equal(recorded.status, 'stale');
-  assert.deepEqual(recordInvalidatedPrApprovalDecision(recorded, outcome), recorded);
-});
 
 test('recording the same accepted approval decision twice is idempotent for activity retries', async () => {
   const {

@@ -14,7 +14,7 @@ The response records the plan hash, specification, acceptance criteria, intended
 
 ## Rejection correction
 
-A supervisor rejection records the actor, revision, reason and decision time, then returns work to implementation as a correction on the same branch and PR in the same Run. The correction handoff tells the implementer not to create a replacement Task or PR. After the correction pushes a new head, CI and independent review must approve it before the supervisor receives a fresh approval request.
+A supervisor rejection records the actor, revision, reason and decision time, then returns work to implementation as a correction on the same branch and PR in the same Run. If the PR head changes before that correction starts, the rejection is treated as stale and verification/review move to the new head instead of applying old-head feedback to it. The correction handoff tells the implementer not to create a replacement Task or PR. After the correction pushes a new head, CI and independent review must approve it before the supervisor receives a fresh approval request.
 
 ## Stale approval invalidation
 

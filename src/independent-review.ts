@@ -247,11 +247,18 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
   if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 3) {
     throw new Error('Independent review maxRounds must be an integer between 1 and 3.');
   }
+  const isComplete = (round: IndependentReviewRoundRecord) => round.correction?.status === 'corrected'
+    && round.verification?.status === 'verified';
+  const resumedRounds = input.resume?.rounds ?? [];
+  const firstIncomplete = resumedRounds.findIndex((round) => !isComplete(round));
+  const completedRounds = (firstIncomplete === -1 ? resumedRounds : resumedRounds.slice(0, firstIncomplete))
+    .map((round) => structuredClone(round));
+  const pendingRound = firstIncomplete === -1 ? null : structuredClone(resumedRounds[firstIncomplete]);
   const record = input.resume
     ? {
         ...structuredClone(input.resume),
         context: structuredClone(input.resume.context),
-        rounds: structuredClone(input.resume.rounds),
+        rounds: completedRounds,
       } as IndependentReviewLoopRecord
     : baseRecord(input, reviewerTier);
   if (record.status === 'approved' || record.status === 'blocked') return record;
@@ -267,7 +274,63 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
   };
 
   let implementationTier = record.rounds.at(-1)?.correction?.tier ?? input.implementationTier;
-  for (let round = record.rounds.length + 1; round <= maxRounds; round++) {
+
+  async function approve(roundRecord: IndependentReviewRoundRecord): Promise<IndependentReviewLoopRecord> {
+    record.status = 'approved';
+    record.detail = roundRecord.review.summary || `Independent review approved the PR in round ${roundRecord.round}`;
+    record.supervisorEscalation = null;
+    await persist(record, input);
+    return record;
+  }
+
+  async function correctAndVerify(roundRecord: IndependentReviewRoundRecord): Promise<'continue' | IndependentReviewLoopRecord> {
+    const round = roundRecord.round;
+    const blocking = roundRecord.blockingFindings;
+    if (round >= maxRounds) return block(record, input, 'review-limit', round, blocking);
+    if (implementationTier === 'top') return block(record, input, 'top-tier-rejected', round, blocking);
+    const toTier = nextTier(implementationTier);
+    if (!toTier) return block(record, input, 'top-tier-rejected', round, blocking);
+    const handoff = roundRecord.handoff ?? correctionHandoff(blocking, round, toTier);
+    roundRecord.handoff = handoff;
+    if (!roundRecord.correction) {
+      const correction = await input.corrector({
+        round,
+        fromTier: implementationTier,
+        toTier,
+        handoff,
+        findings: blocking,
+        target: input.target,
+      });
+      roundRecord.correction = { ...correction, tier: toTier };
+      record.detail = `Independent review round ${round} returned blocking findings; correction is being verified.`;
+      await persist(record, input);
+    }
+    const correction = roundRecord.correction;
+    if (correction.status !== 'corrected' || !correction.headSha) {
+      return block(record, input, 'correction-failed', round, blocking);
+    }
+    if (!roundRecord.verification) {
+      roundRecord.verification = await input.verifier({ round, headSha: correction.headSha, target: input.target });
+      await persist(record, input);
+    }
+    if (roundRecord.verification.status !== 'verified') {
+      return block(record, input, 'ci-failed', round, blocking);
+    }
+    implementationTier = correction.tier;
+    record.detail = `Independent review round ${round} returned blocking findings; correction was verified by CI.`;
+    await persist(record, input);
+    return 'continue';
+  }
+
+  async function resumeRound(roundRecord: IndependentReviewRoundRecord): Promise<'continue' | IndependentReviewLoopRecord> {
+    record.rounds.push(roundRecord);
+    record.status = 'in-progress';
+    record.currentRound = roundRecord.round;
+    if (!roundRecord.blockingFindings.length) return approve(roundRecord);
+    return correctAndVerify(roundRecord);
+  }
+
+  async function reviewRound(round: number): Promise<'continue' | IndependentReviewLoopRecord> {
     record.status = 'in-progress';
     record.currentRound = round;
     const review = await input.reviewer.review({
@@ -302,40 +365,19 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     record.detail = review.summary || `Independent review round ${round} returned ${blocking.length} blocking findings.`;
     await persist(record, input);
 
-    if (!blocking.length) {
-      record.status = 'approved';
-      record.detail = review.summary || `Independent review approved the PR in round ${round}`;
-      record.supervisorEscalation = null;
-      await persist(record, input);
-      return record;
-    }
+    if (!blocking.length) return approve(roundRecord);
+    return correctAndVerify(roundRecord);
+  }
 
-    if (round >= maxRounds) return block(record, input, 'review-limit', round, blocking);
-    if (implementationTier === 'top') return block(record, input, 'top-tier-rejected', round, blocking);
-    const toTier = nextTier(implementationTier);
-    if (!toTier) return block(record, input, 'top-tier-rejected', round, blocking);
-    const handoff = correctionHandoff(blocking, round, toTier);
-    roundRecord.handoff = handoff;
-    const correction = await input.corrector({
-      round,
-      fromTier: implementationTier,
-      toTier,
-      handoff,
-      findings: blocking,
-      target: input.target,
-    });
-    roundRecord.correction = { ...correction, tier: toTier };
-    if (correction.status !== 'corrected' || !correction.headSha) {
-      return block(record, input, 'correction-failed', round, blocking);
-    }
-    const verification = await input.verifier({ round, headSha: correction.headSha, target: input.target });
-    roundRecord.verification = verification;
-    if (verification.status !== 'verified') {
-      return block(record, input, 'ci-failed', round, blocking);
-    }
-    implementationTier = toTier;
-    record.detail = `Independent review round ${round} returned blocking findings; correction was verified by CI.`;
-    await persist(record, input);
+  let round = record.rounds.length + 1;
+  if (pendingRound && pendingRound.round === round) {
+    const outcome = await resumeRound(pendingRound);
+    if (outcome !== 'continue') return outcome;
+    round += 1;
+  }
+  for (; round <= maxRounds; round += 1) {
+    const outcome = await reviewRound(round);
+    if (outcome !== 'continue') return outcome;
   }
   return block(record, input, 'review-limit', maxRounds, record.rounds.at(-1)?.blockingFindings ?? []);
 }

@@ -1,4 +1,4 @@
-import { ApplicationFailure, Context } from '@temporalio/activity';
+import { Context } from '@temporalio/activity';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import type { Pool } from 'pg';
@@ -196,6 +196,14 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         if (!latest?.pullRequest || !latest.branch) {
           return { status: 'not-corrected' as const, headSha: null, summary: 'native implementation state is missing its branch or PR' };
         }
+        const currentHead = await gitOutput(['rev-parse', 'HEAD'], workspace).catch(() => null);
+        if (currentHead?.trim() && currentHead.trim() !== input.headSha) {
+          return {
+            status: 'corrected' as const,
+            headSha: currentHead.trim(),
+            summary: 'The branch already advanced past the reviewed head before this correction retry',
+          };
+        }
         const approval = latest.dependency.approval;
         const correction = await runNativeImplementation({
           run,
@@ -359,6 +367,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
             });
           },
           verifier: async () => {
+            const verificationResume = await verificationStore.read(run);
             const result = await runVerificationLoop({
               target,
               baseEffort: effortForTier(correctionTier),
@@ -377,6 +386,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 },
               },
               persist: persistVerification,
+              resume: verificationResume?.mode === 'native' && verificationResume.status === 'in-progress' ? verificationResume : null,
             });
             await persistVerification(result);
             return result.status === 'in-progress'
@@ -410,7 +420,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           }).catch(() => undefined);
         }
         await recordOutcome(pool, run, index, 'failed', `Independent review failed: ${message.slice(0, 500)}`, false);
-        throw ApplicationFailure.nonRetryable(`Independent review failed: ${message}`, 'IndependentReviewFailed');
+        throw error;
       } finally {
         clearInterval(heartbeats);
       }

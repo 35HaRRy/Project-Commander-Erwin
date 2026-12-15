@@ -10,7 +10,7 @@ The reviewer uses at least the mid tier. Risk-labelled, security-sensitive work 
 - `location.path` and optionally `location.line`
 - `detail` explaining the defect
 
-`critical` and `major` findings block approval. They are returned to the Claude Code implementation in the same Run, on the same branch and PR, with a handoff containing every blocking location and severity. Correction effort is one tier higher than the implementation that produced the rejected approach. CI must verify the corrected head before a fresh independent review session runs again. `minor` and `note` findings are durable review evidence but do not block approval.
+`critical` and `major` findings block approval. They are returned to the Claude Code implementation in the same Run, on the same branch and PR, with a handoff containing every blocking location and severity. The recorded correction tier is one level higher than the implementation that produced the rejected approach; the implementer receives the corresponding higher effort for that correction. CI must verify the corrected head before a fresh independent review session runs again. `minor` and `note` findings are durable review evidence but do not block approval.
 
 The loop allows at most three review rounds. It escalates to the supervisor when the limit is reached, when the top-tier implementation is rejected, when correction produces no new head commit, or when CI does not verify a correction. Escalation preserves the blocking findings and locations. Rejected work never creates a replacement Task.
 
@@ -37,4 +37,4 @@ Read the evidence through:
 curl -fsS http://127.0.0.1:3000/runs/DEMO-123/1/independent-review
 ```
 
-The endpoint returns HTTP 404 until a native independent review record exists. Simulated runs continue to simulate the lifecycle step because no real Claude Code PR exists to review.
+The endpoint returns HTTP 404 until a native independent review record exists. Activity retries resume incomplete correction and CI verification work before dispatching the next fresh reviewer session. Simulated runs continue to simulate the lifecycle step because no real Claude Code PR exists to review.

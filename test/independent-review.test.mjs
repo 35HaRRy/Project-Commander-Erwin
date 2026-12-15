@@ -88,6 +88,10 @@ test('reviewer assignment requires provider independence and at least mid tier',
     reviewerProvider: 'codex',
     reviewerTier: 'cheap',
   }), /at least mid/i);
+
+  const { reviewerTierForIndependentReview } = await import('../dist/independent-review.js');
+  assert.equal(reviewerTierForIndependentReview(false), 'mid');
+  assert.equal(reviewerTierForIndependentReview(true), 'top');
 });
 
 test('blocking findings return to implementation and CI in the same Run at a higher tier before approval', async () => {
@@ -213,6 +217,58 @@ test('the three-review limit escalates with the blocking findings and locations 
   assert.equal(result.supervisorEscalation.reason, 'review-limit');
   assert.match(result.supervisorEscalation.handoff, /three-review limit/i);
   assert.match(result.supervisorEscalation.handoff, /src\/feature\.ts/);
+});
+
+
+test('an activity retry resumes an incomplete correction and CI before the next fresh review', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  const persisted = [];
+  const first = reviewInput({
+    reviewer: {
+      async review() {
+        return reviewResult([finding('critical', 'Wrong approach before the retry')]);
+      },
+    },
+    corrector: async () => {
+      throw new Error('activity crashed during correction');
+    },
+    verifier: async () => ({ status: 'verified', detail: 'must not run' }),
+    persist: async (record) => persisted.push(structuredClone(record)),
+  });
+  await assert.rejects(runIndependentReviewLoop(first), /activity crashed/);
+  const incomplete = persisted.findLast((record) => record.rounds.length === 1);
+  assert.ok(incomplete);
+  assert.equal(incomplete.rounds[0].blockingFindings.length, 1);
+
+  const seenRounds = [];
+  const corrections = [];
+  const verifications = [];
+  const resumed = await runIndependentReviewLoop(reviewInput({
+    reviewer: {
+      async review(request) {
+        seenRounds.push(request.round);
+        return reviewResult([], { sessionId: 'fresh-retry-review' });
+      },
+    },
+    corrector: async (request) => {
+      corrections.push(request);
+      return { status: 'corrected', headSha: 'sha-resumed-correction', summary: 'correction finished on retry' };
+    },
+    verifier: async (request) => {
+      verifications.push(request);
+      return { status: 'verified', detail: 'CI passed after the retry' };
+    },
+    resume: incomplete,
+  }));
+  assert.equal(resumed.status, 'approved');
+  assert.equal(corrections.length, 1);
+  assert.equal(corrections[0].round, 1);
+  assert.equal(verifications.length, 1);
+  assert.equal(verifications[0].headSha, 'sha-resumed-correction');
+  assert.deepEqual(seenRounds, [2]);
+  assert.equal(resumed.rounds.length, 2);
+  assert.equal(resumed.rounds[0].review.findings[0].detail, 'Wrong approach before the retry');
+  assert.equal(resumed.rounds[1].review.sessionId, 'fresh-retry-review');
 });
 
 test('Codex review output requires severity, location and detail for every finding', async () => {

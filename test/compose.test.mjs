@@ -54,6 +54,19 @@ function compose(...args) {
   });
 }
 
+async function temporalWorkflowResult(...args) {
+  for (let attempt = 0;; attempt++) {
+    try {
+      return execFileSync('docker', ['compose', ...args], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000,
+      });
+    } catch (error) {
+      if (attempt === 2 || !/context deadline exceeded/i.test(String(error.stderr))) throw error;
+      await delay(250 * (attempt + 1));
+    }
+  }
+}
+
 function verifyTimeline(rows, identity, failed = false) {
   const expected = (failed ? steps.slice(0, 5) : steps).flatMap((step) => [
     [step, 'started'], [step, failed && step === 'implement' ? 'failed' : 'succeeded'],
@@ -85,7 +98,7 @@ test('smoke: validates intake and completes the eleven simulated steps once per 
   assert.deepEqual(first, second);
   const rows = await until(() => events(first), (timeline) => timeline.length >= 22);
   verifyTimeline(rows, first);
-  compose('exec', '-T', 'temporal', 'temporal', 'workflow', 'result', '--address', 'temporal:7233',
+  await temporalWorkflowResult('exec', '-T', 'temporal', 'temporal', 'workflow', 'result', '--address', 'temporal:7233',
     '--workflow-id', first.workflowId, '--run-id', first.executionId, '--command-timeout', '15s');
   assert.deepEqual(await start(jiraKey, 1), first);
   assert.deepEqual(await events(first), rows);
@@ -128,7 +141,7 @@ test('smoke: returns the original execution after Temporal removes its history',
   const rows = await until(() => events(original), (timeline) => timeline.length >= 22);
   const workflow = ['exec', '-T', 'temporal', 'temporal', 'workflow'];
   const target = ['--address', 'temporal:7233', '--workflow-id', original.workflowId, '--command-timeout', '15s'];
-  compose(...workflow, 'result', ...target, '--run-id', original.executionId);
+  await temporalWorkflowResult(...workflow, 'result', ...target, '--run-id', original.executionId);
   compose(...workflow, 'delete', ...target, '--run-id', original.executionId);
   await until(() => {
     try {

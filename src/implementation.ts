@@ -81,7 +81,7 @@ export interface NativeImplementationOptions {
   verificationRunner?: VerificationRunner;
   pullRequestClient?: PullRequestClient;
   artifactRegistrar?: (artifact: IsolatedRunArtifact) => Promise<void> | void;
-  pushBranch?: (workspace: string, branch: string, remote: string) => Promise<void>;
+  pushBranch?: (workspace: string, branch: string, remote: string, secret?: string) => Promise<void>;
   onCheckpoint?: (
     checkpoint: ImplementationCheckpoint,
     state: {
@@ -541,10 +541,15 @@ async function commitImplementation(workspace: string, branch: string, baseRef: 
   return gitOutput(workspace, ['rev-parse', 'HEAD'], 'Could not read the implementation commit');
 }
 
-async function defaultPushBranch(workspace: string, branch: string, remote: string): Promise<void> {
+function redactSecret(value: string, secret?: string): string {
+  return secret ? value.split(secret).join('[redacted]') : value;
+}
+
+async function defaultPushBranch(workspace: string, branch: string, remote: string, secret?: string): Promise<void> {
   const pushed = await git(workspace, ['push', remote, `HEAD:refs/heads/${branch}`]);
   if (pushed.code !== 0) {
-    throw new ImplementationError(`Could not push the implementation branch: ${pushed.stderr.trim() || pushed.stdout.trim()}`, 'ImplementationPushFailed');
+    const detail = redactSecret(pushed.stderr.trim() || pushed.stdout.trim(), secret);
+    throw new ImplementationError(`Could not push the implementation branch: ${detail}`, 'ImplementationPushFailed');
   }
 }
 
@@ -783,7 +788,7 @@ export async function runNativeImplementation(
   await assertCurrentBranchIsNotProtected(workspace, input);
   const commitSha = await commitImplementation(workspace, branch, baseRef, input.plan.plan, input.run.jiraKey);
   const remote = input.github.pushRemote ?? 'origin';
-  await (options.pushBranch ?? defaultPushBranch)(workspace, branch, remote);
+  await (options.pushBranch ?? defaultPushBranch)(workspace, branch, remote, input.github.token);
   const client = options.pullRequestClient ?? githubPullRequestClient(input.github);
   const pullRequest = input.resume?.pullRequest ?? await createOrFindPullRequest(client, {
     title: `${input.run.jiraKey}: ${input.task?.title?.trim() || 'Implement planned task'}`.slice(0, 250),

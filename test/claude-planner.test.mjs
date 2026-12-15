@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +44,18 @@ test('Claude Code ACP planner reads project code and writes only scoped plan art
   assert.equal(await readFile(join(cwd, 'specs/PILOT-11/acceptance-criteria.md'), 'utf8'), '- A validated plan is stored\n');
   assert.equal(await readFile(join(cwd, 'specs/PILOT-11/subtasks.md'), 'utf8'), '```json\n' + JSON.stringify(plan.subtasks, null, 2) + '\n```\n');
   assert.equal(await readFile(join(cwd, 'specs/PILOT-11/intended-files.json'), 'utf8'), '[\n  "src/feature.ts"\n]\n');
+});
+
+
+test('host artifact materialization rejects a linked scoped parent directory', async () => {
+  const { writeTaskPlanArtifacts } = await import('../dist/claude-planner.js');
+  const cwd = await plannerCwd();
+  await mkdir(join(cwd, 'src'));
+  await mkdir(join(cwd, 'specs'));
+  await symlink('../src', join(cwd, 'specs/PILOT-11'), 'dir');
+
+  await assert.rejects(() => writeTaskPlanArtifacts(cwd, 'PILOT-11', plan), /linked directories/);
+  await assert.rejects(() => stat(join(cwd, 'src/specification.md')));
 });
 
 test('Claude Code ACP planner rejects malformed agent output before persistence', async () => {

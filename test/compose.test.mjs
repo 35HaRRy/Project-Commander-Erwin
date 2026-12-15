@@ -213,6 +213,8 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
     run: 1,
     task: {
       title: 'Rotate Stripe payment webhook secret',
+      description: 'Plan the payment webhook secret rotation without exposing credential material.',
+      acceptanceCriteria: ['The risk-labelled plan does not reach implementation without approval'],
       labels: ['risk'],
       workType: 'documentation',
       affectedPaths: ['src/payments/webhook.ts', '.env.production'],
@@ -249,7 +251,13 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
   const splitRun = await request('/simulated-runs', {
     jiraKey: `TRIAGE-${suffix}`,
     run: 2,
-    task: { title: 'Add three independent dashboard panels', workType: 'standard-feature' },
+    task: {
+      title: 'Add three independent dashboard panels',
+      description: 'Plan three independent synthetic dashboard panels.',
+      acceptanceCriteria: ['The planner preserves three independent subtasks'],
+      workType: 'standard-feature',
+      project: { standardsOverrides: { additionalSpecificationSections: ['Rollback'] } },
+    },
     plan: {
       subtasks: [
         { id: 's1', files: ['src/panel-a.ts'] },
@@ -266,6 +274,12 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
   assert.equal(splitTriage.body.decisions[0].outcome.executionMode.mode, 'native');
   assert.equal(splitTriage.body.decisions[1].outcome.mode, 'subagent-driven');
   assert.equal(splitTriage.body.decisions[1].outcome.changed, true);
+  const splitPlan = await request(`/runs/${splitRun.body.jiraKey}/${splitRun.body.run}/plan`);
+  assert.equal(splitPlan.status, 200);
+  assert.equal(splitPlan.body.appliedStandards.requireAcceptanceCriteria, true);
+  assert.ok(splitPlan.body.appliedStandards.requiredSpecificationSections.includes('Rollback'));
+  assert.match(splitPlan.body.plan.specification, /## Rollback/);
+  assert.equal(splitPlan.body.clarity.status, 'complete');
 
   const canMutateTriage = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT has_table_privilege('event_writer', 'run_pinned_versions', 'UPDATE,DELETE,TRUNCATE') OR has_table_privilege('event_writer', 'triage_decisions', 'UPDATE,DELETE,TRUNCATE')").trim();

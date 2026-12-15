@@ -228,26 +228,26 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
     title: 'Add a planner readiness probe',
     workType: 'standard-feature',
   };
-  const startAsIsRun = await startRun({ jiraKey: 'CLARIFY-S', run: 1, task: missingTask });
+  const startAsIsRun = await startRun({ jiraKey: 'CLARIFY-1', run: 1, task: missingTask });
   assert.ok(startAsIsRun.executionId);
   state = await until(() => json(fake), (row) => row.deliveries.length >= 6);
   const clarityDelivery = state.deliveries.at(-1);
-  assert.match(clarityDelivery.text, /CLARIFY-S.*Definition of Ready is missing description, acceptanceCriteria/);
+  assert.match(clarityDelivery.text, /CLARIFY-1.*Definition of Ready is missing description, acceptanceCriteria/);
   const clarityButtons = clarityDelivery.blocks.find(({ type }) => type === 'actions').elements;
   assert.deepEqual(clarityButtons.map(({ action_id }) => action_id), ['decision:grill', 'decision:start-as-is']);
-  const clarityEvents = () => json(`${api}/simulated-runs/CLARIFY-S/1/events`);
+  const clarityEvents = () => json(`${api}/simulated-runs/CLARIFY-1/1/events`);
   assert.equal((await clarityEvents()).at(-1).step, 'clarity-gate');
   assert.equal((await clarityEvents()).at(-1).outcome, 'started');
   const startAsIs = await click(clarityButtons[1]);
   assert.equal(startAsIs.status, 200, await startAsIs.text());
-  const startAsIsPlan = await until(() => json(`${api}/runs/CLARIFY-S/1/plan`), (row) => row.jiraKey === 'CLARIFY-S');
+  const startAsIsPlan = await until(() => json(`${api}/runs/CLARIFY-1/1/plan`), (row) => row.jiraKey === 'CLARIFY-1');
   assert.equal(startAsIsPlan.clarity.status, 'missing-information');
   assert.equal(startAsIsPlan.clarity.action, 'start-as-is');
   assert.equal(startAsIsPlan.clarity.answer, null);
   assert.match(startAsIsPlan.plan.specification, /start as is/i);
   await until(clarityEvents, (rows) => rows.at(-1)?.step === 'close' && rows.at(-1)?.outcome === 'succeeded');
 
-  const grilledRun = await startRun({ jiraKey: 'CLARIFY-G', run: 1, task: missingTask });
+  const grilledRun = await startRun({ jiraKey: 'CLARIFY-2', run: 1, task: missingTask });
   state = await until(() => json(fake), (row) => row.deliveries.length >= 7);
   const grillButton = state.deliveries.at(-1).blocks.find(({ type }) => type === 'actions').elements[0];
   const openedGrill = await click(grillButton);
@@ -259,17 +259,17 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   };
   const grilled = await interact({ type: 'view_submission', view: grillView });
   assert.equal(grilled.status, 200, await grilled.text());
-  const grilledPlan = await until(() => json(`${api}/runs/CLARIFY-G/1/plan`), (row) => row.jiraKey === 'CLARIFY-G');
+  const grilledPlan = await until(() => json(`${api}/runs/CLARIFY-2/1/plan`), (row) => row.jiraKey === 'CLARIFY-2');
   assert.equal(grilledPlan.clarity.action, 'grill');
   assert.equal(grilledPlan.clarity.answer, 'Scope: readiness only. Acceptance: a validated plan is stored.');
   assert.match(grilledPlan.plan.specification, /readiness only/);
   const grillAudit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
-    "SELECT actor, action, reason FROM human_decisions WHERE jira_key = 'CLARIFY-G' AND gate = 'clarity-gate'");
+    "SELECT actor, action, reason FROM human_decisions WHERE jira_key = 'CLARIFY-2' AND gate = 'clarity-gate'");
   assert.equal(grillAudit.trim(), 'U123456|grill|Scope: readiness only. Acceptance: a validated plan is stored.');
   assert.ok(grilledRun.executionId);
 
   const riskyRun = await startRun({
-    jiraKey: 'RISK-PLAN', run: 1,
+    jiraKey: 'RISK-11', run: 1,
     task: {
       title: 'Rotate payment webhook secret',
       description: 'Plan the secret rotation without exposing credential material.',
@@ -281,8 +281,8 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   });
   state = await until(() => json(fake), (row) => row.deliveries.length >= 8);
   const planDelivery = state.deliveries.at(-1);
-  assert.match(planDelivery.text, /RISK-PLAN.*Risk-labelled Task plan/);
-  const riskEvents = () => json(`${api}/simulated-runs/RISK-PLAN/1/events`);
+  assert.match(planDelivery.text, /RISK-11.*Risk-labelled Task plan/);
+  const riskEvents = () => json(`${api}/simulated-runs/RISK-11/1/events`);
   const waitingRows = await until(riskEvents, (rows) =>
     rows.some(({ step, outcome }) => step === 'plan' && outcome === 'started'));
   assert.ok(!waitingRows.some(({ step }) => step === 'implement'));
@@ -293,11 +293,11 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   const riskRows = await riskEvents();
   const implementIndex = riskRows.findIndex(({ step }) => step === 'implement');
   const planApprovalAudit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
-    "SELECT actor, action FROM human_decisions WHERE jira_key = 'RISK-PLAN' AND gate = 'plan-approval'");
+    "SELECT actor, action FROM human_decisions WHERE jira_key = 'RISK-11' AND gate = 'plan-approval'");
   assert.equal(planApprovalAudit.trim(), 'U123456|approve');
   assert.ok(implementIndex >= 0);
   assert.ok(riskRows.slice(0, implementIndex).every(({ step }) => step !== 'implement'));
-  const riskPlan = await json(`${api}/runs/RISK-PLAN/1/plan`);
+  const riskPlan = await json(`${api}/runs/RISK-11/1/plan`);
   assert.equal(riskPlan.plannerAgent, 'claude-code');
   assert.equal(riskPlan.appliedStandards.requireAcceptanceCriteria, true);
   assert.ok(riskyRun.executionId);

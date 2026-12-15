@@ -114,9 +114,11 @@ export function validatePlannerOutput(candidate: unknown): TaskPlan {
 }
 
 export function assertPlanUsesStandards(plan: TaskPlan, standards: PlanningStandards): TaskPlan {
-  const headings = plan.specification.split('\n').map((line) => line.trim());
+  const lines = plan.specification.split('\n');
   for (const section of standards.requiredSpecificationSections) {
-    if (!headings.includes(`## ${section}`)) {
+    const escaped = section.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const heading = new RegExp(`^ {0,3}## ${escaped}\\s*$`);
+    if (!lines.some((line) => heading.test(line))) {
       throw new Error(`The Planner specification is missing required specification section ${section}.`);
     }
   }

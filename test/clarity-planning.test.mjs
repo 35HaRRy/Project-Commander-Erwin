@@ -144,6 +144,10 @@ test('planner standards enforcement accepts heading whitespace and rejects plura
     ...plan,
     specification: plan.specification.replace('## Goal\n', '## Goals\n'),
   }, standards), /missing required specification section Goal/);
+  assert.throws(() => assertPlanUsesStandards({
+    ...plan,
+    specification: plan.specification.replace('## Goal\n', '    ## Goal\n'),
+  }, standards), /missing required specification section Goal/);
 });
 
 test('Claude planning is refused when the project excludes anthropic', async () => {

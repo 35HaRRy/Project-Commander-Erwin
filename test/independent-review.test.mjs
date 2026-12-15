@@ -1,0 +1,295 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+function target() {
+  return {
+    number: 42,
+    url: 'https://github.example.test/example/project/pull/42',
+    title: 'Implement the pilot change',
+    branch: 'pc-erwin/pilot-15/run-1',
+  };
+}
+
+function ciEvidence() {
+  return {
+    status: 'verified',
+    detail: 'CI verified in round 2',
+    currentRound: 2,
+    requiredChecks: [
+      { name: 'test', kind: 'tests' },
+      { name: 'lint', kind: 'lint' },
+      { name: 'security', kind: 'security' },
+    ],
+    target: target(),
+  };
+}
+
+function reviewInput(overrides = {}) {
+  return {
+    implementationProvider: 'claude-code',
+    reviewerProvider: 'codex',
+    implementationTier: 'mid',
+    securitySensitive: false,
+    target: target(),
+    specification: '# Specification\n\nImplement the approved slice.',
+    acceptanceCriteria: ['The behavior is covered by tests', 'CI evidence is current'],
+    ciEvidence: ciEvidence(),
+    maxRounds: 3,
+    ...overrides,
+  };
+}
+
+function reviewResult(findings = [], overrides = {}) {
+  return {
+    status: findings.some((finding) => ['critical', 'major'].includes(finding.severity)) ? 'rejected' : 'approved',
+    summary: findings.length ? 'Blocking findings require correction' : 'Approved without blocking findings',
+    findings,
+    sessionId: `review-${Math.random()}`,
+    provider: 'codex',
+    readOnly: true,
+    freshSession: true,
+    ...overrides,
+  };
+}
+
+function finding(severity = 'major', detail = 'The implementation misses the acceptance criterion') {
+  return {
+    severity,
+    location: { path: 'src/feature.ts', line: 12 },
+    detail,
+  };
+}
+
+test('reviewer assignment requires provider independence and at least mid tier', async () => {
+  const { assertIndependentReviewerAssignment } = await import('../dist/independent-review.js');
+
+  assert.doesNotThrow(() => assertIndependentReviewerAssignment({
+    implementationProvider: 'claude-code',
+    reviewerProvider: 'codex',
+    reviewerTier: 'mid',
+  }));
+  assert.throws(() => assertIndependentReviewerAssignment({
+    implementationProvider: 'claude-code',
+    reviewerProvider: 'claude-code',
+    reviewerTier: 'mid',
+  }), /different provider/i);
+  assert.throws(() => assertIndependentReviewerAssignment({
+    implementationProvider: 'claude-code',
+    reviewerProvider: 'codex',
+    reviewerTier: 'cheap',
+  }), /at least mid/i);
+});
+
+test('blocking findings return to implementation and CI in the same Run at a higher tier before approval', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  const corrections = [];
+  const verifications = [];
+  const reviews = [];
+  let reviewCalls = 0;
+  const result = await runIndependentReviewLoop(reviewInput({
+    reviewer: {
+      async review(request) {
+        reviewCalls += 1;
+        reviews.push(request);
+        return reviewCalls === 1
+          ? reviewResult([finding('critical', 'Wrong approach: validation was bypassed')])
+          : reviewResult([], { sessionId: 'fresh-second-review' });
+      },
+    },
+    corrector: async (request) => {
+      corrections.push(request);
+      return { status: 'corrected', headSha: 'sha-corrected', summary: 'Corrected on the same branch' };
+    },
+    verifier: async (request) => {
+      verifications.push(request);
+      return { status: 'verified', detail: 'CI passed after correction' };
+    },
+  }));
+
+  assert.equal(result.status, 'approved');
+  assert.equal(result.rounds.length, 2);
+  assert.equal(corrections.length, 1);
+  assert.equal(corrections[0].fromTier, 'mid');
+  assert.equal(corrections[0].toTier, 'top');
+  assert.match(corrections[0].handoff, /same branch\/PR/i);
+  assert.match(corrections[0].handoff, /critical/i);
+  assert.match(corrections[0].handoff, /src\/feature\.ts:12/);
+  assert.equal(verifications.length, 1);
+  assert.equal(verifications[0].headSha, 'sha-corrected');
+  assert.equal(reviews.length, 2);
+  assert.equal(reviews[0].reviewerTier, 'mid');
+  assert.equal(reviews[1].reviewerTier, 'mid');
+  assert.equal(result.rounds[0].review.findings[0].location.path, 'src/feature.ts');
+  assert.equal(result.rounds[0].correction.tier, 'top');
+  assert.equal(result.supervisorEscalation, null);
+});
+
+test('non-blocking findings are recorded without correction or a replacement Task', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  let corrections = 0;
+  const result = await runIndependentReviewLoop(reviewInput({
+    reviewer: {
+      async review() {
+        return reviewResult([finding('minor', 'Consider a follow-up naming cleanup')], {
+          status: 'approved',
+          summary: 'Approved with non-blocking follow-up notes',
+        });
+      },
+    },
+    corrector: async () => {
+      corrections += 1;
+      return { status: 'not-corrected', headSha: null, summary: 'must not run' };
+    },
+    verifier: async () => ({ status: 'verified', detail: 'must not run' }),
+  }));
+
+  assert.equal(result.status, 'approved');
+  assert.equal(corrections, 0);
+  assert.equal(result.rounds.length, 1);
+  assert.equal(result.rounds[0].review.findings[0].severity, 'minor');
+  assert.equal(result.rounds[0].blockingFindings.length, 0);
+});
+
+test('a rejected top-tier approach escalates instead of opening another correction session or Task', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  let corrections = 0;
+  const escalations = [];
+  const result = await runIndependentReviewLoop(reviewInput({
+    implementationTier: 'top',
+    reviewer: {
+      async review() {
+        return reviewResult([finding('major', 'The chosen architecture violates the specification')]);
+      },
+    },
+    corrector: async () => {
+      corrections += 1;
+      return { status: 'not-corrected', headSha: null, summary: 'must not run' };
+    },
+    verifier: async () => ({ status: 'verified', detail: 'must not run' }),
+    supervisor: {
+      async surface(escalation) {
+        escalations.push(escalation);
+      },
+    },
+  }));
+
+  assert.equal(result.status, 'blocked');
+  assert.equal(corrections, 0);
+  assert.equal(result.supervisorEscalation.reason, 'top-tier-rejected');
+  assert.match(result.supervisorEscalation.handoff, /top tier/i);
+  assert.equal(escalations.length, 1);
+});
+
+test('the three-review limit escalates with the blocking findings and locations preserved', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  let corrections = 0;
+  const result = await runIndependentReviewLoop(reviewInput({
+    implementationTier: 'cheap',
+    reviewer: {
+      async review() {
+        return reviewResult([finding('major', `Still wrong at src/feature.ts` )]);
+      },
+    },
+    corrector: async (request) => {
+      corrections += 1;
+      return { status: 'corrected', headSha: `sha-${request.round}`, summary: 'corrected' };
+    },
+    verifier: async () => ({ status: 'verified', detail: 'CI passed' }),
+  }));
+
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.rounds.length, 3);
+  assert.equal(corrections, 2);
+  assert.equal(result.supervisorEscalation.reason, 'review-limit');
+  assert.match(result.supervisorEscalation.handoff, /three-review limit/i);
+  assert.match(result.supervisorEscalation.handoff, /src\/feature\.ts/);
+});
+
+test('Codex review output requires severity, location and detail for every finding', async () => {
+  const { validateCodexReviewOutput } = await import('../dist/codex-reviewer.js');
+
+  const valid = validateCodexReviewOutput({
+    summary: 'One blocking finding',
+    findings: [{ severity: 'major', location: { path: 'src/a.ts', line: 4 }, detail: 'Missing guard' }],
+  });
+  assert.equal(valid.findings[0].location.line, 4);
+  assert.throws(() => validateCodexReviewOutput({
+    summary: 'bad severity',
+    findings: [{ severity: 'blocking', location: { path: 'src/a.ts' }, detail: 'Missing guard' }],
+  }), /severity/i);
+  assert.throws(() => validateCodexReviewOutput({
+    summary: 'missing location',
+    findings: [{ severity: 'major', detail: 'Missing guard' }],
+  }), /location/i);
+});
+
+test('Codex reviewer runs in a fresh read-only ACP session with specification, acceptance criteria and CI evidence', async (t) => {
+  const { runCodexReviewer } = await import('../dist/codex-reviewer.js');
+  const workspace = mkdtempSync(join(tmpdir(), 'pc-erwin-review-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  writeFileSync(join(workspace, 'package.json'), '{"name":"review-fixture"}\n');
+  const capture = join(workspace, 'prompt.txt');
+  const output = {
+    summary: 'Approved after inspection',
+    findings: [{ severity: 'note', location: { path: 'src/feature.ts' }, detail: 'No action required' }],
+  };
+  const result = await runCodexReviewer({
+    command: process.execPath,
+    args: [new URL('./fixtures/fake-acp-agent.mjs', import.meta.url).pathname, 'reviewer', '', capture],
+    cwd: workspace,
+    env: {
+      PATH: process.env.PATH ?? '',
+      HOME: workspace,
+      FAKE_ACP_REVIEW_JSON: JSON.stringify(output),
+    },
+    request: reviewInput({ reviewerTier: 'mid', round: 1 }),
+  });
+
+  assert.equal(result.provider, 'codex');
+  assert.equal(result.readOnly, true);
+  assert.equal(result.freshSession, true);
+  assert.equal(result.status, 'approved');
+  assert.equal(result.findings[0].severity, 'note');
+  const prompt = readFileSync(capture, 'utf8');
+  assert.match(prompt, /Implement the approved slice/);
+  assert.match(prompt, /The behavior is covered by tests/);
+  assert.match(prompt, /CI verified in round 2/);
+  assert.match(prompt, /read-only/i);
+});
+
+test('independent review store persists rounds, context and escalation by Run identity', async () => {
+  const { inMemoryIndependentReviewStore } = await import('../dist/independent-review-store.js');
+  const store = inMemoryIndependentReviewStore();
+  const run = {
+    jiraKey: 'PILOT-15', run: 1, workflowId: 'lead/PILOT-15/1', executionId: crypto.randomUUID(),
+  };
+  const base = {
+    mode: 'native',
+    status: 'in-progress',
+    currentRound: 1,
+    implementationProvider: 'claude-code',
+    implementationTier: 'mid',
+    reviewerProvider: 'codex',
+    reviewerTier: 'mid',
+    target: target(),
+    context: {
+      specification: '# Specification',
+      acceptanceCriteria: ['Accepted'],
+      ciEvidence: ciEvidence(),
+    },
+    rounds: [],
+    detail: 'review started',
+    supervisorEscalation: null,
+  };
+  const created = await store.save(run, base);
+  assert.equal(created.jiraKey, 'PILOT-15');
+  await store.save(run, { ...base, status: 'approved', detail: 'approved after correction' });
+  const stored = await store.read(run);
+  assert.equal(stored.status, 'approved');
+  assert.equal(stored.detail, 'approved after correction');
+  assert.equal(stored.createdAt, created.createdAt);
+  assert.equal(await store.read({ jiraKey: 'PILOT-15', run: 2 }), null);
+});

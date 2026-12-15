@@ -32,6 +32,7 @@ function pinnedPlannerPool(queries, connectionConfig = {}) {
     },
     validation_sample: { sessionCreated: true, modelSelectionVerified: true },
     decision_key: 'planner-claude-opus',
+    tier: 'top',
     execution: { protocol: 'acp', modelConfigId: 'model' },
   };
   return {

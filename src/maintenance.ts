@@ -186,7 +186,6 @@ async function exportTable(client: PoolClient, table: string, directory: string)
   const rowHashes: string[] = [];
   let rowCount = 0;
   try {
-    await client.query('BEGIN');
     await client.query(`DECLARE maintenance_export_cursor NO SCROLL CURSOR FOR SELECT row_to_json(t) AS row FROM ${quotedTable} AS t`);
     for (;;) {
       const batch = await client.query<{ row: unknown }>('FETCH 500 FROM maintenance_export_cursor');
@@ -198,10 +197,7 @@ async function exportTable(client: PoolClient, table: string, directory: string)
         rowCount++;
       }
     }
-    await client.query('COMMIT');
-  } catch (error) {
-    try { await client.query('ROLLBACK'); } catch { /* preserve the export failure */ }
-    throw error;
+    await client.query('CLOSE maintenance_export_cursor');
   } finally {
     await output.close();
   }
@@ -215,16 +211,23 @@ async function exportTable(client: PoolClient, table: string, directory: string)
 async function exportPostgres(pool: Pool, directory: string): Promise<Record<string, TableBackupMetadata>> {
   const client = await pool.connect();
   try {
-    const tables = await client.query<{ table_name: string }>(
-      `SELECT table_name FROM information_schema.tables
-       WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-       ORDER BY table_name`,
-    );
-    const metadata: Record<string, TableBackupMetadata> = {};
-    for (const { table_name: table } of tables.rows) {
-      metadata[table] = await exportTable(client, table, directory);
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    try {
+      const tables = await client.query<{ table_name: string }>(
+        `SELECT table_name FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+         ORDER BY table_name`,
+      );
+      const metadata: Record<string, TableBackupMetadata> = {};
+      for (const { table_name: table } of tables.rows) {
+        metadata[table] = await exportTable(client, table, directory);
+      }
+      await client.query('COMMIT');
+      return metadata;
+    } catch (error) {
+      try { await client.query('ROLLBACK'); } catch { /* preserve the export failure */ }
+      throw error;
     }
-    return metadata;
   } finally {
     client.release();
   }

@@ -224,6 +224,75 @@ test('a retry after commit and PR creation recovers the existing PR without repe
   assert.equal(pr.state.created.length, 1);
 });
 
+test('correction fetches and advances to a GitHub-only PR head', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const remote = await mkdtemp(join(tmpdir(), 'erwin-native-remote-'));
+  execFileSync('git', ['init', '--bare', '-q', remote]);
+  execFileSync('git', ['--git-dir', remote, 'symbolic-ref', 'HEAD', 'refs/heads/master']);
+  execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', remote]);
+  execFileSync('git', ['-C', repo, 'push', '-q', 'origin', 'master:master']);
+
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const input = inputFor(repo, workspaceRoot, writes);
+  const first = await runNativeImplementation(input, {
+    verificationRunner: verification().runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  });
+  assert.equal(first.status, 'succeeded');
+  execFileSync('git', ['-C', first.workspace, 'push', '-q', 'origin', `HEAD:refs/heads/${first.branch}`]);
+
+  const externalParent = await mkdtemp(join(tmpdir(), 'erwin-native-external-'));
+  const external = join(externalParent, 'clone');
+  execFileSync('git', ['clone', '-q', remote, external]);
+  execFileSync('git', ['-C', external, 'config', 'user.name', 'External Reviewer']);
+  execFileSync('git', ['-C', external, 'config', 'user.email', 'external@example.test']);
+  execFileSync('git', ['-C', external, 'checkout', '-q', '-b', first.branch, `origin/${first.branch}`]);
+  await writeFile(join(external, 'src/feature.js'), 'export function feature() { return "external"; }\n');
+  execFileSync('git', ['-C', external, 'add', 'src/feature.js']);
+  execFileSync('git', ['-C', external, 'commit', '-q', '-m', 'External PR update']);
+  execFileSync('git', ['-C', external, 'push', '-q', 'origin', `HEAD:${first.branch}`]);
+  const externalHead = git(external, ['rev-parse', 'HEAD']);
+  assert.throws(() => execFileSync('git', ['-C', repo, 'cat-file', '-e', `${externalHead}^{commit}`], { stdio: 'pipe' }));
+
+  const correctionWrites = {
+    red: writes.red,
+    green: {
+      writes: [{ path: 'src/feature.js', content: 'export function feature() { return "corrected"; }\n' }],
+      text: 'corrected the external CI failure',
+    },
+  };
+  const corrected = await runNativeImplementation({
+    ...input,
+    acp: {
+      ...input.acp,
+      env: {
+        ...process.env,
+        FAKE_ACP_IMPLEMENTATION: JSON.stringify(correctionWrites),
+      },
+    },
+    correctionHeadSha: externalHead,
+    resume: {
+      branch: first.branch,
+      baseRef: first.baseRef,
+      checkpoints: {},
+      dependency: first.dependency,
+      modelUsage: first.modelUsage,
+      pullRequest: first.pullRequest,
+    },
+  }, {
+    verificationRunner: verification().runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  });
+
+  assert.equal(corrected.status, 'succeeded');
+  execFileSync('git', ['-C', repo, 'cat-file', '-e', `${externalHead}^{commit}`]);
+  assert.equal(git(corrected.workspace, ['show', '--format=%P', '--no-patch', 'HEAD']), externalHead);
+  assert.match(git(corrected.workspace, ['show', 'HEAD:src/feature.js']), /corrected/);
+});
+
 test('a new dependency requires human approval before commit and PR creation', async () => {
   const { runNativeImplementation } = await import('../dist/implementation.js');
   const repo = await repository();

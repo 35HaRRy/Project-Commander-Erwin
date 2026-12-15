@@ -39,6 +39,7 @@ export interface NativeImplementationInput {
   repositoryPath: string;
   workspaceRoot: string;
   ref?: string;
+  correctionHeadSha?: string;
   environmentFile?: string;
   protectedBranches?: string[];
   github: ImplementationGitHubConfig;
@@ -180,7 +181,12 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-async function prepareWorkspace(input: NativeImplementationInput, ref: string, expectedBranch: string): Promise<string> {
+async function prepareWorkspace(
+  input: NativeImplementationInput,
+  baseRef: string,
+  expectedBranch: string,
+  workspaceRef = baseRef,
+): Promise<string> {
   const { base, worktree } = workspacePaths(input);
   await mkdir(base, { recursive: true });
   if (await pathExists(worktree)) {
@@ -190,33 +196,46 @@ async function prepareWorkspace(input: NativeImplementationInput, ref: string, e
     if (resolve(top) !== resolve(worktree) || resolve(common) !== resolve(repositoryCommon)) {
       throw new ImplementationError('The existing implementation workspace does not belong to the configured repository.', 'ImplementationWorkspaceInvalid');
     }
-    const head = await gitOutput(worktree, ['rev-parse', 'HEAD'], 'The implementation worktree HEAD is not readable');
-    if (head !== ref) {
+    let head = await gitOutput(worktree, ['rev-parse', 'HEAD'], 'The implementation worktree HEAD is not readable');
+    if (head !== workspaceRef) {
       const branch = await git(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-      const ahead = await git(worktree, ['rev-list', '--count', `${ref}..HEAD`]);
-      if (branch.code !== 0 || branch.stdout.trim() !== expectedBranch || ahead.code !== 0 || Number(ahead.stdout.trim()) === 0) {
-        throw new ImplementationError(
-          `The existing implementation workspace is at ${head}, but ${ref} is the requested base.`,
-          'ImplementationWorkspaceRefMismatch',
-        );
+      if (workspaceRef !== baseRef) {
+        const dirty = await git(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+        const ancestor = await git(worktree, ['merge-base', '--is-ancestor', 'HEAD', workspaceRef]);
+        if (branch.code !== 0 || branch.stdout.trim() !== expectedBranch || dirty.code !== 0 || dirty.stdout.length > 0 || ancestor.code !== 0) {
+          throw new ImplementationError(
+            `The existing implementation workspace is at ${head}, but ${workspaceRef} is the requested correction head.`,
+            'ImplementationWorkspaceRefMismatch',
+          );
+        }
+        await gitOutput(worktree, ['checkout', '--detach', workspaceRef], 'Could not move the implementation workspace to the current PR head');
+        head = workspaceRef;
+      } else {
+        const ahead = await git(worktree, ['rev-list', '--count', `${baseRef}..HEAD`]);
+        if (branch.code !== 0 || branch.stdout.trim() !== expectedBranch || ahead.code !== 0 || Number(ahead.stdout.trim()) === 0) {
+          throw new ImplementationError(
+            `The existing implementation workspace is at ${head}, but ${baseRef} is the requested base.`,
+            'ImplementationWorkspaceRefMismatch',
+          );
+        }
       }
-      const committed = await git(worktree, ['diff', '--name-only', '-z', `${ref}..HEAD`, '--']);
-      if (committed.code !== 0) {
-        throw new ImplementationError('The existing implementation commit range cannot be inspected.', 'ImplementationWorkspaceInvalid');
-      }
-      const allowed = new Set(input.plan.plan.intendedFiles.map(normalizeProjectPath));
-      const committedPaths = committed.stdout.split('\0').filter(Boolean).map(normalizeProjectPath);
-      const outside = committedPaths.filter((path) => !allowed.has(path));
-      if (outside.length) {
-        throw new ImplementationError(
-          `The existing implementation commit contains files outside the planned write scope: ${outside.join(', ')}`,
-          'ImplementationWriteOutsideScope',
-        );
-      }
+    }
+    const committed = await git(worktree, ['diff', '--name-only', '-z', `${baseRef}..HEAD`, '--']);
+    if (committed.code !== 0) {
+      throw new ImplementationError('The existing implementation commit range cannot be inspected.', 'ImplementationWorkspaceInvalid');
+    }
+    const allowed = new Set(input.plan.plan.intendedFiles.map(normalizeProjectPath));
+    const committedPaths = committed.stdout.split('\0').filter(Boolean).map(normalizeProjectPath);
+    const outside = committedPaths.filter((path) => !allowed.has(path));
+    if (outside.length) {
+      throw new ImplementationError(
+        `The existing implementation commit contains files outside the planned write scope: ${outside.join(', ')}`,
+        'ImplementationWriteOutsideScope',
+      );
     }
     return worktree;
   }
-  const added = await git(resolve(input.repositoryPath), ['worktree', 'add', '--force', '--detach', worktree, ref]);
+  const added = await git(resolve(input.repositoryPath), ['worktree', 'add', '--force', '--detach', worktree, workspaceRef]);
   if (added.code !== 0) {
     throw new ImplementationError(`git worktree add failed: ${added.stderr.trim() || added.stdout.trim()}`, 'ImplementationWorkspaceInvalid');
   }
@@ -432,7 +451,7 @@ async function defaultVerificationRunner(
   const brokerCommand = input.credentialBrokerCommand;
   const report = await runIsolatedBuild({
     repositoryPath: input.repositoryPath,
-    ref: input.ref ?? 'HEAD',
+    ref: input.correctionHeadSha ?? input.ref ?? 'HEAD',
     jiraKey: input.run.jiraKey,
     run: input.run.run,
     role: 'implementer',
@@ -718,6 +737,26 @@ function dependencyDecision(approval: DecisionOutcome | undefined): Implementati
   };
 }
 
+function resolveCommit(repositoryPath: string, ref: string, failure: string): Promise<string> {
+  return gitOutput(resolve(repositoryPath), ['rev-parse', `${ref}^{commit}`], failure);
+}
+
+async function resolveCorrectionHeadSha(input: NativeImplementationInput, correctionHeadSha: string): Promise<string> {
+  const failure = 'The correction PR head does not resolve to a commit';
+  try {
+    return await resolveCommit(input.repositoryPath, correctionHeadSha, failure);
+  } catch (error) {
+    if (!input.resume?.branch) throw error;
+    const remote = input.github.pushRemote ?? 'origin';
+    const fetched = await git(resolve(input.repositoryPath), ['fetch', '--no-tags', remote, `refs/heads/${input.resume.branch}`]);
+    if (fetched.code !== 0) {
+      const detail = redactSecret(fetched.stderr.trim() || fetched.stdout.trim() || 'git fetch failed', input.github.token);
+      throw new ImplementationError(`Could not fetch the current implementation branch: ${detail}`, 'ImplementationRefFetchFailed');
+    }
+    return resolveCommit(input.repositoryPath, correctionHeadSha, failure);
+  }
+}
+
 export async function runNativeImplementation(
   input: NativeImplementationInput,
   options: NativeImplementationOptions = {},
@@ -727,11 +766,15 @@ export async function runNativeImplementation(
     throw new ImplementationError('The project does not permit anthropic for Claude Code implementation', 'ImplementerProviderNotPermitted');
   }
   const now = options.now?.() ?? new Date();
-  const configuredBaseRef = await gitOutput(resolve(input.repositoryPath), ['rev-parse', `${input.ref ?? 'HEAD'}^{commit}`], 'The implementation base ref does not resolve to a commit');
-  const baseRef = input.resume?.baseRef ?? configuredBaseRef;
+  const baseRef = input.resume?.baseRef
+    ?? await resolveCommit(input.repositoryPath, input.ref ?? 'HEAD', 'The implementation base ref does not resolve to a commit');
+  const correctionHeadSha = input.correctionHeadSha
+    ? await resolveCorrectionHeadSha(input, input.correctionHeadSha)
+    : null;
+  const workspaceRef = correctionHeadSha ?? baseRef;
   const branch = input.resume?.branch ?? implementationBranch(input.run.jiraKey, input.run.run);
   assertBranchPolicy(branch, input);
-  const workspace = await prepareWorkspace(input, baseRef, branch);
+  const workspace = await prepareWorkspace(input, baseRef, branch, workspaceRef);
   await options.artifactRegistrar?.({
     run: { jiraKey: input.run.jiraKey, run: input.run.run },
     artifactType: 'worktree',

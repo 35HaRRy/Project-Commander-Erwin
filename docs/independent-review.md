@@ -1,6 +1,6 @@
 # Independent review
 
-The `independent-review` lifecycle step is mandatory after CI verification for a native implementation PR. It starts a fresh Codex ACP session against the implementation worktree. That session is read-only: the client advertises no write-file or terminal capability, and every permission request is denied. Codex reviews the Claude Code change against the approved specification, acceptance criteria, current CI verification evidence, and the reviewed base-to-head diff. Provider independence is enforced in the workflow evidence: the implementer is `claude-code` and the reviewer is `codex`.
+The `independent-review` lifecycle step is mandatory after CI verification for a native implementation PR. It starts a fresh Codex ACP session against the implementation worktree. That session is read-only: the client advertises no write-file or terminal capability, and every permission request is denied. Codex reviews the Claude Code change against the approved specification, acceptance criteria, current CI verification evidence, and the reviewed base-to-head diff. Provider independence is enforced in the workflow evidence: the implementer is `claude-code` and the reviewer is `codex`. The project provider allowlist must permit OpenAI before any code or diff evidence is sent to Codex.
 
 ## Tiers and severity
 

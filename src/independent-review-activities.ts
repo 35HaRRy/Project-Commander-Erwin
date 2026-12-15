@@ -17,6 +17,7 @@ import { correctionAcpEnv, type VerificationActivityConfig } from './verificatio
 import { runVerificationLoop, TransientVerificationError, type VerificationLoopRecord } from './verification';
 import { runCodexReviewer, ReviewerCancelledError } from './codex-reviewer';
 import {
+  codexReviewerPermitted,
   runIndependentReviewLoop,
   type IndependentReviewLoopRecord,
 } from './independent-review';
@@ -135,7 +136,10 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       produced: IndependentReviewProducedTaskPlan,
       implementationTier: Tier,
       securitySensitive: boolean,
-    ): Promise<IndependentReviewLoopRecord | { status: 'unavailable' }> {
+    ): Promise<IndependentReviewLoopRecord | { status: 'unavailable'; detail?: string }> {
+      if (!codexReviewerPermitted(task?.project?.permittedProviders)) {
+        return { status: 'unavailable', detail: 'The project provider allowlist does not permit OpenAI for Codex independent review' };
+      }
       const command = implementationConfig.command;
       const reviewerCommand = implementationConfig.reviewerCommand;
       const repositoryPath = implementationConfig.repositoryPath;

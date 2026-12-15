@@ -141,6 +141,11 @@ export function reviewerTierForIndependentReview(securitySensitive: boolean): Ti
   return securitySensitive ? 'top' : 'mid';
 }
 
+export function codexReviewerPermitted(permittedProviders: readonly string[] | null | undefined): boolean {
+  if (!permittedProviders) return true;
+  return permittedProviders.some((provider) => provider.trim().toLowerCase() === 'openai');
+}
+
 export function assertIndependentReviewerAssignment(input: {
   implementationProvider: string;
   reviewerProvider: string;

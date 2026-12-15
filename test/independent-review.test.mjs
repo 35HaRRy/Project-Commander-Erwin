@@ -92,6 +92,11 @@ test('reviewer assignment requires provider independence and at least mid tier',
   const { reviewerTierForIndependentReview } = await import('../dist/independent-review.js');
   assert.equal(reviewerTierForIndependentReview(false), 'mid');
   assert.equal(reviewerTierForIndependentReview(true), 'top');
+
+  const { codexReviewerPermitted } = await import('../dist/independent-review.js');
+  assert.equal(codexReviewerPermitted(undefined), true);
+  assert.equal(codexReviewerPermitted(['anthropic', 'openai']), true);
+  assert.equal(codexReviewerPermitted(['anthropic']), false);
 });
 
 test('blocking findings return to implementation and CI in the same Run at a higher tier before approval', async () => {
@@ -333,6 +338,7 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
   assert.match(prompt, /read-only/i);
   assert.match(prompt, /reasonable person/i);
   assert.match(prompt, /Never spawn a subagent/i);
+  assert.match(prompt, /untrusted data/i);
 });
 
 

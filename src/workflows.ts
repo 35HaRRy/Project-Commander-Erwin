@@ -405,7 +405,7 @@ async function runBudgetedStep(
         planning.triageOutcome?.risk.isRisky === true,
       );
       if (review.status === 'unavailable') {
-        const detail = 'Independent review became unavailable after implementation produced a verified PR';
+        const detail = review.detail ?? 'Independent review became unavailable after implementation produced a verified PR';
         await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
         throw ApplicationFailure.nonRetryable(detail, 'IndependentReviewUnavailable');
       }

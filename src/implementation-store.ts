@@ -10,6 +10,7 @@ export interface ImplementationCheckpoint {
   evidencePath: string | null;
   evidenceSha256: string | null;
   testsPassed: number | null;
+  testsFailed: number | null;
   detail: string;
   recordedAt: string;
 }

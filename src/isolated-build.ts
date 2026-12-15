@@ -103,7 +103,7 @@ export interface IsolatedBuildReport {
     maintenance: 'run' | 'not-run';
   };
   steps: StepEvidence[];
-  evidence: { path: string; sha256: string; summary: { testsPassed: number | null } };
+  evidence: { path: string; sha256: string; summary: { testsPassed: number | null; testsFailed: number | null } };
   prerequisites: Prerequisite[];
   failure: null | { step: string; exitCode: number | null; detail: string };
 }
@@ -1205,7 +1205,7 @@ function emptyReport(input: IsolatedBuildInput, role: IsolatedBuildRole, paths: 
     },
     environment: { image: null, initialize: 'not-run', maintenance: 'not-run' },
     steps: [],
-    evidence: { path: '', sha256: '', summary: { testsPassed: null } },
+    evidence: { path: '', sha256: '', summary: { testsPassed: null, testsFailed: null } },
     prerequisites: [],
     failure: null,
   };
@@ -1237,6 +1237,14 @@ async function finalizeEvidence(
       testsPassed: (() => {
         const build = report.steps.findLast((step) => step.phase === 'build');
         const match = /(?:tests:\s*)?(\d+)\s+(?:tests\s+)?passed/i.exec(build?.stdout ?? '');
+        return match ? Number(match[1]) : null;
+      })(),
+      testsFailed: (() => {
+        const build = report.steps.findLast((step) => step.phase === 'build');
+        const output = `${build?.stdout ?? ''}\n${build?.stderr ?? ''}`;
+        const match = /(?:^|\n)\s*(?:ℹ\s*)?fail\s+(\d+)\s*(?:\n|$)/.exec(output)
+          ?? /(\d+)\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/i.exec(output)
+          ?? /(?:failures?|failed)\s*[:=]\s*(\d+)\b/i.exec(output);
         return match ? Number(match[1]) : null;
       })(),
     },

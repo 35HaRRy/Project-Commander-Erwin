@@ -96,8 +96,8 @@ function verification() {
     async runner(phase) {
       calls.push(phase);
       return phase === 'red'
-        ? { status: 'failed', evidencePath: `/evidence/${phase}.json`, evidenceSha256: `${phase}-sha`, testsPassed: 0, detail: '1 failing test' }
-        : { status: 'succeeded', evidencePath: `/evidence/${phase}.json`, evidenceSha256: `${phase}-sha`, testsPassed: 1, detail: '1 passed' };
+        ? { status: 'failed', evidencePath: `/evidence/${phase}.json`, evidenceSha256: `${phase}-sha`, testsPassed: 0, testsFailed: 1, detail: '1 failing test' }
+        : { status: 'succeeded', evidencePath: `/evidence/${phase}.json`, evidenceSha256: `${phase}-sha`, testsPassed: 1, testsFailed: 0, detail: '1 passed' };
     },
   };
 }
@@ -321,6 +321,23 @@ test('rejected dependency approval ends implementation before commit and PR crea
 
 
 
+
+
+test('setup or compile failure does not satisfy the red TDD checkpoint', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const pr = prClient();
+  await assert.rejects(() => runNativeImplementation(inputFor(repo, workspaceRoot, writes), {
+    verificationRunner: async () => ({
+      status: 'failed', evidencePath: '/evidence/red.json', evidenceSha256: 'red-sha', testsPassed: null, testsFailed: null,
+      detail: 'compilation failed before tests ran',
+    }),
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  }), /red TDD checkpoint did not observe a failing test/);
+  assert.equal(pr.state.createAttempts, 0);
+});
 
 test('cancellation after push stops before pull request publication', async () => {
   const { runNativeImplementation } = await import('../dist/implementation.js');

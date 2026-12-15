@@ -58,6 +58,7 @@ export interface VerificationEvidence {
   evidencePath: string | null;
   evidenceSha256: string | null;
   testsPassed: number | null;
+  testsFailed: number | null;
   detail: string;
 }
 
@@ -440,6 +441,7 @@ async function defaultVerificationRunner(
     evidencePath: report.evidence.path || null,
     evidenceSha256: report.evidence.sha256 || null,
     testsPassed: report.evidence.summary.testsPassed,
+    testsFailed: report.evidence.summary.testsFailed,
     detail: report.failure?.detail ?? report.prerequisites[0]?.detail ?? `Isolated ${phase} verification ${report.status}`,
   };
 }
@@ -455,6 +457,7 @@ function checkpoint(
     evidencePath: evidence.evidencePath,
     evidenceSha256: evidence.evidenceSha256,
     testsPassed: evidence.testsPassed,
+  testsFailed: evidence.testsFailed,
     detail: evidence.detail.slice(0, 500),
     recordedAt: now.toISOString(),
   };
@@ -464,7 +467,7 @@ function verifyCheckpoint(phase: ImplementationCheckpointPhase, evidence: Verifi
   if (evidence.status === 'blocked') {
     throw new ImplementationError(`The isolated ${phase} verification was blocked: ${evidence.detail}`, 'ImplementationVerificationBlocked');
   }
-  if (phase === 'red' && evidence.status !== 'failed') {
+  if (phase === 'red' && (evidence.status !== 'failed' || typeof evidence.testsFailed !== 'number' || evidence.testsFailed < 1)) {
     throw new ImplementationError('The red TDD checkpoint did not observe a failing test.', 'RedCheckpointMissing');
   }
   if (phase === 'green' && evidence.status !== 'succeeded') {

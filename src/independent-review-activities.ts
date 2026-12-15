@@ -67,7 +67,8 @@ function redactSecret(value: string, secret?: string): string {
 }
 
 export function independentReviewGitArgs(cwd: string, args: string[]): string[] {
-  return ['-c', `safe.directory=${resolve(cwd)}`, '-C', cwd, ...args];
+  const absoluteCwd = resolve(cwd);
+  return ['-c', `safe.directory=${absoluteCwd}`, '-C', absoluteCwd, ...args];
 }
 
 function gitOutput(args: string[], cwd: string, secret?: string): Promise<string> {
@@ -129,8 +130,8 @@ export async function collectIndependentReviewChangeEvidence(input: {
 }
 
 function remoteTrackingRef(remote: string, branch: string): string {
-  const remoteKey = createHash('sha256').update(remote).digest('hex').slice(0, 16);
-  return `refs/pc-erwin/remote-heads/${remoteKey}/${branch}`;
+  const key = createHash('sha256').update(remote).update('\0').update(branch).digest('hex');
+  return `refs/pc-erwin/remote-heads/${key}`;
 }
 
 export async function fetchRemoteBranchHead(input: {

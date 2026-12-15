@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 
@@ -350,6 +350,7 @@ test('independent correction env selects the escalated Claude tier model', async
 
 test('review git commands trust the configured checkout ownership', async () => {
   const { independentReviewGitArgs } = await import('../dist/independent-review-activities.js');
+  assert.equal(independentReviewGitArgs('relative-checkout', ['status'])[3], join(process.cwd(), 'relative-checkout'));
   assert.deepEqual(independentReviewGitArgs('/tmp/review checkout', ['status']), [
     '-c',
     'safe.directory=/tmp/review checkout',
@@ -449,10 +450,29 @@ test('remote branch head and review base resolution use the GitHub target refs',
       branch: 'pc-erwin/pilot-15/run-1',
     }), branchHead);
     assert.equal(await fetchRemoteBranchHead({
+      repositoryPath: relative(process.cwd(), workspace),
+      remote: 'origin',
+      branch: 'pc-erwin/pilot-15/run-1',
+    }), branchHead);
+    assert.equal(await fetchRemoteBranchHead({
       repositoryPath: workspace,
       remote,
       branch: 'pc-erwin/pilot-15/run-1',
     }), branchHead);
+    git('push', 'origin', 'master:refs/heads/release');
+    assert.equal(await fetchRemoteBranchHead({
+      repositoryPath: workspace,
+      remote: 'origin',
+      branch: 'release',
+    }), baseHead);
+    git('push', 'origin', ':refs/heads/release');
+    git('push', 'origin', 'master:refs/heads/release/stage-1');
+    assert.equal(await fetchRemoteBranchHead({
+      repositoryPath: workspace,
+      remote: 'origin',
+      branch: 'release/stage-1',
+    }), baseHead);
+
     writeFileSync(join(workspace, 'feature.ts'), 'rewritten\n');
     git('add', 'feature.ts');
     git('commit', '--amend', '-m', 'rewritten change');

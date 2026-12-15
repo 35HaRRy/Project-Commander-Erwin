@@ -100,6 +100,32 @@ test('reviewer assignment requires provider independence and at least mid tier',
   assert.equal(codexReviewerPermitted(['anthropic']), false);
 });
 
+
+test('a stale terminal review round is preserved when a changed head is reviewed again', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  const staleRound = {
+    round: 1,
+    implementationTier: 'mid',
+    reviewerTier: 'mid',
+    review: reviewResult([], { sessionId: 'stale-approved-review' }),
+    blockingFindings: [],
+    handoff: null,
+    correction: null,
+    verification: null,
+  };
+  const result = await runIndependentReviewLoop(reviewInput({
+    preservedRounds: [staleRound],
+    reviewer: { async review() { return reviewResult([], { sessionId: 'fresh-head-review' }); } },
+    corrector: async () => ({ status: 'not-corrected', headSha: null, summary: 'not needed' }),
+    verifier: async () => ({ status: 'failed', detail: 'not needed' }),
+  }));
+  assert.equal(result.status, 'approved');
+  assert.equal(result.rounds.length, 2);
+  assert.equal(result.rounds[0].review.sessionId, 'stale-approved-review');
+  assert.equal(result.rounds[1].round, 2);
+  assert.equal(result.rounds[1].review.sessionId, 'fresh-head-review');
+});
+
 test('blocking findings return to implementation and CI in the same Run at a higher tier before approval', async () => {
   const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
   const corrections = [];

@@ -151,11 +151,17 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
           return previous;
         }
         const resume = previous?.mode === 'native' && previous.status === 'in-progress' ? previous : null;
+        const preservedRounds = previous?.mode === 'native'
+          && (previous.status === 'verified' || previous.status === 'blocked')
+          && !previousMatchesCurrentHead
+          ? previous.rounds
+          : [];
         const result = await runVerificationLoop({
           target,
           baseEffort,
           requiredChecks,
           provider,
+          preservedRounds,
           corrector: async (request) => {
             const latest = await implementationStore.read(run);
             if (!latest?.pullRequest || !latest.branch) {

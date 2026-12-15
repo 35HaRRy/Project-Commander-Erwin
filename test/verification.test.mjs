@@ -628,6 +628,8 @@ test('terminal native verification is reused only while the PR head is unchanged
 
   const changed = await exercise(newHead);
   assert.equal(changed.result.status, 'verified');
+  assert.equal(changed.result.rounds.length, 2);
+  assert.equal(changed.result.rounds[0].assessment.headSha, oldHead);
   assert.equal(changed.result.rounds.at(-1).assessment.headSha, newHead);
   assert.equal(changed.saves > 0, true);
   assert.equal(changed.stored.rounds.at(-1).assessment.headSha, newHead);

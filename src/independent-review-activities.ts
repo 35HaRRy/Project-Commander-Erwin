@@ -615,6 +615,10 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               },
               persist: persistVerification,
               resume: verificationResume?.mode === 'native' && verificationResume.status === 'in-progress' ? verificationResume : null,
+              preservedRounds: verificationResume?.mode === 'native'
+                && (verificationResume.status === 'verified' || verificationResume.status === 'blocked')
+                ? verificationResume.rounds
+                : [],
             });
             await persistVerification(result);
             return result.status === 'in-progress'
@@ -623,6 +627,11 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           },
           persist,
           resume: previous?.mode === 'native' && previous.status === 'in-progress' && previousMatchesVerifiedHead ? previous : null,
+          preservedRounds: previous?.mode === 'native'
+            && (previous.status === 'approved' || previous.status === 'blocked')
+            && !previousMatchesVerifiedHead
+            ? previous.rounds
+            : [],
         });
         await persist(result);
         await recordOutcome(pool, run, index, result.status === 'approved' ? 'succeeded' : 'failed', result.detail, false);

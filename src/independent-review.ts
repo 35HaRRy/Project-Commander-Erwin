@@ -129,6 +129,7 @@ export interface IndependentReviewLoopInput extends IndependentReviewContext {
     'status' | 'currentRound' | 'implementationProvider' | 'implementationTier' | 'reviewerProvider' | 'reviewerTier'
     | 'target' | 'context' | 'rounds' | 'detail' | 'supervisorEscalation'
   > | null;
+  preservedRounds?: readonly IndependentReviewRoundRecord[];
   now?: () => Date;
 }
 
@@ -260,6 +261,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
   }
   const isComplete = (round: IndependentReviewRoundRecord) => round.correction?.status === 'corrected'
     && round.verification?.status === 'verified';
+  const preservedRounds = (input.preservedRounds ?? []).map((round) => structuredClone(round));
   const resumedRounds = input.resume?.rounds ?? [];
   const firstIncomplete = resumedRounds.findIndex((round) => !isComplete(round));
   const completedRounds = (firstIncomplete === -1 ? resumedRounds : resumedRounds.slice(0, firstIncomplete))
@@ -273,6 +275,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
       } as IndependentReviewLoopRecord
     : baseRecord(input, reviewerTier);
   if (record.status === 'approved' || record.status === 'blocked') return record;
+  if (preservedRounds.length) record.rounds.unshift(...preservedRounds);
   record.implementationProvider = input.implementationProvider;
   record.reviewerProvider = input.reviewerProvider;
   record.reviewerTier = reviewerTier;

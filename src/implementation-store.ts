@@ -48,6 +48,7 @@ export interface ImplementationRunRecord {
   mode: 'native';
   status: ImplementationStatus;
   planSha256: string;
+  baseRef: string | null;
   branch: string | null;
   detail: string;
   checkpoints: Partial<Record<ImplementationCheckpointPhase, ImplementationCheckpoint>>;
@@ -61,6 +62,7 @@ export interface ImplementationRunRecord {
 export interface SaveImplementationInput {
   status: ImplementationStatus;
   planSha256: string;
+  baseRef?: string | null;
   branch?: string | null;
   detail?: string;
   checkpoints?: Partial<Record<ImplementationCheckpointPhase, ImplementationCheckpoint>>;
@@ -79,6 +81,7 @@ interface ImplementationRow {
   execution_id: string;
   status: ImplementationStatus;
   plan_sha256: string;
+  base_ref: string | null;
   branch: string | null;
   detail: string;
   checkpoints: Partial<Record<ImplementationCheckpointPhase, ImplementationCheckpoint>>;
@@ -102,6 +105,7 @@ function rowToRecord(row: ImplementationRow, run: RunKey): ImplementationRunReco
     mode: 'native',
     status: row.status,
     planSha256: row.plan_sha256,
+    baseRef: row.base_ref,
     branch: row.branch,
     detail: row.detail,
     checkpoints: row.checkpoints ?? {},
@@ -122,6 +126,7 @@ function normalize(run: RunIdentity, input: SaveImplementationInput): Omit<Imple
     mode: 'native',
     status: input.status,
     planSha256: input.planSha256,
+    baseRef: input.baseRef ?? null,
     branch: input.branch ?? null,
     detail: input.detail ?? '',
     checkpoints: input.checkpoints ?? {},
@@ -134,7 +139,7 @@ function normalize(run: RunIdentity, input: SaveImplementationInput): Omit<Imple
 export function pgImplementationStore(pool: Pool): ImplementationStore {
   async function read(run: RunKey): Promise<ImplementationRunRecord | null> {
     const { rows } = await pool.query<ImplementationRow>(
-      `SELECT workflow_id, execution_id, status, plan_sha256, branch, detail, checkpoints, dependency,
+      `SELECT workflow_id, execution_id, status, plan_sha256, base_ref, branch, detail, checkpoints, dependency,
               model_usage, pull_request, created_at, updated_at
        FROM implementation_runs WHERE jira_key = $1 AND run = $2`,
       [run.jiraKey, run.run],
@@ -148,11 +153,12 @@ export function pgImplementationStore(pool: Pool): ImplementationStore {
       const record = normalize(run, input);
       await pool.query(
         `INSERT INTO implementation_runs
-          (jira_key, run, workflow_id, execution_id, mode, status, plan_sha256, branch, detail,
+          (jira_key, run, workflow_id, execution_id, mode, status, plan_sha256, base_ref, branch, detail,
            checkpoints, dependency, model_usage, pull_request)
-         VALUES ($1,$2,$3,$4,'native',$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb)
+         VALUES ($1,$2,$3,$4,'native',$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb)
          ON CONFLICT (jira_key, run) DO UPDATE SET
            status = EXCLUDED.status,
+           base_ref = EXCLUDED.base_ref,
            branch = EXCLUDED.branch,
            detail = EXCLUDED.detail,
            checkpoints = EXCLUDED.checkpoints,
@@ -161,7 +167,7 @@ export function pgImplementationStore(pool: Pool): ImplementationStore {
            pull_request = EXCLUDED.pull_request,
            updated_at = clock_timestamp()`,
         [run.jiraKey, run.run, run.workflowId, run.executionId, record.status, record.planSha256,
-          record.branch, record.detail, JSON.stringify(record.checkpoints), JSON.stringify(record.dependency),
+          record.baseRef, record.branch, record.detail, JSON.stringify(record.checkpoints), JSON.stringify(record.dependency),
           JSON.stringify(record.modelUsage), JSON.stringify(record.pullRequest)],
       );
       const stored = await read(run);

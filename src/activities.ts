@@ -273,6 +273,7 @@ export function createActivities(
           cancellationSignal: activity?.cancellationSignal,
           resume: existing ? {
             branch: existing.branch,
+            baseRef: existing.baseRef,
             checkpoints: existing.checkpoints,
             dependency: existing.dependency,
             modelUsage: existing.modelUsage,
@@ -287,6 +288,7 @@ export function createActivities(
             await implementationStore.save(run, {
               status: 'in-progress',
               planSha256: produced.record.planSha256,
+              baseRef: state.baseRef,
               branch: state.branch,
               detail: `${checkpoint.phase} TDD checkpoint recorded: ${checkpoint.status}`,
               checkpoints: { ...(latest?.checkpoints ?? {}), ...state.checkpoints },
@@ -308,6 +310,7 @@ export function createActivities(
         await implementationStore.save(run, {
           status: result.status,
           planSha256: produced.record.planSha256,
+          baseRef: result.baseRef,
           branch: result.branch,
           detail: result.detail,
           checkpoints: result.checkpoints,
@@ -326,6 +329,7 @@ export function createActivities(
         await implementationStore.save(run, {
           status: 'failed',
           planSha256: produced.record.planSha256,
+          baseRef: latest?.baseRef ?? existing?.baseRef ?? null,
           branch: latest?.branch ?? existing?.branch ?? null,
           detail,
           checkpoints: latest?.checkpoints ?? existing?.checkpoints ?? {},
@@ -345,6 +349,7 @@ export function createActivities(
         await implementationStore.save(run, {
           status: 'failed',
           planSha256: latest.planSha256,
+          baseRef: latest.baseRef,
           branch: latest.branch,
           detail,
           checkpoints: latest.checkpoints,

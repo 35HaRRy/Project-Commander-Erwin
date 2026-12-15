@@ -65,4 +65,4 @@ When the worker runs in Compose, repository and workspace paths must be mounted 
 
 ## Retry behavior
 
-Implementation state is persisted after every TDD checkpoint. An Activity or worker retry reuses the same Run workspace, checkpoints, dependency state, model usage, branch and PR state instead of repeating completed work. A retry after a commit but before PR creation recognizes the existing committed branch and only completes the push/PR portion. A retry after dependency approval resumes without rerunning either TDD prompt when both checkpoints are already stored.
+Implementation state is persisted after every TDD checkpoint. An Activity or worker retry reuses the same pinned base commit, Run workspace, checkpoints, dependency state, model usage, branch and PR state instead of repeating completed work. A retry after a commit but before PR creation recognizes the existing committed branch and only completes the push/PR portion. A retry after dependency approval resumes without rerunning either TDD prompt when both checkpoints are already stored.

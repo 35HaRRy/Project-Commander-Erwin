@@ -48,6 +48,7 @@ export interface NativeImplementationInput {
   cancellationSignal?: AbortSignal;
   resume?: {
     branch?: string | null;
+    baseRef?: string | null;
     checkpoints?: Partial<Record<ImplementationCheckpointPhase, ImplementationCheckpoint>>;
     dependency?: ImplementationDependencyState;
     modelUsage?: Record<string, unknown>;
@@ -91,6 +92,7 @@ export interface NativeImplementationOptions {
       checkpoints: Partial<Record<ImplementationCheckpointPhase, ImplementationCheckpoint>>;
       modelUsage: Record<string, unknown>;
       branch: string;
+      baseRef: string;
     },
   ) => Promise<void> | void;
   now?: () => Date;
@@ -100,6 +102,7 @@ export interface NativeImplementationResult {
   status: 'succeeded' | 'dependency-approval-required' | 'rejected';
   detail: string;
   branch: string;
+  baseRef: string;
   commitSha: string | null;
   checkpoints: Partial<Record<ImplementationCheckpointPhase, ImplementationCheckpoint>>;
   dependency: ImplementationDependencyState;
@@ -724,7 +727,8 @@ export async function runNativeImplementation(
     throw new ImplementationError('The project does not permit anthropic for Claude Code implementation', 'ImplementerProviderNotPermitted');
   }
   const now = options.now?.() ?? new Date();
-  const baseRef = await gitOutput(resolve(input.repositoryPath), ['rev-parse', `${input.ref ?? 'HEAD'}^{commit}`], 'The implementation base ref does not resolve to a commit');
+  const configuredBaseRef = await gitOutput(resolve(input.repositoryPath), ['rev-parse', `${input.ref ?? 'HEAD'}^{commit}`], 'The implementation base ref does not resolve to a commit');
+  const baseRef = input.resume?.baseRef ?? configuredBaseRef;
   const branch = input.resume?.branch ?? implementationBranch(input.run.jiraKey, input.run.run);
   assertBranchPolicy(branch, input);
   const workspace = await prepareWorkspace(input, baseRef, branch);
@@ -756,6 +760,7 @@ export async function runNativeImplementation(
       checkpoints: structuredClone(checkpoints),
       modelUsage: { ...usage, sessions: structuredClone(usage.sessions) },
       branch,
+      baseRef,
     });
   }
 
@@ -794,6 +799,7 @@ export async function runNativeImplementation(
         status: 'dependency-approval-required',
         detail: `New dependencies require human approval: ${newDependencies.map((item) => `${item.name} (${item.manifest})`).join(', ')}`,
         branch,
+        baseRef,
         commitSha: null,
         checkpoints,
         dependency,
@@ -807,6 +813,7 @@ export async function runNativeImplementation(
         status: 'rejected',
         detail: `New dependencies were rejected by ${approval.actor}: ${approval.reason ?? ''}`,
         branch,
+        baseRef,
         commitSha: null,
         checkpoints,
         dependency,
@@ -836,6 +843,7 @@ export async function runNativeImplementation(
     status: 'succeeded',
     detail: `Native implementation opened PR #${pullRequest.number} with red/green TDD evidence`,
     branch,
+    baseRef,
     commitSha,
     checkpoints,
     dependency,

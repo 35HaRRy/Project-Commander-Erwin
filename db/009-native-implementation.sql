@@ -10,6 +10,7 @@ CREATE TABLE implementation_runs (
         'in-progress', 'dependency-approval-required', 'succeeded', 'failed', 'rejected'
     )),
     plan_sha256 text NOT NULL CHECK (plan_sha256 ~ '^[a-f0-9]{64}$'),
+    base_ref text CHECK (base_ref IS NULL OR base_ref ~ '^([a-f0-9]{40}|[a-f0-9]{64})$'),
     branch text CHECK (branch IS NULL OR length(branch) BETWEEN 1 AND 255),
     detail text NOT NULL DEFAULT '',
     checkpoints jsonb NOT NULL DEFAULT '{}'::jsonb,
@@ -22,5 +23,5 @@ CREATE TABLE implementation_runs (
 );
 
 GRANT SELECT, INSERT ON implementation_runs TO event_writer;
-GRANT UPDATE (status, branch, detail, checkpoints, dependency, model_usage, pull_request, updated_at) ON implementation_runs TO event_writer;
+GRANT UPDATE (status, branch, detail, checkpoints, dependency, model_usage, pull_request, base_ref, updated_at) ON implementation_runs TO event_writer;
 GRANT SELECT ON implementation_runs TO event_reader;

@@ -277,6 +277,59 @@ test('a new dependency requires human approval before commit and PR creation', a
   assert.equal(approved.dependency.approval.actor, 'supervisor');
 });
 
+
+test('dependency approval resumes against the pinned base after the base branch advances', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const verify = verification();
+  const pr = prClient();
+  const dependencyWrites = {
+    red: writes.red,
+    green: {
+      writes: [
+        ...writes.green.writes,
+        {
+          path: 'package.json',
+          content: JSON.stringify({ name: 'native-fixture', dependencies: { 'left-pad': '1.3.0' } }, null, 2) + '\n',
+        },
+      ],
+      text: 'implemented with a dependency',
+    },
+  };
+  const input = inputFor(repo, workspaceRoot, dependencyWrites);
+  input.plan = planRecord(['src/feature.js', 'test/feature.test.js', 'package.json']);
+  const first = await runNativeImplementation(input, {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  });
+  assert.equal(first.status, 'dependency-approval-required');
+
+  await writeFile(join(repo, 'unrelated.txt'), 'base advanced\n');
+  git(repo, ['add', 'unrelated.txt']);
+  git(repo, ['commit', '-q', '-m', 'advance master']);
+
+  const approved = await runNativeImplementation({
+    ...input,
+    dependencyApproval: {
+      actor: 'supervisor',
+      action: 'approve',
+      gate: 'dependency-approval',
+      revision: first.dependency.fingerprint,
+      decidedAt: new Date().toISOString(),
+    },
+    resume: { ...first, baseRef: first.baseRef },
+  }, {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  });
+  assert.equal(approved.status, 'succeeded');
+  assert.equal(approved.baseRef, first.baseRef);
+  assert.equal(pr.state.createAttempts, 1);
+});
+
 test('rejected dependency approval ends implementation before commit and PR creation', async () => {
   const { runNativeImplementation } = await import('../dist/implementation.js');
   const repo = await repository();

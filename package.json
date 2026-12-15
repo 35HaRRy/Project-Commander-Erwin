@@ -3,9 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "commonjs",
-  "engines": {
-    "node": ">=24"
-  },
+  "engines": { "node": ">=24" },
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",

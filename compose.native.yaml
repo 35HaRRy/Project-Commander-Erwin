@@ -3,8 +3,5 @@ services:
     user: root
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ${IMPLEMENTATION_REPOSITORY_HOST_PATH:?Set IMPLEMENTATION_REPOSITORY_HOST_PATH to the host checkout to implement}:/implementation-repository
-      - implementation-workspaces:/implementation-workspaces
-
-volumes:
-  implementation-workspaces:
+      - ${IMPLEMENTATION_REPOSITORY_HOST_PATH:?Set IMPLEMENTATION_REPOSITORY_HOST_PATH to the host checkout to implement}:${IMPLEMENTATION_REPOSITORY_HOST_PATH}
+      - ${IMPLEMENTATION_WORKSPACE_HOST_PATH:?Set IMPLEMENTATION_WORKSPACE_HOST_PATH to a host directory for native workspaces}:${IMPLEMENTATION_WORKSPACE_HOST_PATH}

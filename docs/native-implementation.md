@@ -61,12 +61,13 @@ PC_ERWIN_CREDENTIAL_BROKER_COMMAND=/usr/local/bin/pc-erwin-credential-broker
 
 `CLAUDE_CODE_IMPLEMENTER_ACP_ARGS` and `IMPLEMENTATION_PROTECTED_BRANCHES` are JSON string arrays. `CLAUDE_CODE_IMPLEMENTER_ACP_ENV` is a comma-separated allowlist; only those environment variables are passed to the implementer process. If implementer-specific ACP values are absent, the worker falls back to the shared `CLAUDE_CODE_ACP_COMMAND`, `CLAUDE_CODE_ACP_ARGS` and `CLAUDE_CODE_ACP_ENV` values. `IMPLEMENTATION_PROTECTED_BRANCHES` defaults to the GitHub base branch.
 
-When the worker runs in Compose, use the opt-in native override. It supplies Docker daemon access and the fixed repository/workspace mounts required by the implementer; the socket is host-Docker control, so it is not mounted by the default simulation stack:
+When the worker runs in Compose, use the opt-in native override. It supplies Docker daemon access and mounts the repository/workspace at identical host and container paths so nested sandbox containers can bind them; the socket is host-Docker control, so it is not mounted by the default simulation stack:
 
 ```sh
 export IMPLEMENTATION_REPOSITORY_HOST_PATH=/absolute/host/checkout
-export IMPLEMENTATION_REPOSITORY_PATH=/implementation-repository
-export IMPLEMENTATION_WORKSPACE_ROOT=/implementation-workspaces
+export IMPLEMENTATION_REPOSITORY_PATH="$IMPLEMENTATION_REPOSITORY_HOST_PATH"
+export IMPLEMENTATION_WORKSPACE_HOST_PATH=/absolute/host/native-workspaces
+export IMPLEMENTATION_WORKSPACE_ROOT="$IMPLEMENTATION_WORKSPACE_HOST_PATH"
 docker compose -f compose.yaml -f compose.native.yaml up --build --wait
 ```
 

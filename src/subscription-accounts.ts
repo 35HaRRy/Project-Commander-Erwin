@@ -186,6 +186,9 @@ export async function registerSubscriptionAccounts(
           },
         },
       },
+      preValidation: async (request) => {
+        if (request.body === undefined) request.body = {};
+      },
     },
     async (request, reply) => {
       const input = await store.readForValidation(request.params.accountId);

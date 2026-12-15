@@ -298,7 +298,7 @@ export function pgSubscriptionStore(pool: Pool) {
       return transact(pool, async (client) => {
         const { rows } = await client.query<AccountRow>(
           `UPDATE subscription_accounts SET
-             connection_state = $2,
+             connection_state = CASE WHEN connection_state = 'disconnected' THEN connection_state ELSE $2 END,
              validation_status = $2,
              capabilities = $3::jsonb,
              validation_sample = $4::jsonb,

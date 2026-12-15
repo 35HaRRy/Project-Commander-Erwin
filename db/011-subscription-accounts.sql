@@ -52,6 +52,7 @@ CREATE INDEX IF NOT EXISTS subscription_account_validations_account
     ON subscription_account_validations (account_id, validated_at DESC);
 
 GRANT SELECT ON subscription_accounts TO event_reader;
+GRANT SELECT ON subscription_accounts TO event_writer;
 GRANT SELECT, INSERT, UPDATE, DELETE ON subscription_accounts TO control_writer;
 GRANT SELECT ON subscription_account_validations TO event_reader;
 GRANT SELECT, INSERT ON subscription_account_validations TO control_writer;

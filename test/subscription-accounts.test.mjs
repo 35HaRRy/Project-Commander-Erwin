@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const baseUrl = process.env.SIMULATION_URL ?? 'http://127.0.0.1:3000';
 const suffix = randomInt(1, 1_000_000_000);
@@ -87,6 +88,8 @@ test('connect, test, disconnect, reconnect, referenced removal and same-provider
   assert.match(account.capabilities.quota.detail, /does not expose provider account quota/i);
   assert.equal(account.capabilities.sessionUsage.status, 'supported');
   assert.deepEqual(account.validation.unavailableReasons, []);
+  assert.equal(psql(`SELECT count(*) FROM subscription_account_validations WHERE account_id = '${account.accountId}'`), '1');
+  assert.equal(psql(`SELECT count(*) FROM subscription_account_validations WHERE account_id = '${account.accountId}' AND report ? 'log'`), '0');
 
   const tested = await request(`/subscription-accounts/${account.accountId}/test`, {});
   assert.equal(tested.status, 200, JSON.stringify(tested.body));
@@ -189,7 +192,10 @@ test('provider-managed sign-in and sign-out revalidate and disconnect the linked
   assert.ok(created.body.capabilities.authentication.methods.some(({ id, type }) => id === 'agent-login' && type === 'agent'));
   assert.equal(created.body.capabilities.authentication.logout, 'supported');
 
-  const signedIn = await request(`/subscription-accounts/${created.body.accountId}/sign-in`, {});
+  const noBodyResponse = await fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/sign-in`, {
+    method: 'POST', signal: AbortSignal.timeout(10_000),
+  });
+  const signedIn = { status: noBodyResponse.status, body: await noBodyResponse.json() };
   assert.equal(signedIn.status, 200, JSON.stringify(signedIn.body));
   assert.equal(signedIn.body.providerAuthentication.status, 'completed');
   assert.equal(signedIn.body.account.connectionState, 'available');
@@ -201,6 +207,47 @@ test('provider-managed sign-in and sign-out revalidate and disconnect the linked
   assert.equal(signedOut.status, 200, JSON.stringify(signedOut.body));
   assert.equal(signedOut.body.providerSignOut.status, 'completed');
   assert.equal(signedOut.body.account.connectionState, 'disconnected');
+});
+
+
+test('a validation already in flight cannot reconnect a disconnected account', async () => {
+  copyFixture();
+  const progressPath = `/tmp/fake-acp-slow-${suffix}`;
+  const alias = `slow-${suffix}@example.test`;
+  const created = await request('/subscription-accounts', connectionPayload(alias, {
+    args: [fixture, 'slow-validation', '/dev/null', progressPath],
+  }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.connectionState, 'available');
+  compose('exec', '-T', 'api', 'rm', '-f', progressPath);
+
+  const pendingValidation = fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/test`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+    signal: AbortSignal.timeout(10_000),
+  });
+  let promptStarted = false;
+  for (let attempt = 0; attempt < 50 && !promptStarted; attempt += 1) {
+    try {
+      compose('exec', '-T', 'api', 'test', '-f', progressPath);
+      promptStarted = true;
+    } catch {
+      await delay(100);
+    }
+  }
+  assert.equal(promptStarted, true, 'slow validation did not reach the sample prompt');
+
+  const disconnected = await request(`/subscription-accounts/${created.body.accountId}/disconnect`, {
+    actor: 'operator@example.test',
+    reason: 'race test',
+  });
+  assert.equal(disconnected.status, 200, JSON.stringify(disconnected.body));
+  const response = await pendingValidation;
+  const tested = { status: response.status, body: await response.json() };
+  assert.equal(tested.status, 200, JSON.stringify(tested.body));
+  assert.equal(tested.body.connectionState, 'disconnected');
+  assert.equal(tested.body.validation.status, 'available');
 });
 
 test('rejects credential-shaped connection configuration without storing it', async () => {

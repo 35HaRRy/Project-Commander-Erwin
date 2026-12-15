@@ -10,6 +10,7 @@ const nullCapabilities = profile === 'null-capabilities';
 const apiAccount = profile === 'api-account';
 const spawnError = profile === 'spawn-error';
 const promptAuthError = profile === 'prompt-auth-error';
+const slowValidation = profile === 'slow-validation';
 const modelAccessDenied = profile === 'model-access-denied';
 const pendingPermissions = new Map();
 const pendingHostRequests = new Map();
@@ -80,8 +81,12 @@ function finishPermissionRequest(message) {
     rpcError(pending.promptId, -32001, 'authentication_required');
     return;
   }
-  sessionUpdate(pending.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });
-  result(pending.promptId, { stopReason: profile === 'max-tokens' ? 'max_tokens' : 'end_turn' });
+  const complete = () => {
+    sessionUpdate(pending.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });
+    result(pending.promptId, { stopReason: profile === 'max-tokens' ? 'max_tokens' : 'end_turn' });
+  };
+  if (slowValidation) setTimeout(complete, 1_000);
+  else complete();
 }
 
 function handle(message) {
@@ -164,6 +169,7 @@ function handle(message) {
   }
   if (message.method === 'session/prompt') {
     const sessionId = message.params.sessionId;
+    if (slowValidation && process.argv[4]) writeFileSync(process.argv[4], 'prompt started\n');
     if (profile === 'planner-hang') return;
     if (profile.startsWith('implementer')) {
       const promptText = message.params.prompt?.map((part) => part.text ?? '').join('\n') ?? '';

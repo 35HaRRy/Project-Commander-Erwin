@@ -261,10 +261,12 @@ export function accountModelSelectionValue(account: AssignmentAccountEvidence, m
   const exact = entries.find((entry) => typeof entry.value === 'string' && entry.value.toLowerCase() === target);
   if (exact && typeof exact.value === 'string') return exact.value;
   if (account.provider !== 'claude-code') return null;
-  const family = entries.find((entry) => [entry.value, entry.name, entry.description]
-    .filter((value): value is string => typeof value === 'string')
-    .some((value) => modelMentionedIn(value, target)));
-  return family && typeof family.value === 'string' ? family.value : null;
+  for (const field of ['value', 'name', 'description'] as const) {
+    const match = entries.find((entry) => typeof entry[field] === 'string'
+      && modelMentionedIn(entry[field] as string, target));
+    if (match && typeof match.value === 'string') return match.value;
+  }
+  return null;
 }
 
 export function accountSupportsModel(account: AssignmentAccountEvidence, model: string): boolean {

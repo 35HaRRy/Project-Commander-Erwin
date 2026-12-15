@@ -152,6 +152,15 @@ test('decision-table model evidence uses exact Codex model ids and Claude family
     account('claude-code', [{ value: 'claude-opus-4-6', name: 'Opus 4.6' }]),
     'Opus',
   ), true);
+
+  const { accountModelSelectionValue } = await import('../dist/agent-assignments.js');
+  assert.equal(accountModelSelectionValue(
+    account('claude-code', [
+      { value: 'claude-sonnet-4-5', description: 'Use instead of Opus for routine work' },
+      { value: 'claude-opus-4-6', name: 'Claude 4.6' },
+    ]),
+    'Opus',
+  ), 'claude-opus-4-6');
 });
 
 test('ACP planner selects the pinned model before prompting and fails closed when selection is unsupported', async () => {

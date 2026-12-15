@@ -186,6 +186,22 @@ test('runs environment setup, maintenance and build in a reusable isolated workt
   assert.equal(lines(join(first.workspace.path, '.maintenance-count')), 2);
 });
 
+test('blocks a reused workspace when the requested ref no longer matches its checkout', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  const first = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(first.status, 'succeeded', JSON.stringify(first.prerequisites));
+
+  writeFileSync(join(fixture.repository, 'second-change.txt'), 'new revision\n');
+  git(fixture.repository, 'add', 'second-change.txt');
+  git(fixture.repository, 'commit', '-qm', 'advance fixture revision');
+  const retry = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(retry.status, 'blocked');
+  assert.equal(retry.prerequisites[0].code, 'workspace-ref-mismatch');
+  assert.equal(retry.steps.length, 0);
+});
+
 test('reports initialize as not-run when the project has no initialize instructions', async (t) => {
   const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build', { initialize: false });
   const { runIsolatedBuild } = await builder();

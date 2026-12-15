@@ -849,6 +849,8 @@ async function git(repositoryPath: string, args: string[]): Promise<ProcessResul
   return runProcess('git', ['-C', repositoryPath, ...args], { timeoutMs: 20_000, maxOutput: 100_000 });
 }
 
+class WorkspaceRefMismatchError extends Error {}
+
 async function ensureWorktree(repositoryPath: string, worktree: string, ref: string): Promise<{ reused: boolean; head: string }> {
   if (await pathExists(worktree)) {
     const top = await git(worktree, ['rev-parse', '--show-toplevel']);
@@ -861,6 +863,11 @@ async function ensureWorktree(repositoryPath: string, worktree: string, ref: str
     }
     const head = await git(worktree, ['rev-parse', 'HEAD']);
     if (head.code !== 0) throw new Error('The existing worktree does not have a readable HEAD.');
+    const expected = await git(repositoryPath, ['rev-parse', `${ref}^{commit}`]);
+    if (expected.code !== 0) throw new Error(`The requested ref ${ref} does not resolve to a commit.`);
+    if (head.stdout.trim() !== expected.stdout.trim()) {
+      throw new WorkspaceRefMismatchError(`The existing worktree is at ${head.stdout.trim()}, but ${ref} resolves to ${expected.stdout.trim()}.`);
+    }
     return { reused: true, head: head.stdout.trim() };
   }
   const added = await git(repositoryPath, ['worktree', 'add', '--detach', worktree, ref]);
@@ -1252,10 +1259,13 @@ export async function runIsolatedBuild(
     try {
       worktree = await ensureWorktree(resolve(input.repositoryPath), paths.worktree, input.ref ?? 'HEAD');
     } catch (error) {
+      const mismatch = error instanceof WorkspaceRefMismatchError;
       report.prerequisites.push(prerequisite(
-        'worktree-preparation-failed',
+        mismatch ? 'workspace-ref-mismatch' : 'worktree-preparation-failed',
         error instanceof Error ? error.message : String(error),
-        'Repair or remove the damaged workspace, then retry; existing work is never overwritten implicitly.',
+        mismatch
+          ? 'Use a new Run or explicitly clean the workspace before building a different revision; existing work is never overwritten implicitly.'
+          : 'Repair or remove the damaged workspace, then retry; existing work is never overwritten implicitly.',
       ));
       await finalizeEvidence(report, paths.evidenceDirectory, null);
       return report;

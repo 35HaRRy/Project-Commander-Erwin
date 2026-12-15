@@ -163,18 +163,21 @@ function hierarchy(input: SimulationBudget | undefined, jiraKey: string) {
       accountId: accountId(budget.globalAccountId, 'globalAccountId'),
       parentAccountId: null,
       ceilingMicros: micros(budget.globalCeilingMicros, 'globalCeilingMicros'),
+      ceilingConfigured: input?.globalCeilingMicros !== undefined,
     },
     {
       scope: 'project' as const,
       accountId: accountId(budget.projectAccountId, 'projectAccountId'),
       parentAccountId: accountId(budget.globalAccountId, 'globalAccountId'),
       ceilingMicros: micros(budget.projectCeilingMicros, 'projectCeilingMicros'),
+      ceilingConfigured: input?.projectCeilingMicros !== undefined,
     },
     {
       scope: 'task' as const,
       accountId: taskAccountId(jiraKey),
       parentAccountId: accountId(budget.projectAccountId, 'projectAccountId'),
       ceilingMicros: micros(budget.taskCeilingMicros, 'taskCeilingMicros'),
+      ceilingConfigured: input?.taskCeilingMicros !== undefined,
     },
   ];
   if (new Set(rows.map((row) => row.accountId)).size !== rows.length) throw new BudgetInputError('Budget account IDs must be distinct');
@@ -335,7 +338,7 @@ async function lockChain(client: PoolClient, rows: ReturnType<typeof hierarchy>)
   for (const row of rows) {
     const current = await lockAccount(client, row.accountId);
     if (current.scope !== row.scope || current.parent_account_id !== row.parentAccountId
-      || numberValue(current.ceiling_micros) !== row.ceilingMicros) {
+      || (row.ceilingConfigured && numberValue(current.ceiling_micros) !== row.ceilingMicros)) {
       throw new BudgetInputError(`Budget account ${row.accountId} already exists with different scope, parent, or ceiling`);
     }
     locked.push(current);

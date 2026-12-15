@@ -112,6 +112,27 @@ try {
   assert.equal(globalBlocked.status, 'blocked');
   assert.equal(globalBlocked.blockedScope, 'global');
 
+  const reopenedKey = `REOPEN-${suffix}`;
+  const customBudget = { ...budget, taskCeilingMicros: 1_500 };
+  const customFirst = await store.reserveStep({
+    run: { ...run, jiraKey: reopenedKey }, stepNumber: 1, step: 'intake', estimatedCostMicros: 100, budget: customBudget,
+  });
+  assert.equal(customFirst.status, 'reserved');
+  const reopenedWithoutOverride = await store.reserveStep({
+    run: { ...run, jiraKey: reopenedKey, run: 2, executionId: randomUUID() },
+    stepNumber: 1, step: 'intake', estimatedCostMicros: 100,
+    budget: {
+      globalAccountId: budget.globalAccountId,
+      projectAccountId: budget.projectAccountId,
+    },
+  });
+  assert.equal(reopenedWithoutOverride.status, 'reserved');
+  await assert.rejects(store.reserveStep({
+    run: { ...run, jiraKey: reopenedKey, run: 3, executionId: randomUUID() },
+    stepNumber: 1, step: 'intake', estimatedCostMicros: 100,
+    budget: { ...customBudget, taskCeilingMicros: 2_000 },
+  }), /different scope, parent, or ceiling/);
+
   for (let round = 0; round < 10; round += 1) {
     const concurrentTasks = await Promise.all(['A', 'B'].map((letter) => store.reserveStep({
       run: { ...run, jiraKey: `CONCURRENT-${suffix}-${round}-${letter}`, executionId: randomUUID() },

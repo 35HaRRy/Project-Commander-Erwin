@@ -192,6 +192,9 @@ function providerConfigHome(value: unknown, name: string): string | undefined {
   const text = optionalString(value, name, 2000);
   if (text === undefined) return undefined;
   if (!posix.isAbsolute(text)) throw new Error(`${name} must be an absolute path inside the provider execution environment.`);
+  if (text.split('/').includes('..')) {
+    throw new Error(`${name} must not contain parent traversal; use the canonical provider credential-store path.`);
+  }
   const normalized = posix.normalize(text);
   return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
 }

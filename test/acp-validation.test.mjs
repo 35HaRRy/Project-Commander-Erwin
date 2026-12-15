@@ -403,6 +403,21 @@ test('provider child environments use an explicit nonsecret allowlist and isolat
   assert.equal('DATABASE_URL' in paid, false);
 });
 
+test('config homes are canonical absolute paths without parent traversal', async () => {
+  const { parseAgentConnectionValidationConfig } = await validator();
+  const directory = '/tmp/erwin-config-home-parse';
+  const parsed = parseAgentConnectionValidationConfig({
+    connections: [connection('claude-code', directory, { configHome: '/tmp//credential-store/' })],
+  });
+  assert.equal(parsed.connections[0]?.configHome, '/tmp/credential-store');
+  assert.throws(() => parseAgentConnectionValidationConfig({
+    connections: [connection('claude-code', directory, { configHome: 'relative/store' })],
+  }), /must be an absolute path/);
+  assert.throws(() => parseAgentConnectionValidationConfig({
+    connections: [connection('claude-code', directory, { configHome: '/tmp/link/../other-store' })],
+  }), /must not contain parent traversal/);
+});
+
 test('CLI validates a configuration, atomically records dated results and exits nonzero when unavailable', async (t) => {
   const directory = workspace(t);
   const configPath = join(directory, 'connections.json');

@@ -38,7 +38,15 @@ Every simulated step is wrapped in a budget reservation before dispatch and a se
 curl -fsS http://127.0.0.1:3000/tasks/DEMO-123/budget
 ```
 
-The response shows the task, project and global ceilings, reserved and spent micro-USD, committed total, 80% warning state, per-step reservations, recorded budget decisions, and historical 80% warnings. A Task-level shortfall blocks dispatch until the supervisor explicitly approves or refuses an increase through the human-decision path; parent project/global ceilings remain hard limits. Simulation input may override ceilings, token usage, price, the approval evidence link and the requested approval increase under the optional `budget` field. The defaults are deliberately small simulated values and do not represent a real provider invoice.
+The response shows the task, project and global ceilings, reserved and spent micro-USD, committed total, 80% warning state, per-step reservations, recorded budget decisions, and historical 80% warnings. A Task-level shortfall blocks dispatch until the supervisor explicitly approves or refuses an increase through the human-decision path; parent project/global ceilings remain hard limits. Simulation input may override ceilings, token usage, price, the approval evidence link and the requested approval increase under the optional `budget` field. When actual usage is configured, the reservation covers the larger of the estimate and that known actual usage so parent ceilings cannot be exceeded by a declared cost. The defaults are deliberately small simulated values and do not represent a real provider invoice.
+
+For an existing local simulation database, apply the new table migration before starting the updated stack. Fresh volumes run it automatically:
+
+```sh
+docker compose up -d --wait postgres
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
+  -f /docker-entrypoint-initdb.d/006-budgets.sql
+```
 
 ## Rehearse a worker crash and replay
 

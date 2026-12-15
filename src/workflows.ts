@@ -15,6 +15,8 @@ import type { ReadinessAssessment } from './readiness';
 import type { TriageOutcome } from './triage';
 import type { DependencyChange } from './implementation-store';
 import type { NativeImplementationResult } from './implementation';
+import { triageTaskForScheduledFiles } from './scheduler-scope';
+import type { SchedulerTerminalOutcome } from './task-scheduler';
 
 const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -42,6 +44,11 @@ const { runSimulatedVerification, verifyNativeChange } = proxyActivities<ReturnT
   startToCloseTimeout: '2 hours',
   heartbeatTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { finishScheduledRun, startScheduledRun } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumInterval: '1 minute' },
 });
 
 const { notifyVerificationEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
@@ -318,7 +325,9 @@ async function runBudgetedStep(
       if (!planning.clarity) {
         throw ApplicationFailure.nonRetryable('The clarity gate did not produce a planning context', 'PlanningContextMissing');
       }
-      const produced = await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity);
+      const produced = input.schedulerCapacity?.plannedFiles
+        ? await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity.plannedFiles)
+        : await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity);
       let approval: DecisionOutcome | undefined;
       if (planning.triageOutcome?.risk.requiresPlanApproval === true) {
         if (!supervisor) {
@@ -427,7 +436,7 @@ async function runBudgetedStep(
       return { status: approved ? 'continue' : 'rejected' };
     }
 
-    const output = await simulateStep(identity, index, step, scenario, input.task, input.plan);
+    const output = await simulateStep(identity, index, step, scenario, triageTaskForScheduledFiles(input.task, input.schedulerCapacity?.plannedFiles), input.plan);
     await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
     return { status: 'continue', triageOutcome: output?.triageOutcome };
   } catch (error) {
@@ -450,7 +459,7 @@ async function runUnbudgetedStep(
     await finishSimulatedDecision(identity, index, decision);
     return decision.action === 'reject' ? 'rejected' : 'continue';
   }
-  await simulateStep(identity, index, step, input.scenario ?? 'success', input.task, input.plan);
+  await simulateStep(identity, index, step, input.scenario ?? 'success', triageTaskForScheduledFiles(input.task, input.schedulerCapacity?.plannedFiles), input.plan);
   return 'continue';
 }
 
@@ -465,7 +474,11 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const planning: PlanningState = {};
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
+  let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
   try {
+    if (input.schedulerCapacity) {
+      await startScheduledRun(identity, input.schedulerCapacity.leaseToken);
+    }
     for (const [index, step] of steps.entries()) {
       const stepNumber = index + 1;
       currentStepNumber = stepNumber;
@@ -477,9 +490,13 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
       if (execution.plan) planning.plan = execution.plan;
       if (execution.implementation) planning.implementation = execution.implementation;
-      if (execution.status === 'rejected') return;
+      if (execution.status === 'rejected') {
+        schedulerOutcome = 'failed';
+        return;
+      }
     }
   } catch (error) {
+    schedulerOutcome = isCancellation(error) ? 'cancelled' : 'failed';
     if (isCancellation(error)) {
       await CancellationScope.nonCancellable(async () => {
         await cleanupCancelledRun(identity, currentStepNumber, currentStep, input.budget, input.scenario ?? 'success');
@@ -490,6 +507,12 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       });
     }
     throw error;
+  } finally {
+    if (input.schedulerCapacity) {
+      await CancellationScope.nonCancellable(async () => {
+        await finishScheduledRun(identity, input.schedulerCapacity!.leaseToken, schedulerOutcome, `Lead workflow finished as ${schedulerOutcome}`);
+      });
+    }
   }
 }
 

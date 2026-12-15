@@ -9,7 +9,7 @@ import { TriageRoutingError } from './triage';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import { createTriageRunner, pgTriageStore } from './triage-store';
 import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment } from './readiness';
-import { assertPlanUsesStandards, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
+import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
 import {
@@ -24,6 +24,8 @@ import { ImplementerCancelledError } from './claude-implementer';
 import { pgImplementationStore } from './implementation-store';
 import { createIndependentReviewActivities, type IndependentReviewActivityConfig } from './independent-review-activities';
 import { createVerificationActivities, type VerificationActivityConfig } from './verification-activities';
+import { pgTaskSchedulerStore } from './task-scheduler-store';
+import type { SchedulerTerminalOutcome } from './task-scheduler';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -145,6 +147,7 @@ export function createActivities(
       task: SimulatedTaskInput | undefined,
       planFixture: SimulatedPlanInput | undefined,
       clarity: { assessment: ReadinessAssessment; decision?: DecisionOutcome },
+      requiredFiles?: string[],
     ) {
       await recordStart(pool, run, index, 'plan');
       const activity = currentActivityContext();
@@ -169,7 +172,7 @@ export function createActivities(
         const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: stored.plan.subtasks });
         return { record: stored, reassessment } satisfies ProducedTaskPlan;
       }
-      const input = { jiraKey: run.jiraKey, task, standards, clarity: resolution, planFixture };
+      const input = { jiraKey: run.jiraKey, task, standards, clarity: resolution, planFixture, requiredFiles };
       let plan;
       let plannerMode: 'acp' | 'simulated' = 'simulated';
       try {
@@ -193,7 +196,7 @@ export function createActivities(
         } else {
           plan = createTaskPlan(input);
         }
-        plan = assertPlanUsesStandards(plan, standards);
+        plan = assertTaskPlanUsesRequiredFiles(assertPlanUsesStandards(plan, standards), requiredFiles);
       } catch (error) {
         if (error instanceof PlannerCancelledError) throw error;
         const message = error instanceof Error ? error.message : String(error);
@@ -393,6 +396,16 @@ export function createActivities(
     },
     async recordUnstartedStepFailure(run: RunIdentity, index: number, step: Step, detail: string) {
       await recordUnstartedFailure(pool, run, index, step, detail);
+    },
+    async startScheduledRun(run: RunIdentity, leaseToken: string) {
+      const store = pgTaskSchedulerStore(pool);
+      if (await store.markStarted(run, leaseToken, run.executionId)) return;
+      const task = await store.readTask(run);
+      if (task?.status === 'running' && task.executionId === run.executionId && task.leaseToken === leaseToken) return;
+      throw ApplicationFailure.nonRetryable('Scheduled Task lease is stale or missing', 'SchedulerLeaseStale');
+    },
+    async finishScheduledRun(run: RunIdentity, leaseToken: string, outcome: SchedulerTerminalOutcome, reason?: string) {
+      await pgTaskSchedulerStore(pool).finishLease(run, leaseToken, outcome, reason);
     },
     async startSimulatedDecision(run: RunIdentity, index: number) {
       await recordStart(pool, run, index, 'human-approval');

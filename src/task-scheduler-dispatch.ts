@@ -1,0 +1,125 @@
+import {
+  Client, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
+} from '@temporalio/client';
+import { taskQueue, workflowIdFor, type RunKey, type Simulation } from './contracts';
+import type { pgCancellationStore } from './cancellation-store';
+import type { SchedulerDispatcher, SchedulerExecutionProbe } from './task-scheduler-api';
+import { SchedulerPermanentDispatchError, type SchedulerTask } from './task-scheduler';
+import type { lead } from './workflows';
+
+export interface TaskSchedulerDispatcherOptions {
+  temporal: Client;
+  cancellationStore: ReturnType<typeof pgCancellationStore>;
+  supervisor?: string;
+  decisionEvidenceBaseUrl?: string;
+}
+
+type ScheduledDispatch = { type: 'simulated'; input: Record<string, unknown> };
+
+function object(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function runKey(value: unknown, name: string): RunKey {
+  if (!object(value) || typeof value.jiraKey !== 'string' || typeof value.run !== 'number') {
+    throw new SchedulerPermanentDispatchError(`Scheduled dispatch ${name} requires jiraKey and run`);
+  }
+  return { jiraKey: value.jiraKey, run: value.run };
+}
+
+function dispatchFor(task: SchedulerTask): ScheduledDispatch {
+  const dispatch = task.payload.dispatch;
+  if (!object(dispatch) || dispatch.type !== 'simulated') {
+    throw new SchedulerPermanentDispatchError('Scheduled Task payload requires dispatch.type simulated');
+  }
+  const input = dispatch.input;
+  const key = runKey(input, 'input');
+  if (key.jiraKey !== task.jiraKey || key.run !== task.run) {
+    throw new SchedulerPermanentDispatchError('Scheduled dispatch input must match the queued Task Run');
+  }
+  if (!object(input)) throw new SchedulerPermanentDispatchError('Simulated scheduled dispatch requires an input object');
+  return { type: 'simulated', input };
+}
+
+async function cancellationRace(
+  cancellationStore: TaskSchedulerDispatcherOptions['cancellationStore'],
+  key: RunKey,
+  executionId: string,
+  cancel: () => Promise<unknown>,
+): Promise<void> {
+  const racingCancellation = await cancellationStore.readCancellation(key);
+  if (!racingCancellation) return;
+  await cancellationStore.attachCancellationExecution(key, executionId);
+  try {
+    await cancel();
+  } catch (error) {
+    if (!(error instanceof WorkflowNotFoundError)) throw error;
+  }
+}
+
+export function createTaskSchedulerExecutionProbe(
+  options: Pick<TaskSchedulerDispatcherOptions, 'temporal'>,
+): SchedulerExecutionProbe {
+  return async (task) => {
+    try {
+      const handle = task.executionId
+        ? options.temporal.workflow.getHandle(workflowIdFor(task), task.executionId)
+        : options.temporal.workflow.getHandle(workflowIdFor(task));
+      const description = await handle.describe();
+      return description.status.name === 'RUNNING' || description.status.name === 'PAUSED' ? 'active' : 'terminal';
+    } catch (error) {
+      if (error instanceof WorkflowNotFoundError) return 'missing';
+      throw error;
+    }
+  };
+}
+
+export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOptions): SchedulerDispatcher {
+  return async (task) => {
+    const dispatch = dispatchFor(task);
+    if (await options.cancellationStore.readCancellation(task)) {
+      throw new Error('Scheduled Task already has a cancellation record');
+    }
+    if (await options.cancellationStore.unrecoveredKillSwitchForTask(task.jiraKey)) {
+      throw new Error('Scheduled Task requires deliberate per-Task recovery before dispatch');
+    }
+
+    const input = {
+      ...dispatch.input,
+      jiraKey: task.jiraKey,
+      run: task.run,
+      schedulerCapacity: { leaseToken: task.leaseToken ?? '', plannedFiles: [...task.plannedFiles] },
+    } as Simulation;
+    const supervisor = input.supervisor ?? options.supervisor;
+    const workflowId = workflowIdFor(input);
+    await options.cancellationStore.registerLeadDispatch({ jiraKey: input.jiraKey, run: input.run, workflowId });
+    let executionId: string;
+    let handle;
+    try {
+      handle = await options.temporal.workflow.start<typeof lead>('lead', {
+        args: supervisor ? [input, supervisor, options.decisionEvidenceBaseUrl] : [input],
+        taskQueue,
+        workflowId,
+        workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+        memo: { schedulerLeaseToken: task.leaseToken ?? '' },
+      });
+      executionId = handle.firstExecutionRunId;
+    } catch (error) {
+      if (!(error instanceof WorkflowExecutionAlreadyStartedError)) {
+        await options.cancellationStore.deleteLeadDispatch(input);
+        throw error;
+      }
+      handle = options.temporal.workflow.getHandle(workflowId);
+      const description = await handle.describe();
+      if (description.memo?.schedulerLeaseToken !== task.leaseToken) {
+        throw new SchedulerPermanentDispatchError('A Lead already exists for this Run without the current scheduler lease');
+      }
+      if (description.status.name !== 'RUNNING' && description.status.name !== 'PAUSED') {
+        throw new SchedulerPermanentDispatchError('A Lead already exists for this Run but is no longer active');
+      }
+      executionId = description.runId;
+    }
+    await cancellationRace(options.cancellationStore, input, executionId, () => handle.cancel());
+    return { executionId };
+  };
+}

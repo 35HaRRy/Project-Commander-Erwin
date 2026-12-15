@@ -8,7 +8,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src test",
-    "test": "npm run test:pilot && npm run test:triage && npm run test:budget && npm run test:acp-validation && npm run test:subscriptions && npm run test:isolated-build && npm run test:native-implementation && npm run test:verification && node --test test/native-compose.test.mjs && node --test test/jira-intake.test.mjs test/compose.test.mjs test/human-decision.test.mjs test/slack-decision.test.mjs test/clarity-planning.test.mjs test/claude-planner.test.mjs && npm run test:cancellation",
+    "test": "npm run test:pilot && npm run test:triage && npm run test:budget && npm run test:acp-validation && npm run test:subscriptions && npm run test:isolated-build && npm run test:native-implementation && npm run test:verification && node --test test/native-compose.test.mjs && node --test test/jira-intake.test.mjs test/compose.test.mjs test/human-decision.test.mjs test/slack-decision.test.mjs test/clarity-planning.test.mjs test/claude-planner.test.mjs && npm run test:cancellation && npm run test:scheduler",
     "test:pilot": "npm run build && node --test test/register-pilot.test.mjs test/project-lifecycle.test.mjs",
     "test:triage": "npm run build && node --test test/triage.test.mjs",
     "test:acp-validation": "npm run build && node --test test/acp-validation.test.mjs",
@@ -20,6 +20,7 @@
     "test:budget": "npm run build && node --test test/budget.test.mjs",
     "test:cancellation": "node --test test/cancellation.test.mjs test/maintenance.test.mjs test/project-lifecycle-compose.test.mjs",
     "posttest": "npm run test:independent-review",
+    "test:scheduler": "npm run build && node --test test/task-scheduler.test.mjs test/task-scheduler-compose.test.mjs",
     "test:verification": "npm run build && node --test test/verification.test.mjs",
     "test:independent-review": "npm run build && node --test test/independent-review.test.mjs"
   },

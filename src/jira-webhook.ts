@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { FastifyPluginAsync } from 'fastify';
 import type { RunKey } from './contracts';
+import type { JiraTaskStatus } from './task-scheduler';
 
 export const jiraKeyPattern = /^[A-Z][A-Z0-9_]+-[1-9][0-9]*$/;
 export const jiraFieldPattern = /^customfield_[1-9][0-9]*$/;
@@ -12,6 +13,30 @@ interface WebhookOptions {
   secret: string;
   runField: string;
   routeRun: (run: RunKey) => Promise<void>;
+  recordStatus?: (jiraKey: string, status: JiraTaskStatus, occurredAt?: Date) => Promise<void>;
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function jiraSchedulerStatus(value: unknown): JiraTaskStatus | null {
+  if (!object(value) || typeof value.name !== 'string') return null;
+  const name = value.name.trim().toLowerCase();
+  const category = object(value.statusCategory) && typeof value.statusCategory.key === 'string'
+    ? value.statusCategory.key
+    : '';
+  if (category === 'done') {
+    if (name.includes('cancel')) return 'cancelled';
+    if (name.includes('fail')) return 'failed';
+    return 'done';
+  }
+  if (name.includes('blocked')) return 'blocked';
+  if (name.includes('human')) return 'awaiting-human';
+  if (name.includes('wait')) return 'waiting';
+  if (category === 'indeterminate' || name.includes('progress')) return 'in-progress';
+  if (name.includes('ready')) return 'ready';
+  return 'waiting';
 }
 
 export const registerJiraWebhook: FastifyPluginAsync<WebhookOptions> = async (app, options) => {
@@ -25,7 +50,7 @@ export const registerJiraWebhook: FastifyPluginAsync<WebhookOptions> = async (ap
       return reply.code(401).send();
     }
 
-    let event: { webhookEvent?: unknown; issue?: { key?: unknown; fields?: Record<string, unknown> } } | null;
+    let event: { webhookEvent?: unknown; timestamp?: unknown; issue?: { key?: unknown; fields?: Record<string, unknown> } } | null;
     try {
       event = JSON.parse(request.body.toString('utf8'));
     } catch {
@@ -35,8 +60,15 @@ export const registerJiraWebhook: FastifyPluginAsync<WebhookOptions> = async (ap
       return reply.code(204).send();
     }
     const jiraKey = event.issue?.key;
+    if (typeof jiraKey !== 'string' || jiraKey.length > 64 || !jiraKeyPattern.test(jiraKey)) {
+      return reply.code(204).send();
+    }
+    const status = jiraSchedulerStatus(event.issue?.fields?.status);
+    const eventDate = typeof event.timestamp === 'number' ? new Date(event.timestamp) : null;
+    const occurredAt = eventDate && Number.isFinite(eventDate.getTime()) ? eventDate : undefined;
+    if (status && options.recordStatus) await options.recordStatus(jiraKey, status, occurredAt);
     const run = event.issue?.fields?.[options.runField];
-    if (typeof jiraKey !== 'string' || jiraKey.length > 64 || !jiraKeyPattern.test(jiraKey) || !isRunNumber(run)) {
+    if (!isRunNumber(run)) {
       return reply.code(204).send();
     }
 

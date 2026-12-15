@@ -23,9 +23,11 @@ async function request(path, body) {
   return { status: response.status, body: await response.json() };
 }
 
-for (const target of Object.values(targets)) {
-  compose('cp', fixture, `api:${target}`);
-  compose('cp', fixture, `worker:${target}`);
+if (process.env.PC_ERWIN_TEST_SKIP_COPY !== '1') {
+  for (const target of Object.values(targets)) {
+    compose('cp', fixture, `api:${target}`);
+    compose('cp', fixture, `worker:${target}`);
+  }
 }
 
 const existing = await request('/subscription-accounts');

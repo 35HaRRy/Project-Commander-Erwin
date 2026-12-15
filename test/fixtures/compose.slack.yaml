@@ -1,6 +1,10 @@
 services:
   api:
     ports: !override ["127.0.0.1:3106:3000"]
+  github-stub:
+    ports: !override ["127.0.0.1:3109:3000"]
+  maintenance-api:
+    ports: !override ["127.0.0.1:3110:3001"]
   n8n:
     ports: !override ["127.0.0.1:3108:5678"]
   slack-fake:

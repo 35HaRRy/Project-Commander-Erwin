@@ -130,16 +130,16 @@ export async function fetchRemoteBranchHead(input: {
   branch: string;
   secret?: string;
 }): Promise<string> {
+  await gitOutput([
+    'fetch', '--no-tags', '--no-write-fetch-head', input.remote,
+    `refs/heads/${input.branch}`,
+  ], input.repositoryPath, input.secret);
   const listing = await gitOutput(['ls-remote', '--heads', input.remote, input.branch], input.repositoryPath, input.secret);
   const line = listing.split('\n').find((candidate) => candidate.endsWith(`\trefs/heads/${input.branch}`));
   const headSha = line?.split(/\s+/, 1)[0];
   if (!headSha || !/^[0-9a-f]{40}$/i.test(headSha)) {
     throw new Error(`Remote branch ${input.branch} was not found at ${input.remote}`);
   }
-  await gitOutput([
-    'fetch', '--no-tags', '--no-write-fetch-head', input.remote,
-    `refs/heads/${input.branch}`,
-  ], input.repositoryPath, input.secret);
   return headSha;
 }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { createServer } from 'node:http';
@@ -358,6 +358,47 @@ test('review git commands trust the configured checkout ownership', async () => 
     '/tmp/review checkout',
     'status',
   ]);
+});
+
+
+test('remote head lookup fetches before rereading the remote tip', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-order-'));
+  const remote = mkdtempSync(join(tmpdir(), 'erwin-review-order-bare-'));
+  const originalPath = process.env.PATH;
+  try {
+    execFileSync('git', ['init', '--bare'], { cwd: remote });
+    const git = (...args) => execFileSync('git', args, { cwd: workspace, encoding: 'utf8' });
+    git('init');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    writeFileSync(join(workspace, 'feature.ts'), 'base\n');
+    git('add', 'feature.ts');
+    git('commit', '-m', 'base');
+    git('branch', '-M', 'master');
+    git('remote', 'add', 'origin', remote);
+    git('push', '-u', 'origin', 'master');
+
+    const bin = join(workspace, 'bin');
+    const log = join(workspace, 'git-order.log');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'git'), `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "ls-remote" ] || [ "$arg" = "fetch" ]; then
+    echo "$arg" >> '${log}'
+  fi
+done
+exec /usr/bin/git "$@"
+`, { mode: 0o755 });
+    process.env.PATH = `${bin}:${originalPath ?? ''}`;
+    const { fetchRemoteBranchHead } = await import('../dist/independent-review-activities.js');
+    const head = await fetchRemoteBranchHead({ repositoryPath: workspace, remote: 'origin', branch: 'master' });
+    assert.equal(head, git('rev-parse', 'master').trim());
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['fetch', 'ls-remote']);
+  } finally {
+    process.env.PATH = originalPath;
+    rmSync(workspace, { recursive: true, force: true });
+    rmSync(remote, { recursive: true, force: true });
+  }
 });
 
 test('correction checkout detection distinguishes fast-forward PR updates', async () => {

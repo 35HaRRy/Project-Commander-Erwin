@@ -19,9 +19,10 @@ import {
   writeTaskPlanArtifacts,
 } from './claude-planner';
 import type { ExecutionModeDecision, TriageOutcome } from './triage';
-import { runNativeImplementation, type ImplementationGitHubConfig, type NativeImplementationResult } from './implementation';
+import { runNativeImplementation, type NativeImplementationResult } from './implementation';
 import { ImplementerCancelledError } from './claude-implementer';
 import { pgImplementationStore } from './implementation-store';
+import { createVerificationActivities, type VerificationActivityConfig } from './verification-activities';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -65,19 +66,7 @@ export interface PlannerActivityConfig {
   env?: NodeJS.ProcessEnv;
 }
 
-export interface ImplementationActivityConfig {
-  command?: string;
-  args?: string[];
-  env?: NodeJS.ProcessEnv;
-  repositoryPath?: string;
-  workspaceRoot?: string;
-  ref?: string;
-  environmentFile?: string;
-  protectedBranches?: string[];
-  github?: ImplementationGitHubConfig;
-  evidenceBaseUrl?: string;
-  credentialBrokerCommand?: string;
-}
+export type ImplementationActivityConfig = VerificationActivityConfig;
 
 export interface ProducedTaskPlan {
   record: TaskPlanRecord;
@@ -96,6 +85,7 @@ export function createActivities(
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
   return {
+    ...createVerificationActivities(pool, implementationConfig),
     async cleanupCancelledRun(
       run: RunIdentity,
       index: number,

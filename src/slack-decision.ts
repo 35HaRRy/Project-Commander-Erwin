@@ -4,6 +4,7 @@ import {
   decisionActions, type DecisionAction, type DecisionBinding, type DecisionNotification, type DecisionReply,
   type DecisionResult,
 } from './human-decision';
+import type { VerificationEscalation } from './verification';
 
 const actionPrefix = 'decision:';
 const textCallbacks: Partial<Record<DecisionAction, string>> = {
@@ -63,6 +64,34 @@ export function createSlackActivities(config: { url: string; token: string }, se
         }),
       });
       if (!response.ok) throw new Error(`n8n Slack delivery failed (HTTP ${response.status})`);
+    },
+    async notifyVerificationEscalation({ run, escalation, supervisor }: {
+      run: { jiraKey: string; run: number };
+      escalation: VerificationEscalation;
+      supervisor: string;
+    }) {
+      const text = `${run.jiraKey} Run ${run.run} is Blocked after verification round ${escalation.round}: ${escalation.failures.map((failure) => `${failure.name}: ${failure.detail}`).join(' | ')}`;
+      const response = await send(config.url, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${config.token}` },
+        body: JSON.stringify({
+          recipient: supervisor,
+          message: {
+            text: `${text} | Evidence: ${escalation.target.url}`,
+            mrkdwn: false,
+            unfurl_links: false,
+            unfurl_media: false,
+            blocks: [
+              { type: 'section', text: plain(text) },
+              { type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [
+                { type: 'link', url: escalation.target.url, text: 'Open the PR' },
+              ] }] },
+              { type: 'section', text: plain(escalation.handoff.slice(0, 2_500)) },
+            ],
+          },
+        }),
+      });
+      if (!response.ok) throw new Error(`n8n Slack verification escalation failed (HTTP ${response.status})`);
     },
   };
 }

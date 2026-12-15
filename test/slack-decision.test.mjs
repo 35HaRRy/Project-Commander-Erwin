@@ -149,3 +149,31 @@ test('Slack grilling uses an answer modal and submits the grill decision with it
   assert.deepEqual(response.json().response, { response_action: 'clear' });
   assert.deepEqual(calls, [{ ...grillBinding, actor: supervisor, action: 'grill', reason: 'Use PostgreSQL and keep scope small.' }]);
 });
+
+test('Slack verification escalation sends the blocked handoff and PR evidence to the supervisor', async () => {
+  const { createSlackActivities } = require('../dist/slack-decision');
+  const calls = [];
+  const { notifyVerificationEscalation } = createSlackActivities({ url: 'http://n8n/webhook/decision', token: 'synthetic' },
+    async (url, options) => {
+      calls.push({ url, ...options, body: JSON.parse(options.body) });
+      return new Response(null, { status: 204 });
+    });
+  await notifyVerificationEscalation({
+    run: { jiraKey: 'DEMO-7', run: 2 },
+    supervisor,
+    escalation: {
+      status: 'blocked',
+      round: 3,
+      target: { number: 12, url: 'https://github.com/example/repo/pull/12', title: 'Implement DEMO-7', branch: 'pc-erwin/demo-7/run-2' },
+      failures: [{ name: 'test', kind: 'tests', cause: 'check-failed', detail: 'unit tests failed', url: 'https://ci.example/test', staleIgnored: 1 }],
+      handoff: 'Correct the implementation on the same branch/PR; the three-round limit is now reached.',
+      surfacedAt: '2026-01-01T00:00:00.000Z',
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.recipient, supervisor);
+  assert.match(calls[0].body.message.text, /DEMO-7 Run 2 is Blocked after verification round 3/);
+  assert.match(calls[0].body.message.text, /test: unit tests failed/);
+  assert.match(JSON.stringify(calls[0].body.message.blocks), /https:\/\/github.com\/example\/repo\/pull\/12/);
+  assert.match(JSON.stringify(calls[0].body.message.blocks), /three-round limit/);
+});

@@ -9,6 +9,7 @@ import { jiraRunStore } from './jira-runs';
 import { jiraFieldPattern } from './jira-webhook';
 import { createSlackActivities } from './slack-decision';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
+import type { RequiredVerificationCheck } from './verification';
 
 function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stage1Bundle> {
   const path = env.STAGE1_BUNDLE_PATH;
@@ -57,6 +58,27 @@ function jsonStringArray(value: string | undefined, name: string): string[] {
     throw new Error(`${name} must be a JSON array of strings.`);
   }
   return parsed;
+}
+
+
+function verificationChecks(value: string | undefined): RequiredVerificationCheck[] | undefined {
+  if (!value?.trim()) return undefined;
+  const parsed = JSON.parse(value) as unknown;
+  if (!Array.isArray(parsed) || !parsed.length) throw new Error('VERIFICATION_REQUIRED_CHECKS must be a nonempty JSON array.');
+  const kinds = new Set(['tests', 'lint', 'security']);
+  return parsed.map((item) => {
+    if (typeof item === 'string') {
+      if (!item.trim()) throw new Error('VERIFICATION_REQUIRED_CHECKS entries must be nonempty.');
+      return { name: item.trim(), kind: 'tests' as const };
+    }
+    if (!item || typeof item !== 'object' || Array.isArray(item)
+      || typeof (item as { name?: unknown }).name !== 'string'
+      || !kinds.has(String((item as { kind?: unknown }).kind))) {
+      throw new Error('VERIFICATION_REQUIRED_CHECKS entries must be names or {name, kind} objects.');
+    }
+    const check = item as { name: string; kind: 'tests' | 'lint' | 'security' };
+    return { name: check.name.trim(), kind: check.kind };
+  });
 }
 
 function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityConfig {
@@ -109,6 +131,7 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
     },
     evidenceBaseUrl: nonempty(env.PC_ERWIN_PUBLIC_API_URL),
     credentialBrokerCommand: nonempty(env.PC_ERWIN_CREDENTIAL_BROKER_COMMAND),
+    requiredVerificationChecks: verificationChecks(env.VERIFICATION_REQUIRED_CHECKS),
   };
 }
 

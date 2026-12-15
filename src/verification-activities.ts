@@ -1,0 +1,266 @@
+import { ApplicationFailure, Context } from '@temporalio/activity';
+import type { Pool } from 'pg';
+import type { RunIdentity, SimulatedTaskInput, SimulatedVerificationInput } from './contracts';
+import { recordOutcome, recordStart } from './events';
+import type { Effort } from './triage-rules';
+import type { TaskPlanRecord } from './planner-store';
+import { pgCancellationStore } from './cancellation-store';
+import { runNativeImplementation, type ImplementationGitHubConfig } from './implementation';
+import { ImplementerCancelledError } from './claude-implementer';
+import { pgImplementationStore } from './implementation-store';
+import { pgVerificationStore } from './verification-store';
+import { githubCiVerificationProvider } from './github-verification';
+import { defaultRequiredVerificationChecks, runSimulatedVerificationScenario } from './verification-simulation';
+import {
+  runVerificationLoop,
+  TransientVerificationError,
+  type RequiredVerificationCheck,
+  type VerificationLoopRecord,
+} from './verification';
+
+export interface VerificationActivityConfig {
+  command?: string;
+  args?: string[];
+  env?: NodeJS.ProcessEnv;
+  repositoryPath?: string;
+  workspaceRoot?: string;
+  ref?: string;
+  environmentFile?: string;
+  protectedBranches?: string[];
+  github?: ImplementationGitHubConfig;
+  evidenceBaseUrl?: string;
+  credentialBrokerCommand?: string;
+  requiredVerificationChecks?: RequiredVerificationCheck[];
+}
+
+export interface VerificationProducedTaskPlan {
+  record: TaskPlanRecord;
+}
+
+function currentActivityContext(): Context | null {
+  try {
+    return Context.current();
+  } catch {
+    return null;
+  }
+}
+
+export function correctionAcpEnv(baseEnv: NodeJS.ProcessEnv | undefined, effort: Effort): NodeJS.ProcessEnv {
+  return { ...(baseEnv ?? {}), CLAUDE_CODE_EFFORT_LEVEL: effort };
+}
+
+export function createVerificationActivities(pool: Pool, implementationConfig: VerificationActivityConfig = {}) {
+  const cancellationStore = pgCancellationStore(pool);
+  const implementationStore = pgImplementationStore(pool);
+  const verificationStore = pgVerificationStore(pool);
+  return {
+    async runSimulatedVerification(
+      run: RunIdentity,
+      index: number,
+      input: SimulatedVerificationInput,
+    ): Promise<VerificationLoopRecord> {
+      await recordStart(pool, run, index, 'verify');
+      const persist = async (record: VerificationLoopRecord) => {
+        await verificationStore.save(run, {
+          mode: 'simulated',
+          status: record.status,
+          currentRound: record.currentRound,
+          baseEffort: record.baseEffort,
+          target: record.target,
+          requiredChecks: record.requiredChecks,
+          rounds: record.rounds,
+          detail: record.detail,
+          supervisorEscalation: record.supervisorEscalation,
+        });
+      };
+      try {
+        const previous = await verificationStore.read(run);
+        if (previous?.mode === 'simulated' && (previous.status === 'verified' || previous.status === 'blocked')) {
+          await recordOutcome(pool, run, index, previous.status === 'verified' ? 'succeeded' : 'failed', previous.detail);
+          return previous;
+        }
+        const result = await runSimulatedVerificationScenario({ run, scenario: input.scenario, persist, resume: previous });
+        await persist(result);
+        await recordOutcome(pool, run, index, result.status === 'verified' ? 'succeeded' : 'failed', result.detail);
+        return result;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await recordOutcome(pool, run, index, 'failed', `Simulated verification failed: ${message.slice(0, 500)}`);
+        throw error;
+      }
+    },
+    async verifyNativeChange(
+      run: RunIdentity,
+      index: number,
+      task: SimulatedTaskInput | undefined,
+      produced: VerificationProducedTaskPlan,
+      baseEffort: Effort,
+    ): Promise<VerificationLoopRecord | { status: 'unavailable' }> {
+      const command = implementationConfig.command;
+      const repositoryPath = implementationConfig.repositoryPath;
+      const workspaceRoot = implementationConfig.workspaceRoot;
+      const github = implementationConfig.github;
+      if (!command || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
+      const implementation = await implementationStore.read(run);
+      if (!implementation?.pullRequest || !implementation.branch) {
+        return { status: 'unavailable' };
+      }
+      await recordStart(pool, run, index, 'verify', false);
+      const target = {
+        number: implementation.pullRequest.number,
+        url: implementation.pullRequest.url,
+        title: implementation.pullRequest.title,
+        branch: implementation.branch,
+      };
+      const requiredChecks = implementationConfig.requiredVerificationChecks?.length
+        ? implementationConfig.requiredVerificationChecks
+        : defaultRequiredVerificationChecks;
+      const persist = async (record: VerificationLoopRecord) => {
+        await verificationStore.save(run, {
+          mode: 'native',
+          status: record.status,
+          currentRound: record.currentRound,
+          baseEffort: record.baseEffort,
+          target: record.target,
+          requiredChecks: record.requiredChecks,
+          rounds: record.rounds,
+          detail: record.detail,
+          supervisorEscalation: record.supervisorEscalation,
+        });
+      };
+      const activity = currentActivityContext();
+      const heartbeats = setInterval(() => activity?.heartbeat('CI verification loop'), 1_000);
+      heartbeats.unref();
+      try {
+        const previous = await verificationStore.read(run);
+        if (previous?.mode === 'native' && (previous.status === 'verified' || previous.status === 'blocked')) {
+          await recordOutcome(pool, run, index, previous.status === 'verified' ? 'succeeded' : 'failed', previous.detail, false);
+          return previous;
+        }
+        const result = await runVerificationLoop({
+          target,
+          baseEffort,
+          requiredChecks,
+          provider: githubCiVerificationProvider(github),
+          corrector: async (request) => {
+            const latest = await implementationStore.read(run);
+            if (!latest?.pullRequest || !latest.branch) {
+              return { status: 'not-corrected', headSha: null, summary: 'native implementation state is missing its branch or PR' };
+            }
+            const approval = latest.dependency.approval;
+            const correction = await runNativeImplementation({
+              run,
+              task: {
+                ...task,
+                title: `${task?.title ?? produced.record.plan.subtasks[0]?.id ?? run.jiraKey} — CI correction round ${request.round}`.slice(0, 500),
+                description: [
+                  task?.description ?? '',
+                  `You are correcting a failed CI verification at ${request.effort} effort. Read this handoff first, correct the same branch/PR, and do not add dependencies.`,
+                  request.handoff,
+                ].filter(Boolean).join('\n\n'),
+              },
+              plan: produced.record,
+              acp: {
+                command,
+                args: implementationConfig.args,
+                env: correctionAcpEnv(implementationConfig.env, request.effort),
+              },
+              repositoryPath,
+              workspaceRoot,
+              ref: implementationConfig.ref,
+              correctionHeadSha: request.assessment.headSha,
+              environmentFile: implementationConfig.environmentFile,
+              protectedBranches: implementationConfig.protectedBranches,
+              github,
+              evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
+              credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+              dependencyApproval: approval ? {
+                gate: 'dependency-approval',
+                revision: approval.revision,
+                actor: approval.actor,
+                action: approval.action,
+                reason: approval.reason ?? undefined,
+                decidedAt: approval.decidedAt,
+              } : undefined,
+              cancellationSignal: activity?.cancellationSignal,
+              resume: {
+                branch: latest.branch,
+                baseRef: latest.baseRef,
+                checkpoints: {},
+                dependency: latest.dependency,
+                modelUsage: latest.modelUsage,
+                pullRequest: latest.pullRequest,
+              },
+            }, {
+              artifactRegistrar: async (artifact) => {
+                await cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail);
+              },
+              onCheckpoint: async (checkpoint, state) => {
+                const current = await implementationStore.read(run);
+                await implementationStore.save(run, {
+                  status: 'in-progress',
+                  planSha256: produced.record.planSha256,
+                  baseRef: state.baseRef,
+                  branch: state.branch,
+                  detail: `CI correction ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
+                  checkpoints: { ...(current?.checkpoints ?? {}), ...state.checkpoints },
+                  dependency: current?.dependency ?? {},
+                  modelUsage: { ...(current?.modelUsage ?? {}), ...state.modelUsage },
+                  pullRequest: current?.pullRequest ?? null,
+                });
+              },
+            });
+            await implementationStore.save(run, {
+              status: correction.status,
+              planSha256: produced.record.planSha256,
+              baseRef: correction.baseRef,
+              branch: correction.branch,
+              detail: correction.detail,
+              checkpoints: correction.checkpoints,
+              dependency: correction.dependency,
+              modelUsage: correction.modelUsage,
+              pullRequest: correction.pullRequest,
+            });
+            return correction.status === 'succeeded' && correction.commitSha && correction.commitSha !== request.assessment.headSha
+              ? { status: 'corrected' as const, headSha: correction.commitSha, summary: correction.detail }
+              : { status: 'not-corrected' as const, headSha: null, summary: 'The correction did not produce a new PR head commit' };
+          },
+          supervisor: {
+            async surface() {
+              // The escalation is durable in verification_runs and exposed through the Run evidence API.
+            },
+          },
+          persist,
+          resume: previous,
+        });
+        await persist(result);
+        await recordOutcome(pool, run, index, result.status === 'verified' ? 'succeeded' : 'failed', result.detail, false);
+        return result;
+      } catch (error) {
+        if (error instanceof ImplementerCancelledError || error instanceof TransientVerificationError) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        const latest = await verificationStore.read(run).catch(() => null);
+        if (latest) {
+          await verificationStore.save(run, {
+            mode: latest.mode,
+            status: 'failed',
+            currentRound: latest.currentRound,
+            baseEffort: latest.baseEffort,
+            target: latest.target,
+            requiredChecks: latest.requiredChecks,
+            rounds: latest.rounds,
+            detail: `CI verification failed: ${message.slice(0, 500)}`,
+            supervisorEscalation: latest.supervisorEscalation,
+          }).catch(() => undefined);
+        }
+        await recordOutcome(pool, run, index, 'failed', `CI verification failed: ${message.slice(0, 500)}`, false);
+        throw ApplicationFailure.nonRetryable(`CI verification failed: ${message}`, 'CiVerificationFailed');
+      } finally {
+        clearInterval(heartbeats);
+      }
+    },
+    async notifyVerificationEscalation() {
+      // Slack delivery overrides this no-op when n8n is configured; persistence remains the durable fallback surface.
+    },
+  };
+}

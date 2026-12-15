@@ -12,6 +12,7 @@ import { findJiraExecution } from './jira-runs';
 import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
 import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, slackUserId } from './slack-decision';
 import { pgBudgetStore } from './budget-store';
+import { pgPrApprovalStore } from './pr-approval-store';
 import { pgTriageStore } from './triage-store';
 import { pgTaskPlanStore } from './planner-store';
 import { pgCancellationStore, type RunCancellation } from './cancellation-store';
@@ -22,7 +23,6 @@ import { pgVerificationStore } from './verification-store';
 import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-api';
 import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
-import { pgPrApprovalStore } from './pr-approval-store';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -165,13 +165,13 @@ async function main() {
   const triageStore = pgTriageStore(pool);
   const taskPlanStore = pgTaskPlanStore(pool);
   const budgetStore = pgBudgetStore(pool);
+  const prApprovalStore = pgPrApprovalStore(pool);
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
   await app.register(registerSubscriptionAccounts, { pool });
   const independentReviewStore = pgIndependentReviewStore(pool);
   const verificationStore = pgVerificationStore(pool);
   const taskSchedulerStore = pgTaskSchedulerStore(pool);
-  const prApprovalStore = pgPrApprovalStore(pool);
 
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
@@ -270,6 +270,7 @@ async function main() {
       pool.query('SELECT 1 FROM run_artifacts LIMIT 0'),
       pool.query('SELECT 1 FROM lead_dispatches LIMIT 0'),
       pool.query('SELECT 1 FROM control_actions LIMIT 0'),
+      pool.query('SELECT 1 FROM pr_approval_runs LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),
       pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),
@@ -279,7 +280,6 @@ async function main() {
       pool.query('SELECT 1 FROM task_scheduler_config LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_jira_blockers LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_events LIMIT 0'),
-      pool.query('SELECT 1 FROM pr_approval_runs LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
       ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
       ...(SLACK_SIGNING_SECRET ? [pool.query('SELECT 1 FROM human_decisions LIMIT 0')] : []),

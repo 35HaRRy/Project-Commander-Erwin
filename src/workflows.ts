@@ -626,8 +626,8 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const planningEnabled = patched('clarity-gate-and-task-planning');
   const nativeImplementationEnabled = patched('native-implementation-pilot');
   const verificationLoopEnabled = patched('ci-verification-loop');
-  const prApprovalEnabled = patched('pr-approval-loop');
   const planning: PlanningState = {};
+  const prApprovalEnabled = patched('pr-approval-loop');
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';

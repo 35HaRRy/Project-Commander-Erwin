@@ -12,6 +12,7 @@ import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment
 import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
+import { createPrApprovalActivities } from './pr-approval-activities';
 import {
   PlannerCancelledError,
   runClaudeCodePlanner,
@@ -26,7 +27,6 @@ import { createIndependentReviewActivities, type IndependentReviewActivityConfig
 import { createVerificationActivities, type VerificationActivityConfig } from './verification-activities';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
-import { createPrApprovalActivities } from './pr-approval-activities';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -90,7 +90,6 @@ export function createActivities(
   const implementationStore = pgImplementationStore(pool);
   return {
     ...createVerificationActivities(pool, implementationConfig),
-    ...createPrApprovalActivities(pool, implementationConfig),
     async cleanupCancelledRun(
       run: RunIdentity,
       index: number,
@@ -465,6 +464,7 @@ export function createActivities(
       }
       return { triageOutcome };
     },
+    ...createPrApprovalActivities(pool, implementationConfig),
     ...createIndependentReviewActivities(pool, implementationConfig),
   };
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -317,6 +317,20 @@ test('rejected dependency approval ends implementation before commit and PR crea
   assert.equal(rejected.status, 'rejected');
   assert.match(rejected.detail, /rejected by supervisor/);
   assert.equal(git(repo, ['rev-list', '--count', 'master']), '1');
+});
+
+
+test('implementer cannot write git metadata even when prompted to', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  await assert.rejects(() => runNativeImplementation(inputFor(repo, workspaceRoot, { ...writes, profile: 'implementer-git-metadata' }), {
+    verificationRunner: verification().runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  }), /implementer ACP request failed/);
+  const gitLink = await readFile(join(workspaceRoot, 'PILOT-13', '1', 'implementer', 'worktree', '.git'), 'utf8');
+  assert.match(gitLink, /^gitdir: /);
 });
 
 test('implementer write scope and protected branches are enforced', async () => {

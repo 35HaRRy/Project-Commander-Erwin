@@ -272,6 +272,9 @@ function normalizeProjectPath(path: string): string {
     || normalized.split('/').some((part) => !part || part === '.' || part === '..')) {
     throw new ImplementationError(`${path} is not a project-relative path inside the repository.`, 'ImplementationWriteOutsideScope');
   }
+  if (normalized === '.git' || normalized.startsWith('.git/')) {
+    throw new ImplementationError(`${path} is git metadata and cannot be implemented.`, 'ImplementationWriteOutsideScope');
+  }
   return normalized;
 }
 

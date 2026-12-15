@@ -70,6 +70,9 @@ function normalizeProjectPath(value: string, field: string): string {
   if (path.startsWith('/') || /^[A-Za-z]:\//.test(path) || path.split('/').some((part) => !part || part === '.' || part === '..')) {
     throw new Error(`${field} must be a project-relative path inside the repository.`);
   }
+  if (path === '.git' || path.startsWith('.git/')) {
+    throw new Error(`${field} must not modify git metadata.`);
+  }
   return path;
 }
 

@@ -144,6 +144,7 @@ function handle(message) {
       }
       const writes = [...(config.writes ?? [])];
       if (profile === 'implementer-outside-scope') writes.push({ path: 'src/evil.ts', content: 'outside scope' });
+      if (profile === 'implementer-git-metadata') writes.push({ path: '.git', content: 'controlled metadata' });
       const finish = () => {
         sessionUpdate(sessionId, {
           sessionUpdate: 'usage_update',

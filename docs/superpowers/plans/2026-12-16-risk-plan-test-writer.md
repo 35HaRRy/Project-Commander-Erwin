@@ -98,9 +98,9 @@
 - Modify: `package.json` (focused test script/include only)
 - Create/modify only fixes required by verification or review.
 
-- [ ] **Step 1: Document workflow, evidence endpoint, write scope, worker configuration and migration application**
-- [ ] **Step 2: Run typecheck, lint, focused tests, full tests, fresh-volume Compose verification and applicable replay tests**
-- [ ] **Step 3: Rebase on master and inspect merge-conflict surface against PR #73 and PR #76**
-- [ ] **Step 4: Run branch code review and fix Critical/Important findings with TDD**
+- [x] **Step 1: Document workflow, evidence endpoint, write scope, worker configuration and migration application**
+- [x] **Step 2: Run typecheck, lint, focused tests, full tests, fresh-volume Compose verification and applicable replay tests**
+- [x] **Step 3: Rebase on master and inspect merge-conflict surface against PR #73 and PR #76**
+- [x] **Step 4: Run branch code review and fix Critical/Important findings with TDD**
 - [ ] **Step 5: Open PR with `Closes #32`; move issue labels through pr-created/reviewing**
 - [ ] **Step 6: Wait for CI and Devin Review; fix and verify**

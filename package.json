@@ -8,7 +8,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src test",
-    "test": "npm run test:pilot && npm run test:triage && npm run test:budget && npm run test:acp-validation && npm run test:isolated-build && node --test test/jira-intake.test.mjs test/compose.test.mjs test/human-decision.test.mjs test/slack-decision.test.mjs",
+    "test": "npm run test:pilot && npm run test:triage && npm run test:budget && npm run test:acp-validation && npm run test:isolated-build && node --test test/jira-intake.test.mjs test/compose.test.mjs test/human-decision.test.mjs test/slack-decision.test.mjs test/clarity-planning.test.mjs test/claude-planner.test.mjs",
     "test:pilot": "npm run build && node --test test/register-pilot.test.mjs",
     "test:triage": "npm run build && node --test test/triage.test.mjs",
     "test:acp-validation": "npm run build && node --test test/acp-validation.test.mjs",

@@ -19,6 +19,10 @@ export function throwIfReviewerCancelled(signal?: AbortSignal): void {
   if (signal?.aborted) throw new ReviewerCancelledError();
 }
 
+export function reviewerEffortForTier(tier: IndependentReviewRequest['reviewerTier']): 'medium' | 'high' {
+  return tier === 'top' ? 'high' : 'medium';
+}
+
 export interface CodexReviewOutput {
   summary: string;
   findings: ReviewFinding[];
@@ -191,7 +195,18 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
     }, options.timeoutMs ?? 60_000);
     const capabilities = isObject(initialized) && isObject(initialized.agentCapabilities) ? initialized.agentCapabilities : {};
     closeSupported = isObject(capabilities.sessionCapabilities) && capabilities.sessionCapabilities.close !== undefined;
-    const created = await client.request('session/new', { cwd: options.cwd, mcpServers: [] }, options.timeoutMs ?? 60_000);
+    const created = await client.request('session/new', {
+      cwd: options.cwd,
+      mcpServers: [],
+      _meta: {
+        codex: {
+          sandbox: 'read-only',
+          approvalPolicy: 'never',
+          ephemeral: true,
+          config: { model_reasoning_effort: reviewerEffortForTier(options.request.reviewerTier) },
+        },
+      },
+    }, options.timeoutMs ?? 60_000);
     if (!isObject(created) || typeof created.sessionId !== 'string' || !created.sessionId) {
       throw new Error('Codex reviewer did not return an ACP session id.');
     }

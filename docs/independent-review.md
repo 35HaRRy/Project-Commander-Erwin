@@ -20,12 +20,12 @@ Native review uses the implementation configuration and these optional reviewer 
 
 ```sh
 CODEX_REVIEWER_ACP_COMMAND=codex-acp
-CODEX_REVIEWER_ACP_ARGS='["--config","model_reasoning_effort=high"]'
+CODEX_REVIEWER_ACP_ARGS='[]'
 CODEX_REVIEWER_ACP_ENV='OPENAI_API_KEY,CODEX_HOME'
 OPENAI_API_KEY=... # pass-through only; store secrets outside the repository
 ```
 
-`CODEX_REVIEWER_ACP_ARGS` is a JSON array of strings. `CODEX_REVIEWER_ACP_ENV` is a comma-separated allowlist of environment variables copied into the reviewer process. `PATH` and `HOME` are always provided. No new npm dependency is required.
+`CODEX_REVIEWER_ACP_ARGS` is a JSON array of strings appended after the enforced `--sandbox=read-only` adapter flag. The session also requests Codex `read-only` sandboxing, `never` approval escalation, an ephemeral thread, and `model_reasoning_effort` medium for mid tier or high for top tier through ACP `_meta.codex`. `CODEX_REVIEWER_ACP_ENV` is a comma-separated allowlist of environment variables copied into the reviewer process. `PATH` and `HOME` are always provided. No new npm dependency is required.
 
 ## Evidence
 

@@ -272,7 +272,9 @@ test('an activity retry resumes an incomplete correction and CI before the next 
 });
 
 test('Codex review output requires severity, location and detail for every finding', async () => {
-  const { validateCodexReviewOutput } = await import('../dist/codex-reviewer.js');
+  const { reviewerEffortForTier, validateCodexReviewOutput } = await import('../dist/codex-reviewer.js');
+  assert.equal(reviewerEffortForTier('mid'), 'medium');
+  assert.equal(reviewerEffortForTier('top'), 'high');
 
   const valid = validateCodexReviewOutput({
     summary: 'One blocking finding',
@@ -295,6 +297,7 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
   writeFileSync(join(workspace, 'package.json'), '{"name":"review-fixture"}\n');
   const capture = join(workspace, 'prompt.txt');
+  const sessionCapture = join(workspace, 'session.json');
   const output = {
     summary: 'Approved after inspection',
     findings: [{ severity: 'note', location: { path: 'src/feature.ts' }, detail: 'No action required' }],
@@ -307,6 +310,7 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
       PATH: process.env.PATH ?? '',
       HOME: workspace,
       FAKE_ACP_REVIEW_JSON: JSON.stringify(output),
+      FAKE_ACP_SESSION_CAPTURE: sessionCapture,
     },
     request: reviewInput({ reviewerTier: 'mid', round: 1 }),
   });
@@ -317,6 +321,7 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
   assert.equal(result.status, 'approved');
   assert.equal(result.findings[0].severity, 'note');
   const prompt = readFileSync(capture, 'utf8');
+  assert.equal(JSON.parse(readFileSync(sessionCapture, 'utf8')).config.model_reasoning_effort, 'medium');
   assert.match(prompt, /Implement the approved slice/);
   assert.match(prompt, /The behavior is covered by tests/);
   assert.match(prompt, /CI verified in round 2/);

@@ -177,6 +177,16 @@ function handle(message) {
       rpcError(message.id, -32001, 'auth_required');
       return;
     }
+    if (profile === 'reviewer') {
+      const codex = message.params?._meta?.codex;
+      if (process.env.FAKE_ACP_SESSION_CAPTURE) writeFileSync(process.env.FAKE_ACP_SESSION_CAPTURE, JSON.stringify(codex));
+      if (codex?.sandbox !== 'read-only'
+        || codex?.approvalPolicy !== 'never'
+        || codex?.ephemeral !== true) {
+        rpcError(message.id, -32000, 'reviewer session is not isolated read-only');
+        return;
+      }
+    }
     result(message.id, { sessionId: `sess-${name}` });
     return;
   }

@@ -338,7 +338,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 command: reviewerCommand,
                 args: implementationConfig.reviewerArgs,
                 cwd: workspace,
-                env: implementationConfig.reviewerEnv ?? {},
+                env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp', ...(implementationConfig.reviewerEnv ?? {}) },
                 request: {
                   ...request,
                   ciEvidence: {

@@ -25,5 +25,6 @@ test('native compose override provides implementation tools and host Docker acce
   assert.match(config, /ANTHROPIC_API_KEY: /);
   assert.match(config, /CODEX_REVIEWER_ACP_COMMAND: /);
   assert.match(config, /OPENAI_API_KEY: /);
+  assert.match(config, /CODEX_HOME: /);
   assert.match(config, /015-independent-review\.sql/);
 });

@@ -119,10 +119,10 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
   const protectedBranches = env.IMPLEMENTATION_PROTECTED_BRANCHES
     ? jsonStringArray(env.IMPLEMENTATION_PROTECTED_BRANCHES, 'IMPLEMENTATION_PROTECTED_BRANCHES')
     : [baseBranch];
-  const reviewerArgs = jsonStringArray(
+  const reviewerArgs = ['--sandbox=read-only', ...jsonStringArray(
     nonempty(env.CODEX_REVIEWER_ACP_ARGS),
     'CODEX_REVIEWER_ACP_ARGS',
-  );
+  )];
   const reviewerEnv: NodeJS.ProcessEnv = {
     PATH: env.PATH ?? '',
     HOME: env.HOME ?? '/tmp',

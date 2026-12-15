@@ -12,7 +12,7 @@ test/acceptance/<JIRA-KEY>/
 
 A permitted filename ends in `.test.mjs`, `.test.js`, `.test.cjs`, `.test.ts` or `.test.tsx`. Production files, package/configuration files, files outside the Run scope and link-assisted paths are rejected before publication. The ACP adapter exposes project reads and host-mediated writes, disables terminal access and rejects permission requests. Writes are staged in memory, validated as a group and then published by the host.
 
-The writer returns the failing acceptance tests it wrote. Each record includes the test name, file, acceptance criterion and failure detail. A record with zero failing tests never satisfies the gate, and the build evidence failing-test count must exactly match the recorded tests. The writer executes in a dedicated worktree at the configured base revision before implementation starts, so implementation output for the Task is not present to copy; the prompt additionally restricts it to the planner specification and acceptance criteria.
+The writer returns the failing acceptance tests it wrote. Each record includes the test name, file, acceptance criterion and failure detail. A record with zero failing tests never satisfies the gate. In real isolated-build mode the build evidence failing-test count must exactly match the recorded tests, and every declared test name must appear in build failure output together with its test file. Claude-backed writing also follows the project's provider allowlist. The writer executes in a dedicated worktree at the configured base revision before implementation starts, so implementation output for the Task is not present to copy; the prompt additionally restricts it to the planner specification and acceptance criteria.
 
 ## Evidence record
 

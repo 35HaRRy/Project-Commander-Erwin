@@ -63,7 +63,8 @@ interface ProcessResult {
 
 function runGit(cwd: string, args: string[]): Promise<ProcessResult> {
   return new Promise((resolvePromise) => {
-    const child = spawn('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const directory = resolve(cwd);
+    const child = spawn('git', ['-c', `safe.directory=${directory}`, '-C', directory, ...args], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });

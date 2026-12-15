@@ -412,3 +412,41 @@ test('isolated build infrastructure failures remain retryable', async () => {
     jiraKey, run: 5, workflowId: `lead/${jiraKey}/5`, executionId: 'exec-test-writer-retry',
   }, 5, produced), /^Error: docker unavailable$/);
 });
+
+test('Test writer worktree git commands use repository-safe directory configuration', async () => {
+  const { prepareTestWriterWorktree, testWriterWorkspacePath } = await import('../dist/test-writer-activities.js');
+  const { mkdir, mkdtemp, readFile, writeFile, chmod } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { execFileSync } = await import('node:child_process');
+  const root = await mkdtemp(join(tmpdir(), 'erwin-test-writer-safe-git-'));
+  const bin = join(root, 'bin');
+  const log = join(root, 'git-args.log');
+  const repository = join(root, 'repository');
+  const workspaceRoot = join(root, 'workspaces');
+  await mkdir(bin, { recursive: true });
+  await mkdir(repository, { recursive: true });
+  await writeFile(join(bin, 'git'), '#!/bin/sh\nprintf "%s\\n" "$@" >> "$GIT_ARGS_LOG"\nexec /usr/bin/git "$@"\n');
+  await chmod(join(bin, 'git'), 0o755);
+  execFileSync('git', ['init', '-q'], { cwd: repository });
+  execFileSync('git', ['config', 'user.email', 'fixture@example.test'], { cwd: repository });
+  execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: repository });
+  execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'initial'], { cwd: repository });
+
+  const originalPath = process.env.PATH;
+  const originalLog = process.env.GIT_ARGS_LOG;
+  process.env.PATH = `${bin}:${originalPath}`;
+  process.env.GIT_ARGS_LOG = log;
+  try {
+    await prepareTestWriterWorktree(repository, workspaceRoot, jiraKey, 6);
+    await prepareTestWriterWorktree(repository, workspaceRoot, jiraKey, 6);
+  } finally {
+    process.env.PATH = originalPath;
+    if (originalLog === undefined) delete process.env.GIT_ARGS_LOG;
+    else process.env.GIT_ARGS_LOG = originalLog;
+  }
+  const args = await readFile(log, 'utf8');
+  const worktree = testWriterWorkspacePath(workspaceRoot, jiraKey, 6);
+  assert.match(args, new RegExp(`safe\\.directory=${repository.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.match(args, new RegExp(`safe\\.directory=${worktree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+});

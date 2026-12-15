@@ -14,5 +14,6 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+COPY db ./db
 RUN mkdir -p /backups && chown node:node /backups
 USER node

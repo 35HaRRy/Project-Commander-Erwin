@@ -178,6 +178,7 @@ async function main() {
         if (await cancellationStore.readCancellation(input)) return;
         if (await cancellationStore.unrecoveredKillSwitchForTask(input.jiraKey)) return;
         const workflowId = `jira-lead/${input.jiraKey}/${input.run}`;
+        await cancellationStore.registerLeadDispatch({ jiraKey: input.jiraKey, run: input.run, workflowId });
         try {
           await temporal.workflow.signalWithStart<typeof jiraLead>('jiraLead', {
             args: [input],

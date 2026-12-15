@@ -18,10 +18,26 @@ export function jiraRunStore(pool: Pool): JiraRunStore {
   const keys = (run: RunIdentity) => [run.jiraKey, run.run, run.executionId];
   return {
     async claim(run) {
-      await pool.query(
-        'INSERT INTO jira_runs (jira_key, run, execution_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+      const insert = (guardLifecycle: boolean) => pool.query(
+        guardLifecycle
+          ? `INSERT INTO jira_runs (jira_key, run, execution_id)
+             SELECT $1, $2, $3
+             WHERE NOT EXISTS (
+               SELECT 1 FROM project_lifecycle
+               WHERE project_key = split_part($1, '-', 1)
+                 AND (lifecycle_status <> 'ready' OR NOT intake_enabled
+                   OR COALESCE(readiness->>'canAcceptWork', 'false') <> 'true')
+             )
+             ON CONFLICT DO NOTHING`
+          : 'INSERT INTO jira_runs (jira_key, run, execution_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
         keys(run),
       );
+      try {
+        await insert(true);
+      } catch (error) {
+        if ((error as { code?: string }).code !== '42P01') throw error;
+        await insert(false);
+      }
       return (await findJiraExecution(pool, run)) === run.executionId;
     },
     async reserveComment(run) {

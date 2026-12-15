@@ -95,7 +95,7 @@ async function checkEligibility(github: Api, repository: {
   return 'unknown';
 }
 
-async function checkJira(project: PilotProject, env: NodeJS.ProcessEnv) {
+async function checkJira(project: PilotProject, env: NodeJS.ProcessEnv): Promise<{ cloudId: string | null }> {
   if (!env.JIRA_EMAIL || !env.JIRA_API_TOKEN) {
     throw new ProbeError({ code: 'jira-access', category: 'access', detail: 'Set JIRA_EMAIL and JIRA_API_TOKEN.' });
   }
@@ -105,6 +105,7 @@ async function checkJira(project: PilotProject, env: NodeJS.ProcessEnv) {
   };
   const me = '/rest/api/3/myself';
   let jira = api(project.jira.baseUrl, headers);
+  let cloudId: string | null = null;
   let user;
   try {
     user = await jira(me, 'jira-access');
@@ -115,6 +116,7 @@ async function checkJira(project: PilotProject, env: NodeJS.ProcessEnv) {
     if (typeof tenant?.cloudId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(tenant.cloudId)) {
       inconclusive('jira-access', 'The configured Jira site did not provide a valid Cloud ID.');
     }
+    cloudId = tenant.cloudId;
     jira = api('https://api.atlassian.com/ex/jira/' + tenant.cloudId, headers);
     user = await jira(me, 'jira-access');
   }
@@ -122,6 +124,7 @@ async function checkJira(project: PilotProject, env: NodeJS.ProcessEnv) {
   if (!user?.accountId || result?.key !== project.jira.projectKey) {
     inconclusive('jira-access', 'Jira did not verify the authenticated account and configured project.');
   }
+  return { cloudId };
 }
 
 async function branchRequirements(github: Api, repo: string, branch: string) {
@@ -189,19 +192,35 @@ export async function inspectPilot(project: PilotProject, env: NodeJS.ProcessEnv
   let branch: string | null = null;
   let commit: string | null = null;
   let requiredChecks: RequiredCheck[] = [];
+  let jiraCloudId: string | null = null;
 
   await Promise.all([
-    checkJira(project, env).catch((error: unknown) => recordError(error, 'jira-access')),
+    checkJira(project, env).then((result) => {
+      jiraCloudId = result.cloudId;
+    }).catch((error: unknown) => recordError(error, 'jira-access')),
     (async () => {
       const token = env.GH_TOKEN ?? env.GITHUB_TOKEN;
       if (!token) {
         throw new ProbeError({ code: 'github-access', category: 'access', detail: 'Set GH_TOKEN or GITHUB_TOKEN.' });
       }
-      const github = api('https://api.github.com', {
+      let githubBase: URL;
+      try {
+        githubBase = new URL(env.GITHUB_API_URL ?? 'https://api.github.com');
+      } catch {
+        throw new ProbeError({ code: 'github-access', category: 'configuration', detail: 'GITHUB_API_URL must be a valid HTTPS URL.' });
+      }
+      if (githubBase.protocol !== 'https:' || githubBase.username || githubBase.password || githubBase.search || githubBase.hash) {
+        throw new ProbeError({ code: 'github-access', category: 'configuration', detail: 'GITHUB_API_URL must use HTTPS without credentials, query or fragment.' });
+      }
+      const githubHeaders = {
         Authorization: 'Bearer ' + token,
         Accept: 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28',
-      });
+      };
+      const github = api(githubBase.href.replace(/\/+$/, ''), githubHeaders);
+      const graphqlBase = new URL(githubBase.href);
+      graphqlBase.pathname = graphqlBase.pathname.replace(/\/api\/v3\/?$/, '/api');
+      const githubGraphql = api(graphqlBase.href.replace(/\/+$/, ''), githubHeaders);
       const repo = '/repos/' + project.repository;
       const repository = await github(repo, 'github-access');
       const defaultBranch: unknown = repository?.default_branch;
@@ -236,7 +255,7 @@ export async function inspectPilot(project: PilotProject, env: NodeJS.ProcessEnv
       const requirements = await branchRequirements(github, repo, branchName);
       requiredChecks = requirements.checks;
       const native = requirements.native || (repository.owner?.type === 'Organization' && eligibility !== 'ineligible'
-        && await hasClassicMergeQueue(github, project.repository, defaultBranch));
+        && await hasClassicMergeQueue(githubGraphql, project.repository, defaultBranch));
       if (native && repository.owner?.type === 'Organization') eligibility = 'eligible';
       if (eligibility === 'unknown') {
         recordError(eligibilityError ?? new ProbeError({
@@ -268,6 +287,7 @@ export async function inspectPilot(project: PilotProject, env: NodeJS.ProcessEnv
   return {
     checkedAt: new Date().toISOString(),
     canAcceptWork: issues.length === 0 && path !== null,
+    jiraCloudId,
     branch, commit, requiredChecks,
     mergeQueue: { eligibility, path },
     issues: issues.sort((a, b) => a.code.localeCompare(b.code)),

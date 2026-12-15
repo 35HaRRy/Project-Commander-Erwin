@@ -205,3 +205,37 @@ test('a refused or rate-limited comment can be retried and an obsolete Run canno
   assert.equal(state.requests.filter(([method]) => method !== 'GET').length, previousWrites);
   assert.equal(state.issue.fields.status.name, 'Ready');
 });
+
+
+test('managed project Jira routing uses its own cloud ID or direct site instead of the global tenant', async () => {
+  const { createJiraActivities } = await import('../dist/jira-activities.js');
+  for (const [cloudId, expectedOrigin, expectedPath] of [
+    ['12345678-1234-1234-1234-123456789abc', 'https://api.atlassian.com', '/ex/jira/12345678-1234-1234-1234-123456789abc/rest/api/3/issue/SECOND-1'],
+    [null, 'https://second.atlassian.net', '/rest/api/3/issue/SECOND-1'],
+  ]) {
+    const record = {
+      version: 1,
+      readiness: { canAcceptWork: true },
+      project: { jira: { baseUrl: 'https://second.atlassian.net', projectKey: 'SECOND', cloudId } },
+    };
+    const requests = [];
+    const activities = createJiraActivities({
+      runField: 'customfield_10001', stepField: 'customfield_10002', temporalUi: 'http://127.0.0.1:8233',
+      authorization: 'Basic synthetic', cloudId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    }, {
+      async claim() { return true; },
+      async reserveComment() { return true; },
+      async releaseComment() {},
+    }, async () => record, async (url) => {
+      requests.push(url);
+      return Response.json({ key: 'SECOND-1', fields: {
+        project: { key: 'SECOND' }, status: { name: 'Ready' }, labels: [], customfield_10001: 1,
+      } });
+    });
+    const admitted = await activities.admitJiraRun({ jiraKey: 'SECOND-1', run: 1, workflowId: 'jira-lead/SECOND-1/1', executionId: 'execution-1' });
+    assert.ok(admitted);
+    assert.equal(requests[0].origin, expectedOrigin);
+    assert.ok(requests[0].pathname.startsWith(expectedPath));
+    assert.ok(!requests[0].pathname.includes('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'));
+  }
+});

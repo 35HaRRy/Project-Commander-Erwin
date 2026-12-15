@@ -26,6 +26,7 @@ interface ReservationRow {
   step: string;
   task_account_id: string;
   estimated_cost_micros: string | number;
+  reserved_cost_micros: string | number;
   actual_cost_micros: string | number | null;
   status: 'reserved' | 'settled';
   terminal_outcome: 'succeeded' | 'failed' | null;
@@ -55,6 +56,7 @@ export interface BudgetReservation {
   step: string;
   taskAccountId: string;
   estimatedCostMicros: number;
+  reservedCostMicros: number;
   actualCostMicros: number | null;
   status: 'reserved' | 'settled';
   terminalOutcome: 'succeeded' | 'failed' | null;
@@ -219,6 +221,7 @@ function reservation(row: ReservationRow): BudgetReservation {
     step: row.step,
     taskAccountId: row.task_account_id,
     estimatedCostMicros: numberValue(row.estimated_cost_micros),
+    reservedCostMicros: numberValue(row.reserved_cost_micros),
     actualCostMicros: row.actual_cost_micros === null ? null : numberValue(row.actual_cost_micros),
     status: row.status,
     terminalOutcome: row.terminal_outcome,
@@ -353,9 +356,14 @@ export function pgBudgetStore(pool: Pool) {
       stepNumber: number;
       step: Step;
       estimatedCostMicros: number;
+      reservedCostMicros?: number;
       budget?: SimulationBudget;
     }): Promise<ReserveStepResult> {
       const estimatedCostMicros = micros(input.estimatedCostMicros, 'estimatedCostMicros');
+      const reservedCostMicros = micros(input.reservedCostMicros ?? estimatedCostMicros, 'reservedCostMicros');
+      if (reservedCostMicros < estimatedCostMicros) {
+        throw new BudgetInputError('reservedCostMicros must cover estimatedCostMicros');
+      }
       if (!Number.isInteger(input.stepNumber) || input.stepNumber < 1 || input.stepNumber > 11) {
         throw new BudgetInputError('stepNumber must be between 1 and 11');
       }
@@ -377,12 +385,12 @@ export function pgBudgetStore(pool: Pool) {
         const warnings: BudgetWarning[] = [];
 
         for (const balance of balances) {
-          const committedAfter = balance.committedMicros + estimatedCostMicros;
+          const committedAfter = balance.committedMicros + reservedCostMicros;
           if (balance.scope === 'task' && committedAfter > balance.effectiveCeilingMicros) {
             const requiredIncreaseMicros = committedAfter - balance.effectiveCeilingMicros;
             await insertEvent(client, {
               accountId: balance.accountId, jiraKey: input.run.jiraKey, run: input.run.run,
-              stepNumber: input.stepNumber, type: 'approval-required', amountMicros: estimatedCostMicros,
+              stepNumber: input.stepNumber, type: 'approval-required', amountMicros: reservedCostMicros,
               detail: {
                 step: input.step, requiredIncreaseMicros, committedMicros: committedAfter,
                 effectiveCeilingMicros: balance.effectiveCeilingMicros,
@@ -396,7 +404,7 @@ export function pgBudgetStore(pool: Pool) {
           if (balance.scope !== 'task' && committedAfter > balance.effectiveCeilingMicros) {
             await insertEvent(client, {
               accountId: balance.accountId, jiraKey: input.run.jiraKey, run: input.run.run,
-              stepNumber: input.stepNumber, type: 'parent-ceiling-blocked', amountMicros: estimatedCostMicros,
+              stepNumber: input.stepNumber, type: 'parent-ceiling-blocked', amountMicros: reservedCostMicros,
               detail: {
                 step: input.step, blockedScope: balance.scope, committedMicros: committedAfter,
                 ceilingMicros: balance.effectiveCeilingMicros,
@@ -414,12 +422,12 @@ export function pgBudgetStore(pool: Pool) {
         const reservationId = randomUUID();
         const inserted = await client.query<ReservationRow>(
           `INSERT INTO step_budget_reservations
-             (reservation_id, jira_key, run, step_number, step, task_account_id, estimated_cost_micros)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+             (reservation_id, jira_key, run, step_number, step, task_account_id, estimated_cost_micros, reserved_cost_micros)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            ON CONFLICT (jira_key, run, step_number) DO NOTHING
            RETURNING *`,
           [reservationId, input.run.jiraKey, input.run.run, input.stepNumber, input.step,
-            taskRow.account_id, estimatedCostMicros],
+            taskRow.account_id, estimatedCostMicros, reservedCostMicros],
         );
 
         if (!inserted.rows[0]) {
@@ -436,19 +444,19 @@ export function pgBudgetStore(pool: Pool) {
         for (const balance of balances) {
           await client.query(
             `UPDATE budget_accounts SET reserved_micros = reserved_micros + $2 WHERE account_id = $1`,
-            [balance.accountId, estimatedCostMicros],
+            [balance.accountId, reservedCostMicros],
           );
         }
         const current = reservation(inserted.rows[0]);
         await insertEvent(client, {
           accountId: taskRow.account_id, reservationId: current.reservationId, jiraKey: input.run.jiraKey,
-          run: input.run.run, stepNumber: input.stepNumber, type: 'reservation', amountMicros: estimatedCostMicros,
+          run: input.run.run, stepNumber: input.stepNumber, type: 'reservation', amountMicros: reservedCostMicros,
           detail: { step: input.step },
         });
         for (const warning of warnings) {
           await insertEvent(client, {
             accountId: warning.accountId, reservationId: current.reservationId, jiraKey: input.run.jiraKey,
-            run: input.run.run, stepNumber: input.stepNumber, type: 'warning', amountMicros: estimatedCostMicros,
+            run: input.run.run, stepNumber: input.stepNumber, type: 'warning', amountMicros: reservedCostMicros,
             detail: { step: input.step, scope: warning.scope, committedMicros: warning.committedMicros,
               effectiveCeilingMicros: warning.effectiveCeilingMicros },
           });
@@ -476,11 +484,12 @@ export function pgBudgetStore(pool: Pool) {
         const row = locked.rows[0];
         if (!row) throw new Error(`No budget reservation found for step ${input.stepNumber}`);
         const estimate = numberValue(row.estimated_cost_micros);
-        const release = Math.max(0, estimate - actualCostMicros);
+        const reserved = numberValue(row.reserved_cost_micros);
+        const release = Math.max(0, reserved - actualCostMicros);
         if (row.status === 'settled') {
           return {
             status: 'duplicate', duplicate: true, reservation: reservation(row),
-            actualCostMicros: numberValue(row.actual_cost_micros), releasedCostMicros: Math.max(0, estimate - numberValue(row.actual_cost_micros)),
+            actualCostMicros: numberValue(row.actual_cost_micros), releasedCostMicros: Math.max(0, reserved - numberValue(row.actual_cost_micros)),
           };
         }
 
@@ -496,7 +505,7 @@ export function pgBudgetStore(pool: Pool) {
             `UPDATE budget_accounts
              SET reserved_micros = reserved_micros - $2, spent_micros = spent_micros + $3
              WHERE account_id = $1`,
-            [accountRow.account_id, estimate, actualCostMicros],
+            [accountRow.account_id, reserved, actualCostMicros],
           );
         }
         const current = reservation(settled.rows[0]);
@@ -504,7 +513,7 @@ export function pgBudgetStore(pool: Pool) {
           accountId: taskAccount, reservationId: current.reservationId, jiraKey: input.run.jiraKey,
           run: input.run.run, stepNumber: input.stepNumber, type: 'settlement', amountMicros: actualCostMicros,
           detail: { step: input.step, terminalOutcome: input.terminalOutcome, estimatedCostMicros: estimate,
-            releasedCostMicros: release },
+            reservedCostMicros: reserved, releasedCostMicros: release },
         });
         if (release > 0) {
           await insertEvent(client, {

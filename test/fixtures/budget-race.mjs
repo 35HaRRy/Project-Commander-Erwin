@@ -133,6 +133,26 @@ try {
     budget: { ...customBudget, taskCeilingMicros: 2_000 },
   }), /different scope, parent, or ceiling/);
 
+  const declaredKey = `DECLARE-${suffix}`;
+  const declaredRun = { ...run, jiraKey: declaredKey, executionId: randomUUID() };
+  const declared = await store.reserveStep({
+    run: declaredRun, stepNumber: 1, step: 'intake', estimatedCostMicros: 100, reservedCostMicros: 200, budget,
+  });
+  assert.equal(declared.status, 'reserved');
+  assert.equal(declared.reservation.estimatedCostMicros, 100);
+  assert.equal(declared.reservation.reservedCostMicros, 200);
+  const declaredSettlement = await store.settleStep({
+    run: declaredRun, stepNumber: 1, step: 'intake', actualCostMicros: 200, terminalOutcome: 'succeeded',
+  });
+  assert.equal(declaredSettlement.releasedCostMicros, 0);
+  assert.equal(declaredSettlement.reservation.estimatedCostMicros, 100);
+  assert.equal(declaredSettlement.reservation.reservedCostMicros, 200);
+  assert.equal(declaredSettlement.reservation.actualCostMicros, 200);
+  await assert.rejects(store.reserveStep({
+    run: { ...declaredRun, jiraKey: `UNDER-${suffix}` }, stepNumber: 1, step: 'intake',
+    estimatedCostMicros: 100, reservedCostMicros: 99, budget,
+  }), /reservedCostMicros must cover estimatedCostMicros/);
+
   for (let round = 0; round < 10; round += 1) {
     const concurrentTasks = await Promise.all(['A', 'B'].map((letter) => store.reserveStep({
       run: { ...run, jiraKey: `CONCURRENT-${suffix}-${round}-${letter}`, executionId: randomUUID() },

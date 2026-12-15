@@ -176,7 +176,10 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
       taskCeilingMicros: 1_000,
       approvalEvidenceUrl: 'https://example.com/budget-evidence',
       approvalIncreaseMicros: 1_000_000,
-      steps: [{ step: 'intake', estimatedInputTokens: 1_000, estimatedOutputTokens: 100 }],
+      steps: [{
+        step: 'intake', estimatedInputTokens: 1_000, estimatedOutputTokens: 100,
+        actualInputTokens: 2_000, actualOutputTokens: 100,
+      }],
     } }),
     signal: AbortSignal.timeout(5_000),
   });
@@ -214,5 +217,9 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   assert.equal((await budgetEvents()).length, 22);
   assert.equal(budgetBalance.reservations.length, 11);
   assert.ok(budgetBalance.reservations.every(({ status }) => status === 'settled'));
+  const intakeReservation = budgetBalance.reservations.find(({ step }) => step === 'intake');
+  assert.equal(intakeReservation.estimatedCostMicros, 4_500);
+  assert.equal(intakeReservation.reservedCostMicros, 7_500);
+  assert.equal(intakeReservation.actualCostMicros, 7_500);
   assert.ok(budgetRun.executionId);
 });

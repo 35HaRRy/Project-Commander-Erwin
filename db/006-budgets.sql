@@ -30,6 +30,7 @@ CREATE TABLE step_budget_reservations (
     step text NOT NULL,
     task_account_id text NOT NULL REFERENCES budget_accounts (account_id),
     estimated_cost_micros bigint NOT NULL CHECK (estimated_cost_micros >= 0),
+    reserved_cost_micros bigint NOT NULL CHECK (reserved_cost_micros >= estimated_cost_micros),
     actual_cost_micros bigint CHECK (actual_cost_micros IS NULL OR actual_cost_micros >= 0),
     status text NOT NULL DEFAULT 'reserved' CHECK (status IN ('reserved', 'settled')),
     terminal_outcome text CHECK (terminal_outcome IS NULL OR terminal_outcome IN ('succeeded', 'failed')),

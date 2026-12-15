@@ -45,7 +45,8 @@ export function createActivities(
     async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget) {
       return runBudgetActivity(() => budgetStore.reserveStep({
         run, stepNumber: index, step, budget,
-        estimatedCostMicros: reservationCostForStep(budget, step),
+        estimatedCostMicros: costForStep(budget, step, 'estimate'),
+        reservedCostMicros: reservationCostForStep(budget, step),
       }));
     },
     async settleStepBudget(

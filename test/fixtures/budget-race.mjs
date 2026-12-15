@@ -153,6 +153,23 @@ try {
     estimatedCostMicros: 100, reservedCostMicros: 99, budget,
   }), /reservedCostMicros must cover estimatedCostMicros/);
 
+  const cancelledKey = `CANCELLED-${suffix}`;
+  const cancelledExecution = randomUUID();
+  await pool.query(
+    `INSERT INTO run_cancellations (jira_key, run, workflow_id, execution_id, actor, scope)
+     VALUES ($1, 1, $2, $3, 'operator@example.com', 'run')`,
+    [cancelledKey, `lead/${cancelledKey}/1`, cancelledExecution],
+  );
+  const cancelledReservation = await store.reserveStep({
+    run: { ...run, jiraKey: cancelledKey, executionId: cancelledExecution },
+    stepNumber: 1, step: 'intake', estimatedCostMicros: 100, budget,
+  });
+  assert.equal(cancelledReservation.status, 'cancelled');
+  const cancelledRows = await pool.query(
+    'SELECT count(*) FROM step_budget_reservations WHERE jira_key = $1 AND run = 1', [cancelledKey],
+  );
+  assert.equal(cancelledRows.rows[0].count, '0');
+
   for (let round = 0; round < 10; round += 1) {
     const concurrentTasks = await Promise.all(['A', 'B'].map((letter) => store.reserveStep({
       run: { ...run, jiraKey: `CONCURRENT-${suffix}-${round}-${letter}`, executionId: randomUUID() },

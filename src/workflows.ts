@@ -115,6 +115,10 @@ async function reserveWithBudgetApproval(
 ): Promise<void> {
   for (;;) {
     const reservation = await reserveStepBudget(identity, index, step, input.budget);
+    if (reservation.status === 'cancelled') {
+      await condition(() => false);
+      throw ApplicationFailure.nonRetryable('Run cancellation was requested before the budget reservation', 'RunCancellationRequested');
+    }
     if (reservation.status === 'reserved') {
       if (reservation.warning) {
         log.warn('Task budget warning threshold reached', {
@@ -333,7 +337,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   } catch (error) {
     if (isCancellation(error)) {
       await CancellationScope.nonCancellable(async () => {
-        await cleanupCancelledRun(identity, currentStepNumber, currentStep);
+        await cleanupCancelledRun(identity, currentStepNumber, currentStep, input.budget, input.scenario ?? 'success');
       });
     } else {
       await CancellationScope.nonCancellable(async () => {
@@ -355,15 +359,24 @@ export async function jiraLead(input: RunKey): Promise<void> {
   const identity = { ...input, workflowId, executionId: runId };
   let deliveries = 0;
   setHandler(defineSignal(jiraDeliverySignal), () => { deliveries++; });
-  for (;;) {
-    const checkedThrough = deliveries;
-    const pilot = await admitJiraRun(identity);
-    if (pilot) {
-      await projectJiraIntake(identity, pilot, namespace);
-      return;
+  try {
+    for (;;) {
+      const checkedThrough = deliveries;
+      const pilot = await admitJiraRun(identity);
+      if (pilot) {
+        await projectJiraIntake(identity, pilot, namespace);
+        return;
+      }
+      if (deliveries === checkedThrough) {
+        throw ApplicationFailure.nonRetryable('Task is not eligible for Jira intake', 'JiraIntakeNotAdmitted');
+      }
     }
-    if (deliveries === checkedThrough) {
-      throw ApplicationFailure.nonRetryable('Task is not eligible for Jira intake', 'JiraIntakeNotAdmitted');
+  } catch (error) {
+    if (isCancellation(error)) {
+      await CancellationScope.nonCancellable(async () => {
+        await cleanupCancelledRun(identity, 1, 'intake', undefined, 'success');
+      });
     }
+    throw error;
   }
 }

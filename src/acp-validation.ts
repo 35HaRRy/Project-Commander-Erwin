@@ -75,7 +75,7 @@ interface LogEntry {
   error?: { code?: number; message: string; data?: unknown };
 }
 
-const providerProfiles: Record<AgentProvider, { displayName: string; defaultCommand: string; apiCredentialKeys: string[] }> = {
+export const providerProfiles: Record<AgentProvider, { displayName: string; defaultCommand: string; apiCredentialKeys: string[] }> = {
   'claude-code': {
     displayName: 'Claude Code',
     defaultCommand: 'claude-agent-acp',
@@ -331,6 +331,7 @@ async function validateOne(
       checkedAt,
       methods: [] as { id?: string; name?: string; type?: string }[],
       statusProbe: 'not-probed' as 'not-probed' | 'supported' | 'unsupported',
+      logout: 'unsupported' as 'supported' | 'unsupported',
       state: null as string | null,
       accountCount: 0,
       billingSource: 'unverified' as 'subscription' | 'api-credential' | 'unverified' | 'not-applicable',
@@ -537,6 +538,7 @@ async function validateOne(
       if (protocolVersion !== 1) reason('unsupported-acp-protocol', 'The agent did not agree to ACP protocol version 1.');
 
       const authCapabilities = isObject(agentCapabilities.auth) ? agentCapabilities.auth : {};
+      capabilities.authentication.logout = isObject(authCapabilities.logout) ? 'supported' : 'unsupported';
       if (isObject(authCapabilities.status)) {
         try {
           stage = 'auth/status';

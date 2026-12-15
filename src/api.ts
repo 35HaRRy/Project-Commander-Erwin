@@ -16,6 +16,7 @@ import { pgTriageStore } from './triage-store';
 import { pgTaskPlanStore } from './planner-store';
 import { pgCancellationStore, type RunCancellation } from './cancellation-store';
 import { pgImplementationStore } from './implementation-store';
+import { registerSubscriptionAccounts } from './subscription-accounts';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -151,6 +152,7 @@ async function main() {
   const budgetStore = pgBudgetStore(pool);
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
+  await app.register(registerSubscriptionAccounts, { pool });
 
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
@@ -221,6 +223,7 @@ async function main() {
       pool.query('SELECT 1 FROM control_actions LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
       ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
       ...(SLACK_SIGNING_SECRET ? [pool.query('SELECT 1 FROM human_decisions LIMIT 0')] : []),

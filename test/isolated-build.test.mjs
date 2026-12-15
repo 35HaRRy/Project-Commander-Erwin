@@ -80,7 +80,11 @@ if (mode === 'initialize') {
       }
     });
   } else if (detail === 'git-metadata') {
-    if (existsSync('/pc-erwin-git/HEAD') && existsSync(process.env.GIT_DIR + '/commondir') && !readFileSync('/pc-erwin-git/config', 'utf8').includes('fixture@example.test')) {
+    if (existsSync('/pc-erwin-git/HEAD')
+      && readFileSync('/workspace/.git', 'utf8').includes('/pc-erwin-git')
+      && !process.env.GIT_DIR
+      && !process.env.GIT_WORK_TREE
+      && !readFileSync('/pc-erwin-git/config', 'utf8').includes('fixture@example.test')) {
       console.log('git metadata mounted');
       console.log('tests: 1 passed');
     } else {
@@ -243,10 +247,11 @@ test('isolates concurrent Runs and refuses simultaneous use of the same workspac
   const firstInput = inputFor(fixture);
   const firstPromise = runIsolatedBuild(firstInput);
   const expectedLock = join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer', '.lock');
-  for (let i = 0; i < 50 && !existsSync(expectedLock); i++) {
+  const hasClaim = () => existsSync(expectedLock) && readdirSync(expectedLock).some((entry) => entry.endsWith('.claim'));
+  for (let i = 0; i < 50 && !hasClaim(); i++) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  assert.equal(existsSync(expectedLock), true);
+  assert.equal(hasClaim(), true);
 
   const conflicting = await runIsolatedBuild(firstInput);
   assert.equal(conflicting.status, 'blocked');
@@ -310,8 +315,8 @@ test('rejects credentials that replace sandbox runtime or proxy controls', async
 test('recovers a stale workspace lock left by an interrupted build', async (t) => {
   const fixture = fixtureProject(t);
   const workspaceBase = join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer');
-  mkdirSync(workspaceBase, { recursive: true });
-  writeFileSync(join(workspaceBase, '.lock'), JSON.stringify({ pid: 99999999, createdAt: new Date().toISOString() }));
+  mkdirSync(join(workspaceBase, '.lock'), { recursive: true });
+  writeFileSync(join(workspaceBase, '.lock', 'interrupted.claim'), JSON.stringify({ pid: 99999999, createdAt: new Date().toISOString() }));
   const { runIsolatedBuild } = await builder();
 
   const report = await runIsolatedBuild(inputFor(fixture));
@@ -328,6 +333,23 @@ test('mounts git metadata read-only inside the sandbox for repository-aware buil
 
   assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites) + readFileSync(report.evidence.path, 'utf8'));
   assert.match(readFileSync(report.evidence.path, 'utf8'), /git metadata mounted/);
+});
+
+test('limits sandbox git metadata to objects reachable from the requested revision', async (t) => {
+  const fixture = fixtureProject(t);
+  writeFileSync(join(fixture.repository, 'unselected-work.txt'), 'unselected work\n');
+  git(fixture.repository, 'add', 'unselected-work.txt');
+  git(fixture.repository, 'stash', 'push', '-qm', 'unselected work');
+  const stashCommit = git(fixture.repository, 'rev-parse', 'stash@{0}').trim();
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  const metadata = join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer', 'git-metadata');
+  assert.equal(existsSync(join(metadata, 'HEAD')), true);
+  const copiedStash = spawnSync('git', ['--git-dir', metadata, 'cat-file', '-e', stashCommit], { encoding: 'utf8' });
+  assert.notEqual(copiedStash.status, 0, 'unselected stash objects must not be visible inside the sandbox metadata');
 });
 
 test('denies commands outside the role permission policy before they execute', async (t) => {

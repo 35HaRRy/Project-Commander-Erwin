@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
-import { link, mkdir, mkdtemp, open, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 
 export const isolatedBuildRoles = ['implementer', 'test-writer', 'reviewer'] as const;
 export type IsolatedBuildRole = (typeof isolatedBuildRoles)[number];
@@ -838,6 +838,7 @@ function workspacePaths(input: IsolatedBuildInput, role: IsolatedBuildRole) {
     evidenceDirectory: join(base, 'evidence'),
     lock: join(base, '.lock'),
     state: join(base, 'environment-state.json'),
+    gitMetadata: join(base, 'git-metadata'),
   };
 }
 
@@ -857,29 +858,39 @@ async function git(repositoryPath: string, args: string[]): Promise<ProcessResul
 class WorkspaceRefMismatchError extends Error {}
 
 interface WorktreeGitMetadata {
-  commonDir: string;
+  directory: string;
   containerGitDir: string;
 }
 
-async function worktreeGitMetadata(worktree: string): Promise<WorktreeGitMetadata> {
-  const gitDirResult = await git(worktree, ['rev-parse', '--path-format=absolute', '--git-dir']);
-  const commonResult = await git(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  if (gitDirResult.code !== 0 || commonResult.code !== 0) {
-    throw new Error('The worktree git metadata is not readable.');
+async function prepareGitMetadata(repositoryPath: string, worktree: string, head: string, metadataDirectory: string): Promise<WorktreeGitMetadata> {
+  const temporary = `${metadataDirectory}.${process.pid}.${randomUUID()}.tmp`;
+  await rm(temporary, { recursive: true, force: true }).catch(() => undefined);
+  try {
+    const init = await runProcess('git', ['init', '-q', '--bare', temporary], { timeoutMs: 20_000, maxOutput: 20_000 });
+    if (init.code !== 0) throw new Error(`git metadata initialization failed: ${init.stderr.trim() || init.stdout.trim()}`);
+    const fetch = await runProcess('git', ['--git-dir', temporary, 'fetch', '-q', '--depth=1', '--no-tags', repositoryPath, head], { timeoutMs: 60_000, maxOutput: 50_000 });
+    if (fetch.code !== 0) throw new Error(`git metadata fetch failed: ${fetch.stderr.trim() || fetch.stdout.trim()}`);
+    const updateRef = await runProcess('git', ['--git-dir', temporary, 'update-ref', 'refs/heads/pc-erwin-build', 'FETCH_HEAD'], { timeoutMs: 20_000, maxOutput: 20_000 });
+    const symbolicRef = updateRef.code === 0
+      ? await runProcess('git', ['--git-dir', temporary, 'symbolic-ref', 'HEAD', 'refs/heads/pc-erwin-build'], { timeoutMs: 20_000, maxOutput: 20_000 })
+      : updateRef;
+    if (symbolicRef.code !== 0) throw new Error(`git metadata ref preparation failed: ${symbolicRef.stderr.trim() || symbolicRef.stdout.trim()}`);
+    const readTree = await runProcess('git', ['--git-dir', temporary, '--work-tree', worktree, 'read-tree', 'HEAD'], { timeoutMs: 20_000, maxOutput: 20_000 });
+    if (readTree.code !== 0) throw new Error(`git metadata index preparation failed: ${readTree.stderr.trim() || readTree.stdout.trim()}`);
+    const copiedHead = await runProcess('git', ['--git-dir', temporary, 'rev-parse', 'HEAD'], { timeoutMs: 20_000, maxOutput: 20_000 });
+    if (copiedHead.code !== 0 || copiedHead.stdout.trim() !== head) throw new Error('The copied git metadata does not match the requested revision.');
+    await rm(metadataDirectory, { recursive: true, force: true }).catch(() => undefined);
+    await rename(temporary, metadataDirectory);
+    return { directory: metadataDirectory, containerGitDir: '/pc-erwin-git' };
+  } catch (error) {
+    await rm(temporary, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
   }
-  const gitDir = await realpath(gitDirResult.stdout.trim());
-  const commonDir = await realpath(commonResult.stdout.trim());
-  let containerGitDir = '/pc-erwin-git';
-  if (gitDir !== commonDir) {
-    if (!gitDir.startsWith(commonDir + sep)) throw new Error('The worktree git metadata is outside its common git directory.');
-    const nested = relative(commonDir, gitDir).split(sep).join('/');
-    containerGitDir = `${containerGitDir}/${nested}`;
-  }
-  if (commonDir.includes(',')) throw new Error('The repository git metadata path must not contain a comma.');
-  return { commonDir, containerGitDir };
 }
 
-async function ensureWorktree(repositoryPath: string, worktree: string, ref: string): Promise<{ reused: boolean; head: string; git: WorktreeGitMetadata }> {
+async function ensureWorktree(repositoryPath: string, worktree: string, ref: string, metadataDirectory: string): Promise<{ reused: boolean; head: string; git: WorktreeGitMetadata }> {
+  let reused = false;
+  let head: string;
   if (await pathExists(worktree)) {
     const top = await git(worktree, ['rev-parse', '--show-toplevel']);
     const common = await git(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
@@ -889,22 +900,25 @@ async function ensureWorktree(repositoryPath: string, worktree: string, ref: str
       || resolve(common.stdout.trim()) !== resolve(repositoryCommon.stdout.trim())) {
       throw new Error('The existing workspace is not a matching git worktree; move it aside or request cleanup before retrying.');
     }
-    const head = await git(worktree, ['rev-parse', 'HEAD']);
-    if (head.code !== 0) throw new Error('The existing worktree does not have a readable HEAD.');
+    const currentHead = await git(worktree, ['rev-parse', 'HEAD']);
+    if (currentHead.code !== 0) throw new Error('The existing worktree does not have a readable HEAD.');
     const expected = await git(repositoryPath, ['rev-parse', `${ref}^{commit}`]);
     if (expected.code !== 0) throw new Error(`The requested ref ${ref} does not resolve to a commit.`);
-    if (head.stdout.trim() !== expected.stdout.trim()) {
-      throw new WorkspaceRefMismatchError(`The existing worktree is at ${head.stdout.trim()}, but ${ref} resolves to ${expected.stdout.trim()}.`);
+    if (currentHead.stdout.trim() !== expected.stdout.trim()) {
+      throw new WorkspaceRefMismatchError(`The existing worktree is at ${currentHead.stdout.trim()}, but ${ref} resolves to ${expected.stdout.trim()}.`);
     }
-    return { reused: true, head: head.stdout.trim(), git: await worktreeGitMetadata(worktree) };
+    reused = true;
+    head = currentHead.stdout.trim();
+  } else {
+    const added = await git(repositoryPath, ['worktree', 'add', '--force', '--detach', worktree, ref]);
+    if (added.code !== 0) {
+      throw new Error(`git worktree add failed: ${redact(added.stderr.trim() || added.stdout.trim(), [])}`);
+    }
+    const currentHead = await git(worktree, ['rev-parse', 'HEAD']);
+    if (currentHead.code !== 0) throw new Error('The new worktree does not have a readable HEAD.');
+    head = currentHead.stdout.trim();
   }
-  const added = await git(repositoryPath, ['worktree', 'add', '--force', '--detach', worktree, ref]);
-  if (added.code !== 0) {
-    throw new Error(`git worktree add failed: ${redact(added.stderr.trim() || added.stdout.trim(), [])}`);
-  }
-  const head = await git(worktree, ['rev-parse', 'HEAD']);
-  if (head.code !== 0) throw new Error('The new worktree does not have a readable HEAD.');
-  return { reused: false, head: head.stdout.trim(), git: await worktreeGitMetadata(worktree) };
+  return { reused, head, git: await prepareGitMetadata(repositoryPath, worktree, head, metadataDirectory) };
 }
 
 async function writeJsonAtomic(path: string, value: unknown): Promise<string> {
@@ -1084,8 +1098,6 @@ async function runSandboxedCommand(
       PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
       ...command.env,
       ...network.env,
-      GIT_DIR: gitMetadata.containerGitDir,
-      GIT_WORK_TREE: '/workspace',
       GIT_CONFIG_SYSTEM: '/dev/null',
       GIT_CONFIG_GLOBAL: '/dev/null',
       ...credentialEnv,
@@ -1104,6 +1116,8 @@ async function runSandboxedCommand(
       try {
         const gitConfigFile = join(envDirectory, 'gitconfig');
         await writeFile(gitConfigFile, '# Repository configuration is hidden inside the isolated build.\n', { encoding: 'utf8', mode: 0o600 });
+        const gitDirFile = join(envDirectory, 'gitdir');
+        await writeFile(gitDirFile, `gitdir: ${gitMetadata.containerGitDir}\n`, { encoding: 'utf8', mode: 0o600 });
         const dockerArgs = [
           'run', '--rm', '--init', '--pull', 'never', '--name', containerName,
           ...network.dockerArgs,
@@ -1112,7 +1126,8 @@ async function runSandboxedCommand(
           '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m',
           '--workdir', '/workspace',
           '--mount', `type=bind,source=${worktree},target=/workspace${write ? '' : ',readonly'}`,
-          '--mount', `type=bind,source=${gitMetadata.commonDir},target=/pc-erwin-git,readonly`,
+          '--mount', `type=bind,source=${gitDirFile},target=/workspace/.git,readonly`,
+          '--mount', `type=bind,source=${gitMetadata.directory},target=/pc-erwin-git,readonly`,
           '--mount', `type=bind,source=${gitConfigFile},target=/pc-erwin-git/config,readonly`,
           '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
           '--env-file', process.platform === 'linux' ? '/proc/self/fd/3' : '/dev/fd/3',
@@ -1218,38 +1233,55 @@ function lockProcessAlive(pid: number): boolean {
   }
 }
 
-async function workspaceLockIsStale(path: string): Promise<boolean> {
+async function workspaceClaimActive(path: string): Promise<boolean> {
   try {
     const metadata = JSON.parse(await readFile(path, 'utf8')) as { pid?: unknown };
-    if (typeof metadata.pid === 'number') return !lockProcessAlive(metadata.pid);
+    if (typeof metadata.pid === 'number') return lockProcessAlive(metadata.pid);
   } catch {
-    // Older or partially written locks carry no owner. Treat only very young
-    // locks as active so a crash does not make the workspace permanently busy.
+    // Claims are published atomically. Treat an unreadable young claim as active;
+    // after a short grace period it belongs to an interrupted acquisition.
   }
   try {
     const information = await stat(path);
-    return Date.now() - information.mtimeMs > 2_000;
+    return Date.now() - information.mtimeMs <= 2_000;
   } catch {
     return false;
   }
 }
 
-async function acquireWorkspaceLock(path: string): Promise<boolean> {
+async function acquireWorkspaceLock(path: string): Promise<string | false> {
+  await mkdir(path, { recursive: true });
+  const claimName = `claim-${process.pid}-${randomUUID()}.claim`;
+  const claim = join(path, claimName);
+  const temporary = `${claim}.tmp`;
   const content = JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }) + '\n';
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
-    await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600 });
-    try {
-      await link(temporary, path);
-      await rm(temporary, { force: true }).catch(() => undefined);
-      return true;
-    } catch {
-      await rm(temporary, { force: true }).catch(() => undefined);
-      if (!(await workspaceLockIsStale(path))) return false;
-      await rm(path, { recursive: true, force: true }).catch(() => undefined);
+  await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600 });
+  await rename(temporary, claim);
+  try {
+    let activeOther = false;
+    for (const entry of await readdir(path)) {
+      if (entry === claimName || entry.endsWith('.tmp')) continue;
+      const other = join(path, entry);
+      if (await workspaceClaimActive(other)) {
+        activeOther = true;
+      } else {
+        await rm(other, { force: true }).catch(() => undefined);
+      }
     }
+    if (activeOther) {
+      await rm(claim, { force: true }).catch(() => undefined);
+      return false;
+    }
+    return claim;
+  } catch (error) {
+    await rm(claim, { force: true }).catch(() => undefined);
+    throw error;
   }
-  return false;
+}
+
+async function releaseWorkspaceLock(path: string, claim: string): Promise<void> {
+  await rm(claim, { force: true }).catch(() => undefined);
+  await rmdir(path).catch(() => undefined);
 }
 
 async function removeEmptyParents(workspaceRoot: string, base: string) {
@@ -1274,14 +1306,14 @@ export async function runIsolatedBuild(
   const report = emptyReport(input, role, paths);
   const now = options.now?.() ?? new Date();
   const dockerBinary = options.dockerBinary ?? 'docker';
-  let lockHeld = false;
+  let lockClaim: string | false = false;
   let environment: ProjectEnvironment | null = null;
   const cleanupRequested = input.cleanup === true;
 
   try {
     await mkdir(paths.base, { recursive: true });
-    lockHeld = await acquireWorkspaceLock(paths.lock);
-    if (!lockHeld) {
+    lockClaim = await acquireWorkspaceLock(paths.lock);
+    if (!lockClaim) {
       report.prerequisites.push(prerequisite(
         'workspace-busy',
         'Another build is already using this exact workspace.',
@@ -1314,7 +1346,7 @@ export async function runIsolatedBuild(
 
     let worktree: { reused: boolean; head: string; git: WorktreeGitMetadata };
     try {
-      worktree = await ensureWorktree(resolve(input.repositoryPath), paths.worktree, input.ref ?? 'HEAD');
+      worktree = await ensureWorktree(resolve(input.repositoryPath), paths.worktree, input.ref ?? 'HEAD', paths.gitMetadata);
     } catch (error) {
       const mismatch = error instanceof WorkspaceRefMismatchError;
       report.prerequisites.push(prerequisite(
@@ -1476,7 +1508,7 @@ export async function runIsolatedBuild(
         }
       }
     }
-    if (lockHeld) await rm(paths.lock, { recursive: true, force: true }).catch(() => undefined);
+    if (lockClaim) await releaseWorkspaceLock(paths.lock, lockClaim);
   }
   return report;
 }

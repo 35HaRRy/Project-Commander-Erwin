@@ -4,7 +4,12 @@ import {
   providerProfiles,
   type AgentProvider,
 } from './acp-validation.js';
-import { accountHasExecutableEvidence, accountSupportsModel, type AssignmentRole } from './agent-assignments.js';
+import {
+  accountHasExecutableEvidence,
+  accountModelSelectionValue,
+  accountSupportsModel,
+  type AssignmentRole,
+} from './agent-assignments.js';
 import type { RunKey } from './contracts.js';
 
 export interface PinnedAgentExecution {
@@ -116,6 +121,10 @@ export async function resolvePinnedAgentExecution(
   if (!accountHasExecutableEvidence(accountEvidence) || !accountSupportsModel(accountEvidence, row.model)) {
     fail('assignment-account-capability-unsupported', `The pinned ${role} account alias '${row.account_alias}' lacks verified ACP execution evidence.`);
   }
+  const executableModel = accountModelSelectionValue(accountEvidence, row.model);
+  if (!executableModel) {
+    fail('assignment-account-capability-unsupported', `The pinned ${role} account alias '${row.account_alias}' cannot select model '${row.model}'.`);
+  }
   const modelConfigId = row.execution?.modelConfigId;
   if (!row.decision_key || row.execution?.protocol !== 'acp' || typeof modelConfigId !== 'string' || !modelConfigId.trim()) {
     fail('assignment-not-in-decision-table', `The pinned ${role} assignment is not executable from the assignment decision table.`);
@@ -125,7 +134,7 @@ export async function resolvePinnedAgentExecution(
   return {
     role,
     agent: row.agent,
-    model: row.model,
+    model: executableModel,
     accountAlias: row.account_alias,
     modelProvider: row.model_provider,
     modelConfigId: modelConfigId.trim(),

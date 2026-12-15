@@ -252,17 +252,23 @@ function modelMentionedIn(text: string, model: string): boolean {
   return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, 'i').test(text);
 }
 
-export function accountSupportsModel(account: AssignmentAccountEvidence, model: string): boolean {
+export function accountModelSelectionValue(account: AssignmentAccountEvidence, model: string): string | null {
   const availableModels = nestedStatus(account.capabilities, ['acp', 'availableModels']);
-  if (!Array.isArray(availableModels)) return false;
+  if (!Array.isArray(availableModels)) return null;
   const target = model.trim().toLowerCase();
-  if (!target) return false;
-  return availableModels.filter(isObject).some((entry) => {
-    if (typeof entry.value === 'string' && entry.value.toLowerCase() === target) return true;
-    return account.provider === 'claude-code' && [entry.value, entry.name, entry.description]
-      .filter((value): value is string => typeof value === 'string')
-      .some((value) => modelMentionedIn(value, target));
-  });
+  if (!target) return null;
+  const entries = availableModels.filter(isObject);
+  const exact = entries.find((entry) => typeof entry.value === 'string' && entry.value.toLowerCase() === target);
+  if (exact && typeof exact.value === 'string') return exact.value;
+  if (account.provider !== 'claude-code') return null;
+  const family = entries.find((entry) => [entry.value, entry.name, entry.description]
+    .filter((value): value is string => typeof value === 'string')
+    .some((value) => modelMentionedIn(value, target)));
+  return family && typeof family.value === 'string' ? family.value : null;
+}
+
+export function accountSupportsModel(account: AssignmentAccountEvidence, model: string): boolean {
+  return accountModelSelectionValue(account, model) !== null;
 }
 
 export function executableAssignmentKey(

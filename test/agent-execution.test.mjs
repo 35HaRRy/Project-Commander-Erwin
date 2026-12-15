@@ -71,6 +71,26 @@ test('pinned execution resolves the account adapter, model and isolated credenti
   assert.equal(execution.env.DATABASE_URL, undefined);
 });
 
+test('pinned execution maps a Claude family assignment to the account canonical model id', async () => {
+  const { resolvePinnedAgentExecution } = await import('../dist/agent-execution.js');
+  const execution = await resolvePinnedAgentExecution(
+    poolReturning([executablePinRow({
+      capabilities: {
+        authentication: { status: 'verified' },
+        acp: {
+          protocolVersion: 1,
+          modelSelection: 'verified',
+          availableModels: [{ value: 'claude-opus-4-6', name: 'Opus 4.6' }],
+        },
+      },
+    })]),
+    { jiraKey: 'PILOT-20', run: 1 },
+    'planner',
+    {},
+  );
+  assert.equal(execution.model, 'claude-opus-4-6');
+});
+
 test('pinned execution fails closed when the pin or executable decision-table evidence is absent', async () => {
   const { resolvePinnedAgentExecution, AgentExecutionError } = await import('../dist/agent-execution.js');
   await assert.rejects(

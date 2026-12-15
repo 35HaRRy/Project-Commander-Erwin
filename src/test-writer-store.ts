@@ -83,8 +83,8 @@ function normalizeInput(run: RunIdentity, input: SaveAcceptanceTestRunInput): Ac
   }
   input.failingTests.forEach(validateFailure);
   validateEvidence(input.evidence);
-  if (input.evidence.testsFailed > input.failingTests.length) {
-    throw new Error('Acceptance test evidence cannot report more failing tests than are recorded.');
+  if (input.evidence.testsFailed !== input.failingTests.length) {
+    throw new Error('Acceptance test evidence failing-test count must match the recorded failing acceptance tests.');
   }
   if (typeof input.detail !== 'string' || !input.detail.trim() || input.detail.length > 2000) {
     throw new Error('Acceptance test detail must be a nonempty string of at most 2000 characters.');

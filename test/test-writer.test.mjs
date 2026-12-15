@@ -335,3 +335,30 @@ test('acceptance test publication is idempotent but does not overwrite different
     content: 'import test from "node:test";\ntest("replacement", () => { throw new Error("replacement"); });\n',
   }]), /must not overwrite an existing acceptance test/);
 });
+
+test('acceptance test evidence count must match the recorded failing tests', async () => {
+  const { createSimulatedAcceptanceTestCatalog } = await import('../dist/test-writer.js');
+  const { inMemoryAcceptanceTestStore } = await import('../dist/test-writer-store.js');
+  const catalog = createSimulatedAcceptanceTestCatalog(jiraKey, plan);
+  const store = inMemoryAcceptanceTestStore();
+  const run = { jiraKey, run: 4, workflowId: `lead/${jiraKey}/4`, executionId: 'exec-risk-32-count' };
+
+  await assert.rejects(() => store.saveRun(run, {
+    planSha256: 'c'.repeat(64),
+    writerAgent: 'claude-code',
+    writerMode: 'simulated',
+    writeScope: ['test/acceptance/RISK-32/'],
+    testFiles: catalog.files,
+    failingTests: catalog.failingTests,
+    evidence: {
+      kind: 'simulated',
+      status: 'failing',
+      path: null,
+      sha256: null,
+      testsPassed: null,
+      testsFailed: 1,
+      detail: 'Only one failure was observed.',
+    },
+    detail: 'Mismatched failure evidence.',
+  }), /must match the recorded failing acceptance tests/);
+});

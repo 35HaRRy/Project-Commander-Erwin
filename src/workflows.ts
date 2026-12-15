@@ -20,7 +20,7 @@ import { triageTaskForScheduledFiles } from './scheduler-scope';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
 import { resolvePrApprovalMergeReadiness } from './pr-approval';
 
-const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
+const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
   heartbeatTimeout: '20 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -742,6 +742,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const planningEnabled = patched('clarity-gate-and-task-planning');
   const nativeImplementationEnabled = patched('native-implementation-pilot');
   const verificationLoopEnabled = patched('ci-verification-loop');
+  const assignmentPinsEnabled = patched('agent-assignment-run-pins');
   const planning: PlanningState = {};
   const prApprovalEnabled = patched('pr-approval-loop');
   let currentStepNumber = 1;
@@ -751,6 +752,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
     if (input.schedulerCapacity) {
       await startScheduledRun(identity, input.schedulerCapacity.leaseToken);
     }
+    if (assignmentPinsEnabled) await pinRunAssignments(identity, input.task);
     for (const [index, step] of steps.entries()) {
       const stepNumber = index + 1;
       currentStepNumber = stepNumber;
@@ -789,7 +791,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   }
 }
 
-const { admitJiraRun, projectJiraIntake } = proxyActivities<ReturnType<typeof createJiraActivities>>({
+const { admitJiraRun, projectJiraIntake, releaseJiraRun } = proxyActivities<ReturnType<typeof createJiraActivities>>({
   startToCloseTimeout: '90 seconds',
   scheduleToCloseTimeout: '1 day',
   retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes' },
@@ -798,6 +800,7 @@ const { admitJiraRun, projectJiraIntake } = proxyActivities<ReturnType<typeof cr
 export async function jiraLead(input: RunKey): Promise<void> {
   const { workflowId, runId, namespace } = workflowInfo();
   const identity = { ...input, workflowId, executionId: runId };
+  const assignmentPinsEnabled = patched('agent-assignment-run-pins');
   let deliveries = 0;
   setHandler(defineSignal(jiraDeliverySignal), () => { deliveries++; });
   try {
@@ -805,6 +808,14 @@ export async function jiraLead(input: RunKey): Promise<void> {
       const checkedThrough = deliveries;
       const pilot = await admitJiraRun(identity);
       if (pilot) {
+        if (assignmentPinsEnabled) {
+          try {
+            await pinRunAssignments(identity);
+          } catch (error) {
+            await releaseJiraRun(identity);
+            throw error;
+          }
+        }
         await projectJiraIntake(identity, pilot, namespace);
         return;
       }

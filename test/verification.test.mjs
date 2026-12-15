@@ -468,6 +468,35 @@ test('a transient native CI error is retried without first writing a terminal ti
       const text = String(sql);
       queries.push({ sql: text, values });
       if (text.includes('FROM implementation_runs')) return { rows: [implementationRow], rowCount: 1 };
+      if (text.includes('FROM run_agent_assignment_pins')) {
+        return {
+          rows: [{
+            role: 'implementer',
+            agent: 'claude-code',
+            model: 'Sonnet',
+            account_alias: 'implementer@example.test',
+            model_provider: 'anthropic',
+            account_id: crypto.randomUUID(),
+            provider: 'claude-code',
+            connection_state: 'available',
+            validation_status: 'available',
+            billing: { choice: 'subscription' },
+            connection_config: {},
+            capabilities: {
+              authentication: { status: 'verified' },
+              acp: {
+                protocolVersion: 1,
+                modelSelection: 'verified',
+                availableModels: [{ value: 'Opus', name: 'Opus' }, { value: 'Sonnet', name: 'Sonnet' }],
+              },
+            },
+            validation_sample: { sessionCreated: true, modelSelectionVerified: true },
+            decision_key: 'implementer-claude-sonnet',
+            execution: { protocol: 'acp', modelConfigId: 'model' },
+          }],
+          rowCount: 1,
+        };
+      }
       if (text.includes('INSERT INTO verification_runs')) {
         verificationStoredRow = {
           workflow_id: values[2],

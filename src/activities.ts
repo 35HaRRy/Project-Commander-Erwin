@@ -1,4 +1,5 @@
 import { ApplicationFailure, Context } from '@temporalio/activity';
+import type { AgentProvider } from './acp-validation';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, SimulationBudget, Step } from './contracts';
 import { recordCancellationOutcome, recordOutcome, recordStart, recordUnstartedFailure } from './events';
@@ -28,6 +29,8 @@ import { createVerificationActivities, type VerificationActivityConfig } from '.
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
 import { createTestWriterActivities, type TestWriterActivityConfig } from './test-writer-activities';
+import { AgentAssignmentValidationError, pinRunAgentAssignments } from './agent-assignment-store';
+import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -96,6 +99,16 @@ export function createActivities(
       artifactRegistrar: (artifact) => cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail),
     }),
     ...createVerificationActivities(pool, implementationConfig),
+    async pinRunAssignments(run: RunIdentity, task?: SimulatedTaskInput) {
+      try {
+        await pinRunAgentAssignments(pool, { jiraKey: run.jiraKey, run: run.run, task });
+      } catch (error) {
+        if (error instanceof AgentAssignmentValidationError) {
+          throw ApplicationFailure.nonRetryable(error.message, 'AgentAssignmentInvalid');
+        }
+        throw error;
+      }
+    },
     async cleanupCancelledRun(
       run: RunIdentity,
       index: number,
@@ -166,10 +179,22 @@ export function createActivities(
           : null,
         answer: clarity.decision?.action === 'grill' ? clarity.decision.reason ?? null : null,
       };
-      if (plannerConfig.command && !claudePlannerPermitted(task)) {
-        const detail = "The project does not permit anthropic for Claude Code planning";
-        await recordOutcome(pool, run, index, 'failed', detail);
-        throw ApplicationFailure.nonRetryable(detail, 'PlannerProviderNotPermitted');
+      let pinnedPlanner: PinnedAgentExecution | undefined;
+      let plannerAgent: AgentProvider = 'claude-code';
+      if (plannerConfig.command) {
+        try {
+          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner');
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          await recordOutcome(pool, run, index, 'failed', detail);
+          throw ApplicationFailure.nonRetryable(detail, 'PlannerAssignmentInvalid');
+        }
+        plannerAgent = pinnedPlanner.agent;
+        if (!claudePlannerPermitted(task, pinnedPlanner.modelProvider)) {
+          const detail = `The project does not permit ${pinnedPlanner.modelProvider} for pinned planning`;
+          await recordOutcome(pool, run, index, 'failed', detail);
+          throw ApplicationFailure.nonRetryable(detail, 'PlannerProviderNotPermitted');
+        }
       }
       const stored = await planStore.readPlan(run);
       if (stored) {
@@ -184,16 +209,21 @@ export function createActivities(
       let plannerMode: 'acp' | 'simulated' = 'simulated';
       try {
         if (plannerConfig.command) {
+          if (!pinnedPlanner) {
+            throw new Error('Pinned planner execution was not resolved');
+          }
           const heartbeats = setInterval(() => activity?.heartbeat('Claude Code planning'), 1_000);
           heartbeats.unref();
           try {
             plan = (await runClaudeCodePlanner({
-              command: plannerConfig.command,
-              args: plannerConfig.args,
+              command: pinnedPlanner.command,
+              args: pinnedPlanner.args,
               cwd: plannerConfig.cwd ?? process.cwd(),
-              env: plannerConfig.env ?? {},
+              env: pinnedPlanner.env,
               jiraKey: run.jiraKey,
               prompt: createClaudePlannerPrompt(input),
+              model: pinnedPlanner.model,
+              modelConfigId: pinnedPlanner.modelConfigId,
               cancellationSignal,
             })).output;
           } finally {
@@ -217,7 +247,7 @@ export function createActivities(
       throwIfPlannerCancelled(cancellationSignal);
       const record = await planStore.savePlan(run, {
         plan,
-        plannerAgent: 'claude-code',
+        plannerAgent,
         plannerMode,
         appliedStandards: standards,
         clarity: {
@@ -247,6 +277,15 @@ export function createActivities(
       const workspaceRoot = implementationConfig.workspaceRoot;
       const github = implementationConfig.github;
       if (!command || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
+      let pinnedImplementer: PinnedAgentExecution;
+      try {
+        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer');
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        await recordStart(pool, run, index, 'implement', false);
+        await recordOutcome(pool, run, index, 'failed', detail, false);
+        throw ApplicationFailure.nonRetryable(detail, 'ImplementerAssignmentInvalid');
+      }
       await recordStart(pool, run, index, 'implement', false);
       const existing = await implementationStore.read(run);
       const activity = currentActivityContext();
@@ -258,9 +297,11 @@ export function createActivities(
           task,
           plan: produced.record,
           acp: {
-            command,
-            args: implementationConfig.args,
-            env: implementationConfig.env ?? {},
+            command: pinnedImplementer.command,
+            args: pinnedImplementer.args,
+            env: pinnedImplementer.env,
+            model: pinnedImplementer.model,
+            modelConfigId: pinnedImplementer.modelConfigId,
           },
           repositoryPath,
           workspaceRoot,

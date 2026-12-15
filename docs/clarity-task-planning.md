@@ -11,9 +11,9 @@ A complete Task proceeds directly to planning. When required information is miss
 
 Both choices are persisted in `human_decisions` with the Run, gate and revision binding. The stored Task plan also records whether the clarity check was complete and which path the supervisor chose. As with other human gates, reminders repeat after 24 hours and then every 7 days; nothing is cancelled automatically. Internally generated evidence links use `PC_ERWIN_PUBLIC_API_URL`; Compose defaults it to the local API and loopback HTTP is allowed only for that local evidence base.
 
-## Claude Code Planner output
+## Agent Planner output
 
-The Planner role is Claude Code through ACP when `CLAUDE_CODE_ACP_COMMAND` is configured. The client provides project-file reads plus host-mediated writes to only the four scoped plan artifacts, disables terminal use, and rejects every permission request. `CLAUDE_CODE_ACP_WORKSPACE` is required with the command and selects the target project workspace. `CLAUDE_CODE_ACP_ARGS` and `CLAUDE_CODE_ACP_ENV` complete the adapter configuration; only environment variables explicitly named in `CLAUDE_CODE_ACP_ENV` are passed to the agent. Without a configured adapter, local simulation uses the deterministic fixture Planner so Compose verification needs no external credential.
+The Planner role runs through ACP when `CLAUDE_CODE_ACP_COMMAND` is configured. That setting now enables the ACP planning path; the executable adapter, arguments, account credential-store home and model come from the Run's pinned assignment and connected subscription account rather than ambient worker configuration. `CLAUDE_CODE_ACP_WORKSPACE` is required with the command and selects the target project workspace. The client provides project-file reads plus host-mediated writes to only the four scoped plan artifacts, disables terminal use, and rejects every permission request. The pinned model is sent as an ACP initial session config option and must be confirmed by the agent; missing pins, disconnected accounts, provider mismatches or unsupported model selection fail closed. Without ACP planning configuration, local simulation uses the deterministic fixture Planner so Compose verification needs no external credential.
 
 The accepted plan has exactly four fields:
 

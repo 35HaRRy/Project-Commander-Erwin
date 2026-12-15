@@ -10,6 +10,7 @@ export async function findJiraExecution(pool: Pool, key: RunKey): Promise<string
 
 export interface JiraRunStore {
   claim(run: RunIdentity): Promise<boolean>;
+  release(run: RunIdentity): Promise<void>;
   reserveComment(run: RunIdentity): Promise<boolean>;
   releaseComment(run: RunIdentity): Promise<void>;
 }
@@ -39,6 +40,12 @@ export function jiraRunStore(pool: Pool): JiraRunStore {
         await insert(false);
       }
       return (await findJiraExecution(pool, run)) === run.executionId;
+    },
+    async release(run) {
+      await pool.query(
+        'DELETE FROM jira_runs WHERE jira_key = $1 AND run = $2 AND execution_id = $3',
+        keys(run),
+      );
     },
     async reserveComment(run) {
       const { rowCount } = await pool.query(

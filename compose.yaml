@@ -26,6 +26,7 @@ services:
       - ./db/009-native-implementation.sql:/docker-entrypoint-initdb.d/009-native-implementation.sql:ro
       - ./db/011-subscription-accounts.sql:/docker-entrypoint-initdb.d/011-subscription-accounts.sql:ro
       - ./db/012-verification-loop.sql:/docker-entrypoint-initdb.d/012-verification-loop.sql:ro
+      - ./db/014-agent-assignments.sql:/docker-entrypoint-initdb.d/014-agent-assignments.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s
@@ -58,6 +59,10 @@ services:
       TEMPORAL_ADDRESS: temporal:7233
       DATABASE_URL: postgresql://event_writer:local-event-writer@postgres:5432/erwin
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-http://127.0.0.1:3000}
+      CLAUDE_CODE_ACP_COMMAND: ${CLAUDE_CODE_ACP_COMMAND:-}
+      CLAUDE_CODE_ACP_ARGS: ${CLAUDE_CODE_ACP_ARGS:-}
+      CLAUDE_CODE_ACP_WORKSPACE: ${CLAUDE_CODE_ACP_WORKSPACE:-}
+      CLAUDE_CODE_ACP_ENV: ${CLAUDE_CODE_ACP_ENV:-}
       CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND: ${CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND:-}
       CLAUDE_CODE_IMPLEMENTER_ACP_ARGS: ${CLAUDE_CODE_IMPLEMENTER_ACP_ARGS:-}
       CLAUDE_CODE_IMPLEMENTER_ACP_ENV: ${CLAUDE_CODE_IMPLEMENTER_ACP_ENV:-}
@@ -84,6 +89,19 @@ services:
       temporal:
         condition: service_healthy
 
+  github-stub:
+    build: .
+    image: erwin-simulation:local
+    restart: unless-stopped
+    command: ["node", "/fixtures/fake-github-api.mjs"]
+    volumes:
+      - ./test/fixtures/fake-github-api.mjs:/fixtures/fake-github-api.mjs:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/repos/35HaRRy/Project-Commander-Erwin/pulls/1').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
   api:
     build: .
     image: erwin-simulation:local
@@ -95,8 +113,12 @@ services:
       TEMPORAL_ADDRESS: temporal:7233
       DATABASE_URL: postgresql://control_writer:local-control-writer@postgres:5432/erwin
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-http://127.0.0.1:3000}
+      AGENT_ASSIGNMENT_GITHUB_API_URL: ${AGENT_ASSIGNMENT_GITHUB_API_URL:-http://github-stub:3000}
+      AGENT_ASSIGNMENT_GITHUB_TOKEN: ${AGENT_ASSIGNMENT_GITHUB_TOKEN:-local-fixture-token}
     depends_on:
       temporal:
+        condition: service_healthy
+      github-stub:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]

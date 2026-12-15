@@ -1,6 +1,7 @@
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
+import { ensureAcpModelSelection } from './acp-model-selection.js';
 
 export class ImplementerCancelledError extends Error {
   constructor() {
@@ -40,6 +41,8 @@ export interface ClaudeCodeImplementerOptions {
   env: NodeJS.ProcessEnv;
   writeScope: string[];
   prompts: ImplementerPrompt[];
+  model?: string;
+  modelConfigId?: string;
   afterPrompt?: (phase: ImplementerPhaseResult) => Promise<void> | void;
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
@@ -211,11 +214,26 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
     }, options.timeoutMs ?? 60_000);
     const capabilities = isObject(initialized) && isObject(initialized.agentCapabilities) ? initialized.agentCapabilities : {};
     closeSupported = isObject(capabilities.sessionCapabilities) && capabilities.sessionCapabilities.close !== undefined;
-    const created = await client.request('session/new', { cwd: options.cwd, mcpServers: [] }, options.timeoutMs ?? 60_000);
+    const initialModelSelectionSupported = isObject(capabilities.sessionCapabilities) && isObject(capabilities.sessionCapabilities.options);
+    const modelConfigId = options.modelConfigId ?? 'model';
+    const created = await client.request('session/new', {
+      cwd: options.cwd,
+      mcpServers: [],
+      ...(options.model && initialModelSelectionSupported
+        ? { configOptions: [{ configId: modelConfigId, value: options.model }] }
+        : {}),
+    }, options.timeoutMs ?? 60_000);
     if (!isObject(created) || typeof created.sessionId !== 'string' || !created.sessionId) {
       throw new Error('Claude Code implementer did not return an ACP session id.');
     }
     sessionId = created.sessionId;
+    await ensureAcpModelSelection(client, created, {
+      sessionId,
+      model: options.model,
+      modelConfigId,
+      role: 'implementer',
+      timeoutMs: options.timeoutMs,
+    });
     for (const prompt of options.prompts) {
       throwIfImplementerCancelled(options.cancellationSignal);
       const phase: ImplementerPhaseResult = {

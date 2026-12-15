@@ -1,6 +1,6 @@
 # Run a simulated Task locally
 
-The local stack contains PostgreSQL, Temporal, a TypeScript worker, a Fastify API, and n8n. The Fastify API is a stand-in for Jira intake. n8n starts at the edge but has no configured workflow and is not involved in the Run. The simulation never calls Jira, GitHub, model providers, Slack, or a deployment target; even human approval and merge are simulated.
+The local stack contains PostgreSQL, Temporal, a TypeScript worker, a Fastify API, a deterministic GitHub API fixture for assignment approval tests, and n8n. The Fastify API is a stand-in for Jira intake. n8n starts at the edge but has no configured workflow and is not involved in the Run. The simulation never calls Jira, real GitHub, model providers, Slack, or a deployment target; even human approval and merge are simulated.
 
 ## Start and smoke-test the stack
 
@@ -15,6 +15,8 @@ npm test
 The smoke check uses a fresh synthetic Jira key, submits two concurrent requests for Run 1, and submits another after it finishes. All three resolve to the same Temporal execution. It verifies eleven ordered steps and two events per step, including timings and simulation labels. It then opens Run 2 for the same Task and verifies a separate execution. The check leaves the events in PostgreSQL for inspection.
 
 The API is at `http://127.0.0.1:3000` and n8n is at `http://127.0.0.1:5678`. PostgreSQL and Temporal have no published host ports. The bundled database credentials are for local use only.
+
+On a fresh volume, `GET /agent-assignment-decision-table` initially reports `setupRequired: true` because no subscription accounts are connected. `npm test` first connects the fake Claude Code and Codex adapters as local test subscriptions; manual smoke testing should either do the same through `POST /subscription-accounts` or expect assignment validation to fail closed.
 
 ## Inspect the timeline
 
@@ -52,6 +54,8 @@ docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
   -f /docker-entrypoint-initdb.d/009-native-implementation.sql
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
   -f /docker-entrypoint-initdb.d/012-verification-loop.sql
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
+  -f /docker-entrypoint-initdb.d/014-agent-assignments.sql
 ```
 
 ## Cancel a Run or stop all workflows

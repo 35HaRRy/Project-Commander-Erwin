@@ -9,6 +9,39 @@ const completeTask = {
   affectedPaths: ['src/planner.ts'],
 };
 
+function pinnedPlannerPool(queries, connectionConfig = {}) {
+  const pinRow = {
+    role: 'planner',
+    agent: 'claude-code',
+    model: 'Opus',
+    account_alias: 'planner@example.test',
+    model_provider: 'anthropic',
+    account_id: crypto.randomUUID(),
+    provider: 'claude-code',
+    connection_state: 'available',
+    validation_status: 'available',
+    billing: { choice: 'subscription' },
+    connection_config: connectionConfig,
+    capabilities: {
+      authentication: { status: 'verified' },
+      acp: {
+        protocolVersion: 1,
+        modelSelection: 'verified',
+        availableModels: [{ value: 'Opus', name: 'Opus' }, { value: 'Sonnet', name: 'Sonnet' }],
+      },
+    },
+    validation_sample: { sessionCreated: true, modelSelectionVerified: true },
+    decision_key: 'planner-claude-opus',
+    execution: { protocol: 'acp', modelConfigId: 'model' },
+  };
+  return {
+    query: async (text, params) => {
+      queries.push({ text, params });
+      return { rows: /FROM run_agent_assignment_pins/i.test(text) ? [pinRow] : [] };
+    },
+  };
+}
+
 test('readiness proceeds directly for a complete Task and applies global standards', async () => {
   const { assessTaskReadiness, resolvePlanningStandards } = await import('../dist/readiness.js');
   const standards = resolvePlanningStandards();
@@ -155,7 +188,7 @@ test('Claude planning is refused when the project excludes anthropic', async () 
   const { resolvePlanningStandards } = await import('../dist/readiness.js');
   const standards = resolvePlanningStandards();
   const queries = [];
-  const pool = { query: async (text, params) => { queries.push({ text, params }); return { rows: [] }; } };
+  const pool = pinnedPlannerPool(queries);
   const activities = createActivities(pool, undefined, { command: '/definitely/not/a/planner' });
   const task = { ...completeTask, project: { permittedProviders: ['openai'] } };
   const run = { jiraKey, run: 2, workflowId: `lead/${jiraKey}/2`, executionId: 'exec-provider' };
@@ -165,8 +198,8 @@ test('Claude planning is refused when the project excludes anthropic', async () 
     () => activities.produceTaskPlan(run, 3, task, undefined, clarity),
     (error) => error.type === 'PlannerProviderNotPermitted',
   );
-  assert.equal(queries.length, 2);
-  assert.match(String(queries[1].params.at(-1)), /does not permit anthropic/i);
+  assert.equal(queries.length, 3);
+  assert.match(String(queries[2].params.at(-1)), /does not permit anthropic/i);
 });
 
 
@@ -220,7 +253,11 @@ test('artifact publication failure happens before the plan is stored', async () 
   await mkdir(join(cwd, 'specs'));
   await symlink('../src', join(cwd, `specs/${jiraKey}`), 'dir');
   const queries = [];
-  const pool = { query: async (text, params) => { queries.push({ text, params }); return { rows: [] }; } };
+  const pool = pinnedPlannerPool(queries, {
+    command: process.execPath,
+    args: [fixture, 'planner', '/dev/null', 'unused-file', 'fake-planner', JSON.stringify(plan)],
+    configHome: `/tmp/erwin-planner-unit-${jiraKey}`,
+  });
   const activities = createActivities(pool, undefined, {
     command: process.execPath,
     args: [fixture, 'planner'],

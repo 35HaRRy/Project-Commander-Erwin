@@ -333,6 +333,41 @@ function authMethods(value: unknown, secrets: readonly string[]): { id?: string;
   });
 }
 
+function flattenedOptions(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isObject).flatMap((entry) => [
+    entry,
+    ...flattenedOptions(entry.options),
+  ]);
+}
+
+function modelSelectionEvidence(created: unknown, secrets: readonly string[]): {
+  currentValue?: string;
+  availableModels: { value: string; name?: string; description?: string }[];
+} {
+  if (!isObject(created) || !Array.isArray(created.configOptions)) return { availableModels: [] };
+  const modelOption = created.configOptions.filter(isObject).find((entry) => entry.id === 'model');
+  if (!modelOption) return { availableModels: [] };
+  const seen = new Set<string>();
+  const availableModels = flattenedOptions(modelOption.options).flatMap((entry) => {
+    const value = agentText(entry.value, secrets);
+    if (!value || seen.has(value)) return [];
+    seen.add(value);
+    const name = agentText(entry.name, secrets);
+    const description = agentText(entry.description, secrets);
+    return [{
+      value,
+      ...(name ? { name } : {}),
+      ...(description ? { description } : {}),
+    }];
+  }).slice(0, 100);
+  const currentValue = agentText(modelOption.currentValue, secrets);
+  return {
+    ...(currentValue ? { currentValue } : {}),
+    availableModels,
+  };
+}
+
 function normalizedErrorMessage(message: string): string {
   return message.replace(/[_-]+/g, ' ');
 }
@@ -435,11 +470,14 @@ async function validateOne(
       agentInfo: null as null | { name?: string; title?: string; version?: string },
       loadSession: 'unsupported' as 'supported' | 'unsupported',
       sessionClose: 'unknown' as 'supported' | 'unsupported' | 'unknown',
+      modelSelection: 'unverified' as 'verified' | 'unverified',
+      availableModels: [] as { value: string; name?: string; description?: string }[],
     },
   };
   const sample = {
     initializationCompleted: false,
     sessionCreated: false,
+    modelSelectionVerified: false,
     streaming: false,
     permissionRequest: 'not-requested' as 'not-requested' | 'exercised',
     permissionOutcome: null as string | null,
@@ -599,6 +637,8 @@ async function validateOne(
         },
         loadSession: agentCapabilities.loadSession === true ? 'supported' : 'unsupported',
         sessionClose: isObject(sessionCapabilities.close) ? 'supported' : 'unsupported',
+        modelSelection: 'unverified',
+        availableModels: [],
       };
       capabilities.authentication.methods = authMethods(init.authMethods, secrets);
       closeSupported = capabilities.acp.sessionClose === 'supported';
@@ -692,6 +732,39 @@ async function validateOne(
         detail: 'ACP accepted a new session for the configured account; no credential material was recorded.',
       };
       log('session-created', { correlation: { method: 'session/new' }, detail: 'ACP session creation completed.' });
+
+      stage = 'session/set_config_option';
+      const modelEvidence = modelSelectionEvidence(created, secrets);
+      if (!modelEvidence.currentValue || !modelEvidence.availableModels.length) {
+        log('model-selection-unsupported', {
+          correlation: { method: 'session/set_config_option' },
+          detail: 'ACP did not expose selectable model evidence; the account remains connected but no executable assignment rows are offered.',
+        });
+      } else {
+        try {
+          await requestWithHeartbeat(client, 'session/set_config_option', {
+            sessionId,
+            configId: 'model',
+            value: modelEvidence.currentValue,
+          });
+          sample.modelSelectionVerified = true;
+          capabilities.acp = {
+            ...capabilities.acp,
+            modelSelection: 'verified',
+            availableModels: modelEvidence.availableModels,
+          };
+          log('model-selection-verified', {
+            correlation: { method: 'session/set_config_option', modelCount: modelEvidence.availableModels.length },
+            detail: 'ACP accepted session model selection without recording credential material.',
+          });
+        } catch (error) {
+          recordError('session/set_config_option', error);
+          log('model-selection-unsupported', {
+            correlation: { method: 'session/set_config_option' },
+            detail: 'ACP rejected session model selection; the account remains connected but no executable assignment rows are offered.',
+          });
+        }
+      }
 
       stage = 'session/prompt';
       const prompt = await requestWithHeartbeat(client, 'session/prompt', {

@@ -21,6 +21,8 @@ export interface ImplementationAcpConfig {
   command: string;
   args?: string[];
   env: NodeJS.ProcessEnv;
+  model?: string;
+  modelConfigId?: string;
 }
 
 export interface ImplementationGitHubConfig {
@@ -823,6 +825,8 @@ export async function runNativeImplementation(
       args: input.acp.args,
       cwd: workspace,
       env: input.acp.env,
+      model: input.acp.model,
+      modelConfigId: input.acp.modelConfigId,
       writeScope: input.plan.plan.intendedFiles,
       prompts: pendingPrompts,
       cancellationSignal: input.cancellationSignal,

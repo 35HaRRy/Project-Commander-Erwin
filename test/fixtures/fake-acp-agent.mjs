@@ -15,8 +15,10 @@ const promptAuthError = profile === 'prompt-auth-error';
 const slowValidation = profile === 'slow-validation';
 const modelAccessDenied = profile === 'model-access-denied';
 const envProbe = profile === 'env-probe';
+const restrictedModels = profile === 'restricted-models';
 const pendingPermissions = new Map();
 const pendingHostRequests = new Map();
+const sessionModels = new Map();
 const authStatePath = process.argv[3];
 let authenticated = authStatePath ? existsSync(authStatePath) : profile !== 'auth-required';
 
@@ -193,7 +195,57 @@ function handle(message) {
         return;
       }
     }
-    result(message.id, { sessionId: `sess-${name}` });
+    const requestedOptions = Array.isArray(message.params?.configOptions) ? message.params.configOptions : [];
+    const requestedModel = requestedOptions.find((entry) => entry.configId === 'model')?.value;
+    const sessionId = `sess-${name}`;
+    sessionModels.set(sessionId, requestedModel ?? 'fake-default-model');
+    const exposedModels = restrictedModels
+      ? [
+        { value: sessionModels.get(sessionId), name: sessionModels.get(sessionId) },
+        { value: 'Sonnet', name: 'Sonnet' },
+      ]
+      : [
+        { value: sessionModels.get(sessionId), name: sessionModels.get(sessionId) },
+        { value: 'Opus', name: 'Opus' },
+        { value: 'Sonnet', name: 'Sonnet' },
+        { value: 'Haiku', name: 'Haiku' },
+        { value: 'gpt-5.1-codex', name: 'gpt-5.1-codex' },
+      ];
+    result(message.id, {
+      sessionId,
+      configOptions: [{
+        id: 'model',
+        name: 'model',
+        type: 'select',
+        currentValue: sessionModels.get(sessionId),
+        options: exposedModels,
+      }],
+    });
+    return;
+  }
+  if (message.method === 'session/set_config_option') {
+    if (limited) {
+      rpcError(message.id, -32601, 'Unsupported method session/set_config_option');
+      return;
+    }
+    if (message.params?.configId !== 'model' || typeof message.params?.value !== 'string' || !message.params.value.trim()) {
+      rpcError(message.id, -32602, 'Invalid value for config option model');
+      return;
+    }
+    if (restrictedModels && !['fake-default-model', 'Sonnet'].includes(message.params.value)) {
+      rpcError(message.id, -32602, 'Invalid value for config option model');
+      return;
+    }
+    sessionModels.set(message.params.sessionId, message.params.value);
+    result(message.id, {
+      configOptions: [{
+        id: 'model',
+        name: 'model',
+        type: 'select',
+        currentValue: message.params.value,
+        options: [{ value: message.params.value, name: message.params.value }],
+      }],
+    });
     return;
   }
   if (message.method === 'session/prompt') {
@@ -313,7 +365,7 @@ function handle(message) {
       const finish = () => {
         sessionUpdate(sessionId, {
           sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: process.env.FAKE_ACP_PLAN_JSON ?? '{}' },
+          content: { type: 'text', text: process.argv[6] ?? process.env.FAKE_ACP_PLAN_JSON ?? '{}' },
         });
         result(message.id, { stopReason: 'end_turn' });
       };

@@ -11,6 +11,7 @@ import { pgImplementationStore } from './implementation-store';
 import { pgVerificationStore } from './verification-store';
 import { githubCiVerificationProvider } from './github-verification';
 import { defaultRequiredVerificationChecks, runSimulatedVerificationScenario } from './verification-simulation';
+import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 import {
   runVerificationLoop,
   TransientVerificationError,
@@ -137,6 +138,14 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
           supervisorEscalation: record.supervisorEscalation,
         });
       };
+      let pinnedImplementer: PinnedAgentExecution;
+      try {
+        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer');
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        await recordOutcome(pool, run, index, 'failed', detail, false);
+        throw ApplicationFailure.nonRetryable(detail, 'ImplementerAssignmentInvalid');
+      }
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('CI verification loop'), 1_000);
       heartbeats.unref();
@@ -181,9 +190,11 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
               },
               plan: produced.record,
               acp: {
-                command,
-                args: implementationConfig.args,
-                env: correctionAcpEnv(implementationConfig.env, request.effort),
+                command: pinnedImplementer.command,
+                args: pinnedImplementer.args,
+                env: correctionAcpEnv(pinnedImplementer.env, request.effort),
+                model: pinnedImplementer.model,
+                modelConfigId: pinnedImplementer.modelConfigId,
               },
               repositoryPath,
               workspaceRoot,

@@ -49,8 +49,6 @@ GH_TOKEN=github-token-with-pr-and-push-scope   # or GITHUB_TOKEN
 Optional settings:
 
 ```sh
-CLAUDE_CODE_IMPLEMENTER_ACP_ARGS='["--flag"]'
-CLAUDE_CODE_IMPLEMENTER_ACP_ENV=ANTHROPIC_API_KEY,CLAUDE_CODE_USE_VERTEX
 IMPLEMENTATION_REF=main
 IMPLEMENTATION_ENVIRONMENT_FILE=environment.yaml
 IMPLEMENTATION_PROTECTED_BRANCHES='["main","release"]'
@@ -59,7 +57,7 @@ IMPLEMENTATION_GITHUB_PUSH_REMOTE=origin
 PC_ERWIN_CREDENTIAL_BROKER_COMMAND=/usr/local/bin/pc-erwin-credential-broker
 ```
 
-`CLAUDE_CODE_IMPLEMENTER_ACP_ARGS` and `IMPLEMENTATION_PROTECTED_BRANCHES` are JSON string arrays. `CLAUDE_CODE_IMPLEMENTER_ACP_ENV` is a comma-separated allowlist; only those environment variables are passed to the implementer process. If implementer-specific ACP values are absent, the worker falls back to the shared `CLAUDE_CODE_ACP_COMMAND`, `CLAUDE_CODE_ACP_ARGS` and `CLAUDE_CODE_ACP_ENV` values. `IMPLEMENTATION_PROTECTED_BRANCHES` defaults to the GitHub base branch.
+`IMPLEMENTATION_PROTECTED_BRANCHES` is a JSON string array and defaults to the GitHub base branch. The implementer command setting enables the native ACP implementation path, while the executable adapter, arguments, credential-store home and model now come from the Run's pinned assignment and its connected subscription account. Legacy `CLAUDE_CODE_IMPLEMENTER_ACP_ARGS` and `CLAUDE_CODE_IMPLEMENTER_ACP_ENV` values are parsed for compatibility but are not ambient execution credentials; pinned execution deliberately fails closed instead of falling back to them when assignment state is missing or inconsistent.
 
 When the worker runs in Compose, use the opt-in native override. It supplies Docker daemon access and mounts the repository/workspace at identical host and container paths so nested sandbox containers can bind them; the socket is host-Docker control, so it is not mounted by the default simulation stack:
 

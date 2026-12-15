@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+const pullRequest = {
+  url: 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/73',
+  number: 73,
+};
+
+function verifierWith({ author = 'change-author', head = 'head-sha', reviews = [] }) {
+  return import('../dist/github-approval.js').then(({ githubPullRequestApprovalVerifier }) => githubPullRequestApprovalVerifier({
+    apiUrl: 'https://github.example.test/api',
+    token: 'token',
+    now: () => new Date('2026-12-15T13:00:00.000Z'),
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/reviews?per_page=100')) {
+        return new Response(JSON.stringify(reviews), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        user: { login: author },
+        head: { sha: head },
+      }), { status: 200 });
+    },
+  }));
+}
+
+const approvedReview = {
+  id: 901,
+  state: 'APPROVED',
+  commit_id: 'head-sha',
+  submitted_at: '2026-12-15T12:00:00.000Z',
+  user: { login: 'erwin-owner', type: 'User' },
+  html_url: 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/73#pullrequestreview-901',
+};
+
+test('GitHub approval verification accepts only a current-head approval by the claimed reviewer', async () => {
+  const verifier = await verifierWith({ reviews: [approvedReview] });
+  const result = await verifier.verify({
+    pullRequest,
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-15T12:00:00.000Z',
+  });
+  assert.equal(result.status, 'verified', JSON.stringify(result));
+  assert.equal(result.evidence.reviewId, 901);
+  assert.equal(result.evidence.headSha, 'head-sha');
+  assert.equal(result.evidence.reviewerLogin, 'erwin-owner');
+});
+
+test('GitHub approval verification rejects self-approval, stale-head approval and timestamp substitution', async () => {
+  const self = await (await verifierWith({ author: 'erwin-owner', reviews: [approvedReview] })).verify({
+    pullRequest,
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-15T12:00:00.000Z',
+  });
+  assert.equal(self.status, 'unverified');
+  assert.equal(self.code, 'pull-request-self-approval');
+
+  const stale = await (await verifierWith({
+    head: 'new-head',
+    reviews: [approvedReview],
+  })).verify({
+    pullRequest,
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-15T12:00:00.000Z',
+  });
+  assert.equal(stale.status, 'unverified');
+  assert.equal(stale.code, 'pull-request-approval-not-found');
+
+  const wrongTime = await (await verifierWith({ reviews: [approvedReview] })).verify({
+    pullRequest,
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-15T12:00:01.000Z',
+  });
+  assert.equal(wrongTime.status, 'unverified');
+  assert.equal(wrongTime.code, 'pull-request-approval-time-mismatch');
+
+  const botReview = {
+    ...approvedReview,
+    user: { login: 'erwin-owner', type: 'Bot' },
+  };
+  const bot = await (await verifierWith({ reviews: [botReview] })).verify({
+    pullRequest,
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-15T12:00:00.000Z',
+  });
+  assert.equal(bot.status, 'unverified');
+  assert.equal(bot.code, 'pull-request-approval-not-found');
+});
+
+test('GitHub approval verification fails closed without a token', async () => {
+  const { githubPullRequestApprovalVerifier } = await import('../dist/github-approval.js');
+  const result = await githubPullRequestApprovalVerifier({ token: '' }).verify({
+    pullRequest,
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-15T12:00:00.000Z',
+  });
+  assert.equal(result.status, 'unverified');
+  assert.equal(result.code, 'github-token-missing');
+});

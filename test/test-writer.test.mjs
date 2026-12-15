@@ -163,6 +163,12 @@ test('acceptance test publication writes validated tests without following linke
     path: 'test/acceptance/RISK-32/link/webhook.test.mjs',
     content: writes[0].content,
   }]), /linked directories|outside the acceptance test write scope/);
+  await assert.rejects(() => writeAcceptanceTestFiles(linked, jiraKey, [{
+    path: 'test/acceptance/RISK-32/link/nested/webhook.test.mjs',
+    content: writes[0].content,
+  }]), /linked directories|outside the acceptance test write scope/);
+  const { stat } = await import('node:fs/promises');
+  await assert.rejects(() => stat(join(linked, 'src', 'nested')), /ENOENT/);
 });
 
 test('Test writer activity stores deterministic failing evidence once per plan revision', async () => {

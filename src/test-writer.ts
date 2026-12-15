@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { TaskPlan } from './planner';
 
 export interface AcceptanceTestWrite {
@@ -95,6 +95,12 @@ export async function writeAcceptanceTestFiles(cwd: string, jiraKey: string, can
   for (const write of writes) {
     const path = resolve(cwd, write.path);
     const parent = dirname(path);
+    let componentPath = root;
+    for (const component of dirname(write.path).split('/')) {
+      componentPath = join(componentPath, component);
+      const existingComponent = await lstat(componentPath).catch(() => null);
+      if (existingComponent?.isSymbolicLink()) throw new Error('The acceptance test write path must not use linked directories.');
+    }
     await mkdir(parent, { recursive: true });
     const realParent = await realpath(parent);
     if (!insidePath(root, realParent)) throw new Error('The acceptance test write parent escapes the project workspace.');

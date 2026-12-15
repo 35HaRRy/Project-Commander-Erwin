@@ -29,7 +29,7 @@ Any extra field, missing field, unsafe path or subtask file absent from `intende
 - `specs/<JIRA-KEY>/subtasks.md`
 - `specs/<JIRA-KEY>/intended-files.json`
 
-Project code remains read-only. Direct Planner writes are staged by the host and limited to the four scoped artifact paths. After validation and immutable storage, the host materializes the stored JSON into those paths; if an Activity retry occurs, the artifacts are rewritten from the first stored plan rather than the retry's new output. The validated plan, its SHA-256, applied standards, clarity resolution, Planner identity and write scope are inserted once per Run into `task_plans`. Read it with:
+Project code remains read-only. Direct Planner writes are staged by the host and limited to the four scoped artifact paths. After validation, the host publishes the validated artifacts before storing the immutable plan; if an Activity retry occurs, the first stored plan is reused and artifacts are rewritten from it rather than from the retry's new output. The validated plan, its SHA-256, applied standards, clarity resolution, Planner identity and write scope are inserted once per Run into `task_plans`. Read it with:
 
 ```text
 GET /runs/:jiraKey/:run/plan

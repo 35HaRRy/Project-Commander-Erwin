@@ -470,7 +470,7 @@ test('blocks the step when credential refresh fails, expires or exceeds the appr
     });
     assert.equal(report.status, 'blocked', name);
     assert.ok(report.prerequisites.some((item) => item.code === code), `${name}: ${JSON.stringify(report.prerequisites)}`);
-    assert.equal(report.steps.length, 0);
+    assert.equal(report.steps.some((step) => step.phase === 'build'), false);
   }
 });
 

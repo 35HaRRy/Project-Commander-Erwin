@@ -126,6 +126,9 @@ test('blocking findings return to implementation and CI in the same Run at a hig
   assert.equal(corrections[0].fromTier, 'mid');
   assert.equal(corrections[0].toTier, 'top');
   assert.match(corrections[0].handoff, /same branch\/PR/i);
+  assert.match(corrections[0].handoff, /do not create a replacement Task/i);
+  assert.equal(corrections[0].target.number, 42);
+  assert.equal(corrections[0].target.branch, 'pc-erwin/pilot-15/run-1');
   assert.match(corrections[0].handoff, /critical/i);
   assert.match(corrections[0].handoff, /src\/feature\.ts:12/);
   assert.equal(verifications.length, 1);

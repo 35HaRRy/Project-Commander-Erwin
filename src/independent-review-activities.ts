@@ -14,8 +14,8 @@ import { pgVerificationStore } from './verification-store';
 import { githubCiVerificationProvider } from './github-verification';
 import { defaultRequiredVerificationChecks } from './verification-simulation';
 import { correctionAcpEnv, type VerificationActivityConfig } from './verification-activities';
-import { runVerificationLoop, type VerificationLoopRecord } from './verification';
-import { runCodexReviewer } from './codex-reviewer';
+import { runVerificationLoop, TransientVerificationError, type VerificationLoopRecord } from './verification';
+import { runCodexReviewer, ReviewerCancelledError } from './codex-reviewer';
 import {
   runIndependentReviewLoop,
   type IndependentReviewLoopRecord,
@@ -46,6 +46,18 @@ function effortForTier(tier: Tier): Effort {
 
 function latestVerificationHead(record: VerificationLoopRecord | null): string | null {
   return record?.rounds.at(-1)?.assessment.headSha ?? null;
+}
+
+function reviewContextHeadSha(ciEvidence: Record<string, unknown>): string | null {
+  if (!Array.isArray(ciEvidence.rounds)) return null;
+  for (const round of [...ciEvidence.rounds].reverse()) {
+    if (typeof round !== 'object' || round === null) continue;
+    const assessment = (round as Record<string, unknown>).assessment;
+    if (typeof assessment !== 'object' || assessment === null) continue;
+    const headSha = (assessment as Record<string, unknown>).headSha;
+    if (typeof headSha === 'string' && headSha.trim()) return headSha;
+  }
+  return null;
 }
 
 function gitOutput(args: string[], cwd: string): Promise<string> {
@@ -132,8 +144,15 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       if (!command || !reviewerCommand || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
       const implementation = await implementationStore.read(run);
       const verified = await verificationStore.read(run);
-      const initialHeadSha = latestVerificationHead(verified);
-      if (!implementation?.pullRequest || !implementation.branch || !implementation.baseRef || verified?.status !== 'verified' || verified.mode !== 'native' || !initialHeadSha) {
+      const previous = await reviewStore.read(run);
+      const resumedContext = previous?.mode === 'native' ? previous.context : null;
+      const initialHeadSha = resumedContext
+        ? reviewContextHeadSha(resumedContext.ciEvidence)
+        : latestVerificationHead(verified);
+      if (!implementation?.pullRequest || !implementation.branch || !implementation.baseRef || !verified || !initialHeadSha) {
+        return { status: 'unavailable' };
+      }
+      if (!resumedContext && (verified?.status !== 'verified' || verified.mode !== 'native')) {
         return { status: 'unavailable' };
       }
       const workspace = join(workspaceRoot, run.jiraKey, String(run.run), 'implementer', 'worktree');
@@ -184,7 +203,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('independent review loop'), 1_000);
       heartbeats.unref();
-      let correctionTier: Tier = implementationTier;
+      let correctionTier: Tier = [...(previous?.rounds ?? [])].reverse().find((round) => round.correction)?.correction?.tier ?? implementationTier;
 
       const correctImplementation = async (input: {
         round: number;
@@ -299,7 +318,6 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       };
 
       try {
-        const previous = await reviewStore.read(run);
         if (previous?.mode === 'native' && (previous.status === 'approved' || previous.status === 'blocked')) {
           await recordOutcome(pool, run, index, previous.status === 'approved' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
@@ -316,9 +334,9 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           reviewerProvider: 'codex',
           securitySensitive,
           target,
-          specification: context.specification,
-          acceptanceCriteria: context.acceptanceCriteria,
-          ciEvidence,
+          specification: resumedContext?.specification ?? context.specification,
+          acceptanceCriteria: resumedContext?.acceptanceCriteria ?? context.acceptanceCriteria,
+          ciEvidence: resumedContext?.ciEvidence ?? ciEvidence,
           changeEvidence: initialChangeEvidence,
           reviewer: {
             review: async (request) => {
@@ -401,7 +419,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         await recordOutcome(pool, run, index, result.status === 'approved' ? 'succeeded' : 'failed', result.detail, false);
         return result;
       } catch (error) {
-        if (error instanceof ImplementerCancelledError) throw error;
+        if (error instanceof ImplementerCancelledError || error instanceof ReviewerCancelledError || error instanceof TransientVerificationError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         const latest = await reviewStore.read(run).catch(() => null);
         if (latest) {

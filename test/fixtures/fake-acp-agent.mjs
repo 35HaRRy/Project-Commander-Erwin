@@ -8,6 +8,7 @@ const secretError = profile === 'secret-error';
 const nullCapabilities = profile === 'null-capabilities';
 const apiAccount = profile === 'api-account';
 const spawnError = profile === 'spawn-error';
+const promptAuthError = profile === 'prompt-auth-error';
 const pendingPermissions = new Map();
 
 if (profile === 'exit-immediately') process.exit(0);
@@ -38,11 +39,15 @@ function finishPermissionRequest(message) {
   if (!pending) return;
   pendingPermissions.delete(message.id);
   if (secretError) {
-    rpcError(pending.promptId, -32000, `provider failed with token ${process.env.OPENAI_API_KEY ?? 'missing'}`);
+    rpcError(pending.promptId, -32000, `provider failed with token ${process.env.OPENAI_API_KEY ?? 'missing'} store sk-proj-providerstoresecret123456789 opaqueproviderstoresecret123456789`);
     return;
   }
   if (spawnError) {
     rpcError(pending.promptId, -32000, 'spawn helper failed');
+    return;
+  }
+  if (promptAuthError) {
+    rpcError(pending.promptId, -32001, 'authentication expired');
     return;
   }
   sessionUpdate(pending.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });

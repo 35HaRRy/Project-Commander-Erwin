@@ -201,24 +201,12 @@ function redactText(text: string, secrets: readonly string[]): string {
   for (const secret of secrets) {
     if (secret.length >= 4) redacted = redacted.split(secret).join('[redacted]');
   }
-  return redacted;
-}
-
-function sanitize(value: unknown, secrets: readonly string[], key = ''): unknown {
-  if (typeof value === 'string') {
-    if (sensitiveKey.test(key)) return '[redacted]';
-    return redactText(value, secrets);
-  }
-  if (typeof value === 'number' || typeof value === 'boolean' || value === null) return value;
-  if (Array.isArray(value)) return value.slice(0, 20).map((item) => sanitize(item, secrets));
-  if (isObject(value)) {
-    const result: Record<string, unknown> = {};
-    for (const [childKey, childValue] of Object.entries(value).slice(0, 50)) {
-      result[childKey] = sensitiveKey.test(childKey) ? '[redacted]' : sanitize(childValue, secrets, childKey);
-    }
-    return result;
-  }
-  return undefined;
+  return redacted
+    .replace(/\b((?:api[-_]?key|access[-_]?token|auth[-_]?token|secret|password|credential)\s*[:=]\s*)[^\s,;"']{4,}/gi, '$1[redacted]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]')
+    .replace(/\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|xox[baprs]|AKIA|ASIA)[-_][A-Za-z0-9_=-]{8,}\b/g, '[redacted]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{8,}\b/g, '[redacted]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/g, '[redacted]');
 }
 
 function sanitizeText(value: unknown, secrets: readonly string[]): string {
@@ -273,13 +261,25 @@ function authMethods(value: unknown, secrets: readonly string[]): { id?: string;
   });
 }
 
+function safeRpcErrorMessage(error: AcpRpcError): string {
+  const text = error.message.toLowerCase();
+  if (error.code === -32601 || text.includes('method not found')) {
+    return 'ACP agent reports that the method is not supported; provider message omitted to avoid credential material.';
+  }
+  if (/auth|unauthorized|\b401\b/.test(text)) {
+    return 'ACP agent reports an authentication or authorization failure; provider message omitted to avoid credential material.';
+  }
+  if (/rate.?limit|quota|insufficient/.test(text)) {
+    return 'ACP agent reports a rate-limit or quota failure; provider message omitted to avoid credential material.';
+  }
+  return 'ACP agent returned a JSON-RPC error; provider message omitted to avoid credential material.';
+}
+
 function errorDetails(error: unknown, secrets: readonly string[]): { code?: number; message: string; data?: unknown } {
   if (error instanceof AcpRpcError) {
-    const data = sanitize(error.data, secrets);
     return {
       code: error.code,
-      message: sanitizeText(error.message, secrets),
-      ...(data === undefined ? {} : { data }),
+      message: safeRpcErrorMessage(error),
     };
   }
   return { message: sanitizeText(error instanceof Error ? error.message : error, secrets) };
@@ -353,7 +353,7 @@ async function validateOne(
     },
   };
   const sample = {
-    processStarted: false,
+    initializationCompleted: false,
     sessionCreated: false,
     streaming: false,
     permissionRequest: 'not-requested' as 'not-requested' | 'exercised',
@@ -460,7 +460,7 @@ async function validateOne(
             ...(sample.usage ? { usage: sample.usage } : {}),
           });
         },
-        onStderr: (line) => log('agent-stderr', { detail: sanitizeText(line, secrets) }),
+        onStderr: (line) => log('agent-stderr', { detail: `ACP agent wrote ${line.length} stderr characters; content omitted to avoid credential material.` }),
         permissionHandler: (params) => {
           sample.permissionRequest = 'exercised';
           const permission = isObject(params) ? params : {};
@@ -496,7 +496,7 @@ async function validateOne(
         },
         clientInfo: { name: 'pc-erwin', title: 'Project Commander Erwin', version: '0.1.0' },
       });
-      sample.processStarted = true;
+      sample.initializationCompleted = true;
       log('process-started', { detail: `${profile.displayName} ACP adapter ${basename(connection.command ?? profile.defaultCommand)} started.` });
       const init = isObject(initialize) ? initialize : {};
       const protocolVersion = typeof init.protocolVersion === 'number' ? init.protocolVersion : null;
@@ -623,13 +623,21 @@ async function validateOne(
       });
     } catch (error) {
       const method = stage;
+      const rawMessage = error instanceof Error ? error.message : String(error);
       const details = recordError(method, error);
       if (method === 'spawn' || (method === 'initialize' && /spawn|ENOENT|input is closed|exited before answering|EPIPE/i.test(details.message))) {
         reason('agent-command-unavailable', 'The configured ACP adapter command could not be started.');
       } else if (method === 'auth/status' || method === 'billing-source') {
         // The nested authentication and billing-source checks already recorded the precise failure.
-      } else if (method === 'session/new' && /auth/i.test(details.message)) {
+      } else if (method === 'session/new' && /auth/i.test(rawMessage)) {
         reason('authentication-unverified', 'ACP rejected the sample session because authentication is missing or expired.');
+      } else if (method === 'session/prompt' && (details.code === -32001 || /auth|unauthorized|\b401\b/i.test(rawMessage))) {
+        capabilities.authentication = {
+          ...capabilities.authentication,
+          status: 'unverified',
+          detail: 'The sample prompt reported that authentication is missing or expired.',
+        };
+        reason('authentication-unverified', 'ACP rejected the sample prompt because authentication is missing or expired.');
       } else if (method === 'session/prompt') {
         reason('sample-prompt-failed', 'The harmless ACP sample prompt failed.');
       } else {
@@ -681,23 +689,23 @@ async function validateOne(
       checkedAt: at(),
       detail: 'ACP streams session token usage and cost. This is session usage visibility, not provider account quota remaining.',
     };
-  } else if (sample.processStarted) {
+  } else if (sample.initializationCompleted) {
     capabilities.sessionUsage = {
       status: 'unsupported',
       checkedAt: at(),
       detail: 'The sample session did not expose usage_update.',
     };
   }
-  if (sample.processStarted && !sample.streaming) reason('streaming-not-observed', 'The sample session did not stream an agent message update.');
+  if (sample.initializationCompleted && !sample.streaming) reason('streaming-not-observed', 'The sample session did not stream an agent message update.');
   if (sample.stopReason && sample.permissionRequest === 'not-requested') {
     reason('permission-request-not-observed', 'The sample session completed without exercising an ACP permission request.');
   }
-  if (sample.processStarted && sample.stopReason !== 'end_turn' && !reasons.some(({ code }) => code === 'sample-prompt-failed')) {
+  if (sample.initializationCompleted && sample.stopReason !== 'end_turn' && !reasons.some(({ code }) => code === 'sample-prompt-failed')) {
     reason('sample-prompt-incomplete', sample.stopReason
       ? `The sample prompt stopped with ${sample.stopReason} rather than completing the turn.`
       : 'The sample prompt did not return a stop reason.');
   }
-  if (sample.processStarted && !sample.cleanShutdown) reason('clean-shutdown-failed', 'The validation session or agent process did not shut down cleanly.');
+  if (sample.initializationCompleted && !sample.cleanShutdown) reason('clean-shutdown-failed', 'The validation session or agent process did not shut down cleanly.');
   if (sample.sessionCreated && capabilities.authentication.status !== 'verified') {
     reason('authentication-unverified', 'The connection authentication could not be verified.');
   }

@@ -132,7 +132,7 @@ test('subscription automation terms must be explicitly verified before a subscri
   assert.equal(result.status, 'unavailable');
   assert.equal(result.capabilities.subscriptionAutomation.status, 'unverified');
   assert.ok(result.unavailableReasons.some(({ code }) => code === 'subscription-terms-unverified'));
-  assert.equal(result.sample.processStarted, false);
+  assert.equal(result.sample.initializationCompleted, false);
 });
 
 test('paid API access requires explicit opt-in and an available provider credential without logging it', async (t) => {
@@ -153,7 +153,7 @@ test('paid API access requires explicit opt-in and an available provider credent
   assert.ok(report.connections[0].unavailableReasons.some(({ code }) => code === 'paid-api-opt-in-required'));
   assert.equal(report.connections[1].status, 'unavailable');
   assert.ok(report.connections[1].unavailableReasons.some(({ code }) => code === 'paid-api-credential-missing'));
-  assert.equal(report.connections.every(({ sample }) => sample.processStarted === false), true);
+  assert.equal(report.connections.every(({ sample }) => sample.initializationCompleted === false), true);
 });
 
 test('reports a missing ACP adapter command as unavailable without mislabeling the failing stage', async (t) => {
@@ -316,6 +316,21 @@ test('does not classify later errors mentioning spawn as adapter startup failure
   assert.equal(result.unavailableReasons.some(({ code }) => code === 'agent-command-unavailable'), false);
 });
 
+test('marks authentication unverified when the sample prompt fails because authentication expired', async (t) => {
+  const directory = workspace(t);
+  const { validateAgentConnections } = await validator();
+  const report = await validateAgentConnections({
+    connections: [connection('codex', directory)],
+  }, {
+    env: validationEnv({ FAKE_ACP_PROFILE: 'prompt-auth-error' }),
+    heartbeatIntervalMs: 2,
+  });
+  const [result] = report.connections;
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.capabilities.authentication.status, 'unverified');
+  assert.ok(result.unavailableReasons.some(({ code }) => code === 'authentication-unverified'));
+});
+
 test('redacts credential values and credential-like fields from correlated ACP errors', async (t) => {
   const directory = workspace(t);
   const { validateAgentConnections } = await validator();
@@ -330,6 +345,8 @@ test('redacts credential values and credential-like fields from correlated ACP e
   assert.ok(result.unavailableReasons.some(({ code }) => code === 'sample-prompt-failed'));
   const serialized = JSON.stringify(report);
   assert.doesNotMatch(serialized, /fixture-openai-secret/);
+  assert.doesNotMatch(serialized, /sk-proj-providerstoresecret123456789/);
+  assert.doesNotMatch(serialized, /opaqueproviderstoresecret123456789/);
   assert.match(serialized, /\[redacted\]/);
   assert.ok(result.log.some((entry) => entry.event === 'error' && entry.correlation?.method === 'session/prompt'));
 });

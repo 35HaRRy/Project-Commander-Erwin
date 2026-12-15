@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomInt } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 
@@ -48,6 +48,16 @@ async function until(read, predicate) {
 function psql(sql) {
   return execFileSync('docker', ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin',
     '-v', 'ON_ERROR_STOP=1', '-Atc', sql], { encoding: 'utf8', timeout: 20_000 }).trim();
+}
+
+function temporalCli(args, input) {
+  return execFileSync('docker', ['compose', 'exec', '-T', 'temporal', 'temporal', ...args,
+    '--address', 'temporal:7233'], { encoding: 'utf8', timeout: 20_000, ...(input && { input }) }).trim();
+}
+
+function workerNode(script) {
+  return execFileSync('docker', ['compose', 'exec', '-T', 'worker', 'node', '--input-type=module', '-'],
+    { encoding: 'utf8', timeout: 20_000, input: script }).trim();
 }
 
 test('single Run cancellation stops active work, marks artifacts idempotently and leaves other Runs active', async () => {
@@ -235,6 +245,100 @@ test('kill switch escalates an existing single cancellation without losing recov
   assert.equal(record.body.scope, 'kill-switch');
   const followup = await request('/simulated-runs', { jiraKey, run: 2 });
   assert.equal(followup.status, 409);
+});
+
+
+test('kill switch cancels Jira intake Runs whose project keys contain underscores', async () => {
+  const jiraKey = `JRA_C-${suffix}`;
+  const workflowId = `jira-lead/${jiraKey}/1`;
+  temporalCli(['workflow', 'start', '--task-queue', 'simulated-lead', '--type', 'jiraLead',
+    '--workflow-id', workflowId, '--input', JSON.stringify({ jiraKey, run: 1 })]);
+  await until(() => temporalCli(['workflow', 'list', '--query', `WorkflowId="${workflowId}"`]),
+    (output) => output.includes('Running'));
+
+  const kill = await request('/kill-switch', {
+    actor: 'ops@example.com',
+    confirmation: 'cancel-all-active-workflows',
+  });
+  assert.equal(kill.status, 202, JSON.stringify(kill.body));
+  assert.ok(kill.body.cancelledWorkflows.includes(workflowId));
+  try {
+    temporalCli(['workflow', 'terminate', '--workflow-id', workflowId, '--reason', 'test cleanup']);
+  } catch {
+    // Cancellation may already have completed the workflow.
+  }
+});
+
+test('kill switch does not require recovery for a Run already ended by rejection', async () => {
+  const jiraKey = `REJC-${suffix}`;
+  const rejectedRun = await startRun({
+    jiraKey,
+    run: 1,
+    supervisor: 'U123456',
+    decision: {
+      gate: 'human-approval',
+      revision: 'reject-cleanup-test',
+      reason: 'Review the simulated change',
+      evidenceUrl: 'https://example.test/evidence',
+      actions: ['approve', 'reject'],
+    },
+  });
+  await until(() => events(rejectedRun), (rows) =>
+    rows.some(({ step, outcome }) => step === 'human-approval' && outcome === 'started'));
+  const reply = {
+    jiraKey,
+    run: 1,
+    executionId: rejectedRun.executionId,
+    gate: 'human-approval',
+    revision: 'reject-cleanup-test',
+    actor: 'U123456',
+    action: 'reject',
+    reason: 'Please revise',
+  };
+  const update = workerNode(`
+    import { Client, Connection } from '@temporalio/client';
+    const connection = await Connection.connect({ address: 'temporal:7233' });
+    const client = new Client({ connection });
+    const handle = client.workflow.getHandle('${rejectedRun.workflowId}', '${rejectedRun.executionId}');
+    const result = await handle.executeUpdate('submitHumanDecision', { args: [${JSON.stringify(reply)}] });
+    console.log(JSON.stringify(result));
+    await connection.close();
+  `);
+  assert.equal(JSON.parse(update).status, 'accepted');
+  const rows = await until(() => events(rejectedRun), (timeline) =>
+    timeline.some(({ step, outcome }) => step === 'human-approval' && outcome === 'rejected') && timeline);
+  assert.ok(!rows.some(({ step }) => step === 'merge-and-deploy'));
+
+  const kill = await request('/kill-switch', {
+    actor: 'ops@example.com',
+    confirmation: 'cancel-all-active-workflows',
+  });
+  assert.equal(kill.status, 202, JSON.stringify(kill.body));
+  assert.equal((await cancellation({ jiraKey, run: 1 })).status, 404);
+  const followup = await request('/simulated-runs', { jiraKey, run: 2 });
+  assert.equal(followup.status, 202, JSON.stringify(followup.body));
+});
+
+test('cancellation cleanup retry does not duplicate a terminal event for the next step', async () => {
+  const jiraKey = `RETRYC-${suffix}`;
+  const workflowId = `lead/${jiraKey}/1`;
+  const executionId = randomUUID();
+  const output = workerNode(`
+    import { Pool } from 'pg';
+    import { recordCancellationOutcome } from '/app/dist/events.js';
+    const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+    const run = { jiraKey: '${jiraKey}', run: 1, workflowId: '${workflowId}', executionId: '${executionId}' };
+    await pool.query(
+      "INSERT INTO lead_events (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail) VALUES ('${jiraKey}', 1, '${workflowId}', '${executionId}', 5, 'implement', 'started', clock_timestamp(), NULL, true, 'started'), ('${jiraKey}', 1, '${workflowId}', '${executionId}', 5, 'implement', 'cancelled', clock_timestamp(), 0, true, 'cancelled')"
+    );
+    await recordCancellationOutcome(pool, run, 5, 'implement', 'retry cleanup');
+    const { rows } = await pool.query(
+      "SELECT step_number, step, outcome FROM lead_events WHERE jira_key = '${jiraKey}' AND run = 1 AND outcome <> 'started' ORDER BY step_number"
+    );
+    console.log(JSON.stringify(rows));
+    await pool.end();
+  `);
+  assert.deepEqual(JSON.parse(output), [{ step_number: 5, step: 'implement', outcome: 'cancelled' }]);
 });
 
 test('failure marks active artifacts without creating a cancellation record', async () => {

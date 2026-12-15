@@ -265,7 +265,7 @@ export function pgCancellationStore(pool: Pool) {
          WHERE NOT EXISTS (
            SELECT 1 FROM lead_events terminal
            WHERE terminal.jira_key = starts.jira_key AND terminal.run = starts.run
-             AND (terminal.outcome IN ('failed', 'cancelled')
+             AND (terminal.outcome IN ('failed', 'cancelled', 'rejected')
                OR (terminal.step = 'close' AND terminal.outcome = 'succeeded'))
          )`,
       );

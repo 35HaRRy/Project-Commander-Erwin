@@ -7,7 +7,7 @@ END $$;
 GRANT event_reader TO control_writer;
 
 ALTER TABLE lead_events DROP CONSTRAINT IF EXISTS lead_events_outcome_check;
-ALTER TABLE lead_events ADD CONSTRAINT lead_events_outcome_check CHECK (outcome IN ('started', 'succeeded', 'failed', 'cancelled'));
+ALTER TABLE lead_events ADD CONSTRAINT lead_events_outcome_check CHECK (outcome IN ('started', 'succeeded', 'failed', 'cancelled', 'rejected'));
 
 CREATE TABLE IF NOT EXISTS run_cancellations (
     jira_key text NOT NULL,

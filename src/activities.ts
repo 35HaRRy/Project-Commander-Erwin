@@ -227,7 +227,7 @@ export function createActivities(
           : ` Risk-labelled plan rejected by ${approval.actor}: ${approval.reason ?? ''}`
         : '';
       const detail = `Claude Code plan stored (${produced.record.planSha256.slice(0, 12)}); execution mode reassessed to ${produced.reassessment.mode}.${approvalText}`;
-      await recordOutcome(pool, run, index, 'succeeded', detail);
+      await recordOutcome(pool, run, index, approval?.action === 'reject' ? 'rejected' : 'succeeded', detail);
     },
     async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget) {
       return runBudgetActivity(() => budgetStore.reserveStep({
@@ -262,7 +262,7 @@ export function createActivities(
       await recordStart(pool, run, index, 'human-approval');
     },
     async finishSimulatedDecision(run: RunIdentity, index: number, outcome: DecisionOutcome) {
-      await recordOutcome(pool, run, index, 'succeeded', `Simulated decision: ${outcome.action}`);
+      await recordOutcome(pool, run, index, outcome.action === 'reject' ? 'rejected' : 'succeeded', `Simulated decision: ${outcome.action}`);
     },
     async simulateStep(
       run: RunIdentity,

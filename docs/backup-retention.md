@@ -10,6 +10,7 @@ This policy is the operational boundary required before retention cleanup is ena
 | Closed workflow event history | 365 days after the workflow's terminal `close` event | Copied to `maintenance_audit_archive`, then expired rows are deleted from `lead_events` |
 | Audit evidence | Retained indefinitely in `maintenance_audit_archive` and in immutable cancellation, decision, budget and artifact tables | Never deleted by retention cleanup |
 | Daily backup artifacts | 35 days | Expired backup directories are removed from the backup destination |
+| Incomplete backup artifacts without a valid manifest | 24 hours | Interrupted attempt directories are removed without affecting newer attempts |
 | Monthly backup artifacts created on the first day of a month | 13 months | Removed only after the monthly retention expires |
 | Restore rehearsal evidence | 13 months | Expired rehearsal directories are removed; rehearsal reports stay in PostgreSQL |
 

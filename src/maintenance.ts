@@ -627,6 +627,7 @@ async function cleanupExpiredEventHistory(pool: Pool, olderThanDays: number) {
 
 async function removeExpiredBackupArtifacts(root: string): Promise<{ backupDirectoriesRemoved: number; rehearsalDirectoriesRemoved: number }> {
   const now = Date.now();
+  const incompleteArtifactRetentionMs = 24 * 60 * 60 * 1000;
   let backupDirectoriesRemoved = 0;
   let rehearsalDirectoriesRemoved = 0;
   if (!(await exists(root))) return { backupDirectoriesRemoved, rehearsalDirectoriesRemoved };
@@ -634,10 +635,26 @@ async function removeExpiredBackupArtifacts(root: string): Promise<{ backupDirec
     if (!entry.isDirectory() || entry.name === 'restore-rehearsals') continue;
     const directory = path.join(root, entry.name);
     const manifestFile = path.join(directory, 'manifest.json');
-    if (!(await exists(manifestFile))) continue;
-    const manifest = await readJson<BackupManifest>(manifestFile);
+    const removeIncompleteArtifact = async (): Promise<void> => {
+      const info = await stat(directory);
+      if (now - info.mtimeMs > incompleteArtifactRetentionMs) {
+        await rm(directory, { recursive: true, force: true });
+        backupDirectoriesRemoved++;
+      }
+    };
+    let manifest: BackupManifest;
+    try {
+      if (!(await exists(manifestFile))) throw new Error('missing manifest');
+      manifest = await readJson<BackupManifest>(manifestFile);
+    } catch {
+      await removeIncompleteArtifact();
+      continue;
+    }
     const completedAt = Date.parse(manifest.completedAt);
-    if (!Number.isFinite(completedAt)) continue;
+    if (!Number.isFinite(completedAt)) {
+      await removeIncompleteArtifact();
+      continue;
+    }
     const monthly = new Date(completedAt).getUTCDate() === 1;
     const retentionDays = monthly ? maintenanceRetention.monthlyBackupDays : maintenanceRetention.dailyBackupDays;
     if (now - completedAt > retentionDays * 24 * 60 * 60 * 1000) {

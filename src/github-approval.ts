@@ -12,6 +12,7 @@ export interface PullRequestApprovalVerificationEvidence {
   state: 'APPROVED';
   commitId: string;
   changeMarker?: string;
+  approvalArtifactPath?: string;
 }
 
 export type PullRequestApprovalVerification =
@@ -23,7 +24,10 @@ export interface PullRequestApprovalVerifier {
     pullRequest: PullRequestEvidence;
     approvedBy: string;
     approvedAt: string;
-    requiredBodyMarker?: string;
+    requiredApprovalArtifact?: {
+      path: string;
+      approvalMarker: string;
+    };
   }): Promise<PullRequestApprovalVerification>;
 }
 
@@ -88,6 +92,7 @@ export function githubPullRequestApprovalVerifier(options: {
       };
       let pull: unknown;
       let reviews: unknown;
+      let approvalArtifact: unknown;
       try {
         const pullResponse = await fetchImpl(base, { headers });
         if (!pullResponse.ok) {
@@ -108,10 +113,30 @@ export function githubPullRequestApprovalVerifier(options: {
       if (!headSha || !authorLogin) {
         return unverified('github-pull-request-invalid', 'GitHub pull request evidence is missing its author or head SHA.');
       }
-      if (input.requiredBodyMarker) {
-        const body = text(pull.body) ?? '';
-        if (!body.includes(input.requiredBodyMarker)) {
-          return unverified('pull-request-change-marker-missing', 'The pull request body does not contain the assignment change approval marker.');
+      if (input.requiredApprovalArtifact) {
+        const encodedPath = input.requiredApprovalArtifact.path.split('/').map(encodeURIComponent).join('/');
+        const artifactUrl = `${apiUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}?ref=${encodeURIComponent(headSha)}`;
+        try {
+          const artifactResponse = await fetchImpl(artifactUrl, { headers });
+          if (!artifactResponse.ok) {
+            return unverified('github-approval-artifact-unavailable', `GitHub returned HTTP ${artifactResponse.status} for the assignment approval artifact.`);
+          }
+          approvalArtifact = await artifactResponse.json();
+        } catch {
+          return unverified('github-verification-unavailable', 'GitHub approval verification could not reach the configured GitHub API.');
+        }
+        if (!isObject(approvalArtifact) || text(approvalArtifact.type) !== 'file' || !text(approvalArtifact.content)) {
+          return unverified('github-approval-artifact-invalid', 'GitHub returned an invalid assignment approval artifact response.');
+        }
+        let artifactJson: unknown;
+        try {
+          const artifactText = Buffer.from((approvalArtifact.content as string).replace(/\s/g, ''), 'base64').toString('utf8');
+          artifactJson = JSON.parse(artifactText);
+        } catch {
+          return unverified('pull-request-approval-artifact-invalid', 'The assignment approval artifact is not valid JSON content.');
+        }
+        if (!isObject(artifactJson) || artifactJson.approvalMarker !== input.requiredApprovalArtifact.approvalMarker) {
+          return unverified('pull-request-approval-artifact-mismatch', 'The reviewed pull request head does not contain the required assignment approval artifact.');
         }
       }
       if (authorLogin.toLowerCase() === input.approvedBy.toLowerCase()) {
@@ -158,7 +183,10 @@ export function githubPullRequestApprovalVerifier(options: {
           submittedAt: review.submittedAt,
           state: 'APPROVED',
           commitId: headSha,
-          ...(input.requiredBodyMarker ? { changeMarker: input.requiredBodyMarker } : {}),
+          ...(input.requiredApprovalArtifact ? {
+            changeMarker: input.requiredApprovalArtifact.approvalMarker,
+            approvalArtifactPath: input.requiredApprovalArtifact.path,
+          } : {}),
         },
       };
     },

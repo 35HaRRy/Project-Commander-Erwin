@@ -94,19 +94,23 @@ async function waitForPins(jiraKey, run) {
   return request(`/runs/${jiraKey}/${run}/agent-assignments`);
 }
 
-async function publishApprovalMarker(change, pr) {
-  assert.equal(typeof change.approvalMarker, 'string');
-  const response = await fetch(`${githubStubUrl}/fixture/pulls/${pr.number}/body`, {
+async function publishApprovalArtifact(change, pr) {
+  assert.equal(typeof change.approvalArtifact?.path, 'string');
+  assert.equal(typeof change.approvalArtifact?.content, 'string');
+  const response = await fetch(`${githubStubUrl}/fixture/pulls/${pr.number}/files`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ body: `Approve routing change.\n\n${change.approvalMarker}` }),
+    body: JSON.stringify({
+      path: change.approvalArtifact.path,
+      content: change.approvalArtifact.content,
+    }),
     signal: AbortSignal.timeout(5_000),
   });
   assert.equal(response.status, 204);
 }
 
 async function activate(change, pr) {
-  await publishApprovalMarker(change, pr);
+  await publishApprovalArtifact(change, pr);
   return request(`/agent-assignment-changes/${change.versionId}/activate`, {
     actor,
     approvedBy: approver,
@@ -236,7 +240,7 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   });
   assert.equal(missingApproval.status, 400);
 
-  await publishApprovalMarker(createdGlobal.body, globalPr);
+  await publishApprovalArtifact(createdGlobal.body, globalPr);
   const wrongApprover = await request(`/agent-assignment-changes/${createdGlobal.body.versionId}/activate`, {
     actor,
     approvedBy: 'not-the-reviewer',

@@ -6,7 +6,7 @@ const pullRequest = {
   number: 73,
 };
 
-function verifierWith({ author = 'change-author', head = 'head-sha', reviews = [], body = '' }) {
+function verifierWith({ author = 'change-author', head = 'head-sha', reviews = [], body = '', artifact = null }) {
   return import('../dist/github-approval.js').then(({ githubPullRequestApprovalVerifier }) => githubPullRequestApprovalVerifier({
     apiUrl: 'https://github.example.test/api',
     token: 'token',
@@ -15,6 +15,14 @@ function verifierWith({ author = 'change-author', head = 'head-sha', reviews = [
     fetchImpl: async (url) => {
       if (String(url).endsWith('/reviews?per_page=100')) {
         return new Response(JSON.stringify(reviews), { status: 200 });
+      }
+      if (String(url).includes('/contents/')) {
+        if (!artifact) return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+        return new Response(JSON.stringify({
+          type: 'file',
+          encoding: 'base64',
+          content: Buffer.from(JSON.stringify(artifact), 'utf8').toString('base64'),
+        }), { status: 200 });
       }
       return new Response(JSON.stringify({
         user: { login: author },
@@ -88,28 +96,45 @@ test('GitHub approval verification rejects self-approval, stale-head approval an
   assert.equal(bot.code, 'pull-request-approval-not-found');
 });
 
-test('GitHub approval verification requires the assignment change marker when one is expected', async () => {
+test('GitHub approval verification requires the assignment approval artifact in the reviewed head', async () => {
+  const requiredApprovalArtifact = {
+    path: '.pc-erwin/agent-assignments/version-id.json',
+    approvalMarker: 'agent-assignment-sha256:abc123',
+  };
   const verifier = await verifierWith({
     reviews: [approvedReview],
-    body: 'Approved routing\n\nagent-assignment-sha256:abc123',
+    artifact: { approvalMarker: 'agent-assignment-sha256:abc123' },
   });
   const verified = await verifier.verify({
     pullRequest,
     approvedBy: 'erwin-owner',
     approvedAt: '2026-12-15T12:00:00.000Z',
-    requiredBodyMarker: 'agent-assignment-sha256:abc123',
+    requiredApprovalArtifact,
   });
   assert.equal(verified.status, 'verified', JSON.stringify(verified));
   assert.equal(verified.evidence.changeMarker, 'agent-assignment-sha256:abc123');
+  assert.equal(verified.evidence.approvalArtifactPath, requiredApprovalArtifact.path);
 
   const missing = await verifier.verify({
     pullRequest,
     approvedBy: 'erwin-owner',
     approvedAt: '2026-12-15T12:00:00.000Z',
-    requiredBodyMarker: 'agent-assignment-sha256:different',
+    requiredApprovalArtifact: {
+      ...requiredApprovalArtifact,
+      approvalMarker: 'agent-assignment-sha256:different',
+    },
   });
   assert.equal(missing.status, 'unverified');
-  assert.equal(missing.code, 'pull-request-change-marker-missing');
+  assert.equal(missing.code, 'pull-request-approval-artifact-mismatch');
+
+  const absentArtifact = await (await verifierWith({ reviews: [approvedReview] })).verify({
+    pullRequest,
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-15T12:00:00.000Z',
+    requiredApprovalArtifact,
+  });
+  assert.equal(absentArtifact.status, 'unverified');
+  assert.equal(absentArtifact.code, 'github-approval-artifact-unavailable');
 });
 
 test('GitHub approval verification rejects caller-selected repositories', async () => {

@@ -22,7 +22,7 @@ import {
   type AssignmentScopeType,
   type PullRequestEvidence,
 } from './agent-assignment-store.js';
-import { assignmentChangeApprovalMarker } from './agent-assignment-approval.js';
+import { assignmentChangeApprovalArtifact } from './agent-assignment-approval.js';
 import {
   githubApprovalVerifierFromEnv,
   type PullRequestApprovalVerifier,
@@ -403,7 +403,13 @@ export async function registerAgentAssignments(
         });
       }
       const change = await store.createChange({ scopeType, projectKey, projectPolicy, assignments, pullRequest, summary, actor });
-      return reply.code(201).send({ ...change, approvalMarker: assignmentChangeApprovalMarker(change), validation });
+      const approvalArtifact = assignmentChangeApprovalArtifact(change);
+      return reply.code(201).send({
+        ...change,
+        approvalMarker: approvalArtifact.approvalMarker,
+        approvalArtifact,
+        validation,
+      });
     } catch (error) {
       return errorReply(error, reply);
     }
@@ -463,11 +469,15 @@ export async function registerAgentAssignments(
           code: 'pull-request-mismatch',
         });
       }
+      const approvalArtifact = assignmentChangeApprovalArtifact(change);
       const approvalVerification = await approvalVerifier.verify({
         pullRequest,
         approvedBy,
         approvedAt,
-        requiredBodyMarker: assignmentChangeApprovalMarker(change),
+        requiredApprovalArtifact: {
+          path: approvalArtifact.path,
+          approvalMarker: approvalArtifact.approvalMarker,
+        },
       });
       if (approvalVerification.status !== 'verified') {
         return reply.code(422).send({

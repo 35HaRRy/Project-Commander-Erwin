@@ -13,10 +13,6 @@ function enqueueInput(overrides) {
     payload: { dispatch: { type: 'simulated', input: { jiraKey: 'ALPHA-1', run: 1 } } },
     ...overrides,
   };
-  const dispatchInput = input.payload?.dispatch?.input;
-  if (dispatchInput && !dispatchInput.task && Array.isArray(input.plannedFiles) && input.plannedFiles.length) {
-    dispatchInput.task = { affectedPaths: [...input.plannedFiles] };
-  }
   return input;
 }
 

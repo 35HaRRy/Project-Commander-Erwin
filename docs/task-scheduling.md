@@ -71,7 +71,7 @@ A simulated scheduler payload names the same input shape as the existing simulat
 }
 ```
 
-The dispatch input must match the queued Run. When simulated planner input names no files, the simulated Planner's fallback `src/<jira-key>.ts` is the file reservation. Production dispatch is internal to the control plane; no external Jira credential is introduced by this migration.
+The dispatch input must match the queued Run. When simulated planner input names no files, `plannedFiles` remains the opaque reservation because a configured Claude Planner can choose the real files. Production dispatch is internal to the control plane; no external Jira credential is introduced by this migration.
 
 ## Applying migration 016 to an existing Compose volume
 

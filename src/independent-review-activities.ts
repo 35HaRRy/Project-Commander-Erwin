@@ -142,7 +142,7 @@ export async function fetchRemoteBranchHead(input: {
   const trackingRef = remoteTrackingRef(input.remote, input.branch);
   await gitOutput([
     'fetch', '--no-tags', input.remote,
-    `refs/heads/${input.branch}:${trackingRef}`,
+    `+refs/heads/${input.branch}:${trackingRef}`,
   ], input.repositoryPath, input.secret);
   return (await gitOutput(['rev-parse', '--verify', `${trackingRef}^{commit}`], input.repositoryPath)).trim();
 }

@@ -453,6 +453,16 @@ test('remote branch head and review base resolution use the GitHub target refs',
       remote,
       branch: 'pc-erwin/pilot-15/run-1',
     }), branchHead);
+    writeFileSync(join(workspace, 'feature.ts'), 'rewritten\n');
+    git('add', 'feature.ts');
+    git('commit', '--amend', '-m', 'rewritten change');
+    git('push', '--force', 'origin', 'pc-erwin/pilot-15/run-1');
+    const rewrittenHead = git('rev-parse', 'HEAD').trim();
+    assert.equal(await fetchRemoteBranchHead({
+      repositoryPath: workspace,
+      remote: 'origin',
+      branch: 'pc-erwin/pilot-15/run-1',
+    }), rewrittenHead);
     assert.equal(await resolveIndependentReviewBaseRef({
       repositoryPath: workspace,
       remote: 'origin',

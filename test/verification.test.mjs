@@ -632,3 +632,107 @@ test('terminal native verification is reused only while the PR head is unchanged
   assert.equal(changed.saves > 0, true);
   assert.equal(changed.stored.rounds.at(-1).assessment.headSha, newHead);
 });
+
+
+test('an in-progress native verification retry preserves completed correction rounds after its head advances', async () => {
+  const { createVerificationActivities } = await import('../dist/verification-activities.js');
+  const firstHead = '0123456789abcdef0123456789abcdef01234567';
+  const interruptedHead = '1111111111111111111111111111111111111111';
+  const correctedHead = '89abcdef0123456789abcdef0123456789abcdef';
+  const run = runIdentity();
+  const implementationRow = {
+    workflow_id: run.workflowId,
+    execution_id: run.executionId,
+    status: 'succeeded',
+    plan_sha256: 'plan-sha',
+    base_ref: 'base-sha',
+    branch: target().branch,
+    detail: 'implementation complete',
+    checkpoints: {},
+    dependency: {},
+    model_usage: {},
+    pull_request: { number: 42, url: target().url, title: target().title },
+    created_at: new Date(),
+    updated_at: new Date(),
+  };
+  const completedRound = {
+    round: 1,
+    effort: 'high',
+    assessment: { headSha: firstHead, status: 'failed', checks: [], failures: [], retryReasons: [], staleIgnored: 0 },
+    handoff: 'correct',
+    correction: { status: 'corrected', headSha: interruptedHead, summary: 'fixed round one' },
+  };
+  const incompleteRound = {
+    round: 2,
+    effort: 'high',
+    assessment: { headSha: interruptedHead, status: 'failed', checks: [], failures: [], retryReasons: [], staleIgnored: 0 },
+    handoff: 'interrupted',
+    correction: null,
+  };
+  let verificationStoredRow = {
+    workflow_id: run.workflowId,
+    execution_id: run.executionId,
+    mode: 'native',
+    status: 'in-progress',
+    current_round: 2,
+    base_effort: 'medium',
+    pull_request: target(),
+    required_checks: requiredChecks,
+    rounds: [completedRound, incompleteRound],
+    detail: 'interrupted during correction',
+    supervisor_escalation: null,
+    created_at: new Date(),
+    updated_at: new Date(),
+  };
+  const pool = {
+    async query(sql, values = []) {
+      const text = String(sql);
+      if (text.includes('FROM implementation_runs')) return { rows: [implementationRow], rowCount: 1 };
+      if (text.includes('INSERT INTO verification_runs')) {
+        verificationStoredRow = {
+          ...verificationStoredRow,
+          status: values[5],
+          current_round: values[6],
+          rounds: JSON.parse(values[10]),
+          detail: values[11],
+        };
+        return { rows: [], rowCount: 1 };
+      }
+      if (text.includes('FROM verification_runs')) return { rows: [verificationStoredRow], rowCount: 1 };
+      return { rows: [], rowCount: 1 };
+    },
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/pulls/42')) return Response.json({ head: { sha: correctedHead } });
+    if (String(url).includes('/check-runs')) {
+      return Response.json({
+        check_runs: requiredChecks.map((check) => ({
+          name: check.name,
+          head_sha: correctedHead,
+          status: 'completed',
+          conclusion: 'success',
+          output: { title: `${check.name} passed` },
+          completed_at: '2026-01-01T00:00:00.000Z',
+        })),
+      });
+    }
+    if (String(url).includes('/statuses')) return Response.json([]);
+    return new Response('not found', { status: 404 });
+  };
+  try {
+    const activities = createVerificationActivities(pool, {
+      command: 'claude-agent-acp',
+      repositoryPath: '/repo',
+      workspaceRoot: '/workspace',
+      github: { repository: 'example/project', baseBranch: 'main', token: 'token', apiUrl: 'https://github.example.test/api' },
+    });
+    const result = await activities.verifyNativeChange(run, 6, undefined, { record: { planSha256: 'plan-sha', plan: { subtasks: [] } } }, 'medium');
+    assert.equal(result.status, 'verified');
+    assert.equal(result.rounds.length, 2);
+    assert.deepEqual(result.rounds[0], completedRound);
+    assert.equal(result.rounds[1].assessment.headSha, correctedHead);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

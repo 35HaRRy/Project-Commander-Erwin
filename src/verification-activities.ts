@@ -150,7 +150,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
           await recordOutcome(pool, run, index, previous.status === 'verified' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
         }
-        const resume = previous?.mode === 'native' && previous.status === 'in-progress' && previousMatchesCurrentHead ? previous : null;
+        const resume = previous?.mode === 'native' && previous.status === 'in-progress' ? previous : null;
         const result = await runVerificationLoop({
           target,
           baseEffort,

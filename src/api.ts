@@ -17,7 +17,7 @@ import { pgTaskPlanStore } from './planner-store';
 import { pgCancellationStore, type RunCancellation } from './cancellation-store';
 import type { jiraLead, lead } from './workflows';
 
-const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9}$' };
+const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
 const run = { type: 'integer', minimum: 1, maximum: 2_147_483_647 };
 const decisionSchema = {
   type: 'object',

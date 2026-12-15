@@ -262,6 +262,8 @@ test('kill switch cancels Jira intake Runs whose project keys contain underscore
   });
   assert.equal(kill.status, 202, JSON.stringify(kill.body));
   assert.ok(kill.body.cancelledWorkflows.includes(workflowId));
+  const recovered = await request(`/tasks/${jiraKey}/recover`, { actor: 'ops@example.com' });
+  assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
   try {
     temporalCli(['workflow', 'terminate', '--workflow-id', workflowId, '--reason', 'test cleanup']);
   } catch {

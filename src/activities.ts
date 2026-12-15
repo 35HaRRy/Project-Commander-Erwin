@@ -1,7 +1,7 @@
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, SimulationBudget, Step } from './contracts';
-import { recordOutcome, recordStart, recordUnstartedFailure } from './events';
+import { recordCancellationOutcome, recordOutcome, recordStart, recordUnstartedFailure } from './events';
 import type { DecisionOutcome } from './human-decision';
 import { BudgetInputError, costForStep, reservationCostForStep } from './budget';
 import { pgBudgetStore } from './budget-store';
@@ -11,7 +11,13 @@ import { createTriageRunner, pgTriageStore } from './triage-store';
 import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment } from './readiness';
 import { assertPlanUsesStandards, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
-import { runClaudeCodePlanner, writeTaskPlanArtifacts } from './claude-planner';
+import { pgCancellationStore } from './cancellation-store';
+import {
+  PlannerCancelledError,
+  runClaudeCodePlanner,
+  throwIfPlannerCancelled,
+  writeTaskPlanArtifacts,
+} from './claude-planner';
 import type { ExecutionModeDecision, TriageOutcome } from './triage';
 
 
@@ -23,6 +29,15 @@ async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
       throw ApplicationFailure.nonRetryable(error.message, 'BudgetInputInvalid');
     }
     throw error;
+  }
+}
+
+
+function currentActivityContext(): Context | null {
+  try {
+    return Context.current();
+  } catch {
+    return null;
   }
 }
 
@@ -60,7 +75,36 @@ export function createActivities(
   const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
   const budgetStore = pgBudgetStore(pool);
   const planStore = pgTaskPlanStore(pool);
+  const cancellationStore = pgCancellationStore(pool);
   return {
+    async cleanupCancelledRun(
+      run: RunIdentity,
+      index: number,
+      step: Step,
+      budget: SimulationBudget | undefined = undefined,
+      scenario: 'success' | 'fail' | 'retry' = 'success',
+    ) {
+      const { rows: openReservations } = await pool.query<{ step_number: number; step: Step }>(
+        `SELECT step_number, step FROM step_budget_reservations
+         WHERE jira_key = $1 AND run = $2 AND status = 'reserved' ORDER BY step_number`,
+        [run.jiraKey, run.run],
+      );
+      for (const reservation of openReservations) {
+        await budgetStore.settleStep({
+          run, stepNumber: reservation.step_number, step: reservation.step,
+          actualCostMicros: costForStep(budget, reservation.step, 'actual', scenario, 'failed'),
+          terminalOutcome: 'failed',
+        });
+      }
+      const record = await cancellationStore.completeCancellation(run);
+      const detail = `Run cancelled by ${record.actor} during ${step}; artifact cleanup preserved evidence `
+        + `(${record.cleanup.cleanedCount ?? 0} cleaned, ${record.cleanup.markedCount ?? 0} marked).`;
+      await recordCancellationOutcome(pool, run, index, step, detail);
+      return record;
+    },
+    async cleanupFailedRunArtifacts(run: RunIdentity) {
+      return cancellationStore.cleanupFailedRun(run);
+    },
     async evaluateClarity(run: RunIdentity, index: number, task?: SimulatedTaskInput) {
       await recordStart(pool, run, index, 'clarity-gate');
       const standards = resolvePlanningStandards(task?.project?.standardsOverrides);
@@ -93,6 +137,8 @@ export function createActivities(
       clarity: { assessment: ReadinessAssessment; decision?: DecisionOutcome },
     ) {
       await recordStart(pool, run, index, 'plan');
+      const activity = currentActivityContext();
+      const cancellationSignal = activity?.cancellationSignal;
       const standards = clarity.assessment.standards;
       const resolution: ClarityResolution = {
         action: clarity.decision?.action === 'grill' || clarity.decision?.action === 'start-as-is'
@@ -108,7 +154,7 @@ export function createActivities(
       const stored = await planStore.readPlan(run);
       if (stored) {
         if (stored.plannerMode === 'acp' && plannerConfig.cwd) {
-          await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, stored.plan);
+          await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, stored.plan, cancellationSignal);
         }
         const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: stored.plan.subtasks });
         return { record: stored, reassessment } satisfies ProducedTaskPlan;
@@ -118,27 +164,37 @@ export function createActivities(
       let plannerMode: 'acp' | 'simulated' = 'simulated';
       try {
         if (plannerConfig.command) {
-          plan = (await runClaudeCodePlanner({
-            command: plannerConfig.command,
-            args: plannerConfig.args,
-            cwd: plannerConfig.cwd ?? process.cwd(),
-            env: plannerConfig.env ?? {},
-            jiraKey: run.jiraKey,
-            prompt: createClaudePlannerPrompt(input),
-          })).output;
+          const heartbeats = setInterval(() => activity?.heartbeat('Claude Code planning'), 1_000);
+          heartbeats.unref();
+          try {
+            plan = (await runClaudeCodePlanner({
+              command: plannerConfig.command,
+              args: plannerConfig.args,
+              cwd: plannerConfig.cwd ?? process.cwd(),
+              env: plannerConfig.env ?? {},
+              jiraKey: run.jiraKey,
+              prompt: createClaudePlannerPrompt(input),
+              cancellationSignal,
+            })).output;
+          } finally {
+            clearInterval(heartbeats);
+          }
           plannerMode = 'acp';
         } else {
           plan = createTaskPlan(input);
         }
         plan = assertPlanUsesStandards(plan, standards);
       } catch (error) {
+        if (error instanceof PlannerCancelledError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         await recordOutcome(pool, run, index, 'failed', `Claude Code planning failed: ${message.slice(0, 500)}`);
         throw ApplicationFailure.nonRetryable(`Claude Code planning failed: ${message}`, 'PlannerOutputInvalid');
       }
       if (plannerMode === 'acp' && plannerConfig.cwd) {
-        await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, plan);
+        throwIfPlannerCancelled(cancellationSignal);
+        await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, plan, cancellationSignal);
       }
+      throwIfPlannerCancelled(cancellationSignal);
       const record = await planStore.savePlan(run, {
         plan,
         plannerAgent: 'claude-code',
@@ -151,7 +207,7 @@ export function createActivities(
         },
       });
       if (plannerMode === 'acp' && plannerConfig.cwd && record.planSha256 !== taskPlanSha256(plan)) {
-        await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, record.plan);
+        await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, record.plan, cancellationSignal);
       }
       const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: record.plan.subtasks });
       return { record, reassessment } satisfies ProducedTaskPlan;
@@ -171,7 +227,7 @@ export function createActivities(
           : ` Risk-labelled plan rejected by ${approval.actor}: ${approval.reason ?? ''}`
         : '';
       const detail = `Claude Code plan stored (${produced.record.planSha256.slice(0, 12)}); execution mode reassessed to ${produced.reassessment.mode}.${approvalText}`;
-      await recordOutcome(pool, run, index, 'succeeded', detail);
+      await recordOutcome(pool, run, index, approval?.action === 'reject' ? 'rejected' : 'succeeded', detail);
     },
     async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget) {
       return runBudgetActivity(() => budgetStore.reserveStep({
@@ -206,7 +262,7 @@ export function createActivities(
       await recordStart(pool, run, index, 'human-approval');
     },
     async finishSimulatedDecision(run: RunIdentity, index: number, outcome: DecisionOutcome) {
-      await recordOutcome(pool, run, index, 'succeeded', `Simulated decision: ${outcome.action}`);
+      await recordOutcome(pool, run, index, outcome.action === 'reject' ? 'rejected' : 'succeeded', `Simulated decision: ${outcome.action}`);
     },
     async simulateStep(
       run: RunIdentity,

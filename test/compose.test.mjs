@@ -134,6 +134,17 @@ test('smoke: validates intake and completes the eleven simulated steps once per 
   const canMutate = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT has_table_privilege('event_writer', 'lead_events', 'UPDATE,DELETE,TRUNCATE')").trim();
   assert.equal(canMutate, 'f');
+  const controlCanMutateEvents = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT has_table_privilege('control_writer', 'lead_events', 'INSERT,UPDATE,DELETE,TRUNCATE')").trim();
+  assert.equal(controlCanMutateEvents, 'f');
+  const privilege = (role, table, column) => compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    `SELECT has_column_privilege('${role}', '${table}', '${column}', 'UPDATE')`).trim();
+  assert.equal(privilege('event_writer', 'run_cancellations', 'actor'), 'f');
+  assert.equal(privilege('event_writer', 'run_cancellations', 'cleanup'), 't');
+  assert.equal(privilege('control_writer', 'run_cancellations', 'actor'), 'f');
+  assert.equal(privilege('control_writer', 'run_cancellations', 'recovery_actor'), 't');
+  assert.equal(privilege('event_writer', 'run_artifacts', 'detail'), 'f');
+  assert.equal(privilege('event_writer', 'run_artifacts', 'cleanup_detail'), 't');
   console.log(`Smoke: ${first.jiraKey} Run ${first.run} (${first.workflowId}, ${first.executionId}) recorded ${rows.length} simulated events; duplicate unchanged; Run 2 independent`);
   console.table(rows.filter(({ outcome }) => outcome !== 'started').map(({ step, outcome, occurredAt, durationMs }) => ({ step, outcome, occurredAt, durationMs })));
 });
@@ -186,10 +197,10 @@ test('smoke: API and worker survive an idle PostgreSQL disconnect', { skip: proc
   const disconnected = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     `WITH idle_clients AS MATERIALIZED (
        SELECT usename, pid FROM pg_stat_activity
-       WHERE usename IN ('event_reader', 'event_writer') AND state = 'idle'
+       WHERE usename IN ('control_writer', 'event_writer') AND state = 'idle'
      )
      SELECT DISTINCT usename FROM idle_clients WHERE pg_terminate_backend(pid) ORDER BY usename`);
-  assert.deepEqual(disconnected.trim().split('\n'), ['event_reader', 'event_writer']);
+  assert.deepEqual(disconnected.trim().split('\n'), ['control_writer', 'event_writer']);
   const after = await start(before.jiraKey, 2);
   verifyTimeline(await until(() => events(after), (timeline) => timeline.length >= 22), after);
   assert.equal(startedAt(), originalStarts);

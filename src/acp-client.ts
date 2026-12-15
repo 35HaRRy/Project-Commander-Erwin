@@ -110,6 +110,10 @@ export class AcpClient {
     this.send({ jsonrpc: '2.0', method, params });
   }
 
+  cancelPending(error: Error): void {
+    this.rejectAll(error);
+  }
+
   async shutdown(graceMs = 1_000): Promise<{ exit: AcpProcessExit; forced: boolean }> {
     try {
       this.child.stdin.end();

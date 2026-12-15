@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHmac, randomInt } from 'node:crypto';
+import { createHmac, randomInt, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { Pool } from 'pg';
 import { taskQueue } from './dist/contracts.js';
+import { createActivities } from './dist/activities.js';
 import { createJiraActivities } from './dist/jira-activities.js';
+import { defaultStage1Bundle } from './dist/triage-rules.js';
 import { findJiraExecution, jiraRunStore } from './dist/jira-runs.js';
 
 const firstRead = Promise.withResolvers();
 const finishFirstRead = Promise.withResolvers();
+const heldRead = Promise.withResolvers();
+const heldReadStarted = Promise.withResolvers();
+let heldIssueKey = '';
 const baseUrl = 'https://pilot.atlassian.net';
 const projectKey = 'PILOT';
 const run = { jiraKey: `PILOT-${randomInt(1, 1_000_000_000)}`, run: 1 };
@@ -23,23 +28,33 @@ const temporal = new Client({ connection });
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 let reads = 0;
 let projections = 0;
-const activities = createJiraActivities({
+const jiraActivities = createJiraActivities({
   runField, stepField: 'customfield_10002', temporalUi: 'http://localhost:8233', authorization: 'Basic synthetic',
 }, jiraRunStore(pool),
 async () => ({ version: 1, readiness: { canAcceptWork: true }, project: { jira: { baseUrl, projectKey } } }),
-async () => {
+async (url) => {
   const first = ++reads === 1;
   if (first) {
     firstRead.resolve();
     await finishFirstRead.promise;
   }
-  return Response.json({ key: run.jiraKey, fields: {
-    project: { key: projectKey }, status: { name: first ? 'Open' : 'Ready' }, labels: [], [runField]: run.run,
+  const issueKey = decodeURIComponent(/issue\/([^/?]+)/.exec(url.pathname)?.[1] ?? run.jiraKey);
+  if (issueKey === heldIssueKey) {
+    heldReadStarted.resolve();
+    await heldRead.promise;
+  }
+  const ready = (issueKey === run.jiraKey && !first) || issueKey === heldIssueKey;
+  return Response.json({ key: issueKey, fields: {
+    project: { key: projectKey }, status: { name: ready ? 'Ready' : 'Open' }, labels: [], [runField]: 1,
   } });
 });
 const worker = await Worker.create({
   connection: nativeConnection, taskQueue, workflowsPath: '/app/dist/workflows.js',
-  activities: { ...activities, async projectJiraIntake() { projections++; } },
+  activities: {
+    ...createActivities(pool, () => defaultStage1Bundle()),
+    ...jiraActivities,
+    async projectJiraIntake() { projections++; },
+  },
 });
 const api = spawn(process.execPath, ['/app/dist/api.js'], {
   env: { ...process.env, JIRA_WEBHOOK_SECRET: secret, JIRA_RUN_FIELD: runField },
@@ -47,9 +62,9 @@ const api = spawn(process.execPath, ['/app/dist/api.js'], {
 });
 const url = 'http://127.0.0.1:3000';
 
-async function deliver(status) {
+async function deliver(status, target = run) {
   const body = JSON.stringify({
-    webhookEvent: 'jira:issue_updated', issue: { key: run.jiraKey, fields: { [runField]: run.run, status: { name: status } } },
+    webhookEvent: 'jira:issue_updated', issue: { key: target.jiraKey, fields: { [runField]: target.run, status: { name: status } } },
   });
   const signature = 'sha256=' + createHmac('sha256', secret).update(body).digest('hex');
   const response = await fetch(url + '/webhooks/jira', {
@@ -84,7 +99,43 @@ try {
     assert.equal(reads, 2);
     assert.equal(projections, 1);
     assert.ok(await findJiraExecution(pool, run));
-    console.log('Ready delivery triggered a second admission check and one projection');
+
+    const blocked = { jiraKey: `PILOT-${randomInt(1, 1_000_000_000)}`, run: 1 };
+    await pool.query(
+      `INSERT INTO run_cancellations (jira_key, run, workflow_id, execution_id, actor, scope)
+       VALUES ($1, 1, $2, $3, 'operator@example.com', 'kill-switch')`,
+      [blocked.jiraKey, `jira-lead/${blocked.jiraKey}/1`, randomUUID()],
+    );
+    await deliver('Ready', blocked);
+    const blockedClaims = await pool.query('SELECT count(*) FROM jira_runs WHERE jira_key = $1 AND run = 1', [blocked.jiraKey]);
+    assert.equal(blockedClaims.rows[0].count, '0');
+
+    const waiting = { jiraKey: `PILOT-${randomInt(1, 1_000_000_000)}`, run: 1 };
+    heldIssueKey = waiting.jiraKey;
+    const delivery = deliver('Ready', waiting);
+    await Promise.race([
+      heldReadStarted.promise,
+      delay(5_000, null, { ref: false }).then(() => assert.fail('Waiting intake admission did not start')),
+    ]);
+    const cancel = await fetch(`${url}/runs/${waiting.jiraKey}/1/cancel`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ actor: 'operator@example.com' }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(cancel.status, 202, await cancel.text());
+    heldRead.resolve();
+    await delivery;
+    let cancellation;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const response = await fetch(`${url}/runs/${waiting.jiraKey}/1/cancellation`, { signal: AbortSignal.timeout(1_000) });
+      if (response.ok) {
+        cancellation = await response.json();
+        if (cancellation.cleanupCompletedAt) break;
+      }
+      await delay(100);
+    }
+    assert.ok(cancellation?.cleanupCompletedAt, 'Jira intake cancellation cleanup did not complete');
+    assert.equal(cancellation.actor, 'operator@example.com');
+    console.log('Ready delivery triggered a second admission check and one projection; intake cancellation and kill-switch blocking held');
   });
 } finally {
   api.kill();

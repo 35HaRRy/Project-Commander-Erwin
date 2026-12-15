@@ -179,12 +179,20 @@ function lines(path) {
 test('runs environment setup, maintenance and build in a reusable isolated worktree with recorded evidence', async (t) => {
   const fixture = fixtureProject(t);
   const { runIsolatedBuild } = await builder();
+  const artifacts = [];
+  const artifactRegistrar = async (artifact) => artifacts.push(artifact);
 
-  const first = await runIsolatedBuild(inputFor(fixture));
+  const first = await runIsolatedBuild(inputFor(fixture), { artifactRegistrar });
   assert.equal(first.status, 'succeeded', JSON.stringify(first.prerequisites));
   assert.equal(first.workspace.reused, false);
   assert.equal(first.workspace.head, fixture.head);
   assert.equal(first.workspace.isolated, true);
+  assert.equal(artifacts.length, 1);
+  assert.equal(artifacts[0].artifactType, 'worktree');
+  assert.equal(artifacts[0].artifactKey, first.workspace.path);
+  assert.deepEqual(artifacts[0].run, { jiraKey: 'PILOT-9', run: 1 });
+  assert.equal(artifacts[0].detail.head, fixture.head);
+  assert.equal(artifacts[0].detail.role, 'implementer');
   assert.deepEqual(first.steps.map((step) => step.phase), ['initialize', 'maintenance', 'build']);
   assert.equal(first.evidence.summary.testsPassed, 3);
   assert.match(first.evidence.sha256, /^[a-f0-9]{64}$/);

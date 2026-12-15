@@ -92,7 +92,8 @@ export type ReserveStepResult =
       accountId: string;
       committedMicros: number;
       ceilingMicros: number;
-    };
+    }
+  | { status: 'cancelled' };
 
 export type SettleStepResult =
   | {
@@ -368,6 +369,12 @@ export function pgBudgetStore(pool: Pool) {
         throw new BudgetInputError('stepNumber must be between 1 and 11');
       }
       return transact(pool, async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1), $2)', [input.run.jiraKey, input.run.run]);
+        const cancellation = await client.query(
+          'SELECT 1 FROM run_cancellations WHERE jira_key = $1 AND run = $2 LIMIT 1',
+          [input.run.jiraKey, input.run.run],
+        );
+        if (cancellation.rows[0]) return { status: 'cancelled' as const };
         const expected = await ensureHierarchy(client, input.budget, input.run.jiraKey);
         const lockedRows = await lockChain(client, expected);
         const taskRow = lockedRows[2];

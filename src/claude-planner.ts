@@ -3,6 +3,17 @@ import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
 import { plannerWriteScope, taskPlanArtifactContents, validatePlannerOutput, type TaskPlan } from './planner';
 
+export class PlannerCancelledError extends Error {
+  constructor() {
+    super('Claude Code planner cancelled before producing a plan.');
+    this.name = 'PlannerCancelledError';
+  }
+}
+
+export function throwIfPlannerCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new PlannerCancelledError();
+}
+
 export interface ClaudeCodePlannerOptions {
   command: string;
   args?: string[];
@@ -11,6 +22,7 @@ export interface ClaudeCodePlannerOptions {
   jiraKey: string;
   prompt: string;
   timeoutMs?: number;
+  cancellationSignal?: AbortSignal;
 }
 
 export interface ClaudeCodePlannerResult {
@@ -87,8 +99,14 @@ async function writeScopedPlanFile(cwd: string, jiraKey: string, rel: string, co
 }
 
 
-export async function writeTaskPlanArtifacts(cwd: string, jiraKey: string, plan: TaskPlan): Promise<void> {
+export async function writeTaskPlanArtifacts(
+  cwd: string,
+  jiraKey: string,
+  plan: TaskPlan,
+  cancellationSignal?: AbortSignal,
+): Promise<void> {
   for (const [file, content] of Object.entries(taskPlanArtifactContents(plan))) {
+    throwIfPlannerCancelled(cancellationSignal);
     await writeScopedPlanFile(cwd, jiraKey, `specs/${jiraKey}/${file}`, content);
   }
 }
@@ -126,6 +144,7 @@ function plannerFileSystemHandlers(cwd: string, jiraKey: string, currentSessionI
 }
 
 export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): Promise<ClaudeCodePlannerResult> {
+  throwIfPlannerCancelled(options.cancellationSignal);
   let responseText = '';
   let sessionId = '';
   let closeSupported = false;
@@ -151,6 +170,9 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
     },
     requestHandlers: plannerFileSystemHandlers(options.cwd, options.jiraKey, () => sessionId),
   });
+  const cancellation = new PlannerCancelledError();
+  const abortPlanner = () => client.cancelPending(cancellation);
+  options.cancellationSignal?.addEventListener('abort', abortPlanner, { once: true });
   try {
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
@@ -171,18 +193,22 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
       sessionId,
       prompt: [{ type: 'text', text: options.prompt }],
     }, options.timeoutMs ?? 120_000);
+    throwIfPlannerCancelled(options.cancellationSignal);
     const output = validatePlannerOutput(parsePlanJson(responseText));
+    throwIfPlannerCancelled(options.cancellationSignal);
     return {
       output,
       sessionId,
       stopReason: isObject(prompt) && typeof prompt.stopReason === 'string' ? prompt.stopReason : null,
     };
   } catch (error) {
+    if (options.cancellationSignal?.aborted || error instanceof PlannerCancelledError) throw cancellation;
     if (error instanceof AcpRpcError) {
       throw new Error(`Claude Code planner ACP request failed (${error.code}): provider details omitted.`);
     }
     throw error;
   } finally {
+    options.cancellationSignal?.removeEventListener('abort', abortPlanner);
     if (sessionId && closeSupported) {
       await client.request('session/close', { sessionId }, 5_000).catch(() => undefined);
     }

@@ -40,13 +40,46 @@ curl -fsS http://127.0.0.1:3000/tasks/DEMO-123/budget
 
 The response shows the task, project and global ceilings, reserved and spent micro-USD, committed total, 80% warning state, per-step reservations, recorded budget decisions, and historical 80% warnings. A Task-level shortfall blocks dispatch until the supervisor explicitly approves or refuses an increase through the human-decision path; parent project/global ceilings remain hard limits. Simulation input may override ceilings, token usage, price, the approval evidence link and the requested approval increase under the optional `budget` field. When actual usage is configured, the amount reserved covers the larger of the estimate and that known actual usage so parent ceilings cannot be exceeded by a declared cost; each reservation reports `estimatedCostMicros` separately from `reservedCostMicros` and settled `actualCostMicros`. The defaults are deliberately small simulated values and do not represent a real provider invoice.
 
-For an existing local simulation database, apply the new table migration before starting the updated stack. Fresh volumes run it automatically:
+For an existing local simulation database, apply new table migrations before starting the updated stack. Fresh volumes run them automatically:
 
 ```sh
 docker compose up -d --wait postgres
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
   -f /docker-entrypoint-initdb.d/006-budgets.sql
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
+  -f /docker-entrypoint-initdb.d/008-run-cancellation.sql
 ```
+
+## Cancel a Run or stop all workflows
+
+Cancel one active Run with a human actor and optional reason:
+
+```sh
+curl -fsS http://127.0.0.1:3000/runs/DEMO-123/1/cancel \
+  -H 'Content-Type: application/json' \
+  --data '{"actor":"operator@example.com","reason":"stop this Run only"}'
+```
+
+The request returns HTTP 202 after Temporal accepts cancellation, or HTTP 200 when the same Run was already cancelled; repeating it does not replace the first actor or cleanup record. The same endpoint cancels a waiting Jira intake workflow when no Lead workflow exists yet. `GET /runs/DEMO-123/1/cancellation` returns the actor, scope, reason, cleanup completion time, recovery state, and artifact records. Cancellation during active execution, before the first step event, or while waiting for a human decision stops later steps. Open budget reservations are settled at the configured partial failed-work cost, and the timeline records a `cancelled` terminal event for the current step or the first step that never started.
+
+The kill switch is deliberately explicit and cancels every active Lead or Jira intake workflow, including a just-dispatched Run whose first step event is not visible yet. Repeating the same `Idempotency-Key` reuses one audit record:
+
+```sh
+curl -fsS http://127.0.0.1:3000/kill-switch \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: incident-2026-01-01' \
+  --data '{"actor":"ops@example.com","confirmation":"cancel-all-active-workflows","reason":"incident response"}'
+```
+
+Cancelling one Run prevents that same Run from being dispatched again; a later Run for the same Task remains a deliberate operator choice. After a kill switch, a Task cannot dispatch a later Run until a human deliberately recovers that Task. Recovery is per Task, so recovering one Task does not unlock another:
+
+```sh
+curl -fsS http://127.0.0.1:3000/tasks/DEMO-123/recover \
+  -H 'Content-Type: application/json' \
+  --data '{"actor":"ops@example.com","reason":"incident contained"}'
+```
+
+The artifact registry records worktrees, branches, and open pull requests associated with a Run. Cancellation or failure marks every active artifact for human cleanup, keeps the original `detail` immutable as evidence, writes cleanup metadata separately, and leaves already cleaned or marked rows unchanged. The isolated-build command registers its implementation worktree when `DATABASE_URL` is configured. Stage 1 simulations do not create real implementation branches or pull requests yet; implementer activities register those artifacts in this table as later stages create them.
 
 ## Rehearse a worker crash and replay
 

@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import type { RunIdentity, RunKey, Step } from './contracts';
+import { steps, type RunIdentity, type RunKey, type Step } from './contracts';
 
 export async function findRecordedExecution(pool: Pool, run: RunKey, workflowId: string): Promise<string | undefined> {
   const { rows } = await pool.query<{ executionId: string }>(
@@ -33,7 +33,7 @@ export function recordUnstartedFailure(pool: Pool, run: RunIdentity, index: numb
 }
 
 export function recordOutcome(
-  pool: Pool, run: RunIdentity, index: number, outcome: 'succeeded' | 'failed', detail: string,
+  pool: Pool, run: RunIdentity, index: number, outcome: 'succeeded' | 'failed' | 'cancelled' | 'rejected', detail: string,
 ) {
   return pool.query(
     `INSERT INTO lead_events
@@ -62,4 +62,54 @@ export async function readTimeline(pool: Pool, run: RunKey) {
     [run.jiraKey, run.run],
   );
   return result.rows;
+}
+
+function recordTerminalWithoutStart(
+  pool: Pool,
+  run: RunIdentity,
+  index: number,
+  step: Step,
+  outcome: 'failed' | 'cancelled',
+  detail: string,
+) {
+  return pool.query(
+    `INSERT INTO lead_events
+       (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp(), 0, true, $8)
+     ON CONFLICT DO NOTHING`,
+    [run.jiraKey, run.run, run.workflowId, run.executionId, index, step, outcome, detail],
+  );
+}
+
+export async function recordCancellationOutcome(
+  pool: Pool, run: RunIdentity, index: number, step: Step, detail: string,
+): Promise<void> {
+  const inserted = await recordOutcome(pool, run, index, 'cancelled', detail);
+  if ((inserted.rowCount ?? 0) > 0) return;
+  const terminal = await pool.query<{ outcome: string }>(
+    `SELECT outcome FROM lead_events
+     WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND step_number = $4 AND outcome <> 'started'`,
+    [run.jiraKey, run.run, run.executionId, index],
+  );
+  const outcome = terminal.rows[0]?.outcome;
+  if (outcome === 'cancelled' || outcome === 'failed' || outcome === 'rejected') return;
+  const started = await pool.query(
+    `SELECT 1 FROM lead_events
+     WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND step_number = $4 AND outcome = 'started'`,
+    [run.jiraKey, run.run, run.executionId, index],
+  );
+  if (!started.rows[0]) {
+    await recordTerminalWithoutStart(pool, run, index, step, 'cancelled', detail);
+    return;
+  }
+  if (!outcome) {
+    await recordTerminalWithoutStart(pool, run, index, step, 'cancelled', detail);
+    return;
+  }
+  const next = steps[index];
+  if (next) {
+    await recordTerminalWithoutStart(
+      pool, run, index + 1, next, 'cancelled', `Run cancelled before ${next} started. ${detail}`,
+    );
+  }
 }

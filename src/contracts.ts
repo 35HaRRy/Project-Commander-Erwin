@@ -92,6 +92,7 @@ export interface Simulation extends RunKey {
   plan?: SimulatedPlanInput;
   decision?: DecisionRequest;
   budget?: SimulationBudget;
+  supervisor?: string;
 }
 
 export interface RunIdentity extends RunKey {

@@ -51,8 +51,16 @@ export interface CredentialMaterial {
   scopes: string[];
 }
 
+export interface IsolatedRunArtifact {
+  run: { jiraKey: string; run: number };
+  artifactType: 'worktree';
+  artifactKey: string;
+  detail: Record<string, unknown>;
+}
+
 export interface IsolatedBuildOptions {
   dockerBinary?: string;
+  artifactRegistrar?: (artifact: IsolatedRunArtifact) => Promise<void> | void;
   credentialBroker?: (request: CredentialRequest) => Promise<CredentialMaterial>;
   now?: () => Date;
 }
@@ -1367,6 +1375,22 @@ export async function runIsolatedBuild(
         mismatch
           ? 'Use a new Run or explicitly clean the workspace before building a different revision; existing work is never overwritten implicitly.'
           : 'Repair or remove the damaged workspace, then retry; existing work is never overwritten implicitly.',
+      ));
+      await finalizeEvidence(report, paths.evidenceDirectory, null);
+      return report;
+    }
+    try {
+      await options.artifactRegistrar?.({
+        run: { jiraKey: input.jiraKey, run: input.run },
+        artifactType: 'worktree',
+        artifactKey: paths.worktree,
+        detail: { role, head: worktree.head, reused: worktree.reused },
+      });
+    } catch (error) {
+      report.prerequisites.push(prerequisite(
+        'artifact-registration-failed',
+        error instanceof Error ? error.message : String(error),
+        'Restore the artifact registry and retry; the workspace will be reused without being overwritten.',
       ));
       await finalizeEvidence(report, paths.evidenceDirectory, null);
       return report;

@@ -47,6 +47,25 @@ test('Claude Code ACP planner reads project code and writes only scoped plan art
 });
 
 
+
+test('Claude Code ACP planner stops before artifact writes when cancellation is requested', async () => {
+  const { runClaudeCodePlanner, PlannerCancelledError } = await import('../dist/claude-planner.js');
+  const cwd = await plannerCwd();
+  const controller = new AbortController();
+  const pending = runClaudeCodePlanner({
+    command: process.execPath,
+    args: [fixture, 'planner-hang'],
+    cwd,
+    env: { ...process.env },
+    jiraKey: 'PILOT-11',
+    prompt: 'Produce the exact JSON plan.',
+    cancellationSignal: controller.signal,
+  });
+  setTimeout(() => controller.abort(), 25).unref();
+  await assert.rejects(pending, (error) => error instanceof PlannerCancelledError);
+  await assert.rejects(() => stat(join(cwd, 'specs/PILOT-11/specification.md')));
+});
+
 test('host artifact materialization rejects a linked scoped parent directory', async () => {
   const { writeTaskPlanArtifacts } = await import('../dist/claude-planner.js');
   const cwd = await plannerCwd();

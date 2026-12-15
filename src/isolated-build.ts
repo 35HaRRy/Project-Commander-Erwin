@@ -769,6 +769,51 @@ async function docker(dockerBinary: string, args: string[], timeoutMs = 15_000):
   return runProcess(dockerBinary, args, { timeoutMs, maxOutput: 100_000 });
 }
 
+interface ProxyNetworkBinding {
+  host: string;
+  disconnect: () => Promise<void>;
+}
+
+async function proxyNetworkBinding(
+  dockerBinary: string,
+  networkName: string,
+  gateway: string,
+): Promise<ProxyNetworkBinding> {
+  const hostBinding = { host: gateway, disconnect: async () => undefined };
+  if (!(await pathExists('/.dockerenv'))) return hostBinding;
+  const containerName = process.env.HOSTNAME;
+  if (!containerName) return hostBinding;
+  const self = await docker(dockerBinary, ['inspect', containerName]);
+  if (self.code !== 0) return hostBinding;
+  let containerId: string | undefined;
+  try {
+    containerId = (JSON.parse(self.stdout) as { Id?: string }[])[0]?.Id;
+  } catch {
+    return hostBinding;
+  }
+  if (!containerId) return hostBinding;
+  const connected = await docker(dockerBinary, ['network', 'connect', networkName, containerId]);
+  if (connected.code !== 0) {
+    throw new Error(`Docker could not connect the worker to the sandbox network: ${connected.stderr.trim() || connected.stdout.trim()}`);
+  }
+  const disconnect = async () => {
+    await docker(dockerBinary, ['network', 'disconnect', '-f', networkName, containerId]).catch(() => undefined);
+  };
+  try {
+    const inspected = await docker(dockerBinary, ['network', 'inspect', networkName]);
+    if (inspected.code !== 0) throw new Error(inspected.stderr.trim() || 'Docker network inspection failed.');
+    const information = JSON.parse(inspected.stdout) as {
+      Containers?: Record<string, { IPv4Address?: string }>;
+    }[];
+    const address = information[0]?.Containers?.[containerId]?.IPv4Address?.split('/')[0];
+    if (!address) throw new Error('Docker did not assign the worker an address on the sandbox network.');
+    return { host: address, disconnect };
+  } catch (error) {
+    await disconnect();
+    throw error;
+  }
+}
+
 async function prepareNetwork(
   dockerBinary: string,
   command: EnvironmentCommand,
@@ -784,14 +829,16 @@ async function prepareNetwork(
     throw new Error(`Docker could not create an internal sandbox network: ${created.stderr.trim() || created.stdout.trim()}`);
   }
   let proxy: EgressProxy | undefined;
+  let binding: ProxyNetworkBinding | undefined;
   try {
     const inspected = await docker(dockerBinary, ['network', 'inspect', networkName]);
     if (inspected.code !== 0) throw new Error(inspected.stderr.trim() || 'Docker network inspection failed.');
     const information = JSON.parse(inspected.stdout) as { IPAM?: { Config?: { Gateway?: string }[] } }[];
     const gateway = information[0]?.IPAM?.Config?.[0]?.Gateway;
     if (!gateway) throw new Error('Docker did not provide a sandbox network gateway.');
-    proxy = await startEgressProxy(gateway, command.allowHosts, command.allowLocalNetwork);
-    const proxyUrl = `http://${gateway}:${proxy.port}`;
+    binding = await proxyNetworkBinding(dockerBinary, networkName, gateway);
+    proxy = await startEgressProxy(binding.host, command.allowHosts, command.allowLocalNetwork);
+    const proxyUrl = `http://${binding.host}:${proxy.port}`;
     return {
       dockerArgs: ['--network', networkName],
       env: {
@@ -805,11 +852,13 @@ async function prepareNetwork(
       },
       close: async () => {
         await proxy?.close();
+        await binding?.disconnect();
         await docker(dockerBinary, ['network', 'rm', networkName]).catch(() => undefined);
       },
     };
   } catch (error) {
     await proxy?.close();
+    await binding?.disconnect();
     await docker(dockerBinary, ['network', 'rm', networkName]).catch(() => undefined);
     throw error;
   }

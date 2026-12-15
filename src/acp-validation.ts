@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
-import { basename, resolve } from 'node:path';
+import { basename, posix, resolve } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
 
 export const agentProviders = ['claude-code', 'codex'] as const;
@@ -188,6 +188,14 @@ function parseTerms(value: unknown, name: string): SubscriptionAutomationInput |
   };
 }
 
+function providerConfigHome(value: unknown, name: string): string | undefined {
+  const text = optionalString(value, name, 2000);
+  if (text === undefined) return undefined;
+  if (!posix.isAbsolute(text)) throw new Error(`${name} must be an absolute path inside the provider execution environment.`);
+  const normalized = posix.normalize(text);
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
+}
+
 function parseConnection(value: unknown, index: number): AgentConnectionInput {
   if (!isObject(value)) throw new Error(`connections[${index}] must be an object.`);
   const allowed = new Set(['id', 'provider', 'accountAlias', 'command', 'args', 'workspace', 'configHome', 'billing']);
@@ -225,7 +233,7 @@ function parseConnection(value: unknown, index: number): AgentConnectionInput {
     command: optionalString(value.command, `connections[${index}].command`, 1000),
     args: value.args as string[] | undefined,
     workspace: optionalString(value.workspace, `connections[${index}].workspace`, 2000),
-    configHome: optionalString(value.configHome, `connections[${index}].configHome`, 2000),
+    configHome: providerConfigHome(value.configHome, `connections[${index}].configHome`),
     billing: {
       choice,
       subscriptionAutomation: parseTerms(

@@ -193,7 +193,7 @@ export async function registerSubscriptionAccounts(
     const accountId = await store.accountIdFor(input.provider, input.accountAlias);
     if (await store.configHomeInUse(input.provider, input.accountAlias, input.configHome)) {
       return reply.code(409).send({
-        message: 'Another active account for this provider uses the same credential-store location; choose a distinct configHome.',
+        message: 'Another account for this provider uses the same credential-store location; choose a distinct configHome or remove the previous account first.',
         code: 'credential-store-not-isolated',
       });
     }

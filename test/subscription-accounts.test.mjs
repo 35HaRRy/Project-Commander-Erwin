@@ -135,6 +135,12 @@ test('connect, test, disconnect, reconnect, referenced removal and same-provider
   assert.equal(psql(`SELECT count(*) FROM run_subscription_account_references WHERE account_id = '${account.accountId}'`), '1');
   assert.equal(psql(`SELECT count(*) FROM control_actions WHERE action = 'subscription-remove' AND detail->>'accountId' = '${account.accountId}' AND detail->>'outcome' = 'retained-for-run-history'`), '1');
 
+  const reusedDisconnectedStore = await request('/subscription-accounts', connectionPayload(`reuse-${suffix}@example.test`, {
+    configHome: `/tmp/erwin-acp-${alias.replace(/[^A-Za-z0-9]/g, '-')}`,
+  }));
+  assert.equal(reusedDisconnectedStore.status, 409, JSON.stringify(reusedDisconnectedStore.body));
+  assert.equal(reusedDisconnectedStore.body.code, 'credential-store-not-isolated');
+
   const secondAlias = `second-${suffix}@example.test`;
   const second = await request('/subscription-accounts', connectionPayload(secondAlias));
   assert.equal(second.status, 201, JSON.stringify(second.body));
@@ -144,7 +150,7 @@ test('connect, test, disconnect, reconnect, referenced removal and same-provider
   assert.notEqual(second.body.capabilities.acp.agentInfo.name, reconnected.body.capabilities.acp.agentInfo.name);
 
   const sharedStore = await request('/subscription-accounts', connectionPayload(`shared-${suffix}@example.test`, {
-    configHome: `/tmp/erwin-acp-${secondAlias.replace(/[^A-Za-z0-9]/g, '-')}`,
+    configHome: `/tmp/erwin-acp-${secondAlias.replace(/[^A-Za-z0-9]/g, '-')}/`,
   }));
   assert.equal(sharedStore.status, 409, JSON.stringify(sharedStore.body));
   assert.equal(sharedStore.body.code, 'credential-store-not-isolated');

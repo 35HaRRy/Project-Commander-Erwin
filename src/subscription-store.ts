@@ -257,7 +257,6 @@ export function pgSubscriptionStore(pool: Pool) {
            SELECT 1 FROM subscription_accounts
            WHERE provider = $1
              AND account_alias <> $2
-             AND connection_state <> 'disconnected'
              AND connection_config->>'configHome' IS NOT DISTINCT FROM $3
          ) AS exists`,
         [provider, accountAlias, configHome ?? null],
@@ -334,7 +333,7 @@ export function pgSubscriptionStore(pool: Pool) {
       } catch (error) {
         if (isUniqueViolation(error)) {
           throw new SubscriptionAccountError(
-            'Another active account for this provider uses the same credential-store location; choose a distinct configHome.',
+            'Another account for this provider uses the same credential-store location; choose a distinct configHome or remove the previous account first.',
             409,
             'credential-store-not-isolated',
           );

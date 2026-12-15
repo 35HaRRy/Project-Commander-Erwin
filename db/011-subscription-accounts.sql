@@ -51,9 +51,9 @@ CREATE INDEX IF NOT EXISTS run_subscription_account_references_account
 CREATE INDEX IF NOT EXISTS subscription_account_validations_account
     ON subscription_account_validations (account_id, validated_at DESC);
 
-CREATE UNIQUE INDEX IF NOT EXISTS subscription_accounts_provider_config_home_active
-    ON subscription_accounts (provider, COALESCE(connection_config->>'configHome', ''))
-    WHERE connection_state <> 'disconnected';
+DROP INDEX IF EXISTS subscription_accounts_provider_config_home_active;
+CREATE UNIQUE INDEX subscription_accounts_provider_config_home_active
+    ON subscription_accounts (provider, COALESCE(connection_config->>'configHome', ''));
 
 
 ALTER TABLE control_actions DROP CONSTRAINT IF EXISTS control_actions_action_check;

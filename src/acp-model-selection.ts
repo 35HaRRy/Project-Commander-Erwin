@@ -21,10 +21,16 @@ function modelMentionedIn(text: string, model: string): boolean {
   return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, 'i').test(text);
 }
 
-function confirmedSelection(entries: readonly Record<string, unknown>[], configId: string, model: string): boolean {
+function confirmedSelection(
+  entries: readonly Record<string, unknown>[],
+  configId: string,
+  model: string,
+  exact: boolean,
+): boolean {
   return entries.some((entry) => entry.id === configId
     && typeof entry.currentValue === 'string'
-    && (entry.currentValue.toLowerCase() === model.toLowerCase() || modelMentionedIn(entry.currentValue, model)));
+    && (entry.currentValue.toLowerCase() === model.toLowerCase()
+      || (!exact && modelMentionedIn(entry.currentValue, model))));
 }
 
 export async function ensureAcpModelSelection(
@@ -34,7 +40,8 @@ export async function ensureAcpModelSelection(
     sessionId: string;
     model?: string;
     modelConfigId?: string;
-    role: 'planner' | 'implementer';
+    modelSelectionMode?: 'exact' | 'family';
+    role: 'planner' | 'implementer' | 'reviewer';
     timeoutMs?: number;
   },
 ): Promise<void> {
@@ -52,7 +59,12 @@ export async function ensureAcpModelSelection(
     throw new Error(`The pinned ${options.role} model '${options.model}' cannot be selected because the agent rejected ACP model selection.`);
   }
   const entries = configEntries(updated);
-  if (!confirmedSelection(entries.length ? entries : configEntries(created), modelConfigId, options.model)) {
+  if (!confirmedSelection(
+    entries.length ? entries : configEntries(created),
+    modelConfigId,
+    options.model,
+    options.modelSelectionMode !== 'family',
+  )) {
     throw new Error(`The agent did not confirm pinned ${options.role} model '${options.model}'.`);
   }
 }

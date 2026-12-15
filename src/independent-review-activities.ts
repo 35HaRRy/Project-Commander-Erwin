@@ -1,4 +1,4 @@
-import { Context } from '@temporalio/activity';
+import { ApplicationFailure, Context } from '@temporalio/activity';
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import type { Pool } from 'pg';
@@ -17,12 +17,12 @@ import { correctionAcpEnv, type VerificationActivityConfig } from './verificatio
 import { runVerificationLoop, TransientVerificationError, type VerificationLoopRecord } from './verification';
 import { runCodexReviewer, ReviewerCancelledError } from './codex-reviewer';
 import {
-  codexReviewerPermitted,
   runIndependentReviewLoop,
   type IndependentReviewContext,
   type IndependentReviewLoopRecord,
 } from './independent-review';
 import { pgIndependentReviewStore } from './independent-review-store';
+import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 
 export interface IndependentReviewActivityConfig extends VerificationActivityConfig {
   reviewerCommand?: string;
@@ -270,15 +270,8 @@ function tierForEffort(effort: Effort): Tier {
   return effort === 'low' ? 'cheap' : effort === 'medium' ? 'mid' : 'top';
 }
 
-function anthropicModelForTier(tier: Tier): 'haiku' | 'sonnet' | 'opus' {
-  return tier === 'cheap' ? 'haiku' : tier === 'mid' ? 'sonnet' : 'opus';
-}
-
 export function independentCorrectionAcpEnv(baseEnv: NodeJS.ProcessEnv | undefined, tier: Tier): NodeJS.ProcessEnv {
-  return {
-    ...correctionAcpEnv(baseEnv, effortForTier(tier)),
-    ANTHROPIC_MODEL: anthropicModelForTier(tier),
-  };
+  return correctionAcpEnv(baseEnv, effortForTier(tier));
 }
 
 export function createIndependentReviewActivities(pool: Pool, implementationConfig: IndependentReviewActivityConfig = {}) {
@@ -295,9 +288,6 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       implementationTier: Tier,
       securitySensitive: boolean,
     ): Promise<IndependentReviewLoopRecord | { status: 'unavailable'; detail?: string }> {
-      if (!codexReviewerPermitted(task?.project?.permittedProviders)) {
-        return { status: 'unavailable', detail: 'The project provider allowlist does not permit OpenAI for Codex independent review' };
-      }
       const command = implementationConfig.command;
       const reviewerCommand = implementationConfig.reviewerCommand;
       const repositoryPath = implementationConfig.repositoryPath;
@@ -323,6 +313,23 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       }
       const workspace = join(workspaceRoot, run.jiraKey, String(run.run), 'implementer', 'worktree');
       await recordStart(pool, run, index, 'independent-review', false);
+      let pinnedImplementer: PinnedAgentExecution;
+      let pinnedReviewer: PinnedAgentExecution;
+      try {
+        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer');
+        pinnedReviewer = await resolvePinnedAgentExecution(pool, run, 'reviewer');
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        await recordOutcome(pool, run, index, 'failed', detail, false);
+        throw ApplicationFailure.nonRetryable(detail, 'ReviewerAssignmentInvalid');
+      }
+      const permittedProviders = task?.project?.permittedProviders;
+      if (permittedProviders?.length
+        && !permittedProviders.some((provider) => provider.trim().toLowerCase() === pinnedReviewer.modelProvider.trim().toLowerCase())) {
+        const detail = `The project provider allowlist does not permit ${pinnedReviewer.modelProvider} for pinned independent review`;
+        await recordOutcome(pool, run, index, 'failed', detail, false);
+        throw ApplicationFailure.nonRetryable(detail, 'ReviewerAssignmentInvalid');
+      }
       const pullRequestNumber = implementation.pullRequest.number;
       const target = {
         number: pullRequestNumber,
@@ -432,9 +439,12 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           },
           plan: produced.record,
           acp: {
-            command,
-            args: implementationConfig.args,
-            env: independentCorrectionAcpEnv(implementationConfig.env, tierForEffort(input.effort)),
+            command: pinnedImplementer.command,
+            args: pinnedImplementer.args,
+            env: independentCorrectionAcpEnv(pinnedImplementer.env, tierForEffort(input.effort)),
+            model: pinnedImplementer.model,
+            modelConfigId: pinnedImplementer.modelConfigId,
+            modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
           },
           repositoryPath,
           workspaceRoot,
@@ -530,9 +540,9 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           intendedFiles: produced.record.plan.intendedFiles,
         });
         const result = await runIndependentReviewLoop({
-          implementationProvider: 'claude-code',
+          implementationProvider: pinnedImplementer.agent,
           implementationTier,
-          reviewerProvider: 'codex',
+          reviewerProvider: pinnedReviewer.agent,
           securitySensitive,
           target,
           specification: resumedContext?.specification ?? context.specification,
@@ -568,10 +578,15 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 intendedFiles: produced.record.plan.intendedFiles,
               });
               const reviewed = await runCodexReviewer({
-                command: reviewerCommand,
-                args: implementationConfig.reviewerArgs,
+                command: pinnedReviewer.command,
+                args: pinnedReviewer.agent === 'codex'
+                  ? [...(implementationConfig.reviewerArgs ?? []), ...pinnedReviewer.args]
+                  : pinnedReviewer.args,
                 cwd: workspace,
-                env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp', ...(implementationConfig.reviewerEnv ?? {}) },
+                env: pinnedReviewer.env,
+                model: pinnedReviewer.model,
+                modelConfigId: pinnedReviewer.modelConfigId,
+                modelSelectionMode: pinnedReviewer.agent === 'codex' ? 'exact' : 'family',
                 request: {
                   ...request,
                   ciEvidence: {

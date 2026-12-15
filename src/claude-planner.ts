@@ -24,6 +24,7 @@ export interface ClaudeCodePlannerOptions {
   prompt: string;
   model?: string;
   modelConfigId?: string;
+  modelSelectionMode?: 'exact' | 'family';
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
 }
@@ -204,6 +205,7 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
       sessionId,
       model: options.model,
       modelConfigId,
+      modelSelectionMode: options.modelSelectionMode,
       role: 'planner',
       timeoutMs: options.timeoutMs,
     });

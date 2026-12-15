@@ -23,6 +23,7 @@ export interface ImplementationAcpConfig {
   env: NodeJS.ProcessEnv;
   model?: string;
   modelConfigId?: string;
+  modelSelectionMode?: 'exact' | 'family';
 }
 
 export interface ImplementationGitHubConfig {
@@ -827,6 +828,7 @@ export async function runNativeImplementation(
       env: input.acp.env,
       model: input.acp.model,
       modelConfigId: input.acp.modelConfigId,
+      modelSelectionMode: input.acp.modelSelectionMode,
       writeScope: input.plan.plan.intendedFiles,
       prompts: pendingPrompts,
       cancellationSignal: input.cancellationSignal,

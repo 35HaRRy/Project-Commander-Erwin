@@ -224,6 +224,7 @@ export function createActivities(
               prompt: createClaudePlannerPrompt(input),
               model: pinnedPlanner.model,
               modelConfigId: pinnedPlanner.modelConfigId,
+              modelSelectionMode: pinnedPlanner.agent === 'codex' ? 'exact' : 'family',
               cancellationSignal,
             })).output;
           } finally {
@@ -302,6 +303,7 @@ export function createActivities(
             env: pinnedImplementer.env,
             model: pinnedImplementer.model,
             modelConfigId: pinnedImplementer.modelConfigId,
+            modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
           },
           repositoryPath,
           workspaceRoot,

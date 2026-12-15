@@ -1,6 +1,6 @@
 # Independent review
 
-The `independent-review` lifecycle step is mandatory after CI verification for a native implementation PR. It starts a fresh Codex ACP session against the implementation worktree. That session is read-only: the client advertises no write-file or terminal capability, and every permission request is denied. Codex reviews the Claude Code change against the approved specification, acceptance criteria, current CI verification evidence, and the reviewed pull-request base-to-head diff for the PR's current target branch. The host fetches the PR head before and after the review; a mismatch fails the review rather than approving stale code. Provider independence is enforced in the workflow evidence: the implementer is `claude-code` and the reviewer is `codex`. The project provider allowlist must permit OpenAI before any code or diff evidence is sent to Codex.
+The `independent-review` lifecycle step is mandatory after CI verification for a native implementation PR. It starts a fresh reviewer ACP session against the implementation worktree using the Run's pinned Reviewer agent, model and account. The default pair is a Codex reviewer for a Claude Code implementation; an approved reverse assignment is supported as long as the providers differ. That session is read-only: the client advertises no write-file or terminal capability, and every permission request is denied. The reviewer evaluates the change against the approved specification, acceptance criteria, current CI verification evidence, and the reviewed pull-request base-to-head diff for the PR's current target branch. The host fetches the PR head before and after the review; a mismatch fails the review rather than approving stale code. Provider independence is enforced from the pinned Implementer and Reviewer pair in the workflow evidence, and the project provider allowlist must permit the pinned reviewer provider before any code or diff evidence is sent to it.
 
 ## Tiers and severity
 
@@ -10,22 +10,20 @@ The reviewer uses at least the mid tier. Risk-labelled, security-sensitive work 
 - `location.path` and optionally `location.line`
 - `detail` explaining the defect
 
-`critical` and `major` findings block approval. They are returned to the Claude Code implementation in the same Run, on the same branch and PR, with a handoff containing every blocking location and severity. The recorded correction tier is one level higher than the implementation that produced the rejected approach; the implementer receives the corresponding higher effort and Claude model alias (`haiku`, `sonnet`, or `opus`) for that correction. CI must verify the corrected head before a fresh independent review session runs again. The complete blocking finding list is included in the correction handoff without truncation. `minor` and `note` findings are durable review evidence but do not block approval.
+`critical` and `major` findings block approval. They are returned to the pinned implementation agent in the same Run, on the same branch and PR, with a handoff containing every blocking location and severity. The recorded correction tier is one level higher than the implementation that produced the rejected approach; the implementer receives the corresponding higher effort while keeping its pinned model. CI must verify the corrected head before a fresh independent review session runs again. The complete blocking finding list is included in the correction handoff without truncation. `minor` and `note` findings are durable review evidence but do not block approval.
 
 The loop allows at most three review rounds. It escalates to the supervisor when the limit is reached, when the top-tier implementation is rejected, when correction produces no new head commit, or when CI does not verify a correction. Escalation preserves the blocking findings and locations. Rejected work never creates a replacement Task.
 
 ## Configuration
 
-Native review uses the implementation configuration and these optional reviewer settings:
+Native review uses the implementation configuration as its enablement and workspace carrier. The Reviewer adapter command, account environment and model come from the Run pin; these static settings only enable the native reviewer path and supply platform sandbox flags:
 
 ```sh
-CODEX_REVIEWER_ACP_COMMAND=codex-acp
-CODEX_REVIEWER_ACP_ARGS='[]'
-CODEX_REVIEWER_ACP_ENV='OPENAI_API_KEY,CODEX_HOME'
-OPENAI_API_KEY=... # pass-through only; store secrets outside the repository
+CODEX_REVIEWER_ACP_COMMAND=codex-acp # enables the native reviewer path
+CODEX_REVIEWER_ACP_ARGS='[]'         # extra Codex adapter flags; --sandbox=read-only is always prepended
 ```
 
-`CODEX_REVIEWER_ACP_ARGS` is a JSON array of strings appended after the enforced `--sandbox=read-only` adapter flag. The session also requests Codex `read-only` sandboxing, `never` approval escalation, an ephemeral thread, and `model_reasoning_effort` medium for mid tier or high for top tier through ACP `_meta.codex`. `CODEX_REVIEWER_ACP_ENV` is a comma-separated allowlist of environment variables copied into the reviewer process. `PATH` and `HOME` are always provided. No new npm dependency is required.
+For a Codex reviewer, the session requests Codex `read-only` sandboxing, `never` approval escalation, an ephemeral thread, and `model_reasoning_effort` medium for mid tier or high for top tier through ACP `_meta.codex`. The pinned model is selected through the ACP model config option before prompting. `PATH` and `HOME` are provided through the pinned account's provider-scoped child environment. No new npm dependency is required.
 
 ## Evidence
 

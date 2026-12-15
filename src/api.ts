@@ -542,6 +542,7 @@ async function main() {
       if (assignmentPreflight.validation.status === 'invalid') {
         return reply.code(422).send({
           message: 'Agent assignments are not executable from the assignment decision table',
+          setup: { action: 'connect-subscription-accounts' },
           validation: assignmentPreflight.validation,
         });
       }

@@ -43,6 +43,7 @@ export interface ClaudeCodeImplementerOptions {
   prompts: ImplementerPrompt[];
   model?: string;
   modelConfigId?: string;
+  modelSelectionMode?: 'exact' | 'family';
   afterPrompt?: (phase: ImplementerPhaseResult) => Promise<void> | void;
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
@@ -231,6 +232,7 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
       sessionId,
       model: options.model,
       modelConfigId,
+      modelSelectionMode: options.modelSelectionMode,
       role: 'implementer',
       timeoutMs: options.timeoutMs,
     });

@@ -25,6 +25,7 @@ async function request(path, body) {
 
 for (const target of Object.values(targets)) {
   compose('cp', fixture, `api:${target}`);
+  compose('cp', fixture, `worker:${target}`);
 }
 
 const existing = await request('/subscription-accounts');

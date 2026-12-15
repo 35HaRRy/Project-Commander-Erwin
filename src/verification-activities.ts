@@ -195,6 +195,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
                 env: correctionAcpEnv(pinnedImplementer.env, request.effort),
                 model: pinnedImplementer.model,
                 modelConfigId: pinnedImplementer.modelConfigId,
+                modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
               },
               repositoryPath,
               workspaceRoot,

@@ -1,6 +1,7 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, relative } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
+import { ensureAcpModelSelection } from './acp-model-selection.js';
 import {
   isBlockingFinding,
   type IndependentReviewRequest,
@@ -33,6 +34,9 @@ export interface CodexReviewerOptions {
   args?: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
+  model?: string;
+  modelConfigId?: string;
+  modelSelectionMode?: 'exact' | 'family';
   request: IndependentReviewRequest;
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
@@ -107,9 +111,11 @@ export function validateCodexReviewOutput(value: unknown): CodexReviewOutput {
 }
 
 export function createCodexReviewPrompt(request: IndependentReviewRequest): string {
+  const reviewerProvider = request.reviewerProvider ?? 'codex';
+  const implementationProvider = request.implementationProvider ?? 'claude-code';
   const prompt = [
     `Review pull request #${request.target.number} in a fresh read-only independent review session.`,
-    'You are Codex reviewing a Claude Code implementation. Do not modify files, run write operations, comment on the PR, or create tasks.',
+    `You are ${reviewerProvider} reviewing a ${implementationProvider} implementation. Do not modify files, run write operations, comment on the PR, or create tasks.`,
     'Return exactly one JSON object and no Markdown fence or commentary. The object must contain exactly these keys: summary, findings.',
     'Each finding must contain severity (critical, major, minor or note), location {path, optional line}, and detail. Critical and major findings are blocking; minor and note are non-blocking.',
     'Review the implementation against the specification, acceptance criteria and current CI evidence below. Include precise project-relative locations for every finding.',
@@ -161,6 +167,7 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
   let responseText = '';
   let sessionId = '';
   let closeSupported = false;
+  const reviewerProvider = options.request.reviewerProvider ?? 'codex';
   const client = AcpClient.start({
     command: options.command,
     args: options.args ?? [],
@@ -197,22 +204,39 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
     }, options.timeoutMs ?? 60_000);
     const capabilities = isObject(initialized) && isObject(initialized.agentCapabilities) ? initialized.agentCapabilities : {};
     closeSupported = isObject(capabilities.sessionCapabilities) && capabilities.sessionCapabilities.close !== undefined;
+    const initialModelSelectionSupported = isObject(capabilities.sessionCapabilities) && isObject(capabilities.sessionCapabilities.options);
+    const modelConfigId = options.modelConfigId ?? 'model';
     const created = await client.request('session/new', {
       cwd: options.cwd,
       mcpServers: [],
-      _meta: {
-        codex: {
-          sandbox: 'read-only',
-          approvalPolicy: 'never',
-          ephemeral: true,
-          config: { model_reasoning_effort: reviewerEffortForTier(options.request.reviewerTier) },
-        },
-      },
+      ...(options.model && initialModelSelectionSupported
+        ? { configOptions: [{ configId: modelConfigId, value: options.model }] }
+        : {}),
+      ...(reviewerProvider === 'codex'
+        ? {
+            _meta: {
+              codex: {
+                sandbox: 'read-only',
+                approvalPolicy: 'never',
+                ephemeral: true,
+                config: { model_reasoning_effort: reviewerEffortForTier(options.request.reviewerTier) },
+              },
+            },
+          }
+        : {}),
     }, options.timeoutMs ?? 60_000);
     if (!isObject(created) || typeof created.sessionId !== 'string' || !created.sessionId) {
       throw new Error('Codex reviewer did not return an ACP session id.');
     }
     sessionId = created.sessionId;
+    await ensureAcpModelSelection(client, created, {
+      sessionId,
+      model: options.model,
+      modelConfigId,
+      modelSelectionMode: options.modelSelectionMode,
+      role: 'reviewer',
+      timeoutMs: options.timeoutMs,
+    });
     await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: createCodexReviewPrompt(options.request) }],
@@ -226,7 +250,7 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
       summary: output.summary,
       findings: output.findings,
       sessionId,
-      provider: 'codex',
+      provider: reviewerProvider,
       readOnly: true,
       freshSession: true,
       evidence: {

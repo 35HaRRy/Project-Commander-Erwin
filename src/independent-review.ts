@@ -27,6 +27,8 @@ export interface IndependentReviewRequest extends IndependentReviewContext {
   target: VerificationTarget;
   implementationTier: Tier;
   reviewerTier: Tier;
+  implementationProvider?: string;
+  reviewerProvider?: string;
   securitySensitive: boolean;
 }
 
@@ -353,6 +355,8 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
       target: input.target,
       implementationTier,
       reviewerTier,
+      implementationProvider: input.implementationProvider,
+      reviewerProvider: input.reviewerProvider,
       securitySensitive: input.securitySensitive,
       specification: input.specification,
       acceptanceCriteria: input.acceptanceCriteria,

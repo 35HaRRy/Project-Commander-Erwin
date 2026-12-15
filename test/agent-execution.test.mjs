@@ -189,3 +189,30 @@ test('ACP implementer selects the pinned model before prompting and fails closed
     model: 'Sonnet',
   }), /rejected ACP model selection/);
 });
+
+test('ACP model confirmation is exact for Codex and canonical for Claude family aliases', async () => {
+  const { ensureAcpModelSelection } = await import('../dist/acp-model-selection.js');
+  const client = {
+    async request() {
+      return { configOptions: [{ id: 'model', currentValue: 'gpt-5.1-codex-max' }] };
+    },
+  };
+  const created = { configOptions: [{ id: 'model', currentValue: 'gpt-5.1-codex-max' }] };
+  await assert.doesNotThrow(() => ensureAcpModelSelection(client, created, {
+    sessionId: 'session',
+    model: 'gpt-5.1-codex',
+    modelSelectionMode: 'family',
+    role: 'implementer',
+  }));
+  await assert.rejects(() => ensureAcpModelSelection(client, created, {
+    sessionId: 'session',
+    model: 'gpt-5.1-codex',
+    modelSelectionMode: 'exact',
+    role: 'implementer',
+  }), /did not confirm/);
+  await assert.rejects(() => ensureAcpModelSelection(client, created, {
+    sessionId: 'session',
+    model: 'gpt-5.1-codex',
+    role: 'implementer',
+  }), /did not confirm/);
+});

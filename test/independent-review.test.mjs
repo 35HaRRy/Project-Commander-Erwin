@@ -366,20 +366,18 @@ test('latest review evidence replaces the initially rejected diff in the persist
   assert.equal(result.context.changeEvidence.headSha, 'sha-corrected');
 });
 
-test('independent correction env selects the escalated Claude tier model', async () => {
+test('independent correction env escalates effort without replacing the pinned model', async () => {
   const { independentCorrectionAcpEnv } = await import('../dist/independent-review-activities.js');
   assert.deepEqual(independentCorrectionAcpEnv({}, 'cheap'), {
     CLAUDE_CODE_EFFORT_LEVEL: 'low',
-    ANTHROPIC_MODEL: 'haiku',
   });
   assert.deepEqual(independentCorrectionAcpEnv({}, 'mid'), {
     CLAUDE_CODE_EFFORT_LEVEL: 'medium',
-    ANTHROPIC_MODEL: 'sonnet',
   });
   assert.deepEqual(independentCorrectionAcpEnv({}, 'top'), {
     CLAUDE_CODE_EFFORT_LEVEL: 'high',
-    ANTHROPIC_MODEL: 'opus',
   });
+  assert.equal(independentCorrectionAcpEnv({}, 'top').ANTHROPIC_MODEL, undefined);
 });
 
 
@@ -636,6 +634,36 @@ test('remote branch head and review base resolution use the GitHub target refs',
   }
 });
 
+test('review prompts and evidence use the pinned provider pair', async () => {
+  const { createCodexReviewPrompt } = await import('../dist/codex-reviewer.js');
+  const reversed = createCodexReviewPrompt(reviewInput({
+    implementationProvider: 'codex',
+    reviewerProvider: 'claude-code',
+    reviewerTier: 'mid',
+    round: 1,
+  }));
+  assert.match(reversed, /You are claude-code reviewing a codex implementation/);
+
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  let seen;
+  const result = await runIndependentReviewLoop(reviewInput({
+    implementationProvider: 'codex',
+    reviewerProvider: 'claude-code',
+    reviewer: {
+      async review(request) {
+        seen = request;
+        return reviewResult([], { provider: 'claude-code' });
+      },
+    },
+    verifier: async () => ({ status: 'verified', detail: 'unused' }),
+  }));
+  assert.equal(result.status, 'approved');
+  assert.equal(seen.implementationProvider, 'codex');
+  assert.equal(seen.reviewerProvider, 'claude-code');
+  assert.equal(result.implementationProvider, 'codex');
+  assert.equal(result.reviewerProvider, 'claude-code');
+});
+
 test('Codex review output requires severity, location and detail for every finding', async () => {
   const { reviewerEffortForTier, validateCodexReviewOutput } = await import('../dist/codex-reviewer.js');
   assert.equal(reviewerEffortForTier('mid'), 'medium');
@@ -681,6 +709,7 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
   writeFileSync(join(workspace, 'package.json'), '{"name":"review-fixture"}\n');
   const capture = join(workspace, 'prompt.txt');
   const sessionCapture = join(workspace, 'session.json');
+  const modelCapture = join(workspace, 'model.txt');
   const output = {
     summary: 'Approved after inspection',
     findings: [{ severity: 'note', location: { path: 'src/feature.ts' }, detail: 'No action required' }],
@@ -694,7 +723,11 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
       HOME: workspace,
       FAKE_ACP_REVIEW_JSON: JSON.stringify(output),
       FAKE_ACP_SESSION_CAPTURE: sessionCapture,
+      FAKE_ACP_MODEL_CAPTURE: modelCapture,
     },
+    model: 'gpt-5.1-codex',
+    modelConfigId: 'model',
+    modelSelectionMode: 'exact',
     request: reviewInput({ reviewerTier: 'mid', round: 1 }),
   });
 
@@ -707,6 +740,7 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
   assert.equal(result.evidence.changeEvidence.headSha, 'sha-reviewed');
   const prompt = readFileSync(capture, 'utf8');
   assert.equal(JSON.parse(readFileSync(sessionCapture, 'utf8')).config.model_reasoning_effort, 'medium');
+  assert.equal(readFileSync(modelCapture, 'utf8').trim(), 'gpt-5.1-codex');
   assert.match(prompt, /Implement the approved slice/);
   assert.match(prompt, /The behavior is covered by tests/);
   assert.match(prompt, /CI verified in round 2/);

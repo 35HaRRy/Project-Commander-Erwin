@@ -237,6 +237,7 @@ function handle(message) {
       return;
     }
     sessionModels.set(message.params.sessionId, message.params.value);
+    if (process.env.FAKE_ACP_MODEL_CAPTURE) writeFileSync(process.env.FAKE_ACP_MODEL_CAPTURE, `${message.params.value}\n`);
     result(message.id, {
       configOptions: [{
         id: 'model',

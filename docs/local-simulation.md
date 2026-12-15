@@ -60,13 +60,14 @@ curl -fsS http://127.0.0.1:3000/runs/DEMO-123/1/cancel \
   --data '{"actor":"operator@example.com","reason":"stop this Run only"}'
 ```
 
-The request returns HTTP 202 after Temporal accepts cancellation, or HTTP 200 when the same Run was already cancelled; repeating it does not replace the first actor or cleanup record. `GET /runs/DEMO-123/1/cancellation` returns the actor, scope, reason, cleanup completion time, recovery state, and artifact records. Cancellation during active execution or while waiting for a human decision stops later steps. Open budget reservations are settled, and the timeline records a `cancelled` terminal event when the current step has not already recorded a terminal outcome.
+The request returns HTTP 202 after Temporal accepts cancellation, or HTTP 200 when the same Run was already cancelled; repeating it does not replace the first actor or cleanup record. The same endpoint cancels a waiting Jira intake workflow when no Lead workflow exists yet. `GET /runs/DEMO-123/1/cancellation` returns the actor, scope, reason, cleanup completion time, recovery state, and artifact records. Cancellation during active execution, before the first step event, or while waiting for a human decision stops later steps. Open budget reservations are settled at the configured partial failed-work cost, and the timeline records a `cancelled` terminal event for the current step or the first step that never started.
 
-The kill switch is deliberately explicit and cancels every active workflow:
+The kill switch is deliberately explicit and cancels every active Lead or Jira intake workflow, including a just-dispatched Run whose first step event is not visible yet. Repeating the same `Idempotency-Key` reuses one audit record:
 
 ```sh
 curl -fsS http://127.0.0.1:3000/kill-switch \
   -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: incident-2026-01-01' \
   --data '{"actor":"ops@example.com","confirmation":"cancel-all-active-workflows","reason":"incident response"}'
 ```
 
@@ -78,7 +79,7 @@ curl -fsS http://127.0.0.1:3000/tasks/DEMO-123/recover \
   --data '{"actor":"ops@example.com","reason":"incident contained"}'
 ```
 
-The artifact registry records worktrees, branches, and open pull requests associated with a Run. Cancellation or failure marks every active artifact for human cleanup, preserves its detail as evidence, and leaves already cleaned or marked rows unchanged. Stage 1 simulations do not create real implementation worktrees, branches, or pull requests yet; implementer activities register those artifacts in this table as later stages create them.
+The artifact registry records worktrees, branches, and open pull requests associated with a Run. Cancellation or failure marks every active artifact for human cleanup, keeps the original `detail` immutable as evidence, writes cleanup metadata separately, and leaves already cleaned or marked rows unchanged. The isolated-build command registers its implementation worktree when `DATABASE_URL` is configured. Stage 1 simulations do not create real implementation branches or pull requests yet; implementer activities register those artifacts in this table as later stages create them.
 
 ## Rehearse a worker crash and replay
 

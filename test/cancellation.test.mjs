@@ -81,7 +81,7 @@ test('single Run cancellation stops active work, marks artifacts idempotently an
   assert.equal(record.body.artifacts.find(({ artifactType }) => artifactType === 'worktree').status, 'marked');
   assert.equal(record.body.artifacts.find(({ artifactType }) => artifactType === 'branch').status, 'marked');
   assert.equal(record.body.artifacts.find(({ artifactType }) => artifactType === 'pull-request').status, 'marked');
-  assert.ok(record.body.artifacts.every(({ detail }) => detail.evidencePreserved === true));
+  assert.ok(record.body.artifacts.every(({ cleanupDetail }) => cleanupDetail.evidencePreserved === true));
   assert.equal(record.body.artifacts.find(({ artifactType }) => artifactType === 'worktree').detail.evidence, 'workspace log');
   assert.equal(record.body.artifacts.find(({ artifactType }) => artifactType === 'branch').detail.head, 'abc123');
   assert.equal(record.body.artifacts.find(({ artifactType }) => artifactType === 'pull-request').detail.state, 'open');
@@ -93,10 +93,12 @@ test('single Run cancellation stops active work, marks artifacts idempotently an
   assert.equal(afterDuplicate.body.cleanupCompletedAt, record.body.cleanupCompletedAt);
 
   const rows = await events(active);
-  assert.ok(!rows.some(({ step }) => step === 'verify'));
+  assert.ok(!rows.some(({ step, outcome }) => step === 'verify' && outcome !== 'cancelled'));
+  assert.ok(rows.some(({ step, outcome }) => step === 'verify' && outcome === 'cancelled'));
   const budget = await until(async () => (await request(`/tasks/${jiraKey}/budget`)).body,
     (body) => body.task?.reservedMicros === 0 && body.reservations?.length === 5);
   assert.equal(budget.reservations.at(-1).terminalOutcome, 'failed');
+  assert.ok(budget.reservations.at(-1).actualCostMicros > 0);
 
   const otherRows = await until(() => events(other), (timeline) => timeline.length >= 22);
   assert.equal(otherRows.at(-1).step, 'close');
@@ -136,14 +138,32 @@ test('cancellation while waiting records the human actor', async () => {
   assert.ok(!rows.some(({ step }) => step === 'plan'));
 });
 
+
+test('cancellation before the first step event still records a terminal cancellation', async () => {
+  const jiraKey = `EARLYC-${suffix}`;
+  const early = await startRun({
+    jiraKey,
+    run: 1,
+    supervisor: 'U123456',
+    budget: { taskCeilingMicros: 0, approvalEvidenceUrl: 'https://example.test/evidence' },
+  });
+
+  const cancelled = await request(`/runs/${jiraKey}/1/cancel`, { actor: 'early@example.com' });
+  assert.equal(cancelled.status, 202, JSON.stringify(cancelled.body));
+  await until(() => cancellation(early), ({ status, body }) =>
+    status === 200 && body.cleanupCompletedAt && body);
+  const rows = await until(() => events(early), (timeline) =>
+    timeline.some(({ step, outcome }) => step === 'intake' && outcome === 'cancelled'));
+  assert.equal(rows.filter(({ outcome }) => outcome === 'cancelled').length, 1);
+});
+
 test('kill switch cancels active workflows and recovery is deliberate for each Task', async () => {
   const firstKey = `KILLA-${suffix}`;
   const secondKey = `KILLB-${suffix}`;
   const first = await startRun({ jiraKey: firstKey, run: 1, scenario: 'retry' });
   const second = await startRun({ jiraKey: secondKey, run: 1, scenario: 'retry' });
-  await Promise.all([first, second].map((identity) =>
-    until(() => events(identity), (rows) =>
-      rows.some(({ step, outcome }) => step === 'implement' && outcome === 'succeeded'))));
+  await until(() => events(first), (rows) =>
+    rows.some(({ step, outcome }) => step === 'implement' && outcome === 'succeeded'));
 
   const unconfirmed = await request('/kill-switch', { actor: 'ops@example.com' });
   assert.equal(unconfirmed.status, 400);
@@ -161,7 +181,7 @@ test('kill switch cancels active workflows and recovery is deliberate for each T
       status === 200 && body.cleanupCompletedAt && body);
     assert.equal(record.body.actor, 'ops@example.com');
     assert.equal(record.body.scope, 'kill-switch');
-    assert.ok(!(await events(identity)).some(({ step }) => step === 'verify'));
+    assert.ok(!(await events(identity)).some(({ step, outcome }) => step === 'verify' && outcome !== 'cancelled'));
   }
 
   const blocked = await request('/simulated-runs', { jiraKey: firstKey, run: 2 });
@@ -181,6 +201,42 @@ test('kill switch cancels active workflows and recovery is deliberate for each T
   assert.equal(secondBlocked.status, 409);
 });
 
+
+
+test('kill switch audit records are idempotent for a retried idempotency key', async () => {
+  const idempotencyKey = `audit-${suffix}`;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const response = await fetch(`${baseUrl}/kill-switch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'idempotency-key': idempotencyKey },
+      body: JSON.stringify({ actor: 'ops@example.com', confirmation: 'cancel-all-active-workflows' }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(response.status, 202, await response.text());
+  }
+  const count = psql(`SELECT count(*) FROM control_actions WHERE action_id = 'kill-switch:${idempotencyKey}'`);
+  assert.equal(count, '1');
+});
+
+test('kill switch escalates an existing single cancellation without losing recovery enforcement', async () => {
+  const jiraKey = `ESCC-${suffix}`;
+  const active = await startRun({ jiraKey, run: 1, scenario: 'retry' });
+  psql(`INSERT INTO run_cancellations (jira_key, run, workflow_id, execution_id, actor, scope)
+    VALUES ('${jiraKey}', 1, '${active.workflowId}', '${active.executionId}', 'first@example.com', 'run')`);
+
+  const kill = await request('/kill-switch', {
+    actor: 'ops@example.com',
+    confirmation: 'cancel-all-active-workflows',
+  });
+  assert.equal(kill.status, 202, JSON.stringify(kill.body));
+  const record = await until(() => cancellation(active), ({ status, body }) =>
+    status === 200 && body.scope === 'kill-switch' && body.cleanupCompletedAt && body);
+  assert.equal(record.body.actor, 'first@example.com');
+  assert.equal(record.body.scope, 'kill-switch');
+  const followup = await request('/simulated-runs', { jiraKey, run: 2 });
+  assert.equal(followup.status, 409);
+});
+
 test('failure marks active artifacts without creating a cancellation record', async () => {
   const jiraKey = `FAILC-${suffix}`;
   psql(`INSERT INTO run_artifacts (jira_key, run, artifact_type, artifact_key, status, detail) VALUES
@@ -192,6 +248,6 @@ test('failure marks active artifacts without creating a cancellation record', as
     rows.some(({ step, outcome }) => step === 'implement' && outcome === 'failed'));
   await until(async () => psql(`SELECT count(*) FROM run_artifacts
     WHERE jira_key = '${jiraKey}' AND run = 1 AND status = 'marked'
-      AND detail->>'evidencePreserved' = 'true' AND detail->>'cleanupCause' = 'failed'`), (count) => count === '2');
+      AND cleanup_detail->>'evidencePreserved' = 'true' AND cleanup_detail->>'cleanupCause' = 'failed'`), (count) => count === '2');
   assert.equal((await cancellation(failed)).status, 404);
 });

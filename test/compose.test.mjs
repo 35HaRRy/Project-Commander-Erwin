@@ -137,6 +137,14 @@ test('smoke: validates intake and completes the eleven simulated steps once per 
   const controlCanMutateEvents = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT has_table_privilege('control_writer', 'lead_events', 'INSERT,UPDATE,DELETE,TRUNCATE')").trim();
   assert.equal(controlCanMutateEvents, 'f');
+  const privilege = (role, table, column) => compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    `SELECT has_column_privilege('${role}', '${table}', '${column}', 'UPDATE')`).trim();
+  assert.equal(privilege('event_writer', 'run_cancellations', 'actor'), 'f');
+  assert.equal(privilege('event_writer', 'run_cancellations', 'cleanup'), 't');
+  assert.equal(privilege('control_writer', 'run_cancellations', 'actor'), 'f');
+  assert.equal(privilege('control_writer', 'run_cancellations', 'recovery_actor'), 't');
+  assert.equal(privilege('event_writer', 'run_artifacts', 'detail'), 'f');
+  assert.equal(privilege('event_writer', 'run_artifacts', 'cleanup_detail'), 't');
   console.log(`Smoke: ${first.jiraKey} Run ${first.run} (${first.workflowId}, ${first.executionId}) recorded ${rows.length} simulated events; duplicate unchanged; Run 2 independent`);
   console.table(rows.filter(({ outcome }) => outcome !== 'started').map(({ step, outcome, occurredAt, durationMs }) => ({ step, outcome, occurredAt, durationMs })));
 });

@@ -145,6 +145,11 @@ async function main() {
   const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
   pool.on('error', (err: Error) => app.log.error({ err }, 'Idle PostgreSQL connection lost'));
 
+  const triageStore = pgTriageStore(pool);
+  const taskPlanStore = pgTaskPlanStore(pool);
+  const budgetStore = pgBudgetStore(pool);
+  const cancellationStore = pgCancellationStore(pool);
+
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
     if (!JIRA_WEBHOOK_SECRET || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
@@ -155,6 +160,8 @@ async function main() {
       runField: JIRA_RUN_FIELD,
       async routeRun(input) {
         if (await findJiraExecution(pool, input)) return;
+        if (await cancellationStore.readCancellation(input)) return;
+        if (await cancellationStore.unrecoveredKillSwitchForTask(input.jiraKey)) return;
         const workflowId = `jira-lead/${input.jiraKey}/${input.run}`;
         try {
           await temporal.workflow.signalWithStart<typeof jiraLead>('jiraLead', {
@@ -171,10 +178,6 @@ async function main() {
     });
   }
 
-  const triageStore = pgTriageStore(pool);
-  const taskPlanStore = pgTaskPlanStore(pool);
-  const budgetStore = pgBudgetStore(pool);
-  const cancellationStore = pgCancellationStore(pool);
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
   if (SLACK_SIGNING_SECRET || SLACK_TEAM_ID || SLACK_SUPERVISOR_ID) {
@@ -212,6 +215,7 @@ async function main() {
       pool.query('SELECT 1 FROM budget_accounts LIMIT 0'),
       pool.query('SELECT 1 FROM run_cancellations LIMIT 0'),
       pool.query('SELECT 1 FROM run_artifacts LIMIT 0'),
+      pool.query('SELECT 1 FROM lead_dispatches LIMIT 0'),
       pool.query('SELECT 1 FROM control_actions LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
@@ -247,16 +251,23 @@ async function main() {
     async (request, reply) => {
       const key = parseRunParams(request.params);
       if (!key) return reply.code(400).send({ message: 'Run number is out of range' });
-      const workflowId = workflowIdFor(key);
-      const handle = temporal.workflow.getHandle(workflowId);
+      let workflowId = workflowIdFor(key);
+      let handle = temporal.workflow.getHandle(workflowId);
       let description;
       try {
         description = await handle.describe();
       } catch (error) {
         if (!(error instanceof WorkflowNotFoundError)) throw error;
-        const existing = await cancellationStore.readCancellation(key);
-        if (existing) return reply.code(200).send(cancellationResponse('already-cancelled', existing));
-        return reply.code(404).send({ message: 'No active workflow found for this Run' });
+        workflowId = `jira-lead/${key.jiraKey}/${key.run}`;
+        handle = temporal.workflow.getHandle(workflowId);
+        try {
+          description = await handle.describe();
+        } catch (jiraError) {
+          if (!(jiraError instanceof WorkflowNotFoundError)) throw jiraError;
+          const existing = await cancellationStore.readCancellation(key);
+          if (existing) return reply.code(200).send(cancellationResponse('already-cancelled', existing));
+          return reply.code(404).send({ message: 'No active workflow found for this Run' });
+        }
       }
       if (description.status.name !== 'RUNNING') {
         const existing = await cancellationStore.readCancellation(key);
@@ -319,6 +330,7 @@ async function main() {
     }
     const actor = request.body.actor.trim();
     const reason = request.body.reason?.trim();
+    await cancellationStore.escalateIncompleteRunCancellationsToKillSwitch();
     const cancelledWorkflows: string[] = [];
     const seen = new Set<string>();
     const cancelLead = async (identity: { jiraKey: string; run: number; workflowId: string }) => {
@@ -330,6 +342,19 @@ async function main() {
         description = await handle.describe();
       } catch (error) {
         if (!(error instanceof WorkflowNotFoundError)) throw error;
+        const existing = await cancellationStore.readCancellation(identity);
+        if (existing?.scope === 'run') await cancellationStore.escalateCancellationToKillSwitch(identity);
+        if (!existing) {
+          await cancellationStore.requestCancellation({
+            jiraKey: identity.jiraKey,
+            run: identity.run,
+            workflowId: identity.workflowId,
+            executionId: randomUUID(),
+            actor,
+            ...(reason && { reason }),
+            scope: 'kill-switch',
+          });
+        }
         return;
       }
       if (description.status.name !== 'RUNNING') return;
@@ -342,6 +367,9 @@ async function main() {
         ...(reason && { reason }),
         scope: 'kill-switch',
       });
+      if (requested.duplicate && requested.record.scope === 'run') {
+        await cancellationStore.escalateCancellationToKillSwitch(identity);
+      }
       try {
         await handle.cancel();
         cancelledWorkflows.push(identity.workflowId);
@@ -357,19 +385,18 @@ async function main() {
       const match = execution.workflowId.match(leadId);
       if (match) {
         await cancelLead({ jiraKey: match[1], run: Number(match[2]), workflowId: execution.workflowId });
-      } else if (execution.type === 'jiraLead' && !seen.has(execution.workflowId)) {
-        seen.add(execution.workflowId);
-        try {
-          await temporal.workflow.getHandle(execution.workflowId, execution.runId).cancel();
-          cancelledWorkflows.push(execution.workflowId);
-        } catch (error) {
-          if (!(error instanceof WorkflowNotFoundError)) throw error;
+      } else if (execution.type === 'jiraLead') {
+        const jiraMatch = execution.workflowId.match(/^jira-lead\/([A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9})\/([1-9][0-9]{0,9})$/);
+        if (jiraMatch) {
+          await cancelLead({ jiraKey: jiraMatch[1], run: Number(jiraMatch[2]), workflowId: execution.workflowId });
         }
       }
     }
 
     await cancellationStore.recordControlAction({
-      actionId: randomUUID(),
+      actionId: typeof request.headers['idempotency-key'] === 'string' && request.headers['idempotency-key'].trim()
+        ? `kill-switch:${request.headers['idempotency-key'].trim().slice(0, 150)}`
+        : randomUUID(),
       actor,
       ...(reason && { reason }),
       detail: { cancelledWorkflows },
@@ -438,8 +465,10 @@ async function main() {
     const workflowId = workflowIdFor(input);
     let executionId = await findRecordedExecution(pool, input, workflowId);
     if (!executionId) {
+      await cancellationStore.registerLeadDispatch({ jiraKey: input.jiraKey, run: input.run, workflowId });
+      let handle;
       try {
-        const handle = await temporal.workflow.start<typeof lead>('lead', {
+        handle = await temporal.workflow.start<typeof lead>('lead', {
           args: supervisor ? [input, supervisor, decisionEvidenceBaseUrl] : [input],
           taskQueue,
           workflowId,
@@ -447,8 +476,21 @@ async function main() {
         });
         executionId = handle.firstExecutionRunId;
       } catch (error) {
-        if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
-        executionId = (await temporal.workflow.getHandle(workflowId).describe()).runId;
+        if (!(error instanceof WorkflowExecutionAlreadyStartedError)) {
+          await cancellationStore.deleteLeadDispatch(input);
+          throw error;
+        }
+        handle = temporal.workflow.getHandle(workflowId);
+        executionId = (await handle.describe()).runId;
+      }
+      const racingCancellation = await cancellationStore.readCancellation(input);
+      if (racingCancellation) {
+        await cancellationStore.attachCancellationExecution(input, executionId);
+        try {
+          await handle.cancel();
+        } catch (error) {
+          if (!(error instanceof WorkflowNotFoundError)) throw error;
+        }
       }
     }
     request.log.info({ jiraKey: input.jiraKey, workflowId, executionId }, 'Simulated Run accepted');

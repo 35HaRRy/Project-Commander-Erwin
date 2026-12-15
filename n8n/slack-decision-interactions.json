@@ -63,7 +63,7 @@
     },
     {
       "id": "b573cbf6-51f5-4b42-a57c-53dd66e44a54",
-      "name": "Open rejection modal",
+      "name": "Open decision text modal",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [720, -100],
@@ -146,10 +146,10 @@
     "Slack interaction": { "main": [[{ "node": "Forward signed interaction", "type": "main", "index": 0 }]] },
     "Forward signed interaction": { "main": [[{ "node": "Open modal requested", "type": "main", "index": 0 }]] },
     "Open modal requested": { "main": [
-      [{ "node": "Open rejection modal", "type": "main", "index": 0 }],
+      [{ "node": "Open decision text modal", "type": "main", "index": 0 }],
       [{ "node": "Send feedback requested", "type": "main", "index": 0 }]
     ] },
-    "Open rejection modal": { "main": [[{ "node": "Acknowledge modal", "type": "main", "index": 0 }]] },
+    "Open decision text modal": { "main": [[{ "node": "Acknowledge modal", "type": "main", "index": 0 }]] },
     "Send feedback requested": { "main": [
       [{ "node": "Acknowledge decision button", "type": "main", "index": 0 }],
       [{ "node": "Return decision response", "type": "main", "index": 0 }]

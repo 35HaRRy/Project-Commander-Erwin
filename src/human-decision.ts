@@ -54,13 +54,15 @@ export function createDecisionGate(run: RunIdentity, request: DecisionRequest, s
         || reply.gate !== request.gate || reply.revision !== request.revision) return { status: 'stale', current };
       if (current) return { status: 'duplicate', current };
       const reason = reply.reason?.trim();
-      if (!request.actions.includes(reply.action) || (reply.action === 'reject' && (!reason || reason.length > 500))) {
+      const reasonRequired = reply.action === 'reject' || reply.action === 'grill';
+      const reasonLimit = reply.action === 'grill' ? 2000 : 500;
+      if (!request.actions.includes(reply.action) || (reasonRequired && (!reason || reason.length > reasonLimit))) {
         return { status: 'invalid', current };
       }
       current = {
         gate: request.gate, revision: request.revision,
         actor: reply.actor, action: reply.action, decidedAt: new Date(now()).toISOString(),
-        ...(reply.action === 'reject' && { reason }),
+        ...(reasonRequired && { reason }),
       };
       return { status: 'accepted', current };
     },

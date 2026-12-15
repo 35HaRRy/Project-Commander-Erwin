@@ -8,6 +8,11 @@ import { pgBudgetStore } from './budget-store';
 import { TriageRoutingError } from './triage';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import { createTriageRunner, pgTriageStore } from './triage-store';
+import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment } from './readiness';
+import { assertPlanUsesStandards, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
+import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
+import { runClaudeCodePlanner, writeTaskPlanArtifacts } from './claude-planner';
+import type { ExecutionModeDecision, TriageOutcome } from './triage';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -35,13 +40,139 @@ const simulatedOutcomes: Record<Step, string> = {
   close: 'Simulated Done; no Jira update sent',
 };
 
+export interface PlannerActivityConfig {
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface ProducedTaskPlan {
+  record: TaskPlanRecord;
+  reassessment: ExecutionModeDecision;
+}
+
 export function createActivities(
   pool: Pool,
   getCurrentBundle: () => Stage1Bundle | Promise<Stage1Bundle> = () => defaultStage1Bundle(),
+  plannerConfig: PlannerActivityConfig = {},
 ) {
   const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
   const budgetStore = pgBudgetStore(pool);
+  const planStore = pgTaskPlanStore(pool);
   return {
+    async evaluateClarity(run: RunIdentity, index: number, task?: SimulatedTaskInput) {
+      await recordStart(pool, run, index, 'clarity-gate');
+      const standards = resolvePlanningStandards(task?.project?.standardsOverrides);
+      const assessment = assessTaskReadiness(task, standards);
+      if (assessment.status === 'complete') {
+        await recordOutcome(pool, run, index, 'succeeded', assessment.summary);
+      }
+      return { assessment, waiting: assessment.status === 'missing-information' };
+    },
+    async finishClarity(
+      run: RunIdentity,
+      index: number,
+      assessment: ReadinessAssessment,
+      outcome: DecisionOutcome,
+    ) {
+      const detail = outcome.action === 'grill'
+        ? `Definition of Ready missing information resolved by grilling: ${outcome.reason ?? ''}`
+        : 'Definition of Ready missing information accepted; starting as is.';
+      await recordOutcome(pool, run, index, 'succeeded', detail);
+      return { assessment, decision: outcome };
+    },
+    async failClarity(run: RunIdentity, index: number, detail: string) {
+      await recordOutcome(pool, run, index, 'failed', detail);
+    },
+    async produceTaskPlan(
+      run: RunIdentity,
+      index: number,
+      task: SimulatedTaskInput | undefined,
+      planFixture: SimulatedPlanInput | undefined,
+      clarity: { assessment: ReadinessAssessment; decision?: DecisionOutcome },
+    ) {
+      await recordStart(pool, run, index, 'plan');
+      const standards = clarity.assessment.standards;
+      const resolution: ClarityResolution = {
+        action: clarity.decision?.action === 'grill' || clarity.decision?.action === 'start-as-is'
+          ? clarity.decision.action
+          : null,
+        answer: clarity.decision?.action === 'grill' ? clarity.decision.reason ?? null : null,
+      };
+      if (plannerConfig.command && !claudePlannerPermitted(task)) {
+        const detail = "The project does not permit anthropic for Claude Code planning";
+        await recordOutcome(pool, run, index, 'failed', detail);
+        throw ApplicationFailure.nonRetryable(detail, 'PlannerProviderNotPermitted');
+      }
+      const stored = await planStore.readPlan(run);
+      if (stored) {
+        if (stored.plannerMode === 'acp' && plannerConfig.cwd) {
+          await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, stored.plan);
+        }
+        const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: stored.plan.subtasks });
+        return { record: stored, reassessment } satisfies ProducedTaskPlan;
+      }
+      const input = { jiraKey: run.jiraKey, task, standards, clarity: resolution, planFixture };
+      let plan;
+      let plannerMode: 'acp' | 'simulated' = 'simulated';
+      try {
+        if (plannerConfig.command) {
+          plan = (await runClaudeCodePlanner({
+            command: plannerConfig.command,
+            args: plannerConfig.args,
+            cwd: plannerConfig.cwd ?? process.cwd(),
+            env: plannerConfig.env ?? {},
+            jiraKey: run.jiraKey,
+            prompt: createClaudePlannerPrompt(input),
+          })).output;
+          plannerMode = 'acp';
+        } else {
+          plan = createTaskPlan(input);
+        }
+        plan = assertPlanUsesStandards(plan, standards);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await recordOutcome(pool, run, index, 'failed', `Claude Code planning failed: ${message.slice(0, 500)}`);
+        throw ApplicationFailure.nonRetryable(`Claude Code planning failed: ${message}`, 'PlannerOutputInvalid');
+      }
+      if (plannerMode === 'acp' && plannerConfig.cwd) {
+        await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, plan);
+      }
+      const record = await planStore.savePlan(run, {
+        plan,
+        plannerAgent: 'claude-code',
+        plannerMode,
+        appliedStandards: standards,
+        clarity: {
+          status: clarity.assessment.status,
+          action: resolution.action,
+          answer: resolution.answer,
+        },
+      });
+      if (plannerMode === 'acp' && plannerConfig.cwd && record.planSha256 !== taskPlanSha256(plan)) {
+        await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, record.plan);
+      }
+      const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: record.plan.subtasks });
+      return { record, reassessment } satisfies ProducedTaskPlan;
+    },
+    async failTaskPlan(run: RunIdentity, index: number, detail: string) {
+      await recordOutcome(pool, run, index, 'failed', detail);
+    },
+    async finishTaskPlan(
+      run: RunIdentity,
+      index: number,
+      produced: ProducedTaskPlan,
+      approval?: DecisionOutcome,
+    ) {
+      const approvalText = approval
+        ? approval.action === 'approve'
+          ? ` Risk-labelled plan approved by ${approval.actor}.`
+          : ` Risk-labelled plan rejected by ${approval.actor}: ${approval.reason ?? ''}`
+        : '';
+      const detail = `Claude Code plan stored (${produced.record.planSha256.slice(0, 12)}); execution mode reassessed to ${produced.reassessment.mode}.${approvalText}`;
+      await recordOutcome(pool, run, index, 'succeeded', detail);
+    },
     async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget) {
       return runBudgetActivity(() => budgetStore.reserveStep({
         run, stepNumber: index, step, budget,
@@ -88,6 +219,7 @@ export function createActivities(
       await recordStart(pool, run, index, step);
       const fail = step === 'implement' && scenario === 'fail';
       let detail = fail ? 'Simulated implementation failure' : simulatedOutcomes[step];
+      let triageOutcome: TriageOutcome | undefined;
       if (!fail && step === 'triage') {
         try {
           const { outcome } = await triageRunner.runTriage(run, {
@@ -101,6 +233,7 @@ export function createActivities(
             project: task?.project,
           });
           detail = outcome.summary;
+          triageOutcome = outcome;
         } catch (error) {
           if (error instanceof TriageRoutingError) {
             await recordOutcome(pool, run, index, 'failed', error.outcome.summary);
@@ -123,6 +256,7 @@ export function createActivities(
         context.heartbeat();
         await context.sleep('30 seconds');
       }
+      return { triageOutcome };
     },
   };
 }

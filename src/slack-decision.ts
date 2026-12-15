@@ -6,9 +6,12 @@ import {
 } from './human-decision';
 
 const actionPrefix = 'decision:';
-const rejectCallback = 'erwin-decision-reject';
+const textCallbacks: Partial<Record<DecisionAction, string>> = {
+  reject: 'erwin-decision-reject',
+  grill: 'erwin-decision-grill',
+};
 const labels: Record<DecisionAction, string> = {
-  approve: 'Approve', reject: 'Reject', grill: 'Clarify', 'start-as-is': 'Start as is',
+  approve: 'Approve', reject: 'Reject', grill: 'Grill', 'start-as-is': 'Start as is',
 };
 export const slackUserId = /^[UW][A-Z0-9]+$/;
 export const slackTeamId = /^T[A-Z0-9]+$/;
@@ -19,9 +22,12 @@ function plain(text: string) {
   return { type: 'plain_text', text };
 }
 
-export function evidenceLink(value: string) {
+export function evidenceLink(value: string, allowLoopbackHttp = false) {
   const url = URL.parse(value);
-  return url?.protocol === 'https:' && !url.username && !url.password ? url : null;
+  if (!url || url.username || url.password) return null;
+  if (url.protocol === 'https:') return url;
+  const loopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(url.hostname);
+  return allowLoopbackHttp && url.protocol === 'http:' && loopback ? url : null;
 }
 
 export function createSlackActivities(config: { url: string; token: string }, send = fetch) {
@@ -30,8 +36,8 @@ export function createSlackActivities(config: { url: string; token: string }, se
       const { jiraKey, run: runNumber, executionId } = run;
       const { gate, revision, reason, actions } = request;
       const binding: DecisionBinding = { jiraKey, run: runNumber, executionId, gate, revision };
-      const url = evidenceLink(request.evidenceUrl);
-      if (!url) throw new Error('Human decision evidence must be an HTTPS link.');
+      const url = evidenceLink(request.evidenceUrl, true);
+      if (!url) throw new Error('Human decision evidence must be an HTTPS link, or loopback HTTP for local evidence.');
       const text = `${reminder ? 'Reminder: ' : ''}${jiraKey} Run ${runNumber} — ${reason}`;
       const response = await send(config.url, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
@@ -144,13 +150,17 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
       const action = decisionActions.find((candidate) => actionItem?.action_id === actionPrefix + candidate);
       const binding = parseBinding(actionItem?.value);
       if (!action || !binding) return reply.code(400).send();
-      if (action === 'reject') {
+      const textCallback = textCallbacks[action];
+      if (textCallback) {
         if (typeof payload.trigger_id !== 'string' || !payload.trigger_id) return reply.code(400).send();
+        const grill = action === 'grill';
         return { open: { trigger_id: payload.trigger_id, view: {
-          type: 'modal', callback_id: rejectCallback, title: plain('Reject decision'), submit: plain('Reject'),
+          type: 'modal', callback_id: textCallback,
+          title: plain(grill ? 'Readiness answers' : 'Reject decision'),
+          submit: plain(grill ? 'Send answers' : 'Reject'),
           private_metadata: JSON.stringify(binding),
-          blocks: [{ type: 'input', block_id: 'reason', label: plain('Reason'),
-            element: { type: 'plain_text_input', action_id: 'reason', multiline: true, max_length: 500 } }],
+          blocks: [{ type: 'input', block_id: 'reason', label: plain(grill ? 'Answers' : 'Reason'),
+            element: { type: 'plain_text_input', action_id: 'reason', multiline: true, max_length: grill ? 2000 : 500 } }],
         } } };
       }
       const responseUrl = typeof payload.response_url === 'string' ? URL.parse(payload.response_url) : null;
@@ -163,14 +173,17 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
       };
     }
 
-    if (payload.type === 'view_submission' && payload.view?.callback_id === rejectCallback) {
+    const submittedAction = payload.view?.callback_id === textCallbacks.reject ? 'reject'
+      : payload.view?.callback_id === textCallbacks.grill ? 'grill' : null;
+    if (payload.type === 'view_submission' && submittedAction && payload.view) {
       const binding = parseBinding(payload.view.private_metadata);
       const rawReason = payload.view.state?.values?.reason?.reason?.value;
       if (!binding) return reply.code(400).send();
-      if (typeof rawReason !== 'string' || !rawReason.trim() || rawReason.trim().length > 500) {
-        return { response: { response_action: 'errors', errors: { reason: 'Enter a reason (1–500 characters).' } } };
+      const limit = submittedAction === 'grill' ? 2000 : 500;
+      if (typeof rawReason !== 'string' || !rawReason.trim() || rawReason.trim().length > limit) {
+        return { response: { response_action: 'errors', errors: { reason: `Enter ${submittedAction === 'grill' ? 'answers' : 'a reason'} (1–${limit} characters).` } } };
       }
-      const result = await options.submit({ ...binding, actor, action: 'reject', reason: rawReason.trim() });
+      const result = await options.submit({ ...binding, actor, action: submittedAction, reason: rawReason.trim() });
       if (result.status === 'accepted') return { response: { response_action: 'clear' } };
       return { response: { response_action: 'update', view: {
         type: 'modal', title: plain('Decision status'), close: plain('Close'),

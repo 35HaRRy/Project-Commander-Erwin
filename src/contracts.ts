@@ -24,9 +24,17 @@ export interface RunKey {
   run: number;
 }
 
+export interface PlanningStandardOverrides {
+  requireAcceptanceCriteria?: boolean;
+  requireAffectedPaths?: boolean;
+  additionalSpecificationSections?: string[];
+  additionalPlannerInstructions?: string[];
+}
+
 export interface SimulatedTaskInput {
   title?: string;
   description?: string;
+  acceptanceCriteria?: string[];
   labels?: string[];
   workType?: string;
   affectedPaths?: string[];
@@ -34,6 +42,7 @@ export interface SimulatedTaskInput {
   project?: {
     confidential?: boolean;
     permittedProviders?: string[];
+    standardsOverrides?: PlanningStandardOverrides;
   };
 }
 

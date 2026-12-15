@@ -117,7 +117,7 @@ export function assertPlanUsesStandards(plan: TaskPlan, standards: PlanningStand
   const lines = plan.specification.split('\n');
   for (const section of standards.requiredSpecificationSections) {
     const escaped = section.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const heading = new RegExp(`^ {0,3}## ${escaped}\\s*$`);
+    const heading = new RegExp(`^ {0,3}##\\s+${escaped}\\s*$`);
     if (!lines.some((line) => heading.test(line))) {
       throw new Error(`The Planner specification is missing required specification section ${section}.`);
     }

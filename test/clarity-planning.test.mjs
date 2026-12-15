@@ -138,7 +138,7 @@ test('planner standards enforcement accepts heading whitespace and rejects plura
   const { resolvePlanningStandards } = await import('../dist/readiness.js');
   const standards = resolvePlanningStandards();
   const plan = createTaskPlan({ jiraKey, task: completeTask, standards });
-  const spaced = { ...plan, specification: plan.specification.replace('## Goal\n', '## Goal   \n') };
+  const spaced = { ...plan, specification: plan.specification.replace('## Goal\n', '  ##  Goal   \n') };
   assert.equal(assertPlanUsesStandards(spaced, standards), spaced);
   assert.throws(() => assertPlanUsesStandards({
     ...plan,

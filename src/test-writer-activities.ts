@@ -3,8 +3,9 @@ import { mkdir, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
-import type { RunIdentity } from './contracts';
+import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { invokeCredentialBroker } from './credential-broker';
+import { anthropicProviderPermitted } from './provider-policy';
 import { runIsolatedBuild, type IsolatedBuildInput, type IsolatedRunArtifact } from './isolated-build';
 import type { TaskPlanRecord } from './planner-store';
 import {
@@ -174,6 +175,7 @@ export function createTestWriterActivities(
       run: RunIdentity,
       index: number,
       produced: TestWriterPlanInput,
+      task?: SimulatedTaskInput,
     ) {
       const record = produced.record;
       const existing = await acceptanceTestStore.readRun(run, record.planSha256);
@@ -190,6 +192,9 @@ export function createTestWriterActivities(
           evidence: simulatedEvidence(catalog.failingTests.length),
           detail: `Acceptance tests recorded before implementation step ${index}.`,
         });
+      }
+      if (!anthropicProviderPermitted(task)) {
+        throw ApplicationFailure.nonRetryable('The project does not permit anthropic for Claude Code acceptance test writing', 'TestWriterProviderNotPermitted');
       }
       if (!config.repositoryPath || !config.workspaceRoot) {
         throw ApplicationFailure.nonRetryable('ACP acceptance test writing requires repositoryPath and workspaceRoot.', 'AcceptanceTestWriterConfigInvalid');

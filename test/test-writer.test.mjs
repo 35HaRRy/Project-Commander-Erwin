@@ -502,3 +502,29 @@ test('Test writer worker configuration rejects partial independent settings', as
     TEST_WRITER_REPOSITORY_PATH: '/srv/target-repo',
   }), /TEST_WRITER_WORKSPACE_ROOT/);
 });
+
+test('Test writer refuses Claude execution when the project excludes Anthropic', async () => {
+  const { createTestWriterActivities } = await import('../dist/test-writer-activities.js');
+  const { inMemoryAcceptanceTestStore } = await import('../dist/test-writer-store.js');
+  const activities = createTestWriterActivities(null, {
+    command: '/definitely/missing-test-writer-acp',
+    repositoryPath: '/tmp/repository',
+    workspaceRoot: '/tmp/workspaces',
+  }, inMemoryAcceptanceTestStore());
+  const produced = {
+    record: {
+      jiraKey, run: 1, workflowId: `lead/${jiraKey}/1`, executionId: 'exec-provider',
+      plannerAgent: 'claude-code', plannerMode: 'simulated', planSha256: 'e'.repeat(64), plan,
+      appliedStandards: {}, clarity: { status: 'complete', action: null, answer: null },
+      writeScope: [], createdAt: new Date(0).toISOString(),
+    },
+    reassessment: { mode: 'subagent-driven' },
+  };
+
+  await assert.rejects(() => activities.writeAcceptanceTests(
+    { jiraKey, run: 1, workflowId: `lead/${jiraKey}/1`, executionId: 'exec-provider' },
+    5,
+    produced,
+    { project: { permittedProviders: ['openai'] } },
+  ), /does not permit anthropic/i);
+});

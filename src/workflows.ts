@@ -585,7 +585,7 @@ async function runBudgetedStep(
         if (approvalProblem) {
           await failUnstartedStep(identity, index, step, approvalProblem, 'PlanApprovalRevisionInvalid');
         }
-        await writeAcceptanceTests(identity, index, producedPlan);
+        await writeAcceptanceTests(identity, index, producedPlan, input.task);
       }
     }
 

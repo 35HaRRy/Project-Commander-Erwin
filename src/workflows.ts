@@ -168,7 +168,15 @@ async function resolveNativePrApprovalDecision(
     if (existing) {
       await registry.recording(request);
       await condition(allHandlersFinished);
-      return { status: 'decided', outcome: existing };
+      const validation = await validateNativePrApprovalRevision(run, request.revision);
+      if (validation.status === 'current') return { status: 'decided', outcome: existing };
+      registry.invalidate(request);
+      return {
+        status: 'stale',
+        detail: validation.status === 'stale'
+          ? validation.detail
+          : `The PR approval decision is no longer current: ${validation.detail}`,
+      };
     }
     const now = Date.now();
     if (now >= nextReminderAt) {

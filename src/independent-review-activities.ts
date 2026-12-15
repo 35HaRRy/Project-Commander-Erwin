@@ -78,7 +78,7 @@ function gitOutput(args: string[], cwd: string, secret?: string): Promise<string
     let outputLimitHit = false;
     const timeout = setTimeout(() => {
       child.kill('SIGKILL');
-      reject(new Error('git diff evidence collection timed out'));
+      reject(new Error(`git ${args[0] ?? 'command'} timed out`));
     }, 30_000);
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8');
@@ -102,11 +102,7 @@ function gitOutput(args: string[], cwd: string, secret?: string): Promise<string
 
 async function gitDiff(workspace: string, baseRef: string, headSha: string, paths: string[], extraArgs: string[]): Promise<string> {
   const suffix = paths.length ? ['--', ...paths] : [];
-  try {
-    return await gitOutput(['diff', ...extraArgs, `${baseRef}...${headSha}`, ...suffix], workspace);
-  } catch {
-    return gitOutput(['diff', ...extraArgs, baseRef, headSha, ...suffix], workspace);
-  }
+  return gitOutput(['diff', ...extraArgs, `${baseRef}...${headSha}`, ...suffix], workspace);
 }
 
 export async function collectIndependentReviewChangeEvidence(input: {

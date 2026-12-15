@@ -598,6 +598,37 @@ test('change evidence captures the reviewed base-to-head diff', async () => {
   }
 });
 
+
+test('change evidence rejects a reviewed head without a merge base', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-orphan-'));
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: workspace, encoding: 'utf8' });
+    git('init');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    writeFileSync(join(workspace, 'base.ts'), 'base\n');
+    git('add', 'base.ts');
+    git('commit', '-m', 'base');
+    const baseSha = git('rev-parse', 'HEAD').trim();
+    git('checkout', '--orphan', 'unrelated');
+    git('rm', '-rf', '.');
+    writeFileSync(join(workspace, 'feature.ts'), 'feature\n');
+    git('add', 'feature.ts');
+    git('commit', '-m', 'unrelated feature');
+    const headSha = git('rev-parse', 'HEAD').trim();
+
+    const { collectIndependentReviewChangeEvidence } = await import('../dist/independent-review-activities.js');
+    await assert.rejects(() => collectIndependentReviewChangeEvidence({
+      workspace,
+      baseRef: baseSha,
+      headSha,
+      intendedFiles: ['feature.ts'],
+    }), /merge base|diff/i);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
 test('independent review store persists rounds, context and escalation by Run identity', async () => {
   const { inMemoryIndependentReviewStore } = await import('../dist/independent-review-store.js');
   const store = inMemoryIndependentReviewStore();

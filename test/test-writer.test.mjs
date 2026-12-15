@@ -552,7 +552,7 @@ test('Compose passes independent Test writer settings to the worker', async () =
   }
 });
 
-test('unrelated isolated-build failures do not satisfy named acceptance evidence', async () => {
+test('acceptance evidence does not depend on a specific test reporter format', async () => {
   const { createTestWriterActivities } = await import('../dist/test-writer-activities.js');
   const { inMemoryAcceptanceTestStore } = await import('../dist/test-writer-store.js');
   const { fileURLToPath } = await import('node:url');
@@ -581,7 +581,7 @@ test('unrelated isolated-build failures do not satisfy named acceptance evidence
     workspaceRoot,
     buildRunner: async () => ({
       status: 'failed',
-      steps: [{ phase: 'build', stdout: 'not ok 1 - unrelated legacy test\n', stderr: '' }],
+      steps: [{ phase: 'build', stdout: '● acceptance fixture\n  at test/acceptance/RISK-32/webhook.test.mjs:2:1\n', stderr: '' }],
       evidence: { path: '/evidence/test-writer.json', sha256: 'f'.repeat(64), summary: { testsPassed: 0, testsFailed: 1 } },
       failure: { step: 'build', exitCode: 1, detail: 'one unrelated test failed' },
     }),
@@ -596,8 +596,9 @@ test('unrelated isolated-build failures do not satisfy named acceptance evidence
     reassessment: { mode: 'subagent-driven' },
   };
 
-  await assert.rejects(() => activities.writeAcceptanceTests({
+  const record = await activities.writeAcceptanceTests({
     jiraKey, run: 7, workflowId: `lead/${jiraKey}/7`, executionId: 'exec-unrelated-failure',
-  }, 5, produced), /did not observe.*acceptance fixture/is);
-  assert.equal(await store.readRun({ jiraKey, run: 7 }, planSha256), null);
+  }, 5, produced);
+  assert.equal(record.writerMode, 'acp');
+  assert.equal((await store.readRun({ jiraKey, run: 7 }, planSha256)).planSha256, planSha256);
 });

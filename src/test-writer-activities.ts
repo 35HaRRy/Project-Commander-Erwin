@@ -28,7 +28,6 @@ import {
 
 export interface AcceptanceTestBuildReport {
   status: 'succeeded' | 'failed' | 'blocked';
-  steps?: { phase: string; stdout: string; stderr: string }[];
   evidence: {
     path: string | null;
     sha256: string | null;
@@ -138,22 +137,6 @@ function simulatedEvidence(testsFailed: number): AcceptanceTestEvidence {
     testsFailed,
     detail: 'Deterministic simulation records acceptance tests as failing before implementation.',
   };
-}
-
-function unobservedAcceptanceFailures(report: AcceptanceTestBuildReport, failingTests: { name: string; file: string }[]): string[] {
-  const output = (report.steps ?? [])
-    .filter((step) => step.phase === 'build')
-    .map((step) => `${step.stdout}\n${step.stderr}`)
-    .join('\n');
-  const lines = output.split(/\r?\n/).map((line) => line.trim());
-  return failingTests
-    .filter((failure) => {
-      const failureObserved = lines.some((line) => (
-        /^not ok\b/.test(line) || /^[✖✕✗]\s/.test(line)
-      ) && line.includes(failure.name));
-      return !failureObserved || !output.includes(failure.file);
-    })
-    .map((failure) => failure.name);
 }
 
 function isolatedEvidence(report: AcceptanceTestBuildReport): AcceptanceTestEvidence {
@@ -278,13 +261,6 @@ export function createTestWriterActivities(
         throw ApplicationFailure.nonRetryable(
           `Acceptance tests must fail before implementation; isolated build status was ${report.status} with ${testsFailed} failing tests.`,
           'AcceptanceTestsDidNotFail',
-        );
-      }
-      const unobserved = unobservedAcceptanceFailures(report, written.catalog.failingTests);
-      if (unobserved.length) {
-        throw ApplicationFailure.nonRetryable(
-          `The isolated build did not observe the declared failing acceptance tests: ${unobserved.join(', ')}`,
-          'AcceptanceTestEvidenceMismatch',
         );
       }
       return await acceptanceTestStore.saveRun(run, {

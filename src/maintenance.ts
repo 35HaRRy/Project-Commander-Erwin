@@ -635,7 +635,7 @@ async function runCleanup(config: MaintenanceActivityConfig, input: MaintenanceJ
   try {
     const eventHistory = await cleanupExpiredEventHistory(
       config.writerPool,
-      input.eventHistoryOlderThanDays ?? maintenanceRetention.eventHistoryDays,
+      Math.max(input.eventHistoryOlderThanDays ?? maintenanceRetention.eventHistoryDays, maintenanceRetention.eventHistoryDays),
     );
     const artifacts = await removeExpiredBackupArtifacts(config.backupRoot);
     const details = { cleanupId, eventHistory, artifacts };

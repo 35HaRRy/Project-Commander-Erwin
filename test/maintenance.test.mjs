@@ -112,6 +112,7 @@ test('cleanup expires closed workflow history while retaining live history and a
   await until(async () => request('/maintenance/health'), ({ status }) => status === 200, 'maintenance API health');
 
   const closedExecution = randomUUID();
+  const recentClosedExecution = randomUUID();
   const liveExecution = randomUUID();
   const marker = `RETENTION-${randomUUID().slice(0, 8).toUpperCase()}`;
   psql(`INSERT INTO lead_events
@@ -121,6 +122,8 @@ test('cleanup expires closed workflow history while retaining live history and a
     ('${marker}', 1, 'lead/${marker}/1', '${closedExecution}', 1, 'intake', 'succeeded', clock_timestamp() - interval '400 days' + interval '1 second', 1000, true, 'expired closed outcome'),
     ('${marker}', 1, 'lead/${marker}/1', '${closedExecution}', 11, 'close', 'started', clock_timestamp() - interval '399 days', NULL, true, 'expired close start'),
     ('${marker}', 1, 'lead/${marker}/1', '${closedExecution}', 11, 'close', 'succeeded', clock_timestamp() - interval '399 days' + interval '1 second', 1000, true, 'expired close outcome'),
+    ('${marker}', 3, 'lead/${marker}/3', '${recentClosedExecution}', 11, 'close', 'started', clock_timestamp() - interval '100 days', NULL, true, 'recent close start'),
+    ('${marker}', 3, 'lead/${marker}/3', '${recentClosedExecution}', 11, 'close', 'succeeded', clock_timestamp() - interval '100 days' + interval '1 second', 1000, true, 'recent close outcome'),
     ('${marker}', 2, 'lead/${marker}/2', '${liveExecution}', 1, 'intake', 'started', clock_timestamp() - interval '400 days', NULL, true, 'live workflow history')`);
 
   const started = await request('/maintenance/cleanup', { trigger: 'manual-test', eventHistoryOlderThanDays: 30 });
@@ -131,9 +134,11 @@ test('cleanup expires closed workflow history while retaining live history and a
   assert.equal(cleanup.details.eventHistory.liveExecutionsRetained >= 1, true);
 
   const closedCount = psql(`SELECT count(*) FROM lead_events WHERE execution_id = '${closedExecution}'`);
+  const recentClosedCount = psql(`SELECT count(*) FROM lead_events WHERE execution_id = '${recentClosedExecution}'`);
   const liveCount = psql(`SELECT count(*) FROM lead_events WHERE execution_id = '${liveExecution}'`);
   const archivedCount = psql(`SELECT count(*) FROM maintenance_audit_archive WHERE execution_id = '${closedExecution}'`);
   assert.equal(closedCount, '0');
+  assert.equal(recentClosedCount, '2');
   assert.equal(liveCount, '1');
   assert.ok(Number(archivedCount) >= 4);
 });

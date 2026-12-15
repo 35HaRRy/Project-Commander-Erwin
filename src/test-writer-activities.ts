@@ -177,46 +177,46 @@ export function createTestWriterActivities(
       const record = produced.record;
       const existing = await acceptanceTestStore.readRun(run, record.planSha256);
       if (existing) return existing;
+      if (!config.command) {
+        const catalog = createSimulatedAcceptanceTestCatalog(run.jiraKey, record.plan);
+        return await acceptanceTestStore.saveRun(run, {
+          planSha256: record.planSha256,
+          writerAgent: 'claude-code',
+          writerMode: 'simulated',
+          writeScope: [acceptanceTestWriteScope(run.jiraKey)],
+          testFiles: catalog.files,
+          failingTests: catalog.failingTests,
+          evidence: simulatedEvidence(catalog.failingTests.length),
+          detail: `Acceptance tests recorded before implementation step ${index}.`,
+        });
+      }
+      if (!config.repositoryPath || !config.workspaceRoot) {
+        throw ApplicationFailure.nonRetryable('ACP acceptance test writing requires repositoryPath and workspaceRoot.', 'AcceptanceTestWriterConfigInvalid');
+      }
+      const activity = currentActivityContext();
+      const cancellationSignal = activity?.cancellationSignal;
+      const heartbeats = setInterval(() => activity?.heartbeat('Acceptance test writing'), 1_000);
+      heartbeats.unref();
+      let written: ClaudeCodeTestWriterResult | undefined;
+      let report: AcceptanceTestBuildReport | undefined;
       try {
-        if (!config.command) {
-          const catalog = createSimulatedAcceptanceTestCatalog(run.jiraKey, record.plan);
-          return await acceptanceTestStore.saveRun(run, {
-            planSha256: record.planSha256,
-            writerAgent: 'claude-code',
-            writerMode: 'simulated',
-            writeScope: [acceptanceTestWriteScope(run.jiraKey)],
-            testFiles: catalog.files,
-            failingTests: catalog.failingTests,
-            evidence: simulatedEvidence(catalog.failingTests.length),
-            detail: `Acceptance tests recorded before implementation step ${index}.`,
-          });
-        }
-        if (!config.repositoryPath || !config.workspaceRoot) {
-          throw new Error('ACP acceptance test writing requires repositoryPath and workspaceRoot.');
-        }
-        const activity = currentActivityContext();
-        const cancellationSignal = activity?.cancellationSignal;
-        const heartbeats = setInterval(() => activity?.heartbeat('Acceptance test writing'), 1_000);
-        heartbeats.unref();
-        let written: ClaudeCodeTestWriterResult | undefined;
-        let report: AcceptanceTestBuildReport | undefined;
+        const expectedWorktree = testWriterWorkspacePath(config.workspaceRoot, run.jiraKey, run.run);
+        const reused = await pathExists(expectedWorktree);
+        const worktree = await prepareTestWriterWorktree(
+          config.repositoryPath,
+          config.workspaceRoot,
+          run.jiraKey,
+          run.run,
+          config.ref,
+        );
+        const head = await gitOutput(worktree, ['rev-parse', 'HEAD']);
+        await config.artifactRegistrar?.({
+          run: { jiraKey: run.jiraKey, run: run.run },
+          artifactType: 'worktree',
+          artifactKey: worktree,
+          detail: { role: 'test-writer', head, reused },
+        });
         try {
-          const expectedWorktree = testWriterWorkspacePath(config.workspaceRoot, run.jiraKey, run.run);
-          const reused = await pathExists(expectedWorktree);
-          const worktree = await prepareTestWriterWorktree(
-            config.repositoryPath,
-            config.workspaceRoot,
-            run.jiraKey,
-            run.run,
-            config.ref,
-          );
-          const head = await gitOutput(worktree, ['rev-parse', 'HEAD']);
-          await config.artifactRegistrar?.({
-            run: { jiraKey: run.jiraKey, run: run.run },
-            artifactType: 'worktree',
-            artifactKey: worktree,
-            detail: { role: 'test-writer', head, reused },
-          });
           written = await runClaudeCodeTestWriter({
             command: config.command,
             args: config.args,
@@ -229,39 +229,44 @@ export function createTestWriterActivities(
           throwIfTestWriterCancelled(cancellationSignal);
           await writeAcceptanceTestFiles(worktree, run.jiraKey, written.writes);
           throwIfTestWriterCancelled(cancellationSignal);
-          report = await buildRunner({
-            repositoryPath: config.repositoryPath,
-            ref: config.ref,
-            jiraKey: run.jiraKey,
-            run: run.run,
-            role: 'test-writer',
-            workspaceRoot: config.workspaceRoot,
-            environmentFile: config.environmentFile,
-            cleanup: false,
-          });
-          throwIfTestWriterCancelled(cancellationSignal);
-        } finally {
-          clearInterval(heartbeats);
+        } catch (error) {
+          if (error instanceof TestWriterCancelledError) throw error;
+          nonRetryable(error);
         }
-        if (!written || !report) throw new Error('Acceptance test writing did not produce build evidence.');
-        const testsFailed = report.evidence.summary.testsFailed ?? 0;
-        if (report.status !== 'failed' || testsFailed < 1) {
-          throw new Error(`Acceptance tests must fail before implementation; isolated build status was ${report.status} with ${testsFailed} failing tests.`);
-        }
-        return await acceptanceTestStore.saveRun(run, {
-          planSha256: record.planSha256,
-          writerAgent: 'claude-code',
-          writerMode: 'acp',
-          writeScope: [acceptanceTestWriteScope(run.jiraKey)],
-          testFiles: written.catalog.files,
-          failingTests: written.catalog.failingTests,
-          evidence: isolatedEvidence(report),
-          detail: `Acceptance tests written by the independent Test writer failed before implementation step ${index}.`,
+        report = await buildRunner({
+          repositoryPath: config.repositoryPath,
+          ref: config.ref,
+          jiraKey: run.jiraKey,
+          run: run.run,
+          role: 'test-writer',
+          workspaceRoot: config.workspaceRoot,
+          environmentFile: config.environmentFile,
+          cleanup: false,
         });
-      } catch (error) {
-        if (error instanceof TestWriterCancelledError) throw error;
-        nonRetryable(error);
+        throwIfTestWriterCancelled(cancellationSignal);
+      } finally {
+        clearInterval(heartbeats);
       }
+      if (!written || !report) {
+        throw ApplicationFailure.nonRetryable('Acceptance test writing did not produce build evidence.', 'AcceptanceTestEvidenceMissing');
+      }
+      const testsFailed = report.evidence.summary.testsFailed ?? 0;
+      if (report.status !== 'failed' || testsFailed < 1) {
+        throw ApplicationFailure.nonRetryable(
+          `Acceptance tests must fail before implementation; isolated build status was ${report.status} with ${testsFailed} failing tests.`,
+          'AcceptanceTestsDidNotFail',
+        );
+      }
+      return await acceptanceTestStore.saveRun(run, {
+        planSha256: record.planSha256,
+        writerAgent: 'claude-code',
+        writerMode: 'acp',
+        writeScope: [acceptanceTestWriteScope(run.jiraKey)],
+        testFiles: written.catalog.files,
+        failingTests: written.catalog.failingTests,
+        evidence: isolatedEvidence(report),
+        detail: `Acceptance tests written by the independent Test writer failed before implementation step ${index}.`,
+      });
     },
   };
 }

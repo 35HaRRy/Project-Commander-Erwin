@@ -362,3 +362,53 @@ test('acceptance test evidence count must match the recorded failing tests', asy
     detail: 'Mismatched failure evidence.',
   }), /must match the recorded failing acceptance tests/);
 });
+
+test('isolated build infrastructure failures remain retryable', async () => {
+  const { createTestWriterActivities } = await import('../dist/test-writer-activities.js');
+  const { inMemoryAcceptanceTestStore } = await import('../dist/test-writer-store.js');
+  const { fileURLToPath } = await import('node:url');
+  const { mkdtemp } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { execFileSync } = await import('node:child_process');
+  const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
+  const repository = await mkdtemp(join(tmpdir(), 'erwin-test-writer-retry-repo-'));
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-test-writer-retry-workspaces-'));
+  execFileSync('git', ['init', '-q'], { cwd: repository });
+  execFileSync('git', ['config', 'user.email', 'fixture@example.test'], { cwd: repository });
+  execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: repository });
+  execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'initial'], { cwd: repository });
+  const produced = {
+    record: {
+      jiraKey,
+      run: 5,
+      workflowId: `lead/${jiraKey}/5`,
+      executionId: 'exec-test-writer-retry',
+      plannerAgent: 'claude-code',
+      plannerMode: 'simulated',
+      planSha256: '0'.repeat(64),
+      plan,
+      appliedStandards: {},
+      clarity: { status: 'complete', action: null, answer: null },
+      writeScope: [],
+      createdAt: new Date(0).toISOString(),
+    },
+    reassessment: { mode: 'subagent-driven' },
+  };
+  const activities = createTestWriterActivities(null, {
+    command: process.execPath,
+    args: [fixture, 'test-writer'],
+    env: {
+      ...process.env,
+      FAKE_ACP_TEST_FILE: 'test/acceptance/RISK-32/webhook.test.mjs',
+      FAKE_ACP_TEST_CONTENT: 'import test from "node:test";\ntest("rejects invalid signatures", () => { throw new Error("not implemented"); });\n',
+    },
+    repositoryPath: repository,
+    workspaceRoot,
+    buildRunner: async () => { throw new Error('docker unavailable'); },
+  }, inMemoryAcceptanceTestStore());
+
+  await assert.rejects(() => activities.writeAcceptanceTests({
+    jiraKey, run: 5, workflowId: `lead/${jiraKey}/5`, executionId: 'exec-test-writer-retry',
+  }, 5, produced), /^Error: docker unavailable$/);
+});

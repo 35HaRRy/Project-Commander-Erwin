@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
-import { providerProfiles, type AgentConnectionInput } from './acp-validation.js';
+import { providerChildEnvironment, providerProfiles, type AgentConnectionInput } from './acp-validation.js';
 
 export interface ProviderAuthFlowResult {
   status: 'completed' | 'unsupported' | 'terminal-required' | 'failed';
@@ -30,14 +30,6 @@ function safeProviderFailure(error: unknown, fallback: string): string {
   return fallback;
 }
 
-function childEnvironment(input: AgentConnectionInput, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const childEnv = { ...env };
-  if (input.billing.choice === 'subscription') {
-    for (const key of providerProfiles[input.provider].apiCredentialKeys) delete childEnv[key];
-  }
-  return childEnv;
-}
-
 async function withInitializedClient<T>(
   input: AgentConnectionInput,
   env: NodeJS.ProcessEnv,
@@ -47,7 +39,7 @@ async function withInitializedClient<T>(
     command: input.command ?? providerProfiles[input.provider].defaultCommand,
     args: input.args ?? [],
     cwd: resolve(input.workspace ?? process.cwd()),
-    env: childEnvironment(input, env),
+    env: providerChildEnvironment(input.provider, input.billing, env, input.configHome),
     onStderr: () => undefined,
     permissionHandler: () => ({ outcome: 'cancelled' }),
   });

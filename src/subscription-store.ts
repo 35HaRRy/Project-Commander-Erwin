@@ -13,6 +13,7 @@ export interface SubscriptionConnectionInput {
   command?: string;
   args?: string[];
   workspace?: string;
+  configHome?: string;
   billing: AgentConnectionInput['billing'];
 }
 
@@ -20,6 +21,7 @@ interface StoredConnectionConfig {
   command?: string;
   args?: string[];
   workspace?: string;
+  configHome?: string;
 }
 
 interface AccountRow {
@@ -189,6 +191,25 @@ async function insertValidation(
   );
 }
 
+export interface SubscriptionAuditInput {
+  action:
+    | 'subscription-connect'
+    | 'subscription-sign-in'
+    | 'subscription-sign-out'
+    | 'subscription-disconnect'
+    | 'subscription-remove';
+  actor: string;
+  detail?: Record<string, unknown>;
+}
+
+async function insertAudit(db: Queryable, audit: SubscriptionAuditInput): Promise<void> {
+  await db.query(
+    `INSERT INTO control_actions (action_id, action, actor, detail)
+     VALUES ($1, $2, $3, $4::jsonb)`,
+    [randomUUID(), audit.action, audit.actor, JSON.stringify(audit.detail ?? {})],
+  );
+}
+
 function normalizedBilling(billing: AgentConnectionInput['billing']): AgentConnectionInput['billing'] {
   return {
     ...billing,
@@ -207,17 +228,16 @@ export function connectionInputForValidation(
     ...(input.command !== undefined && { command: input.command }),
     ...(input.args !== undefined && { args: input.args }),
     ...(input.workspace !== undefined && { workspace: input.workspace }),
+    ...(input.configHome !== undefined && { configHome: input.configHome }),
     billing: input.billing,
   };
 }
 
-export function pgSubscriptionStore(pool: Pool) {
-  async function publicById(accountId: string): Promise<PublicSubscriptionAccount | null> {
-    const row = await readRow(pool, accountId);
-    if (!row) return null;
-    return publicAccount(row, await referencesFor(pool, accountId));
-  }
+function isUniqueViolation(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === '23505';
+}
 
+export function pgSubscriptionStore(pool: Pool) {
   return {
     async accountIdFor(provider: AgentProvider, accountAlias: string): Promise<string> {
       const { rows } = await pool.query<{ account_id: string }>(
@@ -227,16 +247,37 @@ export function pgSubscriptionStore(pool: Pool) {
       return rows[0]?.account_id ?? randomUUID();
     },
 
+    async configHomeInUse(
+      provider: AgentProvider,
+      accountAlias: string,
+      configHome: string | undefined,
+    ): Promise<boolean> {
+      const { rows } = await pool.query<{ exists: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1 FROM subscription_accounts
+           WHERE provider = $1
+             AND account_alias <> $2
+             AND connection_state <> 'disconnected'
+             AND connection_config->>'configHome' IS NOT DISTINCT FROM $3
+         ) AS exists`,
+        [provider, accountAlias, configHome ?? null],
+      );
+      return rows[0]?.exists === true;
+    },
+
     async upsertValidation(
       accountId: string,
       input: SubscriptionConnectionInput,
       result: ValidationConnection,
+      actor: string,
     ): Promise<PublicSubscriptionAccount> {
-      return transact(pool, async (client) => {
+      try {
+        return await transact(pool, async (client) => {
         const config: StoredConnectionConfig = {
           ...(input.command !== undefined && { command: input.command }),
           ...(input.args !== undefined && { args: input.args }),
           ...(input.workspace !== undefined && { workspace: input.workspace }),
+          ...(input.configHome !== undefined && { configHome: input.configHome }),
         };
         const { rows } = await client.query<AccountRow>(
           `INSERT INTO subscription_accounts (
@@ -277,8 +318,29 @@ export function pgSubscriptionStore(pool: Pool) {
         const row = rows[0];
         if (!row) throw new Error('Subscription account could not be stored');
         await insertValidation(client, row.account_id, result);
+        await insertAudit(client, {
+          action: 'subscription-connect',
+          actor,
+          detail: {
+            accountId: row.account_id,
+            provider: input.provider,
+            accountAlias: input.accountAlias,
+            billingChoice: input.billing.choice,
+            paidApiOptIn: input.billing.choice === 'paid-api' ? input.billing.paidApiOptIn === true : false,
+          },
+        });
         return publicAccount(row, await referencesFor(client, row.account_id));
-      });
+        });
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          throw new SubscriptionAccountError(
+            'Another active account for this provider uses the same credential-store location; choose a distinct configHome.',
+            409,
+            'credential-store-not-isolated',
+          );
+        }
+        throw error;
+      }
     },
 
     async readForValidation(accountId: string): Promise<AgentConnectionInput | null> {
@@ -294,6 +356,7 @@ export function pgSubscriptionStore(pool: Pool) {
     async recordValidation(
       accountId: string,
       result: ValidationConnection,
+      audit?: SubscriptionAuditInput,
     ): Promise<PublicSubscriptionAccount> {
       return transact(pool, async (client) => {
         const { rows } = await client.query<AccountRow>(
@@ -321,6 +384,7 @@ export function pgSubscriptionStore(pool: Pool) {
         const row = rows[0];
         if (!row) throw new SubscriptionAccountError('Subscription account not found', 404, 'not-found');
         await insertValidation(client, accountId, result);
+        if (audit) await insertAudit(client, audit);
         return publicAccount(row, await referencesFor(client, accountId));
       });
     },
@@ -334,26 +398,38 @@ export function pgSubscriptionStore(pool: Pool) {
       return Promise.all(rows.map(async (row) => publicAccount(row, await referencesFor(pool, row.account_id))));
     },
 
-    async get(accountId: string): Promise<PublicSubscriptionAccount | null> {
-      return publicById(accountId);
-    },
-
     async disconnect(
       accountId: string,
       actor: string,
       reason?: string,
+      action: 'subscription-disconnect' | 'subscription-sign-out' = 'subscription-disconnect',
     ): Promise<PublicSubscriptionAccount | null> {
-      await pool.query(
-        `UPDATE subscription_accounts SET
-           connection_state = 'disconnected',
-           disconnected_at = COALESCE(disconnected_at, clock_timestamp()),
-           disconnect_actor = COALESCE(disconnect_actor, $2),
-           disconnect_reason = COALESCE(disconnect_reason, $3),
-           updated_at = clock_timestamp()
-         WHERE account_id = $1`,
-        [accountId, actor, reason ?? null],
-      );
-      return publicById(accountId);
+      return transact(pool, async (client) => {
+        const existing = await readRow(client, accountId);
+        if (!existing) return null;
+        await client.query(
+          `UPDATE subscription_accounts SET
+             connection_state = 'disconnected',
+             disconnected_at = COALESCE(disconnected_at, clock_timestamp()),
+             disconnect_actor = COALESCE(disconnect_actor, $2),
+             disconnect_reason = COALESCE(disconnect_reason, $3),
+             updated_at = clock_timestamp()
+           WHERE account_id = $1`,
+          [accountId, actor, reason ?? null],
+        );
+        await insertAudit(client, {
+          action,
+          actor,
+          detail: {
+            accountId,
+            provider: existing.provider,
+            accountAlias: existing.account_alias,
+            ...(reason ? { reason } : {}),
+          },
+        });
+        const row = await readRow(client, accountId);
+        return row ? publicAccount(row, await referencesFor(client, accountId)) : null;
+      });
     },
 
     async remove(accountId: string, actor: string, reason?: string): Promise<
@@ -376,6 +452,17 @@ export function pgSubscriptionStore(pool: Pool) {
              WHERE account_id = $1`,
             [accountId, actor, reason ?? null],
           );
+          await insertAudit(client, {
+            action: 'subscription-remove',
+            actor,
+            detail: {
+              accountId,
+              provider: existing.provider,
+              accountAlias: existing.account_alias,
+              outcome: 'retained-for-run-history',
+              ...(reason ? { reason } : {}),
+            },
+          });
           const row = await readRow(client, accountId);
           if (!row) throw new Error('Referenced subscription account disappeared during removal');
           return {
@@ -384,6 +471,17 @@ export function pgSubscriptionStore(pool: Pool) {
             account: publicAccount(row, references),
           };
         }
+        await insertAudit(client, {
+          action: 'subscription-remove',
+          actor,
+          detail: {
+            accountId,
+            provider: existing.provider,
+            accountAlias: existing.account_alias,
+            outcome: 'removed',
+            ...(reason ? { reason } : {}),
+          },
+        });
         await client.query('DELETE FROM subscription_accounts WHERE account_id = $1', [accountId]);
         return { status: 'removed' as const, accountId };
       });

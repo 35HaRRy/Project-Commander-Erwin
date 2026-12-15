@@ -382,6 +382,27 @@ test('redacts credential values and credential-like fields from correlated ACP e
   assert.ok(result.log.some((entry) => entry.event === 'error' && entry.correlation?.method === 'session/prompt'));
 });
 
+test('provider child environments use an explicit nonsecret allowlist and isolated config homes', async () => {
+  const { providerChildEnvironment } = await validator();
+  const env = validationEnv({
+    DATABASE_URL: 'postgresql://control_writer:local-control-writer@postgres:5432/erwin',
+    JIRA_WEBHOOK_SECRET: 'fixture-jira-secret',
+    FAKE_ACP_PROFILE: 'full',
+  });
+  const subscription = providerChildEnvironment('claude-code', { choice: 'subscription' }, env, '/tmp/claude-account-one');
+  assert.equal(subscription.PATH, process.env.PATH);
+  assert.equal(subscription.FAKE_ACP_PROFILE, 'full');
+  assert.equal(subscription.CLAUDE_CONFIG_DIR, '/tmp/claude-account-one');
+  assert.equal('DATABASE_URL' in subscription, false);
+  assert.equal('JIRA_WEBHOOK_SECRET' in subscription, false);
+  assert.equal('ANTHROPIC_API_KEY' in subscription, false);
+
+  const paid = providerChildEnvironment('codex', { choice: 'paid-api', paidApiOptIn: true }, env, '/tmp/codex-account-one');
+  assert.equal(paid.OPENAI_API_KEY, 'fixture-openai-secret');
+  assert.equal(paid.CODEX_HOME, '/tmp/codex-account-one');
+  assert.equal('DATABASE_URL' in paid, false);
+});
+
 test('CLI validates a configuration, atomically records dated results and exits nonzero when unavailable', async (t) => {
   const directory = workspace(t);
   const configPath = join(directory, 'connections.json');

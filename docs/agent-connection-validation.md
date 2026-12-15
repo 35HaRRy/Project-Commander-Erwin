@@ -45,12 +45,12 @@ Complete the provider's supported sign-in flow before validation when using a su
 }
 ```
 
-Use `claude-code` or `codex` as the provider. `command` and `args` are optional; the defaults are the provider command names above. `workspace` is optional and defaults to the current directory. Use a harmless existing directory because the sample prompt instructs the agent not to inspect or modify files.
+Use `claude-code` or `codex` as the provider. `command` and `args` are optional; the defaults are the provider command names above. `workspace` is optional and defaults to the current directory. Use a harmless existing directory because the sample prompt instructs the agent not to inspect or modify files. `configHome` is optional and selects an isolated provider credential-store directory (`CLAUDE_CONFIG_DIR` for Claude Code, `CODEX_HOME` for Codex).
 
 Billing is explicit:
 
-- `subscription` requires the operator's dated `subscriptionAutomation` confirmation and reference. The validator removes that provider's API-key environment variable from the child process. Because ACP has no stable billing-type identifier, it also uses the read-only `auth/status` account labels as a fail-closed safeguard: an active API credential stops validation before the sample prompt, a recognizable subscription account may proceed, and an unsupported or ambiguous status makes the connection unavailable rather than risking the wrong billing choice. Account labels are never written to the record.
-- `paid-api` requires `paidApiOptIn: true`, a dated `paidApiOptInAt`, and the provider credential already present in the environment. Supply credentials only through the environment or the provider's own credential store, never in the JSON files.
+- `subscription` requires the operator's dated `subscriptionAutomation` confirmation and reference. The validator starts the child with an explicit nonsecret environment allowlist and does not pass that provider's API-key environment variable for subscription billing. Because ACP has no stable billing-type identifier, it also uses the read-only `auth/status` account labels as a fail-closed safeguard: an active API credential stops validation before the sample prompt, a recognizable subscription account may proceed, and an unsupported or ambiguous status makes the connection unavailable rather than risking the wrong billing choice. Account labels are never written to the record.
+- `paid-api` requires `paidApiOptIn: true`, a dated `paidApiOptInAt`, and the provider credential already present in the environment. Supply credentials only through the provider's own credential store or the provider API-key environment variable deliberately chosen for paid API access, never in the JSON files.
 
 ## 3. Build and run
 

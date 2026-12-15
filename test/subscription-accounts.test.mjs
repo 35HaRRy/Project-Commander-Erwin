@@ -43,9 +43,11 @@ function connectionPayload(accountAlias, overrides = {}) {
   return {
     provider: 'claude-code',
     accountAlias,
+    actor: 'operator@example.test',
     command: 'node',
     args: [fixture],
     workspace: '/tmp',
+    configHome: `/tmp/erwin-acp-${accountAlias.replace(/[^A-Za-z0-9]/g, '-')}`,
     billing: {
       choice: 'subscription',
       subscriptionAutomation: terms,
@@ -90,6 +92,7 @@ test('connect, test, disconnect, reconnect, referenced removal and same-provider
   assert.deepEqual(account.validation.unavailableReasons, []);
   assert.equal(psql(`SELECT count(*) FROM subscription_account_validations WHERE account_id = '${account.accountId}'`), '1');
   assert.equal(psql(`SELECT count(*) FROM subscription_account_validations WHERE account_id = '${account.accountId}' AND report ? 'log'`), '0');
+  assert.equal(psql(`SELECT count(*) FROM control_actions WHERE action = 'subscription-connect' AND actor = 'operator@example.test' AND detail->>'accountId' = '${account.accountId}'`), '1');
 
   const tested = await request(`/subscription-accounts/${account.accountId}/test`, {});
   assert.equal(tested.status, 200, JSON.stringify(tested.body));
@@ -121,7 +124,7 @@ test('connect, test, disconnect, reconnect, referenced removal and same-provider
       '0000000000000000000000000000000000000000000000000000000000000000', '{}'::jsonb)`);
   psql(`INSERT INTO run_subscription_account_references (jira_key, run, role, account_id)
     VALUES ('SUBREF-${suffix}', 1, 'implementer', '${account.accountId}')`);
-  const removed = await request(`/subscription-accounts/${account.accountId}`, undefined, 'DELETE');
+  const removed = await request(`/subscription-accounts/${account.accountId}?actor=operator%40example.test&reason=lifecycle-test`, undefined, 'DELETE');
   assert.equal(removed.status, 200, JSON.stringify(removed.body));
   assert.equal(removed.body.status, 'disconnected');
   assert.equal(removed.body.removal, 'retained-for-run-history');
@@ -130,6 +133,7 @@ test('connect, test, disconnect, reconnect, referenced removal and same-provider
     [`SUBREF-${suffix}`, 1, 'implementer'],
   ]);
   assert.equal(psql(`SELECT count(*) FROM run_subscription_account_references WHERE account_id = '${account.accountId}'`), '1');
+  assert.equal(psql(`SELECT count(*) FROM control_actions WHERE action = 'subscription-remove' AND detail->>'accountId' = '${account.accountId}' AND detail->>'outcome' = 'retained-for-run-history'`), '1');
 
   const secondAlias = `second-${suffix}@example.test`;
   const second = await request('/subscription-accounts', connectionPayload(secondAlias));
@@ -137,12 +141,30 @@ test('connect, test, disconnect, reconnect, referenced removal and same-provider
   assert.notEqual(second.body.accountId, account.accountId);
   assert.equal(second.body.provider, account.provider);
   assert.equal(second.body.connectionState, 'available');
+  assert.notEqual(second.body.capabilities.acp.agentInfo.name, reconnected.body.capabilities.acp.agentInfo.name);
+
+  const sharedStore = await request('/subscription-accounts', connectionPayload(`shared-${suffix}@example.test`, {
+    configHome: `/tmp/erwin-acp-${secondAlias.replace(/[^A-Za-z0-9]/g, '-')}`,
+  }));
+  assert.equal(sharedStore.status, 409, JSON.stringify(sharedStore.body));
+  assert.equal(sharedStore.body.code, 'credential-store-not-isolated');
 
   const listed = await request('/subscription-accounts?includeDisconnected=true');
   assert.equal(listed.status, 200);
   const byId = new Map(listed.body.accounts.map((item) => [item.accountId, item]));
   assert.equal(byId.get(account.accountId).connectionState, 'disconnected');
   assert.equal(byId.get(second.body.accountId).connectionState, 'available');
+});
+
+test('provider validation receives only the nonsecret environment allowlist', async () => {
+  copyFixture();
+  const probe = await request('/subscription-accounts', connectionPayload(`env-probe-${suffix}@example.test`, {
+    args: [fixture, 'env-probe'],
+  }));
+  assert.equal(probe.status, 201, JSON.stringify(probe.body));
+  assert.equal(probe.body.connectionState, 'available');
+  assert.match(probe.body.capabilities.acp.agentInfo.title, /database-url-hidden/);
+  assert.match(probe.body.capabilities.acp.agentInfo.title, /anthropic-key-hidden/);
 });
 
 test('reports unsupported plan terms, authentication failure, quota visibility and paid API opt-in requirement', async () => {
@@ -195,11 +217,16 @@ test('provider-managed sign-in and sign-out revalidate and disconnect the linked
   const noBodyResponse = await fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/sign-in`, {
     method: 'POST', signal: AbortSignal.timeout(10_000),
   });
-  const signedIn = { status: noBodyResponse.status, body: await noBodyResponse.json() };
+  assert.equal(noBodyResponse.status, 400);
+
+  const signedIn = await request(`/subscription-accounts/${created.body.accountId}/sign-in`, {
+    actor: 'operator@example.test',
+  });
   assert.equal(signedIn.status, 200, JSON.stringify(signedIn.body));
   assert.equal(signedIn.body.providerAuthentication.status, 'completed');
   assert.equal(signedIn.body.account.connectionState, 'available');
   assert.equal(signedIn.body.account.capabilities.authentication.status, 'verified');
+  assert.equal(psql(`SELECT count(*) FROM control_actions WHERE action = 'subscription-sign-in' AND detail->>'accountId' = '${created.body.accountId}'`), '1');
 
   const signedOut = await request(`/subscription-accounts/${created.body.accountId}/sign-out`, {
     actor: 'operator@example.test',
@@ -207,6 +234,7 @@ test('provider-managed sign-in and sign-out revalidate and disconnect the linked
   assert.equal(signedOut.status, 200, JSON.stringify(signedOut.body));
   assert.equal(signedOut.body.providerSignOut.status, 'completed');
   assert.equal(signedOut.body.account.connectionState, 'disconnected');
+  assert.equal(psql(`SELECT count(*) FROM control_actions WHERE action = 'subscription-sign-out' AND detail->>'accountId' = '${created.body.accountId}'`), '1');
 });
 
 
@@ -252,9 +280,28 @@ test('a validation already in flight cannot reconnect a disconnected account', a
 
 test('rejects credential-shaped connection configuration without storing it', async () => {
   const secret = 'sk-testsecret123456789';
-  const response = await request('/subscription-accounts', connectionPayload(`secret-${suffix}@example.test`, {
+  const inline = await request('/subscription-accounts', connectionPayload(`secret-${suffix}@example.test`, {
     args: [fixture, `--api-key=${secret}`],
   }));
-  assert.equal(response.status, 400);
-  assert.doesNotMatch(JSON.stringify(response.body), new RegExp(secret));
+  assert.equal(inline.status, 400);
+  assert.doesNotMatch(JSON.stringify(inline.body), new RegExp(secret));
+
+  const split = await request('/subscription-accounts', connectionPayload(`split-secret-${suffix}@example.test`, {
+    args: [fixture, '--auth-token', 'opaque-password-without-a-known-prefix'],
+  }));
+  assert.equal(split.status, 400);
+  assert.doesNotMatch(JSON.stringify(split.body), /opaque-password-without-a-known-prefix/);
+
+  const aliasCredential = await request('/subscription-accounts', connectionPayload('sk-proj-providerstoresecret123456789'));
+  assert.equal(aliasCredential.status, 400);
+  assert.doesNotMatch(JSON.stringify(aliasCredential.body), /sk-proj-providerstoresecret123456789/);
+
+  const termsCredential = await request('/subscription-accounts', connectionPayload(`terms-secret-${suffix}@example.test`, {
+    billing: {
+      choice: 'subscription',
+      subscriptionAutomation: { ...terms, reference: 'token=opaqueproviderstoresecret123456789' },
+    },
+  }));
+  assert.equal(termsCredential.status, 400);
+  assert.doesNotMatch(JSON.stringify(termsCredential.body), /opaqueproviderstoresecret123456789/);
 });

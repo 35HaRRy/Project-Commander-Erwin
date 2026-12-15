@@ -25,7 +25,7 @@ export interface SubscriptionAccountRoutesOptions {
 }
 
 const credentialPattern = [
-  /\b(?:api[-_]?key|access[-_]?token|auth[-_]?token|secret|password|credential)\s*[:=]\s*[^\s,;"']{4,}/i,
+  /\b(?:api[-_]?key|access[-_]?token|auth[-_]?token|secret|password|credential|token)\s*[:=]\s*[^\s,;"']{4,}/i,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i,
   /\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|xox[baprs]|AKIA|ASIA)[-_][A-Za-z0-9_=-]{8,}\b/,
   /\bgithub_pat_[A-Za-z0-9_]{8,}\b/,
@@ -40,9 +40,21 @@ function containsCredentialMaterial(value: string | undefined): boolean {
   return value !== undefined && credentialPattern.some((pattern) => pattern.test(value));
 }
 
+function isSensitiveOption(value: string): boolean {
+  if (!/^-{1,2}\S/.test(value)) return false;
+  const name = value.replace(/^-{1,2}/, '').split('=', 1)[0].toLowerCase().replaceAll('_', '-');
+  return /(?:^|-)(api-key|access-token|auth-token|secret|password|credentials?|token)(?:-|$)/.test(name);
+}
+
+function userControlledStrings(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap(userControlledStrings);
+  if (isObject(value)) return Object.values(value).flatMap(userControlledStrings);
+  return [];
+}
+
 function assertCredentialFree(input: SubscriptionConnectionInput): void {
-  const values = [input.command, input.workspace, ...(input.args ?? [])];
-  if (values.some(containsCredentialMaterial)) {
+  if (userControlledStrings(input).some(containsCredentialMaterial) || (input.args ?? []).some(isSensitiveOption)) {
     throw new SubscriptionAccountError(
       'Connection configuration cannot contain credential material; use the provider-managed sign-in flow or process environment instead.',
       400,
@@ -51,8 +63,26 @@ function assertCredentialFree(input: SubscriptionConnectionInput): void {
   }
 }
 
+function requiredActor(body: unknown): string {
+  if (!isObject(body) || typeof body.actor !== 'string' || !body.actor.trim()) {
+    throw new SubscriptionAccountError('Operator actor is required for this consequential account action.', 400, 'actor-required');
+  }
+  const actor = body.actor.trim();
+  if (containsCredentialMaterial(actor)) {
+    throw new SubscriptionAccountError('Actor cannot contain credential material.', 400, 'credential-material-rejected');
+  }
+  return actor;
+}
+
+function assertSupplementalTextCredentialFree(...values: Array<string | undefined>): void {
+  if (values.some(containsCredentialMaterial)) {
+    throw new SubscriptionAccountError('Request text cannot contain credential material.', 400, 'credential-material-rejected');
+  }
+}
+
 function parseConnectInput(body: unknown): SubscriptionConnectionInput {
   const candidate = isObject(body) ? { ...body, id: 'operator-connection' } : body;
+  if (isObject(candidate)) delete candidate.actor;
   const parsed = parseAgentConnectionValidationConfig({ connections: [candidate] }).connections[0];
   const input: SubscriptionConnectionInput = {
     provider: parsed.provider,
@@ -60,6 +90,7 @@ function parseConnectInput(body: unknown): SubscriptionConnectionInput {
     ...(parsed.command !== undefined && { command: parsed.command }),
     ...(parsed.args !== undefined && { args: parsed.args }),
     ...(parsed.workspace !== undefined && { workspace: parsed.workspace }),
+    ...(parsed.configHome !== undefined && { configHome: parsed.configHome }),
     billing: parsed.billing,
   };
   assertCredentialFree(input);
@@ -118,14 +149,16 @@ export async function registerSubscriptionAccounts(
     schema: {
       body: {
         type: 'object',
-        required: ['provider', 'accountAlias', 'billing'],
+        required: ['provider', 'accountAlias', 'billing', 'actor'],
         additionalProperties: false,
         properties: {
           provider: { type: 'string', enum: ['claude-code', 'codex'] },
           accountAlias: { type: 'string', minLength: 1, maxLength: 200 },
+          actor: actorSchema,
           command: { type: 'string', minLength: 1, maxLength: 1000 },
           args: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 500 } },
           workspace: { type: 'string', minLength: 1, maxLength: 2000 },
+          configHome: { type: 'string', minLength: 1, maxLength: 2000 },
           billing: {
             type: 'object',
             required: ['choice'],
@@ -150,14 +183,22 @@ export async function registerSubscriptionAccounts(
     },
   }, async (request, reply) => {
     let input: SubscriptionConnectionInput;
+    let actor: string;
     try {
       input = parseConnectInput(request.body);
+      actor = requiredActor(request.body);
     } catch (error) {
       return errorReply(error, reply);
     }
     const accountId = await store.accountIdFor(input.provider, input.accountAlias);
+    if (await store.configHomeInUse(input.provider, input.accountAlias, input.configHome)) {
+      return reply.code(409).send({
+        message: 'Another active account for this provider uses the same credential-store location; choose a distinct configHome.',
+        code: 'credential-store-not-isolated',
+      });
+    }
     const result = await validate(connectionInputForValidation(accountId, input));
-    const account = await store.upsertValidation(accountId, input, result);
+    const account = await store.upsertValidation(accountId, input, result, actor);
     return reply.code(201).send(account);
   });
 
@@ -173,15 +214,17 @@ export async function registerSubscriptionAccounts(
     return store.recordValidation(request.params.accountId, result);
   });
 
-  app.post<{ Params: { accountId: string }; Body: { methodId?: string } }>(
+  app.post<{ Params: { accountId: string }; Body: { methodId?: string; actor?: string } }>(
     '/subscription-accounts/:accountId/sign-in',
     {
       schema: {
         params: accountIdSchema,
         body: {
           type: 'object',
+          required: ['actor'],
           additionalProperties: false,
           properties: {
+            actor: actorSchema,
             methodId: { type: 'string', minLength: 1, maxLength: 200 },
           },
         },
@@ -196,6 +239,13 @@ export async function registerSubscriptionAccounts(
       if (await store.connectionState(request.params.accountId) === 'disconnected') {
         return reply.code(409).send({ message: 'Disconnected accounts must be reconnected before provider sign-in' });
       }
+      let actor: string;
+      try {
+        actor = requiredActor(request.body);
+        assertSupplementalTextCredentialFree(actor, request.body.methodId);
+      } catch (error) {
+        return errorReply(error, reply);
+      }
       const providerAuthentication = await authenticateProviderConnection(input, {
         ...(request.body.methodId && { methodId: request.body.methodId }),
       });
@@ -203,7 +253,11 @@ export async function registerSubscriptionAccounts(
         return reply.code(409).send({ providerAuthentication });
       }
       const result = await validate(input);
-      const account = await store.recordValidation(request.params.accountId, result);
+      const account = await store.recordValidation(request.params.accountId, result, {
+        action: 'subscription-sign-in',
+        actor,
+        detail: { accountId: request.params.accountId, provider: input.provider, accountAlias: input.accountAlias },
+      });
       return { providerAuthentication, account };
     },
   );
@@ -227,10 +281,16 @@ export async function registerSubscriptionAccounts(
     async (request, reply) => {
       const input = await store.readForValidation(request.params.accountId);
       if (!input) return reply.code(404).send({ message: 'Subscription account not found' });
+      try {
+        assertSupplementalTextCredentialFree(request.body.actor, request.body.reason);
+      } catch (error) {
+        return errorReply(error, reply);
+      }
       const account = await store.disconnect(
         request.params.accountId,
         request.body.actor.trim(),
         request.body.reason?.trim(),
+        'subscription-sign-out',
       );
       const providerSignOut = await signOutProviderConnection(input);
       if (!account) return reply.code(404).send({ message: 'Subscription account not found' });
@@ -255,6 +315,11 @@ export async function registerSubscriptionAccounts(
       },
     },
     async (request, reply) => {
+      try {
+        assertSupplementalTextCredentialFree(request.body.actor, request.body.reason);
+      } catch (error) {
+        return errorReply(error, reply);
+      }
       const account = await store.disconnect(
         request.params.accountId,
         request.body.actor.trim(),
@@ -272,6 +337,7 @@ export async function registerSubscriptionAccounts(
         params: accountIdSchema,
         querystring: {
           type: 'object',
+          required: ['actor'],
           additionalProperties: false,
           properties: {
             actor: actorSchema,
@@ -281,9 +347,16 @@ export async function registerSubscriptionAccounts(
       },
     },
     async (request, reply) => {
+      let actor: string;
+      try {
+        actor = requiredActor(request.query);
+        assertSupplementalTextCredentialFree(actor, request.query.reason);
+      } catch (error) {
+        return errorReply(error, reply);
+      }
       const result = await store.remove(
         request.params.accountId,
-        request.query.actor?.trim() || 'local-operator',
+        actor,
         request.query.reason?.trim(),
       );
       if (!result) return reply.code(404).send({ message: 'Subscription account not found' });

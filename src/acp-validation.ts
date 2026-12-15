@@ -22,6 +22,7 @@ export interface AgentConnectionInput {
   command?: string;
   args?: string[];
   workspace?: string;
+  configHome?: string;
   billing: {
     choice: BillingChoice;
     subscriptionAutomation?: SubscriptionAutomationInput;
@@ -88,6 +89,65 @@ export const providerProfiles: Record<AgentProvider, { displayName: string; defa
   },
 };
 
+const providerEnvironmentKeys = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TERM',
+  'COLORTERM',
+  'NO_COLOR',
+  'BROWSER',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'CLAUDE_CONFIG_DIR',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_MODEL',
+  'CODEX_HOME',
+  'OPENAI_BASE_URL',
+] as const;
+
+export function providerChildEnvironment(
+  provider: AgentProvider,
+  billing: AgentConnectionInput['billing'],
+  env: NodeJS.ProcessEnv,
+  configHome?: string,
+): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = {};
+  const keys = new Set<string>(providerEnvironmentKeys);
+  if (billing.choice === 'paid-api') {
+    for (const key of providerProfiles[provider].apiCredentialKeys) keys.add(key);
+  }
+  for (const key of keys) {
+    if (env[key] !== undefined) childEnv[key] = env[key];
+  }
+  for (const [key, value] of Object.entries(env)) {
+    if (key.startsWith('FAKE_ACP_') && value !== undefined) childEnv[key] = value;
+  }
+  if (configHome !== undefined) {
+    childEnv[provider === 'claude-code' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME'] = configHome;
+  }
+  return childEnv;
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -130,7 +190,7 @@ function parseTerms(value: unknown, name: string): SubscriptionAutomationInput |
 
 function parseConnection(value: unknown, index: number): AgentConnectionInput {
   if (!isObject(value)) throw new Error(`connections[${index}] must be an object.`);
-  const allowed = new Set(['id', 'provider', 'accountAlias', 'command', 'args', 'workspace', 'billing']);
+  const allowed = new Set(['id', 'provider', 'accountAlias', 'command', 'args', 'workspace', 'configHome', 'billing']);
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) throw new Error(`connections[${index}] contains unsupported field ${key}.`);
   }
@@ -165,6 +225,7 @@ function parseConnection(value: unknown, index: number): AgentConnectionInput {
     command: optionalString(value.command, `connections[${index}].command`, 1000),
     args: value.args as string[] | undefined,
     workspace: optionalString(value.workspace, `connections[${index}].workspace`, 2000),
+    configHome: optionalString(value.configHome, `connections[${index}].configHome`, 2000),
     billing: {
       choice,
       subscriptionAutomation: parseTerms(
@@ -378,9 +439,8 @@ async function validateOne(
   };
 
   const billing = connection.billing;
-  const childEnv: NodeJS.ProcessEnv = { ...options.env };
+  const childEnv = providerChildEnvironment(connection.provider, billing, options.env, connection.configHome);
   if (billing.choice === 'subscription') {
-    for (const key of profile.apiCredentialKeys) delete childEnv[key];
     const terms = billing.subscriptionAutomation;
     if (terms?.confirmed === true && terms.confirmedAt && terms.reference) {
       capabilities.subscriptionAutomation = {

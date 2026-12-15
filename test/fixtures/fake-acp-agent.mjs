@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const profile = process.argv[2] ?? process.env.FAKE_ACP_PROFILE ?? 'full';
-const name = process.env.FAKE_ACP_NAME ?? 'fake-acp-agent';
+const configHome = process.env.CLAUDE_CONFIG_DIR ?? process.env.CODEX_HOME;
+const name = process.argv[5] ?? process.env.FAKE_ACP_NAME ?? (configHome ? `fake-acp-${basename(configHome)}` : 'fake-acp-agent');
 const limited = profile === 'limited';
 const secretError = profile === 'secret-error';
 const nullCapabilities = profile === 'null-capabilities';
@@ -12,6 +14,7 @@ const spawnError = profile === 'spawn-error';
 const promptAuthError = profile === 'prompt-auth-error';
 const slowValidation = profile === 'slow-validation';
 const modelAccessDenied = profile === 'model-access-denied';
+const envProbe = profile === 'env-probe';
 const pendingPermissions = new Map();
 const pendingHostRequests = new Map();
 const authStatePath = process.argv[3];
@@ -118,7 +121,11 @@ function handle(message) {
       },
       agentInfo: {
         name,
-        title: secretError ? `Fake ${name} token ${process.env.OPENAI_API_KEY ?? 'missing'}` : `Fake ${name}`,
+        title: secretError
+          ? `Fake ${name} token ${process.env.OPENAI_API_KEY ?? 'missing'}`
+          : envProbe
+            ? `Fake ${name} ${process.env.DATABASE_URL ? 'database-url-visible' : 'database-url-hidden'} ${process.env.ANTHROPIC_API_KEY ? 'anthropic-key-visible' : 'anthropic-key-hidden'}`
+            : `Fake ${name}`,
         version: '1.0.0',
       },
       authMethods: nullCapabilities ? [] : [

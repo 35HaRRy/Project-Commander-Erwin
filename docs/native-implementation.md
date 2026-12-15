@@ -1,6 +1,6 @@
 # Native implementation pilot
 
-The native Implementer executes a small approved Task plan in the implementer worktree for the Run. It is used only when plan reassessment selects `native` mode and the worker has implementation credentials and paths configured. Without that configuration the implement step keeps the deterministic simulation path.
+The native Implementer executes a small approved Task plan in the implementer worktree for the Run. It is used only for a success-path Run when plan reassessment selects `native` mode and the worker has implementation credentials and paths configured. Explicit failure or retry simulations never publish real changes. Without that configuration the implement step keeps the deterministic simulation path.
 
 ## Execution sequence
 

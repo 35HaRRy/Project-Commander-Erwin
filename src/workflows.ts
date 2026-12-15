@@ -309,7 +309,7 @@ async function runBudgetedStep(
       };
     }
 
-    if (planningEnabled && nativeImplementationEnabled && step === 'implement' && planning.plan?.reassessment.mode === 'native') {
+    if (scenario === 'success' && planningEnabled && nativeImplementationEnabled && step === 'implement' && planning.plan?.reassessment.mode === 'native') {
       let implementation = await implementNativeChange(identity, index, input.task, planning.plan);
       if (implementation.status !== 'unavailable') {
         if (implementation.status === 'dependency-approval-required') {

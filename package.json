@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint src test",
     "test": "npm run test:pilot && npm run test:triage && npm run test:budget && npm run test:acp-validation && npm run test:subscriptions && npm run test:isolated-build && npm run test:native-implementation && npm run test:verification && node --test test/native-compose.test.mjs && node --test test/jira-intake.test.mjs test/compose.test.mjs test/human-decision.test.mjs test/slack-decision.test.mjs test/clarity-planning.test.mjs test/claude-planner.test.mjs && npm run test:cancellation",
-    "test:pilot": "npm run build && node --test test/register-pilot.test.mjs",
+    "test:pilot": "npm run build && node --test test/register-pilot.test.mjs test/project-lifecycle.test.mjs",
     "test:triage": "npm run build && node --test test/triage.test.mjs",
     "test:acp-validation": "npm run build && node --test test/acp-validation.test.mjs",
     "test:subscriptions": "node --test test/subscription-accounts.test.mjs",
@@ -18,7 +18,7 @@
     "test:replay": "REPLAY_CHECK=1 node --test test/compose.test.mjs",
     "test:slack-compose": "node --test test/slack-compose.test.mjs",
     "test:budget": "npm run build && node --test test/budget.test.mjs",
-    "test:cancellation": "node --test test/cancellation.test.mjs test/maintenance.test.mjs",
+    "test:cancellation": "node --test test/cancellation.test.mjs test/maintenance.test.mjs test/project-lifecycle-compose.test.mjs",
     "test:verification": "npm run build && node --test test/verification.test.mjs"
   },
   "dependencies": {

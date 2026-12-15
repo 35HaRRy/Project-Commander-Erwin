@@ -5,6 +5,7 @@ import { createActivities, type ImplementationActivityConfig, type PlannerActivi
 import { taskQueue } from './contracts';
 import { decisionStore } from './decision-store';
 import { createJiraActivities } from './jira-activities';
+import { createProjectAdmissionReader } from './project-intake.js';
 import { jiraRunStore } from './jira-runs';
 import { jiraFieldPattern } from './jira-webhook';
 import { createSlackActivities } from './slack-decision';
@@ -18,7 +19,7 @@ function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stag
 }
 
 function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv) {
-  if (!env.JIRA_PILOT_RECORD) return {};
+  if (!env.JIRA_PILOT_RECORD && !env.JIRA_RUN_FIELD) return {};
   const path = env.JIRA_PILOT_RECORD;
   const { JIRA_RUN_FIELD, JIRA_STEP_FIELD, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, TEMPORAL_UI_URL } = env;
   if (!JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD) || !JIRA_STEP_FIELD
@@ -31,10 +32,14 @@ function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv) {
   if (!ui || !['https:', 'http:'].includes(ui.protocol) || ui.username || ui.password || ui.search || ui.hash) {
     throw new Error('TEMPORAL_UI_URL must be an HTTP(S) URL without credentials, query or fragment.');
   }
+  const readLegacyPilot = async () => {
+    if (!path) return null;
+    return JSON.parse(await readFile(path, 'utf8'));
+  };
   return createJiraActivities({
     runField: JIRA_RUN_FIELD, stepField: JIRA_STEP_FIELD, temporalUi: ui.href.replace(/\/$/, ''),
     authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'), cloudId: JIRA_CLOUD_ID,
-  }, jiraRunStore(pool), async () => JSON.parse(await readFile(path, 'utf8')));
+  }, jiraRunStore(pool), createProjectAdmissionReader(pool, readLegacyPilot));
 }
 
 function slackActivities({ N8N_DECISION_URL, N8N_DECISION_TOKEN }: NodeJS.ProcessEnv) {

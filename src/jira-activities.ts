@@ -80,7 +80,7 @@ function jiraFailure(error: unknown): never {
 }
 
 export function createJiraActivities(
-  config: JiraConfig, store: JiraRunStore, readPilot: () => Promise<unknown>, send = fetch,
+  config: JiraConfig, store: JiraRunStore, readPilot: (run?: RunIdentity) => Promise<unknown>, send = fetch,
 ) {
   function issueApi(pilot: JiraPilot, jiraKey: string) {
     const root = config.cloudId ? `https://api.atlassian.com/ex/jira/${config.cloudId}` : pilot.baseUrl;
@@ -153,7 +153,7 @@ export function createJiraActivities(
 
   return {
     async admitJiraRun(run: RunIdentity): Promise<JiraPilot | null> {
-      const pilot = readyPilot(await readPilot());
+      const pilot = readyPilot(await readPilot(run));
       if (!pilot || run.jiraKey.split('-')[0] !== pilot.projectKey) return null;
       try {
         const issue = await readIssue(issueApi(pilot, run.jiraKey));

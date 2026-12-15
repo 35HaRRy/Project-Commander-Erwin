@@ -57,7 +57,12 @@ const worker = await Worker.create({
   },
 });
 const api = spawn(process.execPath, ['/app/dist/api.js'], {
-  env: { ...process.env, JIRA_WEBHOOK_SECRET: secret, JIRA_RUN_FIELD: runField },
+  env: {
+    ...process.env,
+    DATABASE_URL: 'postgresql://control_writer:local-control-writer@postgres:5432/erwin',
+    JIRA_WEBHOOK_SECRET: secret,
+    JIRA_RUN_FIELD: runField,
+  },
   stdio: ['ignore', 'inherit', 'inherit'],
 });
 const url = 'http://127.0.0.1:3000';

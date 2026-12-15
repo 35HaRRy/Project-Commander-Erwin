@@ -140,10 +140,15 @@ export function pgPrApprovalStore(pool: Pool): PrApprovalStore {
           [run.jiraKey, run.run, record.status, record.currentRound,
             JSON.stringify(record.target), JSON.stringify(record.rounds), record.approvedRevision, record.approvedBy, record.detail],
         );
+        const { rows: updatedRows } = await client.query<PrApprovalRow>(
+          `SELECT workflow_id, execution_id, status, current_round, pull_request, rounds,
+                  approved_revision, approved_by, detail, created_at, updated_at
+           FROM pr_approval_runs WHERE jira_key = $1 AND run = $2`,
+          [run.jiraKey, run.run],
+        );
         await client.query('COMMIT');
-        const stored = await read(run);
-        if (!stored) throw new Error(`Failed to read PR approval state for ${run.jiraKey} Run ${run.run}`);
-        return stored;
+        if (!updatedRows[0]) throw new Error(`Failed to read PR approval state for ${run.jiraKey} Run ${run.run}`);
+        return rowToRecord(updatedRows[0], run);
       } catch (error) {
         await client.query('ROLLBACK').catch(() => undefined);
         throw error;
@@ -179,7 +184,13 @@ export function inMemoryPrApprovalStore(): PrApprovalStore {
       if (!existing) return null;
       const replacement = update(structuredClone(existing));
       if (!replacement) return structuredClone(existing);
-      return this.save(run, replacement);
+      const record = {
+        ...normalize(run, replacement),
+        createdAt: existing.createdAt,
+        updatedAt: new Date().toISOString(),
+      } satisfies PrApprovalRunRecord;
+      records.set(key, structuredClone(record));
+      return structuredClone(record);
     },
   };
 }

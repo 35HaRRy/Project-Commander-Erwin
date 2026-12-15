@@ -317,6 +317,39 @@ test('disconnect during a pending reconnect remains effective', async () => {
   assert.equal(reconnected.body.connectionState, 'disconnected');
 });
 
+test('stale validation evidence does not overwrite replacement settings', async () => {
+  copyFixture();
+  const progressPath = `/tmp/fake-acp-stale-${suffix}`;
+  const alias = `stale-${suffix}@example.test`;
+  const created = await request('/subscription-accounts', connectionPayload(alias, {
+    args: ['slow-validation', '/dev/null', progressPath],
+  }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.connectionState, 'available');
+  compose('exec', '-T', 'api', 'rm', '-f', progressPath);
+
+  const pendingTest = fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/test`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+    signal: AbortSignal.timeout(10_000),
+  });
+  await waitForProgress(progressPath);
+  const replacement = await request('/subscription-accounts', connectionPayload(alias, {
+    args: ['auth-required'],
+  }));
+  assert.equal(replacement.status, 201, JSON.stringify(replacement.body));
+  assert.equal(replacement.body.connectionState, 'unavailable');
+  assert.equal(replacement.body.validation.status, 'unavailable');
+
+  const response = await pendingTest;
+  const stale = { status: response.status, body: await response.json() };
+  assert.equal(stale.status, 200, JSON.stringify(stale.body));
+  assert.equal(stale.body.validation.status, 'unavailable');
+  assert.equal(stale.body.validation.validationId, replacement.body.validation.validationId);
+  assert.equal(stale.body.capabilities.authentication.status, 'unverified');
+});
+
 test('rejects credential-shaped connection configuration without storing it', async () => {
   const arbitrary = await request('/subscription-accounts', connectionPayload(`arbitrary-${suffix}@example.test`, {
     command: 'node',

@@ -226,7 +226,7 @@ export async function registerSubscriptionAccounts(
       return reply.code(409).send({ message: 'Disconnected accounts must be reconnected before testing' });
     }
     const result = await validate(input);
-    return store.recordValidation(request.params.accountId, result);
+    return store.recordValidation(request.params.accountId, result, input);
   });
 
   app.post<{ Params: { accountId: string }; Body: { methodId?: string; actor?: string } }>(
@@ -268,7 +268,7 @@ export async function registerSubscriptionAccounts(
         return reply.code(409).send({ providerAuthentication });
       }
       const result = await validate(input);
-      const account = await store.recordValidation(request.params.accountId, result, {
+      const account = await store.recordValidation(request.params.accountId, result, input, {
         action: 'subscription-sign-in',
         actor,
         detail: { accountId: request.params.accountId, provider: input.provider, accountAlias: input.accountAlias },

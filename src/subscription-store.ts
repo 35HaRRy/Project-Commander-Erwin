@@ -160,6 +160,15 @@ function validationInput(accountId: string, row: AccountRow): AgentConnectionInp
   };
 }
 
+function storedConfig(input: SubscriptionConnectionInput | AgentConnectionInput): StoredConnectionConfig {
+  return {
+    ...(input.command !== undefined && { command: input.command }),
+    ...(input.args !== undefined && { args: input.args }),
+    ...(input.workspace !== undefined && { workspace: input.workspace }),
+    ...(input.configHome !== undefined && { configHome: input.configHome }),
+  };
+}
+
 async function referencesFor(db: Queryable, accountId: string): Promise<SubscriptionRunReference[]> {
   const { rows } = await db.query<ReferenceRow>(
     `SELECT jira_key, run, role, pinned_at
@@ -282,12 +291,7 @@ export function pgSubscriptionStore(pool: Pool) {
     ): Promise<PublicSubscriptionAccount> {
       try {
         return await transact(pool, async (client) => {
-        const config: StoredConnectionConfig = {
-          ...(input.command !== undefined && { command: input.command }),
-          ...(input.args !== undefined && { args: input.args }),
-          ...(input.workspace !== undefined && { workspace: input.workspace }),
-          ...(input.configHome !== undefined && { configHome: input.configHome }),
-        };
+        const config = storedConfig(input);
         const { rows } = await client.query<AccountRow>(
           `INSERT INTO subscription_accounts (
              account_id, provider, account_alias, connection_state, validation_status,
@@ -392,9 +396,12 @@ export function pgSubscriptionStore(pool: Pool) {
     async recordValidation(
       accountId: string,
       result: ValidationConnection,
+      expectedInput: AgentConnectionInput,
       audit?: SubscriptionAuditInput,
     ): Promise<PublicSubscriptionAccount> {
       return transact(pool, async (client) => {
+        const current = await readRow(client, accountId);
+        if (!current) throw new SubscriptionAccountError('Subscription account not found', 404, 'not-found');
         const { rows } = await client.query<AccountRow>(
           `UPDATE subscription_accounts SET
              connection_state = CASE WHEN connection_state = 'disconnected' THEN connection_state ELSE $2 END,
@@ -404,8 +411,11 @@ export function pgSubscriptionStore(pool: Pool) {
              unavailable_reasons = $5::jsonb,
              validation_id = $6,
              validated_at = $7,
+             connection_revision = gen_random_uuid(),
              updated_at = clock_timestamp()
            WHERE account_id = $1
+             AND connection_config = $8::jsonb
+             AND billing = $9::jsonb
            RETURNING *`,
           [
             accountId,
@@ -415,10 +425,11 @@ export function pgSubscriptionStore(pool: Pool) {
             JSON.stringify(result.unavailableReasons),
             result.validationId,
             result.validatedAt,
+            JSON.stringify(storedConfig(expectedInput)),
+            JSON.stringify(normalizedBilling(expectedInput.billing)),
           ],
         );
-        const row = rows[0];
-        if (!row) throw new SubscriptionAccountError('Subscription account not found', 404, 'not-found');
+        const row = rows[0] ?? current;
         await insertValidation(client, accountId, result);
         if (audit) await insertAudit(client, audit);
         return publicAccount(row, await referencesFor(client, accountId));

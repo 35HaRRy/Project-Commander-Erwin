@@ -169,16 +169,50 @@ test('Claude planning is refused when the project excludes anthropic', async () 
   assert.match(String(queries[1].params.at(-1)), /does not permit anthropic/i);
 });
 
-test('the Claude planner prompt requires the four scoped artifacts without forbidding them', async () => {
+
+test('workspace artifacts follow the first stored plan across planning retries', async () => {
+  const { createTaskPlan } = await import('../dist/planner.js');
+  const { writeTaskPlanArtifacts } = await import('../dist/claude-planner.js');
+  const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const { inMemoryTaskPlanStore } = await import('../dist/planner-store.js');
+  const { mkdtemp, readFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const standards = resolvePlanningStandards();
+  const first = createTaskPlan({ jiraKey, task: completeTask, standards });
+  const retry = { ...first, specification: first.specification.replace('Do the planned work.', 'A different retry plan.') };
+  const run = { jiraKey, run: 3, workflowId: `lead/${jiraKey}/3`, executionId: 'exec-retry' };
+  const store = inMemoryTaskPlanStore();
+  await store.savePlan(run, {
+    plan: first,
+    plannerAgent: 'claude-code',
+    plannerMode: 'acp',
+    appliedStandards: standards,
+    clarity: { status: 'complete', action: null, answer: null },
+  });
+  const stored = await store.savePlan(run, {
+    plan: retry,
+    plannerAgent: 'claude-code',
+    plannerMode: 'acp',
+    appliedStandards: standards,
+    clarity: { status: 'complete', action: null, answer: null },
+  });
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-plan-artifacts-'));
+  await writeTaskPlanArtifacts(cwd, jiraKey, stored.plan);
+  assert.equal(await readFile(join(cwd, `specs/${jiraKey}/specification.md`), 'utf8'), `${first.specification}\n`);
+});
+
+test('the Claude planner prompt keeps direct writes forbidden while naming the materialized artifacts', async () => {
   const { createClaudePlannerPrompt } = await import('../dist/planner.js');
   const { resolvePlanningStandards } = await import('../dist/readiness.js');
   const prompt = createClaudePlannerPrompt({ jiraKey, task: completeTask, standards: resolvePlanningStandards() });
-  assert.match(prompt, /write exactly the four scoped planning artifacts/i);
+  assert.match(prompt, /host materializes validated output/i);
   assert.match(prompt, /specs\/PILOT-11\/specification\.md/);
   assert.match(prompt, /specs\/PILOT-11\/acceptance-criteria\.md/);
   assert.match(prompt, /specs\/PILOT-11\/subtasks\.md/);
   assert.match(prompt, /specs\/PILOT-11\/intended-files\.json/);
-  assert.doesNotMatch(prompt, /do not edit files/i);
+  assert.match(prompt, /do not edit files/i);
+  assert.match(prompt, /do not write files yourself/i);
 });
 
 test('planner standards enforcement rejects output missing a project-required specification section', async () => {

@@ -11,7 +11,7 @@ import { createTriageRunner, pgTriageStore } from './triage-store';
 import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment } from './readiness';
 import { assertPlanUsesStandards, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
-import { runClaudeCodePlanner } from './claude-planner';
+import { runClaudeCodePlanner, writeTaskPlanArtifacts } from './claude-planner';
 import type { ExecutionModeDecision, TriageOutcome } from './triage';
 
 
@@ -139,6 +139,9 @@ export function createActivities(
           answer: resolution.answer,
         },
       });
+      if (plannerMode === 'acp' && plannerConfig.cwd) {
+        await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, record.plan);
+      }
       const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: record.plan.subtasks });
       return { record, reassessment } satisfies ProducedTaskPlan;
     },

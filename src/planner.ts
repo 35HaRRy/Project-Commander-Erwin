@@ -218,8 +218,8 @@ export function createClaudePlannerPrompt(input: CreateTaskPlanInput): string {
     `Produce a Claude Code implementation plan for Jira Task ${input.jiraKey}.`,
     'Return exactly one JSON object and no Markdown fence or commentary.',
     'The object must contain exactly these keys: specification, acceptanceCriteria, subtasks, intendedFiles.',
-    'Project code is read-only except for the scoped plan artifacts. Do not inspect credentials or run commands.',
-    `Write exactly the four scoped planning artifacts before returning: specs/${input.jiraKey}/specification.md, specs/${input.jiraKey}/acceptance-criteria.md, specs/${input.jiraKey}/subtasks.md and specs/${input.jiraKey}/intended-files.json. Do not edit any other file.`,
+    'Project code is read-only. Do not inspect credentials, do not edit files, and do not run commands.',
+    `The host materializes validated output into specs/${input.jiraKey}/specification.md, specs/${input.jiraKey}/acceptance-criteria.md, specs/${input.jiraKey}/subtasks.md and specs/${input.jiraKey}/intended-files.json after acceptance; do not write files yourself.`,
     'The specification must include every required section named in standards.requiredSpecificationSections.',
     `Standards: ${stableJson(input.standards)}`,
     `Task: ${stableJson({

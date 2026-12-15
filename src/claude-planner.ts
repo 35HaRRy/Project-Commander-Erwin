@@ -1,5 +1,5 @@
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
 import { plannerWriteScope, taskPlanArtifactContents, validatePlannerOutput, type TaskPlan } from './planner';
 
@@ -85,7 +85,14 @@ async function writeScopedPlanFile(cwd: string, jiraKey: string, rel: string, co
   await writeFile(path, content, 'utf8');
 }
 
-function plannerFileSystemHandlers(cwd: string, jiraKey: string, currentSessionId: () => string) {
+
+export async function writeTaskPlanArtifacts(cwd: string, jiraKey: string, plan: TaskPlan): Promise<void> {
+  for (const [file, content] of Object.entries(taskPlanArtifactContents(plan))) {
+    await writeScopedPlanFile(cwd, jiraKey, `specs/${jiraKey}/${file}`, content);
+  }
+}
+
+function plannerFileSystemHandlers(cwd: string, currentSessionId: () => string) {
   return {
     async 'fs/read_text_file'(params: unknown) {
       const root = await realpath(cwd);
@@ -99,18 +106,8 @@ function plannerFileSystemHandlers(cwd: string, jiraKey: string, currentSessionI
       return { content: lineWindow(content, isObject(params) ? params : {}) };
     },
     async 'fs/write_text_file'(params: unknown) {
-      const requested = requestPath(params, currentSessionId());
-      if (!isObject(params) || typeof params.content !== 'string' || params.content.length > 100_000) {
-        throw new AcpRpcError(-32602, 'A planner file write needs text content of at most 100000 characters.');
-      }
-      const path = resolve(requested);
-      const rel = relative(resolve(cwd), path).split(sep).join('/');
-      try {
-        await writeScopedPlanFile(cwd, jiraKey, rel, params.content);
-      } catch (error) {
-        throw new AcpRpcError(-32000, error instanceof Error ? error.message : String(error));
-      }
-      return {};
+      requestPath(params, currentSessionId());
+      throw new AcpRpcError(-32000, 'Direct Planner file writes are disabled; the host materializes validated plans.');
     },
   };
 }
@@ -139,13 +136,13 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
         ? { outcome: 'selected', optionId: reject.optionId }
         : { outcome: 'cancelled' };
     },
-    requestHandlers: plannerFileSystemHandlers(options.cwd, options.jiraKey, () => sessionId),
+    requestHandlers: plannerFileSystemHandlers(options.cwd, () => sessionId),
   });
   try {
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: {
-        fs: { readTextFile: true, writeTextFile: true },
+        fs: { readTextFile: true, writeTextFile: false },
         terminal: false,
       },
       clientInfo: { name: 'pc-erwin', title: 'Project Commander Erwin', version: '0.1.0' },
@@ -162,9 +159,6 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
       prompt: [{ type: 'text', text: options.prompt }],
     }, options.timeoutMs ?? 120_000);
     const output = validatePlannerOutput(parsePlanJson(responseText));
-    for (const [file, content] of Object.entries(taskPlanArtifactContents(output))) {
-      await writeScopedPlanFile(options.cwd, options.jiraKey, `specs/${options.jiraKey}/${file}`, content);
-    }
     return {
       output,
       sessionId,

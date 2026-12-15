@@ -29,7 +29,7 @@ Any extra field, missing field, unsafe path or subtask file absent from `intende
 - `specs/<JIRA-KEY>/subtasks.md`
 - `specs/<JIRA-KEY>/intended-files.json`
 
-Project code remains read-only. After validation, the Planner host materializes the returned JSON into the four scoped artifact paths so the workspace files match the stored plan. The validated plan, its SHA-256, applied standards, clarity resolution, Planner identity and write scope are inserted once per Run into `task_plans`. Read it with:
+Project code remains read-only, and direct Planner file writes are disabled. After validation and immutable storage, the Planner host materializes the stored JSON into the four scoped artifact paths; if an Activity retry occurs, the artifacts are rewritten from the first stored plan rather than the retry's new output. The validated plan, its SHA-256, applied standards, clarity resolution, Planner identity and write scope are inserted once per Run into `task_plans`. Read it with:
 
 ```text
 GET /runs/:jiraKey/:run/plan

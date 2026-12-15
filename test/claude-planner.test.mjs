@@ -35,11 +35,15 @@ test('Claude Code ACP planner reads project code and writes only scoped plan art
   assert.equal(result.sessionId, 'sess-fake-acp-agent');
   assert.equal(result.stopReason, 'end_turn');
   assert.deepEqual(result.output, plan);
+  await assert.rejects(() => stat(join(cwd, 'specs/PILOT-11/specification.md')));
+  await assert.rejects(() => stat(join(cwd, 'src/evil.ts')));
+
+  const { writeTaskPlanArtifacts } = await import('../dist/claude-planner.js');
+  await writeTaskPlanArtifacts(cwd, 'PILOT-11', result.output);
   assert.equal(await readFile(join(cwd, 'specs/PILOT-11/specification.md'), 'utf8'), `${plan.specification}\n`);
   assert.equal(await readFile(join(cwd, 'specs/PILOT-11/acceptance-criteria.md'), 'utf8'), '- A validated plan is stored\n');
   assert.equal(await readFile(join(cwd, 'specs/PILOT-11/subtasks.md'), 'utf8'), '```json\n' + JSON.stringify(plan.subtasks, null, 2) + '\n```\n');
   assert.equal(await readFile(join(cwd, 'specs/PILOT-11/intended-files.json'), 'utf8'), '[\n  "src/feature.ts"\n]\n');
-  await assert.rejects(() => stat(join(cwd, 'src/evil.ts')));
 });
 
 test('Claude Code ACP planner rejects malformed agent output before persistence', async () => {
@@ -53,4 +57,5 @@ test('Claude Code ACP planner rejects malformed agent output before persistence'
     jiraKey: 'PILOT-11',
     prompt: 'Produce the exact JSON plan.',
   }), /unsupported field/);
+  await assert.rejects(() => stat(join(cwd, 'specs/PILOT-11/specification.md')));
 });

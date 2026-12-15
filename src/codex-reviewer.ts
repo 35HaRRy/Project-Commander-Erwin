@@ -214,7 +214,7 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
     await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: createCodexReviewPrompt(options.request) }],
-    }, options.timeoutMs ?? 120_000);
+    }, options.timeoutMs ?? 240_000);
     throwIfReviewerCancelled(options.cancellationSignal);
     const output = validateCodexReviewOutput(parseJsonObject(responseText));
     throwIfReviewerCancelled(options.cancellationSignal);

@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
-import { mkdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 
 export const isolatedBuildRoles = ['implementer', 'test-writer', 'reviewer'] as const;
@@ -370,8 +371,8 @@ function parseCommand(value: unknown, context: string): EnvironmentCommand {
     if (!isObject(value.env)) throw new Error(`${context}.env must be an object.`);
     for (const [key, envValue] of Object.entries(value.env)) {
       if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) throw new Error(`${context}.env contains invalid variable ${key}.`);
-      if (typeof envValue !== 'string' || envValue.length > 2000 || envValue.includes('\0')) {
-        throw new Error(`${context}.env.${key} must be a string of at most 2000 characters.`);
+      if (typeof envValue !== 'string' || envValue.length > 2000 || /[\0\r\n]/.test(envValue)) {
+        throw new Error(`${context}.env.${key} must be a single-line string of at most 2000 characters.`);
       }
       env[key] = envValue;
     }
@@ -1040,24 +1041,32 @@ async function runSandboxedCommand(
       ...network.env,
       ...credentialEnv,
     };
-    const dockerArgs = [
-      'run', '--rm', '--init', '--pull', 'never', '--name', containerName,
-      ...network.dockerArgs,
-      '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-      '--pids-limit', '256', '--memory', '1g', '--cpus', '1',
-      '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m',
-      '--workdir', '/workspace',
-      '--mount', `type=bind,source=${worktree},target=/workspace${write ? '' : ',readonly'}`,
-      '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
-    ];
-    for (const key of Object.keys(env)) dockerArgs.push('--env', key);
-    dockerArgs.push(image, ...command.run);
-    const childEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
-    const result = await runProcess(dockerBinary, dockerArgs, {
-      env: childEnv,
-      timeoutMs: command.timeoutSeconds * 1000 + 10_000,
-      maxOutput: 256_000,
-    });
+    const envDirectory = await mkdtemp(join(tmpdir(), 'erwin-build-env-'));
+    const envFile = join(envDirectory, 'sandbox.env');
+    try {
+      const envContent = Object.entries(env).map(([key, value]) => {
+        if (/[\0\r\n]/.test(value)) throw new Error(`Environment value ${key} must be single-line for the sandbox env file.`);
+        return `${key}=${value}`;
+      }).join('\n') + '\n';
+      await writeFile(envFile, envContent, { encoding: 'utf8', mode: 0o600 });
+      const dockerArgs = [
+        'run', '--rm', '--init', '--pull', 'never', '--name', containerName,
+        ...network.dockerArgs,
+        '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+        '--pids-limit', '256', '--memory', '1g', '--cpus', '1',
+        '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m',
+        '--workdir', '/workspace',
+        '--mount', `type=bind,source=${worktree},target=/workspace${write ? '' : ',readonly'}`,
+        '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
+        '--env-file', envFile,
+        '--entrypoint', command.run[0],
+        image,
+        ...command.run.slice(1),
+      ];
+      const result = await runProcess(dockerBinary, dockerArgs, {
+        timeoutMs: command.timeoutSeconds * 1000 + 10_000,
+        maxOutput: 256_000,
+      });
     const stdout = redact(result.stdout, secrets).slice(-8_000);
     const stderr = redact(result.stderr, secrets).slice(-8_000);
     if (result.code === 125) {
@@ -1074,8 +1083,11 @@ async function runSandboxedCommand(
       network: { mode: command.network, allowHosts: command.allowHosts },
       sandbox: { image, writeWorkspace: write },
       stdout,
-      stderr: result.error ? redact(result.error.message, secrets) : stderr,
-    };
+        stderr: result.error ? redact(result.error.message, secrets) : stderr,
+      };
+    } finally {
+      await rm(envDirectory, { recursive: true, force: true }).catch(() => undefined);
+    }
   } finally {
     await runProcess(dockerBinary, ['rm', '-f', containerName], { timeoutMs: 10_000, maxOutput: 10_000 }).catch(() => undefined);
     await network?.close().catch(() => undefined);

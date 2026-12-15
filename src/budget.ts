@@ -88,3 +88,11 @@ export function costForStep(
       })();
   return apiEquivalentCostMicros(actual, budget.price);
 }
+
+export function reservationCostForStep(input: SimulationBudget | undefined, step: Step): number {
+  const estimate = costForStep(input, step, 'estimate');
+  const configured = input?.steps?.find((item) => item.step === step);
+  return configured?.actualInputTokens !== undefined || configured?.actualOutputTokens !== undefined
+    ? Math.max(estimate, costForStep(input, step, 'actual'))
+    : estimate;
+}

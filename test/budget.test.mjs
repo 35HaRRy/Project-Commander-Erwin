@@ -35,3 +35,18 @@ test('configured token usage overrides the simulated actual usage exactly', asyn
   assert.equal(costForStep(budget, 'implement', 'estimate'), 4500);
   assert.equal(costForStep(budget, 'implement', 'actual', 'success', 'succeeded'), 1125);
 });
+
+test('reservations cover configured actual usage above the estimate', async () => {
+  const { reservationCostForStep, defaultBudgetInput } = await import('../dist/budget.js');
+  const budget = defaultBudgetInput();
+  budget.steps = [{
+    step: 'intake',
+    estimatedInputTokens: 1000,
+    estimatedOutputTokens: 0,
+    actualInputTokens: 2000,
+    actualOutputTokens: 0,
+  }];
+  assert.equal(reservationCostForStep(budget, 'intake'), 6000);
+  budget.steps[0].actualInputTokens = 500;
+  assert.equal(reservationCostForStep(budget, 'intake'), 3000);
+});

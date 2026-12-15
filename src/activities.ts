@@ -3,7 +3,7 @@ import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, SimulationBudget, Step } from './contracts';
 import { recordOutcome, recordStart } from './events';
 import type { DecisionOutcome } from './human-decision';
-import { BudgetInputError, costForStep } from './budget';
+import { BudgetInputError, costForStep, reservationCostForStep } from './budget';
 import { pgBudgetStore } from './budget-store';
 import { TriageRoutingError } from './triage';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
@@ -45,7 +45,7 @@ export function createActivities(
     async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget) {
       return runBudgetActivity(() => budgetStore.reserveStep({
         run, stepNumber: index, step, budget,
-        estimatedCostMicros: costForStep(budget, step, 'estimate'),
+        estimatedCostMicros: reservationCostForStep(budget, step),
       }));
     },
     async settleStepBudget(

@@ -74,6 +74,8 @@ UNION ALL
 SELECT jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail
 FROM maintenance_audit_archive;
 
+GRANT SELECT ON lead_events_with_archive TO event_writer, event_reader;
+
 CREATE OR REPLACE FUNCTION lead_events_retention_expired(target_execution_id uuid)
 RETURNS boolean
 LANGUAGE sql

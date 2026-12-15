@@ -530,3 +530,19 @@ test('Test writer refuses Claude execution when the project excludes Anthropic',
     { project: { permittedProviders: ['openai'] } },
   ), /does not permit anthropic/i);
 });
+
+test('Compose passes independent Test writer settings to the worker', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const compose = await readFile(new URL('../compose.acceptance-tests.yaml', import.meta.url), 'utf8');
+  for (const key of [
+    'CLAUDE_CODE_TEST_WRITER_ACP_COMMAND',
+    'CLAUDE_CODE_TEST_WRITER_ACP_ARGS',
+    'CLAUDE_CODE_TEST_WRITER_ACP_ENV',
+    'TEST_WRITER_REPOSITORY_PATH',
+    'TEST_WRITER_WORKSPACE_ROOT',
+    'TEST_WRITER_REF',
+    'TEST_WRITER_ENVIRONMENT_FILE',
+  ]) {
+    assert.match(compose, new RegExp(`${key}:`), `compose.acceptance-tests.yaml must pass ${key}`);
+  }
+});

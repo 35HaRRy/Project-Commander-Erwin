@@ -11,7 +11,8 @@ const fixtures = {
   'claude-code': '/tmp/claude-agent-acp',
   codex: '/tmp/codex-acp',
 };
-const projectKey = 'AGT';
+const projectKey = `Z${suffix}`;
+const fixtureAliasPattern = 'erwin-assignment-test-%';
 const projectPolicy = { confidential: false, permittedProviders: ['anthropic', 'openai'] };
 const actor = 'operator@example.test';
 const approver = 'erwin-owner';
@@ -76,6 +77,10 @@ function assignment(agent, model, accountAlias) {
   return { agent, model, accountAlias };
 }
 
+function fixtureAlias(name) {
+  return `erwin-assignment-test-${name}-${suffix}@example.test`;
+}
+
 function issueCodes(result) {
   return result.body.validation.issues.map((issue) => issue.code);
 }
@@ -113,9 +118,18 @@ async function activate(change, pr) {
 test('agent assignment defaults, validation, PR activation, inheritance and run pinning', async (t) => {
   t.after(() => execFileSync(process.execPath, ['test/fixtures/bootstrap-test-accounts.mjs'], { stdio: 'inherit' }));
   copyFixture();
-  psql('DELETE FROM run_agent_assignment_pins; DELETE FROM run_subscription_account_references; DELETE FROM subscription_accounts; DELETE FROM agent_assignment_versions');
-  const claudeAlias = `claude-${suffix}@example.test`;
-  const codexAlias = `codex-${suffix}@example.test`;
+  const foreignAccounts = Number(psql(`SELECT count(*) FROM subscription_accounts WHERE account_alias NOT LIKE '${fixtureAliasPattern}' AND account_alias NOT LIKE 'test-bootstrap-%'`));
+  const foreignActiveGlobal = Number(psql(`SELECT count(*) FROM agent_assignment_versions WHERE scope_type = 'global' AND status = 'active' AND assignments::text NOT LIKE '%erwin-assignment-test-%'`));
+  if (foreignAccounts > 0 || foreignActiveGlobal > 0) {
+    t.skip('requires an isolated assignment test database; refusing to erase operator subscription accounts');
+    return;
+  }
+  psql(`DELETE FROM run_agent_assignment_pins WHERE account_alias LIKE '${fixtureAliasPattern}'`);
+  psql(`DELETE FROM run_subscription_account_references WHERE account_id IN (SELECT account_id FROM subscription_accounts WHERE account_alias LIKE '${fixtureAliasPattern}')`);
+  psql(`DELETE FROM subscription_accounts WHERE account_alias LIKE '${fixtureAliasPattern}'`);
+  psql(`DELETE FROM agent_assignment_versions WHERE assignments::text LIKE '%erwin-assignment-test-%'`);
+  const claudeAlias = fixtureAlias('claude');
+  const codexAlias = fixtureAlias('codex');
 
   const initial = await request(`/agent-assignments/effective?projectKey=${projectKey}`);
   assert.equal(initial.status, 200, JSON.stringify(initial.body));
@@ -177,7 +191,7 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   assert.equal(connectedDefaults.body.assignments.implementer.accountAlias, claudeAlias);
   assert.equal(connectedDefaults.body.assignments.reviewer.accountAlias, codexAlias);
 
-  const restrictedAlias = `restricted-${suffix}@example.test`;
+  const restrictedAlias = fixtureAlias('restricted');
   const restrictedAccount = await request('/subscription-accounts', connectionPayload('claude-code', restrictedAlias, ['restricted-models']));
   assert.equal(restrictedAccount.status, 201, JSON.stringify(restrictedAccount.body));
   assert.equal(restrictedAccount.body.connectionState, 'available');
@@ -290,7 +304,7 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   assert.equal(unevaluated.status, 200);
   assert.ok(issueCodes(unevaluated).includes('model-not-evaluated'));
 
-  const unverifiedAlias = `unverified-${suffix}@example.test`;
+  const unverifiedAlias = fixtureAlias('unverified');
   const unverified = await request('/subscription-accounts', {
     ...connectionPayload('claude-code', unverifiedAlias),
     billing: { choice: 'subscription' },

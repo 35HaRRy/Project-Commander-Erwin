@@ -72,7 +72,9 @@ test('rerunning migration 014 removes only unexecutable roles from active assign
 
   const migratedGlobal = JSON.parse(psql(`SELECT jsonb_build_object(
     'status', status,
-    'assignments', assignments
+    'assignments', assignments,
+    'approvedBy', approved_by,
+    'approvedAt', approved_at
   ) FROM agent_assignment_versions
   WHERE scope_type = 'global' AND status = 'active'
     AND pull_request->'migration'->>'sourceVersionId' = '${globalVersionId}'`));
@@ -81,6 +83,8 @@ test('rerunning migration 014 removes only unexecutable roles from active assign
     planner: globalAssignments.planner,
     reviewer: globalAssignments.reviewer,
   });
+  assert.equal(migratedGlobal.approvedBy, null);
+  assert.equal(migratedGlobal.approvedAt, null);
 
   const migratedProject = JSON.parse(psql(`SELECT jsonb_build_object(
     'status', status,

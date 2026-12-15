@@ -104,7 +104,7 @@ SELECT
             'removedRoles', to_jsonb(removed.removed_roles)
         )
     ),
-    versions.summary, versions.created_by, clock_timestamp(), versions.approved_by, versions.approved_at,
+    versions.summary, versions.created_by, clock_timestamp(), NULL, NULL,
     clock_timestamp(), 'db/014-agent-assignments', NULL
 FROM agent_assignment_versions versions
 JOIN agent_assignment_migration_removed_roles removed USING (version_id);

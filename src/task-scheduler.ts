@@ -174,7 +174,11 @@ export function payloadPlannerFiles(payload: Record<string, unknown>): string[] 
       files.push(...subtask.files.filter((file): file is string => typeof file === 'string'));
     }
   }
-  return [...new Set(files)];
+  const intended = [...new Set(files)];
+  if (intended.length) return intended;
+  return typeof input.jiraKey === 'string'
+    ? [`src/${input.jiraKey.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.ts`]
+    : [];
 }
 
 export function planFilesMatchPayload(plannedFiles: string[], payload: Record<string, unknown>): boolean {

@@ -31,7 +31,12 @@ test('postgres scheduler store persists configuration, leases atomically and rel
         readyAt: '2026-12-15T10:00:00.000Z',
         plannedFiles: ['src/payments/ledger.ts'],
       };
-      const payload = (name) => ({ dispatch: { type: 'simulated', input: { jiraKey: key(name), run: 1, scenario: 'success' } } });
+      const payload = (name, file = 'src/payments/ledger.ts') => ({
+        dispatch: {
+          type: 'simulated',
+          input: { jiraKey: key(name), run: 1, scenario: 'success', task: { affectedPaths: [file] } },
+        },
+      });
       await store.enqueue({ ...base, jiraKey: key('1'), projectKey: 'S${suffix}A', payload: payload('1') });
       const duplicate = await store.enqueue({ ...base, jiraKey: key('1'), projectKey: 'S${suffix}A', payload: payload('1') });
       if (duplicate.created) throw new Error('duplicate enqueue inserted a second Task');
@@ -39,7 +44,7 @@ test('postgres scheduler store persists configuration, leases atomically and rel
       const enqueuedAt = new Date(enqueued.enqueuedAt).getTime();
       const startedAt = new Date(enqueuedAt + 300000);
       const finishedAt = new Date(enqueuedAt + 600000);
-      await store.enqueue({ ...base, jiraKey: key('2'), projectKey: 'S${suffix}B', priority: 'low', plannedFiles: ['src/reporting/report.ts'], payload: payload('2') });
+      await store.enqueue({ ...base, jiraKey: key('2'), projectKey: 'S${suffix}B', priority: 'low', plannedFiles: ['src/reporting/report.ts'], payload: payload('2', 'src/reporting/report.ts') });
       const leased = await store.leaseEligible({ now: new Date(enqueuedAt + 1), batchSize: 2 });
       if (leased.length !== 2) throw new Error('independent projects did not lease together');
       if (!await store.markStarted(leased[0], leased[0].leaseToken, 'execution-' + leased[0].jiraKey, startedAt)) {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 function enqueueInput(overrides) {
-  return {
+  const input = {
     jiraKey: 'ALPHA-1',
     run: 1,
     projectKey: 'ALPHA',
@@ -13,6 +13,11 @@ function enqueueInput(overrides) {
     payload: { dispatch: { type: 'simulated', input: { jiraKey: 'ALPHA-1', run: 1 } } },
     ...overrides,
   };
+  const dispatchInput = input.payload?.dispatch?.input;
+  if (dispatchInput && !dispatchInput.task && Array.isArray(input.plannedFiles) && input.plannedFiles.length) {
+    dispatchInput.task = { affectedPaths: [...input.plannedFiles] };
+  }
+  return input;
 }
 
 test('orders ready work by Jira priority and age while serializing overlapping planner modules', async () => {
@@ -93,6 +98,12 @@ test('re-evaluates module eligibility when the planner file list changes', async
   await store.updatePlan({ jiraKey: 'ALPHA-2', run: 1 }, {
     plannedFiles: ['src/reporting/report.ts'],
     planRevision: 'plan-2',
+    payload: {
+      dispatch: {
+        type: 'simulated',
+        input: { jiraKey: 'ALPHA-2', run: 1, task: { affectedPaths: ['src/reporting/report.ts'] } },
+      },
+    },
   });
 
   assert.deepEqual((await store.leaseEligible()).map(({ jiraKey }) => jiraKey), ['ALPHA-2']);
@@ -355,7 +366,16 @@ test('HTTP scheduler API updates plans, Jira blockers and concurrency configurat
   await app.inject({ method: 'POST', url: '/scheduler/tasks', payload: enqueueInput({ blockedBy: ['BETA-1'] }) });
   const plan = await app.inject({
     method: 'POST', url: '/scheduler/tasks/ALPHA-1/1/plan',
-    payload: { plannedFiles: ['src/reporting/report.ts'], planRevision: 'plan-2' },
+    payload: {
+      plannedFiles: ['src/reporting/report.ts'],
+      planRevision: 'plan-2',
+      payload: {
+        dispatch: {
+          type: 'simulated',
+          input: { jiraKey: 'ALPHA-1', run: 1, task: { affectedPaths: ['src/reporting/report.ts'] } },
+        },
+      },
+    },
   });
   assert.equal(plan.statusCode, 200, plan.body);
   assert.deepEqual(plan.json().modules, ['src/reporting']);

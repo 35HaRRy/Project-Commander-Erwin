@@ -17,6 +17,7 @@ import { pgTaskPlanStore } from './planner-store';
 import { pgCancellationStore, type RunCancellation } from './cancellation-store';
 import { pgImplementationStore } from './implementation-store';
 import { registerSubscriptionAccounts } from './subscription-accounts';
+import { pgIndependentReviewStore } from './independent-review-store';
 import { pgVerificationStore } from './verification-store';
 import type { jiraLead, lead } from './workflows';
 
@@ -163,6 +164,7 @@ async function main() {
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
   await app.register(registerSubscriptionAccounts, { pool });
+  const independentReviewStore = pgIndependentReviewStore(pool);
   const verificationStore = pgVerificationStore(pool);
 
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
@@ -236,6 +238,7 @@ async function main() {
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),
       pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),
+      pool.query('SELECT 1 FROM independent_review_runs LIMIT 0'),
       pool.query('SELECT 1 FROM verification_runs LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
       ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
@@ -562,6 +565,16 @@ async function main() {
     if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
     const record = await verificationStore.read({ jiraKey: request.params.jiraKey, run: runNumber });
     if (!record) return reply.code(404).send({ message: 'No verification record found for this Run' });
+    return record;
+  });
+
+  app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/independent-review', {
+    schema: { params: { type: 'object', properties: { jiraKey, run: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } } } },
+  }, async (request, reply) => {
+    const runNumber = Number(request.params.run);
+    if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
+    const record = await independentReviewStore.read({ jiraKey: request.params.jiraKey, run: runNumber });
+    if (!record) return reply.code(404).send({ message: 'No independent review record found for this Run' });
     return record;
   });
 

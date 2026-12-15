@@ -177,3 +177,32 @@ test('Slack verification escalation sends the blocked handoff and PR evidence to
   assert.match(JSON.stringify(calls[0].body.message.blocks), /https:\/\/github.com\/example\/repo\/pull\/12/);
   assert.match(JSON.stringify(calls[0].body.message.blocks), /three-round limit/);
 });
+
+test('Slack independent review escalation sends blocking findings and PR evidence to the supervisor', async () => {
+  const { createSlackActivities } = require('../dist/slack-decision');
+  const calls = [];
+  const { notifyIndependentReviewEscalation } = createSlackActivities({ url: 'http://n8n/webhook/decision', token: 'synthetic' },
+    async (url, options) => {
+      calls.push({ url, ...options, body: JSON.parse(options.body) });
+      return new Response(null, { status: 204 });
+    });
+  await notifyIndependentReviewEscalation({
+    run: { jiraKey: 'DEMO-7', run: 2 },
+    supervisor,
+    escalation: {
+      status: 'blocked',
+      reason: 'top-tier-rejected',
+      round: 2,
+      target: { number: 12, url: 'https://github.com/example/repo/pull/12', title: 'Implement DEMO-7', branch: 'pc-erwin/demo-7/run-2' },
+      findings: [{ severity: 'critical', location: { path: 'src/feature.ts', line: 12 }, detail: 'unsafe behavior' }],
+      handoff: 'The top tier implementation approach was rejected by independent review.',
+      surfacedAt: '2026-01-01T00:00:00.000Z',
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.recipient, supervisor);
+  assert.match(calls[0].body.message.text, /DEMO-7 Run 2 independent review is Blocked in round 2/);
+  assert.match(calls[0].body.message.text, /critical at src\/feature\.ts:12: unsafe behavior/);
+  assert.match(JSON.stringify(calls[0].body.message.blocks), /https:\/\/github.com\/example\/repo\/pull\/12/);
+  assert.match(JSON.stringify(calls[0].body.message.blocks), /top tier implementation approach was rejected/);
+});

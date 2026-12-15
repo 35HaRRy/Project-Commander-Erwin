@@ -22,6 +22,7 @@ import type { ExecutionModeDecision, TriageOutcome } from './triage';
 import { runNativeImplementation, type NativeImplementationResult } from './implementation';
 import { ImplementerCancelledError } from './claude-implementer';
 import { pgImplementationStore } from './implementation-store';
+import { createIndependentReviewActivities, type IndependentReviewActivityConfig } from './independent-review-activities';
 import { createVerificationActivities, type VerificationActivityConfig } from './verification-activities';
 
 
@@ -66,7 +67,7 @@ export interface PlannerActivityConfig {
   env?: NodeJS.ProcessEnv;
 }
 
-export type ImplementationActivityConfig = VerificationActivityConfig;
+export type ImplementationActivityConfig = VerificationActivityConfig & IndependentReviewActivityConfig;
 
 export interface ProducedTaskPlan {
   record: TaskPlanRecord;
@@ -449,5 +450,6 @@ export function createActivities(
       }
       return { triageOutcome };
     },
+    ...createIndependentReviewActivities(pool, implementationConfig),
   };
 }

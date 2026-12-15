@@ -11,6 +11,7 @@ services:
       POSTGRES_DB: erwin
     volumes:
       - postgres-data:/var/lib/postgresql
+      - ./db/015-independent-review.sql:/docker-entrypoint-initdb.d/015-independent-review.sql:ro
       - ./db/001-events.sql:/docker-entrypoint-initdb.d/001-events.sql:ro
       - ./db/002-jira-runs.sql:/docker-entrypoint-initdb.d/002-jira-runs.sql:ro
       - ./db/003-triage-decisions.sql:/docker-entrypoint-initdb.d/003-triage-decisions.sql:ro
@@ -58,6 +59,11 @@ services:
       CLAUDE_CODE_IMPLEMENTER_ACP_ARGS: ${CLAUDE_CODE_IMPLEMENTER_ACP_ARGS:-}
       CLAUDE_CODE_IMPLEMENTER_ACP_ENV: ${CLAUDE_CODE_IMPLEMENTER_ACP_ENV:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CODEX_REVIEWER_ACP_COMMAND: ${CODEX_REVIEWER_ACP_COMMAND:-}
+      CODEX_REVIEWER_ACP_ARGS: ${CODEX_REVIEWER_ACP_ARGS:-}
+      CODEX_REVIEWER_ACP_ENV: ${CODEX_REVIEWER_ACP_ENV:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      CODEX_HOME: ${CODEX_HOME:-}
       IMPLEMENTATION_REPOSITORY_PATH: ${IMPLEMENTATION_REPOSITORY_PATH:-}
       IMPLEMENTATION_WORKSPACE_ROOT: ${IMPLEMENTATION_WORKSPACE_ROOT:-}
       IMPLEMENTATION_REF: ${IMPLEMENTATION_REF:-}

@@ -118,10 +118,25 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
   const protectedBranches = env.IMPLEMENTATION_PROTECTED_BRANCHES
     ? jsonStringArray(env.IMPLEMENTATION_PROTECTED_BRANCHES, 'IMPLEMENTATION_PROTECTED_BRANCHES')
     : [baseBranch];
+  const reviewerArgs = ['--sandbox=read-only', ...jsonStringArray(
+    nonempty(env.CODEX_REVIEWER_ACP_ARGS),
+    'CODEX_REVIEWER_ACP_ARGS',
+  )];
+  const reviewerEnv: NodeJS.ProcessEnv = {
+    PATH: env.PATH ?? '',
+    HOME: env.HOME ?? '/tmp',
+  };
+  for (const key of (env.CODEX_REVIEWER_ACP_ENV ?? '').split(',').map((item) => item.trim()).filter(Boolean)) {
+    if (!/^[A-Z][A-Z0-9_]{0,99}$/.test(key)) throw new Error(`Invalid CODEX_REVIEWER_ACP_ENV entry ${key}.`);
+    if (env[key] !== undefined) reviewerEnv[key] = env[key];
+  }
   return {
     command,
     args,
     env: childEnv,
+    reviewerCommand: nonempty(env.CODEX_REVIEWER_ACP_COMMAND) ?? 'codex-acp',
+    reviewerArgs,
+    reviewerEnv,
     repositoryPath,
     workspaceRoot,
     ref: nonempty(env.IMPLEMENTATION_REF),

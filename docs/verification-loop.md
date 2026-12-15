@@ -40,3 +40,5 @@ node --test test/compose.test.mjs
 ```
 
 The `corrected` scenario ignores a stale security failure, retries a transient test timeout, corrects round one at higher effort, reaches round two verification and continues to independent review. The `persistent-failure` scenario records two correction rounds and reaches Blocked at round three without entering independent review.
+
+After verification, the mandatory [independent review](independent-review.md) reassesses the verified PR with a fresh cross-provider reviewer.

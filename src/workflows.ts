@@ -49,6 +49,17 @@ const { notifyVerificationEscalation } = proxyActivities<ReturnType<typeof creat
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
+const { reviewNativeChange } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '2 hours',
+  heartbeatTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { notifyIndependentReviewEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
 // Ledger and terminal timeline mutations are idempotent; retry transient infrastructure failures rather than losing them.
 const { reserveStepBudget, settleStepBudget, recordTaskBudgetDecision, recordUnstartedStepFailure } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -392,6 +403,28 @@ async function runBudgetedStep(
       }
       await settleStepBudget(identity, index, step, input.budget, scenario, verified ? 'succeeded' : 'failed');
       return { status: verified ? 'continue' : 'rejected' };
+    }
+
+    if (patched('independent-review-loop') && step === 'independent-review' && planning.implementation?.pullRequest) {
+      const review = await reviewNativeChange(
+        identity,
+        index,
+        input.task,
+        planning.plan!,
+        planning.triageOutcome?.routing.tier ?? 'mid',
+        planning.triageOutcome?.risk.isRisky === true,
+      );
+      if (review.status === 'unavailable') {
+        const detail = review.detail ?? 'Independent review became unavailable after implementation produced a verified PR';
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        throw ApplicationFailure.nonRetryable(detail, 'IndependentReviewUnavailable');
+      }
+      const approved = review.status === 'approved';
+      if (!approved && supervisor && review.supervisorEscalation) {
+        await notifyIndependentReviewEscalation({ run: identity, escalation: review.supervisorEscalation, supervisor });
+      }
+      await settleStepBudget(identity, index, step, input.budget, scenario, approved ? 'succeeded' : 'failed');
+      return { status: approved ? 'continue' : 'rejected' };
     }
 
     const output = await simulateStep(identity, index, step, scenario, input.task, input.plan);

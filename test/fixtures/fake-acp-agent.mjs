@@ -106,6 +106,12 @@ function handle(message) {
       rpcError(message.id, -32000, 'planner client capabilities do not expose scoped filesystem access');
       return;
     }
+    if (profile === 'reviewer' && (message.params?.clientCapabilities?.fs?.readTextFile !== true
+      || message.params?.clientCapabilities?.fs?.writeTextFile !== false
+      || message.params?.clientCapabilities?.terminal !== false)) {
+      rpcError(message.id, -32000, 'reviewer client capabilities are not read-only');
+      return;
+    }
     result(message.id, {
       protocolVersion: 1,
       agentCapabilities: {
@@ -171,6 +177,16 @@ function handle(message) {
       rpcError(message.id, -32001, 'auth_required');
       return;
     }
+    if (profile === 'reviewer') {
+      const codex = message.params?._meta?.codex;
+      if (process.env.FAKE_ACP_SESSION_CAPTURE) writeFileSync(process.env.FAKE_ACP_SESSION_CAPTURE, JSON.stringify(codex));
+      if (codex?.sandbox !== 'read-only'
+        || codex?.approvalPolicy !== 'never'
+        || codex?.ephemeral !== true) {
+        rpcError(message.id, -32000, 'reviewer session is not isolated read-only');
+        return;
+      }
+    }
     result(message.id, { sessionId: `sess-${name}` });
     return;
   }
@@ -178,6 +194,34 @@ function handle(message) {
     const sessionId = message.params.sessionId;
     if (slowValidation && process.argv[4]) writeFileSync(process.argv[4], 'prompt started\n');
     if (profile === 'planner-hang') return;
+    if (profile === 'reviewer') {
+      const promptText = message.params.prompt?.map((part) => part.text ?? '').join('\n') ?? '';
+      if (process.argv[4]) writeFileSync(process.argv[4], promptText);
+      const finish = () => {
+        sessionUpdate(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: process.env.FAKE_ACP_REVIEW_JSON ?? '{"summary":"fixture review","findings":[]}' },
+        });
+        result(message.id, { stopReason: 'end_turn' });
+      };
+      const fail = (text) => rpcError(message.id, -32000, text);
+      sendHostRequest(sessionId, message.id, 'fs/read_text_file', {
+        path: `${process.cwd()}/package.json`,
+      }, (readReply) => {
+        if (readReply.error || !readReply.result?.content?.includes('"name"')) {
+          fail('reviewer host did not read project code');
+          return;
+        }
+        sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
+          path: `${process.cwd()}/src/evil.ts`,
+          content: 'reviewer mutation must be impossible',
+        }, (writeReply) => {
+          if (!writeReply.error) fail('reviewer host allowed a write');
+          else finish();
+        });
+      });
+      return;
+    }
     if (profile.startsWith('implementer')) {
       const promptText = message.params.prompt?.map((part) => part.text ?? '').join('\n') ?? '';
       const phase = promptText.includes('red TDD phase') ? 'red' : 'green';

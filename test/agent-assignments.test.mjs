@@ -124,9 +124,10 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
     t.skip('requires an isolated assignment test database; refusing to erase operator subscription accounts');
     return;
   }
-  psql(`DELETE FROM run_agent_assignment_pins WHERE account_alias LIKE '${fixtureAliasPattern}'`);
-  psql(`DELETE FROM run_subscription_account_references WHERE account_id IN (SELECT account_id FROM subscription_accounts WHERE account_alias LIKE '${fixtureAliasPattern}')`);
-  psql(`DELETE FROM subscription_accounts WHERE account_alias LIKE '${fixtureAliasPattern}'`);
+  const fixtureAccountPredicate = `(account_alias LIKE '${fixtureAliasPattern}' OR account_alias LIKE 'test-bootstrap-%')`;
+  psql(`DELETE FROM run_agent_assignment_pins WHERE account_alias LIKE '${fixtureAliasPattern}' OR account_alias LIKE 'test-bootstrap-%'`);
+  psql(`DELETE FROM run_subscription_account_references WHERE account_id IN (SELECT account_id FROM subscription_accounts WHERE ${fixtureAccountPredicate})`);
+  psql(`DELETE FROM subscription_accounts WHERE ${fixtureAccountPredicate}`);
   psql(`DELETE FROM agent_assignment_versions WHERE assignments::text LIKE '%erwin-assignment-test-%'`);
   const claudeAlias = fixtureAlias('claude');
   const codexAlias = fixtureAlias('codex');

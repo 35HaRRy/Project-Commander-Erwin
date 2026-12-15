@@ -396,6 +396,31 @@ test('recording the same accepted approval decision twice is idempotent for acti
   assert.equal(retried.rounds.length, 1);
 });
 
+
+test('a repeat rejection for the same SHA uses the latest round feedback', async () => {
+  const { rejectedPrApprovalRound } = await import('../dist/pr-approval.js');
+  const round = (number, reason) => ({
+    round: number,
+    revision: headSha,
+    requestedAt: '2026-12-15T20:00:00.000Z',
+    status: 'rejected',
+    evidence: {},
+    decision: {
+      gate: 'pr-approval', revision: headSha, decisionRound: number, actor: 'U123456', action: 'reject', reason,
+      decidedAt: `2026-12-15T20:0${number}:00.000Z`,
+    },
+    invalidatedAt: null,
+    invalidationReason: null,
+  });
+  const record = { rounds: [round(1, 'first feedback'), round(2, 'latest feedback')] };
+  const outcome = {
+    gate: 'pr-approval', revision: headSha, decisionRound: 2, actor: 'U123456', action: 'reject', reason: 'latest feedback',
+    decidedAt: '2026-12-15T20:02:00.000Z',
+  };
+  assert.equal(rejectedPrApprovalRound(record, outcome)?.decision.reason, 'latest feedback');
+  assert.equal(rejectedPrApprovalRound(record, { ...outcome, decisionRound: undefined })?.round, 2);
+});
+
 test('rejection requires a reason and produces a same-branch implementation handoff', async () => {
   const {
     createPrApprovalEvidence,

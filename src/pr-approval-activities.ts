@@ -23,10 +23,10 @@ import {
   invalidatePendingPrApprovalRound,
   latestVerificationHeadSha,
   recordPrApprovalDecision,
+  rejectedPrApprovalRound,
   rejectionHandoff,
   upsertPrApprovalRound,
   type PrApprovalLoopRecord,
-  type PrApprovalRoundRecord,
 } from './pr-approval';
 import { pgPrApprovalStore, type PrApprovalRunRecord } from './pr-approval-store';
 
@@ -64,10 +64,6 @@ function currentActivityContext(): Context | null {
 
 function missingEvidenceDetail(parts: string[]): string {
   return `PR approval evidence is unavailable: ${parts.join(', ')}`;
-}
-
-function rejectedRound(record: PrApprovalLoopRecord, outcome: DecisionOutcome): PrApprovalRoundRecord | null {
-  return record.rounds.find((round) => round.revision === outcome.revision && round.status === 'rejected') ?? null;
 }
 
 export function createPrApprovalActivities(pool: Pool, implementationConfig: VerificationActivityConfig = {}) {
@@ -184,7 +180,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
       if (!approvalRecord || !implementation?.pullRequest || !implementation.branch) {
         return { status: 'unavailable', headSha: null, detail: 'PR approval or implementation state is missing' };
       }
-      const round = rejectedRound(approvalRecord, outcome);
+      const round = rejectedPrApprovalRound(approvalRecord, outcome);
       const reason = round?.decision?.reason ?? outcome.reason;
       if (!round || !reason) {
         return { status: 'not-corrected', headSha: null, detail: 'The rejected PR approval round or its reason is missing' };

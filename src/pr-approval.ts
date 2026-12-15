@@ -222,6 +222,15 @@ function pendingRound(record: PrApprovalLoopRecord, revision: string, decisionRo
   return round;
 }
 
+export function rejectedPrApprovalRound(
+  record: Pick<PrApprovalLoopRecord, 'rounds'>,
+  outcome: DecisionOutcome,
+): PrApprovalRoundRecord | null {
+  return [...record.rounds].reverse().find((round) => round.revision === outcome.revision
+    && round.status === 'rejected'
+    && (outcome.decisionRound === undefined || round.round === outcome.decisionRound)) ?? null;
+}
+
 export function recordPrApprovalDecision(record: PrApprovalLoopRecord, outcome: DecisionOutcome): PrApprovalLoopRecord {
   if (outcome.gate !== prApprovalGate) throw new Error(`Expected a ${prApprovalGate} decision, received ${outcome.gate}`);
   const next = structuredClone(record);

@@ -238,7 +238,7 @@ export function taskPlanArtifactContents(plan: TaskPlan): Record<string, string>
   return {
     'specification.md': `${plan.specification.trim()}\n`,
     'acceptance-criteria.md': `${plan.acceptanceCriteria.map((item) => `- ${item}`).join('\n')}\n`,
-    'subtasks.md': `${plan.subtasks.map((subtask) => `- ${subtask.id}: ${(subtask.files ?? []).join(', ')}`).join('\n')}\n`,
+    'subtasks.md': `\`\`\`json\n${JSON.stringify(plan.subtasks, null, 2)}\n\`\`\`\n`,
     'intended-files.json': `${JSON.stringify(plan.intendedFiles, null, 2)}\n`,
   };
 }

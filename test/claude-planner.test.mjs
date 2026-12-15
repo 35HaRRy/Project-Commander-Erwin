@@ -10,7 +10,7 @@ const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.me
 const plan = {
   specification: '# Plan\n\n## Goal\n\nDo the planned work.\n\n## Scope\n\nScoped.\n\n## Verification\n\nVerified.',
   acceptanceCriteria: ['A validated plan is stored'],
-  subtasks: [{ id: 'implement', files: ['src/feature.ts'] }],
+  subtasks: [{ id: 'implement', files: ['src/feature.ts'], module: 'core', dependsOn: ['setup'], needsSeparateContext: true }],
   intendedFiles: ['src/feature.ts'],
 };
 
@@ -37,7 +37,7 @@ test('Claude Code ACP planner reads project code and writes only scoped plan art
   assert.deepEqual(result.output, plan);
   assert.equal(await readFile(join(cwd, 'specs/PILOT-11/specification.md'), 'utf8'), `${plan.specification}\n`);
   assert.equal(await readFile(join(cwd, 'specs/PILOT-11/acceptance-criteria.md'), 'utf8'), '- A validated plan is stored\n');
-  assert.equal(await readFile(join(cwd, 'specs/PILOT-11/subtasks.md'), 'utf8'), '- implement: src/feature.ts\n');
+  assert.equal(await readFile(join(cwd, 'specs/PILOT-11/subtasks.md'), 'utf8'), '```json\n' + JSON.stringify(plan.subtasks, null, 2) + '\n```\n');
   assert.equal(await readFile(join(cwd, 'specs/PILOT-11/intended-files.json'), 'utf8'), '[\n  "src/feature.ts"\n]\n');
   await assert.rejects(() => stat(join(cwd, 'src/evil.ts')));
 });

@@ -90,7 +90,6 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
   const keys = [
     'CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND', 'IMPLEMENTATION_REPOSITORY_PATH', 'IMPLEMENTATION_WORKSPACE_ROOT',
     'IMPLEMENTATION_GITHUB_REPOSITORY', 'IMPLEMENTATION_GITHUB_BASE_BRANCH',
-    'CODEX_REVIEWER_ACP_COMMAND',
   ];
   if (!keys.some((key) => env[key])) return {};
   const command = nonempty(env.CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND) ?? nonempty(env.CLAUDE_CODE_ACP_COMMAND);

@@ -171,7 +171,10 @@ async function resolveNativePrApprovalDecision(
   let nextReminderAt = Date.now();
   const watcherScope = new CancellationScope();
   const watcher = watcherScope.run(() => watchNativePrApprovalRevision(run, request.revision));
+  let watcherStopped = false;
   const stopWatcher = async () => {
+    if (watcherStopped) return;
+    watcherStopped = true;
     watcherScope.cancel();
     try {
       await watcher;
@@ -183,6 +186,7 @@ async function resolveNativePrApprovalDecision(
     for (;;) {
       const existing = gate.current();
       if (existing) {
+        await stopWatcher();
         await registry.recording(request);
         await condition(allHandlersFinished);
         const validation = await validateNativePrApprovalRevision(run, request.revision);

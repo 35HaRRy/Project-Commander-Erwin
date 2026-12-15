@@ -17,15 +17,26 @@ function sqlString(value) {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
-test('rerunning migration 014 retires active assignments before removing unexecutable catalog rows', () => {
-  const versionId = randomUUID();
+test('rerunning migration 014 removes only unexecutable roles from active assignments', (t) => {
+  const globalVersionId = randomUUID();
+  const projectVersionId = randomUUID();
   const projectKey = `M${randomInt(100_000, 999_999)}`;
-  const assignments = {
-    implementer: { agent: 'codex', model: 'gpt-5.1-codex', accountAlias: 'legacy@example.test' },
-    reviewer: { agent: 'claude-code', model: 'Sonnet', accountAlias: 'legacy@example.test' },
+  const globalAssignments = {
+    planner: { agent: 'claude-code', model: 'Opus', accountAlias: 'legacy-planner@example.test' },
+    implementer: { agent: 'codex', model: 'gpt-5.1-codex', accountAlias: 'legacy-implementer@example.test' },
+    reviewer: { agent: 'codex', model: 'gpt-5.1-codex', accountAlias: 'legacy-reviewer@example.test' },
+  };
+  const projectAssignments = {
+    implementer: { agent: 'claude-code', model: 'Sonnet', accountAlias: 'project-implementer@example.test' },
+    reviewer: { agent: 'codex', model: 'gpt-5.1-codex', accountAlias: 'project-reviewer@example.test' },
   };
   const pullRequest = { url: 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/1', number: 1 };
   const projectPolicy = { confidential: false, permittedProviders: ['anthropic', 'openai'] };
+
+  t.after(() => {
+    psql(`UPDATE agent_assignment_versions SET status = 'superseded', superseded_at = clock_timestamp()
+      WHERE version_id IN ('${globalVersionId}', '${projectVersionId}') AND status = 'active'`);
+  });
 
   psql(`INSERT INTO agent_assignment_decision_options (decision_key, role, agent, model, model_provider, tier, default_rank, execution) VALUES
     ('implementer-codex-gpt-5-1', 'implementer', 'codex', 'gpt-5.1-codex', 'openai', 'top', 90, '{"protocol":"acp","modelConfigId":"model"}'),
@@ -35,13 +46,36 @@ test('rerunning migration 014 retires active assignments before removing unexecu
     version_id, scope_type, project_key, status, assignments, project_policy, pull_request,
     summary, created_by, approved_by, approved_at, activated_at, activated_by
   ) VALUES (
-    '${versionId}', 'project', '${projectKey}', 'active', ${sqlString(JSON.stringify(assignments))}::jsonb,
+    '${globalVersionId}', 'global', NULL, 'active', ${sqlString(JSON.stringify(globalAssignments))}::jsonb,
+    NULL, ${sqlString(JSON.stringify(pullRequest))}::jsonb,
+    'legacy reverse pair migration test', 'migration-test', 'reviewer', clock_timestamp(), clock_timestamp(), 'operator'
+  )`);
+  psql(`INSERT INTO agent_assignment_versions (
+    version_id, scope_type, project_key, status, assignments, project_policy, pull_request,
+    summary, created_by, approved_by, approved_at, activated_at, activated_by
+  ) VALUES (
+    '${projectVersionId}', 'project', '${projectKey}', 'active', ${sqlString(JSON.stringify(projectAssignments))}::jsonb,
     ${sqlString(JSON.stringify(projectPolicy))}::jsonb, ${sqlString(JSON.stringify(pullRequest))}::jsonb,
-    'legacy reverse pair', 'migration-test', 'reviewer', clock_timestamp(), clock_timestamp(), 'operator'
+    'project override migration test', 'migration-test', 'reviewer', clock_timestamp(), clock_timestamp(), 'operator'
   )`);
 
   compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-v', 'ON_ERROR_STOP=1', '-f', '/docker-entrypoint-initdb.d/014-agent-assignments.sql');
 
-  assert.equal(psql(`SELECT status FROM agent_assignment_versions WHERE version_id = '${versionId}'`), 'superseded');
+  const migratedGlobal = JSON.parse(psql(`SELECT jsonb_build_object(
+    'status', status,
+    'assignments', assignments
+  ) FROM agent_assignment_versions WHERE version_id = '${globalVersionId}'`));
+  assert.equal(migratedGlobal.status, 'active');
+  assert.deepEqual(migratedGlobal.assignments, {
+    planner: globalAssignments.planner,
+    reviewer: globalAssignments.reviewer,
+  });
+
+  const migratedProject = JSON.parse(psql(`SELECT jsonb_build_object(
+    'status', status,
+    'assignments', assignments
+  ) FROM agent_assignment_versions WHERE version_id = '${projectVersionId}'`));
+  assert.equal(migratedProject.status, 'active');
+  assert.deepEqual(migratedProject.assignments, projectAssignments);
   assert.equal(psql("SELECT count(*) FROM agent_assignment_decision_options WHERE decision_key IN ('implementer-codex-gpt-5-1', 'reviewer-claude-sonnet')"), '0');
 });

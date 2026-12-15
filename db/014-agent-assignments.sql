@@ -62,25 +62,29 @@ ON CONFLICT (decision_key) DO NOTHING;
 
 -- Older 014 previews offered reverse provider pairs, but Claude reviewer sessions do not
 -- have enforced read-only sandbox metadata and a Codex implementer therefore has no
--- independent executable reviewer. Retire active versions that use those rows before
--- removing the rows, so inheritance falls back instead of stranding active assignments.
+-- independent executable reviewer. Remove only those role overrides from active versions
+-- before removing the rows, preserving unrelated approved overrides such as a global
+-- planner used by projects that already override Implementer and Reviewer.
 WITH removed_options(role, agent, model) AS (
     VALUES
         ('implementer'::text, 'codex'::text, 'gpt-5.1-codex'::text),
         ('reviewer'::text, 'claude-code'::text, 'Sonnet'::text),
         ('reviewer'::text, 'claude-code'::text, 'Opus'::text)
+), affected_versions AS (
+    SELECT versions.version_id, array_agg(DISTINCT removed.role) AS removed_roles
+    FROM agent_assignment_versions versions
+    JOIN removed_options removed
+      ON versions.assignments ? removed.role
+     AND jsonb_typeof(versions.assignments -> removed.role) = 'object'
+     AND versions.assignments -> removed.role ->> 'agent' = removed.agent
+     AND versions.assignments -> removed.role ->> 'model' = removed.model
+    WHERE versions.status = 'active'
+    GROUP BY versions.version_id
 )
 UPDATE agent_assignment_versions versions
-SET status = 'superseded', superseded_at = clock_timestamp()
-WHERE versions.status = 'active'
-  AND EXISTS (
-      SELECT 1
-      FROM removed_options removed
-      WHERE versions.assignments ? removed.role
-        AND jsonb_typeof(versions.assignments -> removed.role) = 'object'
-        AND versions.assignments -> removed.role ->> 'agent' = removed.agent
-        AND versions.assignments -> removed.role ->> 'model' = removed.model
-  );
+SET assignments = versions.assignments - affected_versions.removed_roles
+FROM affected_versions
+WHERE versions.version_id = affected_versions.version_id;
 
 DELETE FROM agent_assignment_decision_options
 WHERE decision_key IN (

@@ -220,12 +220,17 @@ export async function collectCiAssessment(input: {
   sleep?: (ms: number) => Promise<void>;
 }): Promise<VerificationAssessment> {
   const target = input.target ?? { number: 0, url: '', title: '', branch: '' };
-  const headSha = await input.provider.getCurrentHeadSha(target);
   const maxAttempts = input.maxAttempts ?? 10;
   const sleep = input.sleep ?? defaultSleep;
+  let headSha = '';
   let latest: VerificationAssessment | null = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
+      const currentHeadSha = await input.provider.getCurrentHeadSha(target);
+      if (currentHeadSha !== headSha) {
+        headSha = currentHeadSha;
+        latest = null;
+      }
       const observations = await input.provider.listChecks(headSha, target);
       const assessment = assessCiChecks({ headSha, requiredChecks: input.requiredChecks, observations });
       if (assessment.status !== 'retry') return assessment;

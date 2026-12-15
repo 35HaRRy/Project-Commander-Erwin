@@ -365,3 +365,161 @@ test('verification retries resume completed correction rounds and discard incomp
   assert.equal(result.rounds[1].round, 2);
   assert.equal(result.rounds[1].assessment.status, 'passed');
 });
+
+test('CI polling follows a newer PR head instead of accepting results for the replaced head', async () => {
+  const { collectCiAssessment } = await import('../dist/verification.js');
+  let currentHead = 'sha-old';
+  const listedHeads = [];
+  const assessment = await collectCiAssessment({
+    provider: {
+      async getCurrentHeadSha() { return currentHead; },
+      async listChecks(headSha) {
+        listedHeads.push(headSha);
+        if (headSha === 'sha-old') {
+          currentHead = 'sha-new';
+          return passingChecks(headSha).map((check) => ({ ...check, status: 'in_progress', conclusion: null }));
+        }
+        return passingChecks(headSha);
+      },
+    },
+    requiredChecks,
+    maxAttempts: 3,
+    sleep: async () => {},
+  });
+
+  assert.equal(assessment.status, 'passed');
+  assert.equal(assessment.headSha, 'sha-new');
+  assert.deepEqual(listedHeads, ['sha-old', 'sha-new']);
+});
+
+function verificationRow(overrides = {}) {
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  return {
+    workflow_id: 'lead/PILOT-14/1',
+    execution_id: crypto.randomUUID(),
+    mode: 'simulated',
+    status: 'verified',
+    current_round: 2,
+    base_effort: 'medium',
+    pull_request: target(),
+    required_checks: requiredChecks,
+    rounds: [],
+    detail: 'verified in round 2',
+    supervisor_escalation: null,
+    created_at: now,
+    updated_at: now,
+    ...overrides,
+  };
+}
+
+function runIdentity() {
+  return {
+    jiraKey: 'PILOT-14',
+    run: 1,
+    workflowId: 'lead/PILOT-14/1',
+    executionId: crypto.randomUUID(),
+  };
+}
+
+test('a resumed terminal simulated verification still completes its timeline outcome idempotently', async () => {
+  const { createVerificationActivities } = await import('../dist/verification-activities.js');
+  const run = runIdentity();
+  const row = verificationRow({ workflow_id: run.workflowId, execution_id: run.executionId });
+  const queries = [];
+  const pool = {
+    async query(sql, values = []) {
+      queries.push({ sql: String(sql), values });
+      if (String(sql).includes('FROM verification_runs')) return { rows: [row], rowCount: 1 };
+      return { rows: [], rowCount: 1 };
+    },
+  };
+  const activities = createVerificationActivities(pool);
+
+  const result = await activities.runSimulatedVerification(run, 5, { scenario: 'corrected' });
+
+  assert.equal(result.status, 'verified');
+  const outcomes = queries.filter((query) => query.sql.includes('SELECT jira_key, run, workflow_id') && query.values[4] === 'succeeded');
+  assert.equal(outcomes.length, 1);
+});
+
+test('a transient native CI error is retried without first writing a terminal timeline failure', async () => {
+  const { createVerificationActivities } = await import('../dist/verification-activities.js');
+  const { TransientVerificationError } = await import('../dist/verification.js');
+  const run = runIdentity();
+  const implementationRow = {
+    workflow_id: run.workflowId,
+    execution_id: run.executionId,
+    status: 'succeeded',
+    plan_sha256: 'plan-sha',
+    base_ref: 'base-sha',
+    branch: 'pc-erwin/pilot-14/run-1',
+    detail: 'implementation complete',
+    checkpoints: {},
+    dependency: {},
+    model_usage: {},
+    pull_request: { number: 42, url: target().url, title: target().title },
+    created_at: new Date(),
+    updated_at: new Date(),
+  };
+  const queries = [];
+  let verificationStoredRow = null;
+  const pool = {
+    async query(sql, values = []) {
+      const text = String(sql);
+      queries.push({ sql: text, values });
+      if (text.includes('FROM implementation_runs')) return { rows: [implementationRow], rowCount: 1 };
+      if (text.includes('INSERT INTO verification_runs')) {
+        verificationStoredRow = {
+          workflow_id: values[2],
+          execution_id: values[3],
+          mode: values[4],
+          status: values[5],
+          current_round: values[6],
+          base_effort: values[7],
+          pull_request: JSON.parse(values[8]),
+          required_checks: JSON.parse(values[9]),
+          rounds: JSON.parse(values[10]),
+          detail: values[11],
+          supervisor_escalation: JSON.parse(values[12]),
+          created_at: new Date(),
+          updated_at: new Date(),
+        };
+        return { rows: [], rowCount: 1 };
+      }
+      if (text.includes('FROM verification_runs')) {
+        return { rows: verificationStoredRow ? [verificationStoredRow] : [], rowCount: verificationStoredRow ? 1 : 0 };
+      }
+      return { rows: [], rowCount: 1 };
+    },
+  };
+  const originalFetch = globalThis.fetch;
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.fetch = async () => new Response('try later', { status: 503 });
+  globalThis.setTimeout = (callback) => { callback(); return 0; };
+  try {
+    const activities = createVerificationActivities(pool, {
+      command: 'claude-agent-acp',
+      repositoryPath: '/repo',
+      workspaceRoot: '/workspace',
+      github: { repository: 'example/project', baseBranch: 'main', token: 'token', apiUrl: 'https://github.example.test/api' },
+    });
+    await assert.rejects(
+      () => activities.verifyNativeChange(run, 5, undefined, { record: { planSha256: 'plan-sha', plan: { subtasks: [] } } }, 'medium'),
+      (error) => error instanceof TransientVerificationError,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalSetTimeout;
+  }
+
+  const terminalFailures = queries.filter((query) => query.sql.includes('SELECT jira_key, run, workflow_id') && query.values[4] === 'failed');
+  assert.equal(terminalFailures.length, 0);
+});
+
+test('correction ACP environment overrides Claude Code effort while preserving configured values', async () => {
+  const { correctionAcpEnv } = await import('../dist/verification-activities.js');
+  assert.deepEqual(correctionAcpEnv({ EXISTING: '1', CLAUDE_CODE_EFFORT_LEVEL: 'low' }, 'high'), {
+    EXISTING: '1',
+    CLAUDE_CODE_EFFORT_LEVEL: 'high',
+  });
+});

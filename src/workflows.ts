@@ -363,16 +363,6 @@ async function runBudgetedStep(
       }
     }
 
-    if (step === 'verify' && input.verification) {
-      const verification = await runSimulatedVerification(identity, index, input.verification);
-      const verified = verification.status === 'verified';
-      if (!verified && supervisor && verification.supervisorEscalation) {
-        await notifyVerificationEscalation({ run: identity, escalation: verification.supervisorEscalation, supervisor });
-      }
-      await settleStepBudget(identity, index, step, input.budget, scenario, verified ? 'succeeded' : 'failed');
-      return { status: verified ? 'continue' : 'rejected' };
-    }
-
     if (verificationLoopEnabled && step === 'verify' && planning.implementation?.pullRequest) {
       const verification = await verifyNativeChange(
         identity,
@@ -381,14 +371,27 @@ async function runBudgetedStep(
         planning.plan!,
         planning.triageOutcome?.routing.effort ?? 'medium',
       );
-      if (verification.status !== 'unavailable') {
-        const verified = verification.status === 'verified';
-        if (!verified && supervisor && verification.supervisorEscalation) {
-          await notifyVerificationEscalation({ run: identity, escalation: verification.supervisorEscalation, supervisor });
-        }
-        await settleStepBudget(identity, index, step, input.budget, scenario, verified ? 'succeeded' : 'failed');
-        return { status: verified ? 'continue' : 'rejected' };
+      if (verification.status === 'unavailable') {
+        const detail = 'Native CI verification became unavailable after implementation produced a PR';
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        throw ApplicationFailure.nonRetryable(detail, 'CiVerificationUnavailable');
       }
+      const verified = verification.status === 'verified';
+      if (!verified && supervisor && verification.supervisorEscalation) {
+        await notifyVerificationEscalation({ run: identity, escalation: verification.supervisorEscalation, supervisor });
+      }
+      await settleStepBudget(identity, index, step, input.budget, scenario, verified ? 'succeeded' : 'failed');
+      return { status: verified ? 'continue' : 'rejected' };
+    }
+
+    if (step === 'verify' && input.verification) {
+      const verification = await runSimulatedVerification(identity, index, input.verification);
+      const verified = verification.status === 'verified';
+      if (!verified && supervisor && verification.supervisorEscalation) {
+        await notifyVerificationEscalation({ run: identity, escalation: verification.supervisorEscalation, supervisor });
+      }
+      await settleStepBudget(identity, index, step, input.budget, scenario, verified ? 'succeeded' : 'failed');
+      return { status: verified ? 'continue' : 'rejected' };
     }
 
     const output = await simulateStep(identity, index, step, scenario, input.task, input.plan);

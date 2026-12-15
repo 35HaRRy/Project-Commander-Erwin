@@ -45,6 +45,10 @@ function currentActivityContext(): Context | null {
   }
 }
 
+export function correctionAcpEnv(baseEnv: NodeJS.ProcessEnv | undefined, effort: Effort): NodeJS.ProcessEnv {
+  return { ...(baseEnv ?? {}), CLAUDE_CODE_EFFORT_LEVEL: effort };
+}
+
 export function createVerificationActivities(pool: Pool, implementationConfig: VerificationActivityConfig = {}) {
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
@@ -71,7 +75,10 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       };
       try {
         const previous = await verificationStore.read(run);
-        if (previous?.mode === 'simulated' && (previous.status === 'verified' || previous.status === 'blocked')) return previous;
+        if (previous?.mode === 'simulated' && (previous.status === 'verified' || previous.status === 'blocked')) {
+          await recordOutcome(pool, run, index, previous.status === 'verified' ? 'succeeded' : 'failed', previous.detail);
+          return previous;
+        }
         const result = await runSimulatedVerificationScenario({ run, scenario: input.scenario, persist, resume: previous });
         await persist(result);
         await recordOutcome(pool, run, index, result.status === 'verified' ? 'succeeded' : 'failed', result.detail);
@@ -95,7 +102,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       const github = implementationConfig.github;
       if (!command || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
       const implementation = await implementationStore.read(run);
-      if (!implementation?.pullRequest || !implementation.branch || implementation.status !== 'succeeded') {
+      if (!implementation?.pullRequest || !implementation.branch) {
         return { status: 'unavailable' };
       }
       await recordStart(pool, run, index, 'verify', false);
@@ -126,7 +133,10 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       heartbeats.unref();
       try {
         const previous = await verificationStore.read(run);
-        if (previous?.mode === 'native' && (previous.status === 'verified' || previous.status === 'blocked')) return previous;
+        if (previous?.mode === 'native' && (previous.status === 'verified' || previous.status === 'blocked')) {
+          await recordOutcome(pool, run, index, previous.status === 'verified' ? 'succeeded' : 'failed', previous.detail, false);
+          return previous;
+        }
         const result = await runVerificationLoop({
           target,
           baseEffort,
@@ -153,11 +163,11 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
               acp: {
                 command,
                 args: implementationConfig.args,
-                env: implementationConfig.env ?? {},
+                env: correctionAcpEnv(implementationConfig.env, request.effort),
               },
               repositoryPath,
               workspaceRoot,
-              ref: implementationConfig.ref,
+              ref: request.assessment.headSha,
               environmentFile: implementationConfig.environmentFile,
               protectedBranches: implementationConfig.protectedBranches,
               github,
@@ -226,7 +236,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
         await recordOutcome(pool, run, index, result.status === 'verified' ? 'succeeded' : 'failed', result.detail, false);
         return result;
       } catch (error) {
-        if (error instanceof ImplementerCancelledError) throw error;
+        if (error instanceof ImplementerCancelledError || error instanceof TransientVerificationError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         const latest = await verificationStore.read(run).catch(() => null);
         if (latest) {
@@ -243,7 +253,6 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
           }).catch(() => undefined);
         }
         await recordOutcome(pool, run, index, 'failed', `CI verification failed: ${message.slice(0, 500)}`, false);
-        if (error instanceof TransientVerificationError) throw error;
         throw ApplicationFailure.nonRetryable(`CI verification failed: ${message}`, 'CiVerificationFailed');
       } finally {
         clearInterval(heartbeats);

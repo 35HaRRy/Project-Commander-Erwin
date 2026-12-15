@@ -10,11 +10,11 @@ The loop reads both GitHub check runs and commit statuses for the PR head. A che
 
 ## Retry and correction behavior
 
-- Empty, pending, cancelled, timed-out and infrastructure-error results are retried with bounded exponential backoff inside the verification activity (starting at five seconds, capped at one minute, for up to ten assessments by default).
-- GitHub rate limits, network errors and 5xx responses are transient activity errors, so Temporal retries the activity instead of consuming a correction round.
+- Empty, pending, cancelled, timed-out and infrastructure-error results are retried with bounded exponential backoff inside the verification activity (starting at five seconds, capped at one minute, for up to ten assessments by default). Each polling attempt rereads the PR head, so a push during polling restarts assessment on the replacement commit instead of accepting results for the replaced head.
+- GitHub rate limits, network errors and 5xx responses are transient activity errors, so Temporal retries the activity without first writing a terminal Run failure or consuming a correction round.
 - If a current-head result is still missing after polling is exhausted, that check is a permanent verification failure rather than a stale result.
-- A permanent failure creates a handoff that names the failing checks, details, evidence links and the same branch/PR. The Implementer resumes the same branch with empty red/green checkpoints and receives the handoff in its task description.
-- Correction effort is derived from the routed effort and rises by round, capped at `high`. A correction counts only when it creates a new PR head commit.
+- A permanent failure creates a handoff that names the failing checks, details, evidence links and the same branch/PR. The Implementer resumes the same branch with empty red/green checkpoints and receives the handoff in its task description. Its isolated red/green verification uses the failed PR head as the workspace baseline, allowing the existing implementation commit to be corrected.
+- Correction effort is derived from the routed effort and rises by round, capped at `high`; the correction session receives it as `CLAUDE_CODE_EFFORT_LEVEL`. A correction counts only when it creates a new PR head commit.
 - A passing later round moves the Run on to independent review. At round three, the Run is Blocked, the escalation is persisted, and the configured supervisor receives a Slack notification when Slack delivery is configured.
 - If the verification activity is retried after a worker failure, completed correction rounds resume from durable evidence while an incomplete round is reassessed at the current PR head; terminal verified or blocked records are not rerun.
 
@@ -28,7 +28,7 @@ The API exposes the current evidence at:
 GET /runs/:jiraKey/:run/verification
 ```
 
-A `404` means the Run has not entered the verification loop. Simulated records use `mode: "simulated"`; native implementation records use `mode: "native"`.
+A `404` means the Run has not entered the verification loop. Simulated records use `mode: "simulated"`; native implementation records use `mode: "native"`. Simulation fixtures never substitute for GitHub verification once a native implementation PR exists.
 
 ## Local demonstration
 

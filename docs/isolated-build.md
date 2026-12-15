@@ -67,7 +67,7 @@ Command fields are:
 - `network`: `none` (the default) or `allowlist`.
 - `allowHosts`: hostnames or IP literals permitted when `network` is `allowlist`.
 - `allowLocalNetwork`: `true` only when the build explicitly needs a trusted local or private service.
-- `env`: fixed non-secret environment values.
+- `env`: fixed non-secret, single-line environment values.
 - `credentials`: short-lived credential requests described below.
 
 The YAML reader intentionally supports only this configuration shape (nested maps/lists, inline scalar lists, strings, integers and booleans). It is not a general YAML implementation. Anchors, custom tags, multiline documents and other executable configuration features are rejected or treated as invalid input.
@@ -118,7 +118,7 @@ For each unique request PC Erwin invokes the broker with one JSON argument:
 {"name":"npm-readonly","env":"NPM_TOKEN","scopes":["npm:read"],"ttlSeconds":300}
 ```
 
-The broker must print one JSON object:
+The broker must print one JSON object. Values must be single-line because they are transported in the sandbox environment file:
 
 ```json
 {

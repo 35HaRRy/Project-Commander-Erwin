@@ -37,6 +37,7 @@ Development follows a vertical-slice principle: **start with a single task, end-
 - [Register the pilot project](docs/pilot-registration.md) — Local setup and GitHub/Jira readiness checks.
 - [Enable Jira intake](docs/jira-intake.md) — Signed n8n webhook, Run identity and Jira status projection.
 - [Validate agent connections through ACP](docs/agent-connection-validation.md) — Dated Claude Code/Codex capability checks with a harmless sample session.
+- [Run isolated project builds](docs/isolated-build.md) — Reusable worktrees, sandboxed setup/build commands, network and credential restrictions, and evidence records.
 - [Stage 1 Task triage](docs/stage-1-triage.md) — Pinned rule/skill/prompt/routing versions, risk triggers, execution-mode reassessment and retrospective decision log.
 - [Project Brief](docs/PC%20Erwin.md) — full scope, architecture, task lifecycle, roles, routing, budget, memory, and operations.
 - [Architecture Decision Records (ADRs)](docs/architecture/) — rationale behind key system design decisions.

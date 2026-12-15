@@ -1,0 +1,680 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import http from 'node:http';
+
+const image = process.env.ERWIN_TEST_SANDBOX_IMAGE ?? 'erwin-simulation:local';
+
+const environmentScript = `import net from 'node:net';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+
+const mode = process.argv[2];
+const detail = process.argv[3] ?? '';
+if (mode === 'initialize') {
+  appendFileSync('.initialize-count', 'x\\n');
+} else if (mode === 'maintenance') {
+  appendFileSync('.maintenance-count', 'x\\n');
+} else if (mode === 'build') {
+  if (detail === 'fail') {
+    console.log('PREREQUISITE: Dependencies are missing | action: Add npm ci to maintenance and retry the build');
+    console.error('build failed before compilation');
+    process.exit(1);
+  }
+  if (detail === 'slow') {
+    setTimeout(() => {
+      writeFileSync('build-output.txt', 'slow build\\n');
+      console.log('tests: 1 passed');
+    }, 400);
+  } else if (detail === 'network-denied') {
+    const socket = net.connect({ host: '1.1.1.1', port: 443, timeout: 300 });
+    socket.on('connect', () => {
+      console.error('network unexpectedly available');
+      socket.end();
+      process.exit(2);
+    });
+    socket.on('timeout', () => {
+      console.log('network denied');
+      process.exit(1);
+    });
+    socket.on('error', () => {
+      console.log('network denied');
+      process.exit(1);
+    });
+  } else if (detail === 'network-positive' || detail === 'network-connect') {
+    const proxy = new URL(process.env.PC_ERWIN_PROXY ?? '');
+    const socket = net.connect({ host: proxy.hostname, port: Number(proxy.port), timeout: 2000 });
+    let response = '';
+    let tunnelled = false;
+    socket.on('connect', () => {
+      if (detail === 'network-connect') {
+        socket.write('CONNECT 127.0.0.1:18389 HTTP/1.1\\r\\nHost: 127.0.0.1:18389\\r\\n\\r\\n');
+      } else {
+        socket.write('GET http://127.0.0.1:18389/ HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n');
+      }
+    });
+    socket.on('data', (chunk) => {
+      response += chunk;
+      if (detail === 'network-connect' && !tunnelled && response.includes('200 Connection Established')) {
+        tunnelled = true;
+        response = '';
+        socket.write('GET / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n');
+      }
+    });
+    socket.on('error', (error) => {
+      console.error('proxy request failed', error.message);
+      process.exit(1);
+    });
+    socket.on('close', () => {
+      const status = /HTTP\\/1\\.1 (\\d+)/.exec(response)?.[1] ?? 'missing';
+      console.log('proxy status ' + status);
+      if (response.includes('proxied-ok')) {
+        console.log(detail === 'network-connect' ? 'connect tunnel reached' : 'allowlisted network reached');
+        writeFileSync('build-output.txt', 'network build\\n');
+        console.log('tests: 2 passed');
+      } else {
+        console.error('proxy response missing');
+        process.exit(1);
+      }
+    });
+  } else if (detail === 'git-sha256') {
+    if (readFileSync('/pc-erwin-git/config', 'utf8').includes('objectformat = sha256')) {
+      console.log('sha256 git config mounted');
+      console.log('tests: 1 passed');
+    } else {
+      console.error('sha256 git config missing');
+      process.exit(1);
+    }
+  } else if (detail === 'git-metadata') {
+    if (existsSync('/pc-erwin-git/HEAD')
+      && readFileSync('/workspace/.git', 'utf8').includes('/pc-erwin-git')
+      && !process.env.GIT_DIR
+      && !process.env.GIT_WORK_TREE
+      && !readFileSync('/pc-erwin-git/config', 'utf8').includes('fixture@example.test')) {
+      console.log('git metadata mounted');
+      console.log('tests: 1 passed');
+    } else {
+      console.error('git metadata missing');
+      process.exit(1);
+    }
+  } else {
+    writeFileSync('build-output.txt', 'implementation output\\n');
+    console.log('tests: 3 passed');
+    console.log('lint: 0 errors');
+    console.log('build: ok');
+  }
+} else if (mode === 'credential') {
+  if (process.env.FIXTURE_TOKEN === 'fixture-short-token') {
+    console.log('credential present');
+    console.log('leaked token ' + process.env.FIXTURE_TOKEN);
+    console.log('tests: 4 passed');
+  } else {
+    console.error('credential missing or wrong');
+    process.exit(1);
+  }
+}
+`;
+
+function git(cwd, ...args) {
+  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function environmentYaml(buildCommand, { initialize = true, network = '', credentials = '', maintenanceCredentials = '' } = {}) {
+  return `image: ${image}
+${initialize ? `initialize:
+  - name: prepare workspace
+    run: [node, scripts/environment.mjs, initialize]
+    timeoutSeconds: 20
+` : ''}maintenance:
+  - name: refresh project setup
+    run: [node, scripts/environment.mjs, maintenance]
+    timeoutSeconds: 20
+${maintenanceCredentials}knowledge:
+  build:
+    name: project build
+    run: [${buildCommand}]
+    timeoutSeconds: 20
+${network}${credentials}`;
+}
+
+function fixtureProject(t, buildCommand = 'node, scripts/environment.mjs, build', options = {}, gitOptions = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'erwin-isolated-build-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repository = join(root, 'repository');
+  const workspaceRoot = join(root, 'workspaces');
+  mkdirSync(repository, { recursive: true });
+  mkdirSync(join(repository, 'scripts'), { recursive: true });
+  writeFileSync(join(repository, 'scripts', 'environment.mjs'), environmentScript);
+  writeFileSync(join(repository, 'environment.yaml'), environmentYaml(buildCommand, options));
+  git(repository, 'init', '-q', ...(gitOptions.objectFormat ? [`--object-format=${gitOptions.objectFormat}`] : []));
+  git(repository, 'config', 'user.email', 'fixture@example.test');
+  git(repository, 'config', 'user.name', 'Fixture');
+  git(repository, 'add', '.');
+  git(repository, 'commit', '-qm', 'fixture project');
+  return { root, repository, workspaceRoot, head: git(repository, 'rev-parse', 'HEAD').trim() };
+}
+
+async function builder() {
+  return import('../dist/isolated-build.js');
+}
+
+function inputFor(fixture, overrides = {}) {
+  return {
+    repositoryPath: fixture.repository,
+    ref: 'HEAD',
+    jiraKey: 'PILOT-9',
+    run: 1,
+    role: 'implementer',
+    workspaceRoot: fixture.workspaceRoot,
+    ...overrides,
+  };
+}
+
+function lines(path) {
+  return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).length;
+}
+
+test('runs environment setup, maintenance and build in a reusable isolated worktree with recorded evidence', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+
+  const first = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(first.status, 'succeeded', JSON.stringify(first.prerequisites));
+  assert.equal(first.workspace.reused, false);
+  assert.equal(first.workspace.head, fixture.head);
+  assert.equal(first.workspace.isolated, true);
+  assert.deepEqual(first.steps.map((step) => step.phase), ['initialize', 'maintenance', 'build']);
+  assert.equal(first.evidence.summary.testsPassed, 3);
+  assert.match(first.evidence.sha256, /^[a-f0-9]{64}$/);
+  const evidenceText = readFileSync(first.evidence.path, 'utf8');
+  assert.match(evidenceText, /tests: 3 passed/);
+  assert.match(evidenceText, /lint: 0 errors/);
+  assert.equal(statSync(first.evidence.path).mode & 0o777, 0o600);
+  assert.equal(existsSync(join(first.workspace.path, 'build-output.txt')), true);
+  assert.equal(existsSync(join(fixture.repository, 'build-output.txt')), false);
+  assert.equal(lines(join(first.workspace.path, '.initialize-count')), 1);
+  assert.equal(lines(join(first.workspace.path, '.maintenance-count')), 1);
+
+  const second = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(second.status, 'succeeded', JSON.stringify(second.prerequisites));
+  assert.equal(second.workspace.reused, true);
+  assert.equal(second.workspace.path, first.workspace.path);
+  assert.deepEqual(second.steps.map((step) => step.phase), ['maintenance', 'build']);
+  assert.equal(lines(join(first.workspace.path, '.initialize-count')), 1);
+  assert.equal(lines(join(first.workspace.path, '.maintenance-count')), 2);
+});
+
+test('supports repositories using the sha256 object format', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, git-sha256', {}, { objectFormat: 'sha256' });
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  assert.equal(report.workspace.head, fixture.head);
+  assert.equal(report.workspace.head.length, 64);
+});
+
+test('supports hosts that default new git repositories to reftable', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  process.env.GIT_CONFIG_COUNT = '1';
+  process.env.GIT_CONFIG_KEY_0 = 'init.defaultRefFormat';
+  process.env.GIT_CONFIG_VALUE_0 = 'reftable';
+  let report;
+  try {
+    report = await runIsolatedBuild(inputFor(fixture));
+  } finally {
+    delete process.env.GIT_CONFIG_COUNT;
+    delete process.env.GIT_CONFIG_KEY_0;
+    delete process.env.GIT_CONFIG_VALUE_0;
+  }
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  const metadataConfig = readFileSync(join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer', 'git-metadata', 'config'), 'utf8');
+  assert.doesNotMatch(metadataConfig, /refstorage\s*=\s*reftable/);
+});
+
+test('accepts a repository path inside a checkout', async (t) => {
+  const fixture = fixtureProject(t);
+  const nested = join(fixture.repository, 'nested');
+  mkdirSync(nested, { recursive: true });
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture, { repositoryPath: nested }));
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  assert.equal(report.workspace.head, fixture.head);
+});
+
+test('blocks a reused workspace when the requested ref no longer matches its checkout', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  const first = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(first.status, 'succeeded', JSON.stringify(first.prerequisites));
+
+  writeFileSync(join(fixture.repository, 'second-change.txt'), 'new revision\n');
+  git(fixture.repository, 'add', 'second-change.txt');
+  git(fixture.repository, 'commit', '-qm', 'advance fixture revision');
+  const retry = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(retry.status, 'blocked');
+  assert.equal(retry.prerequisites[0].code, 'workspace-ref-mismatch');
+  assert.equal(retry.steps.length, 0);
+});
+
+test('runs initialize again when a missing worktree is recreated', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  const first = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(first.status, 'succeeded', JSON.stringify(first.prerequisites));
+
+  rmSync(first.workspace.path, { recursive: true, force: true });
+  const recreated = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(recreated.status, 'succeeded', JSON.stringify(recreated.prerequisites));
+  assert.equal(recreated.workspace.reused, false);
+  assert.deepEqual(recreated.steps.map((step) => step.phase), ['initialize', 'maintenance', 'build']);
+  assert.equal(lines(join(recreated.workspace.path, '.initialize-count')), 1);
+});
+
+test('reports initialize as not-run when the project has no initialize instructions', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build', { initialize: false });
+  const { runIsolatedBuild } = await builder();
+  const first = await runIsolatedBuild(inputFor(fixture));
+  const second = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(first.status, 'succeeded', JSON.stringify(first.prerequisites));
+  assert.equal(second.status, 'succeeded', JSON.stringify(second.prerequisites));
+  assert.equal(first.environment.initialize, 'not-run');
+  assert.equal(second.environment.initialize, 'not-run');
+});
+
+test('isolates concurrent Runs and refuses simultaneous use of the same workspace', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, slow');
+  const { runIsolatedBuild } = await builder();
+  const firstInput = inputFor(fixture);
+  const firstPromise = runIsolatedBuild(firstInput);
+  const expectedLock = join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer', '.lock');
+  const hasClaim = () => existsSync(expectedLock) && readdirSync(expectedLock).some((entry) => entry.endsWith('.claim'));
+  for (let i = 0; i < 50 && !hasClaim(); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(hasClaim(), true);
+
+  const conflicting = await runIsolatedBuild(firstInput);
+  assert.equal(conflicting.status, 'blocked');
+  assert.ok(conflicting.prerequisites.some((item) => item.code === 'workspace-busy'));
+
+  const independent = await runIsolatedBuild(inputFor(fixture, { run: 2 }));
+  assert.equal(independent.status, 'succeeded', JSON.stringify(independent.prerequisites));
+  const first = await firstPromise;
+  assert.equal(first.status, 'succeeded', JSON.stringify(first.prerequisites));
+  assert.notEqual(first.workspace.path, independent.workspace.path);
+});
+
+test('re-runs initialize when project setup instructions change in a reused workspace', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  const first = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(first.status, 'succeeded', JSON.stringify(first.prerequisites));
+  writeFileSync(join(first.workspace.path, 'environment.yaml'), environmentYaml('node, scripts/environment.mjs, build', {
+    initialize: false,
+  }).replace('maintenance:', `initialize:
+  - name: changed setup
+    run: [node, scripts/environment.mjs, initialize, changed]
+    timeoutSeconds: 20
+maintenance:`));
+
+  const second = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(second.status, 'succeeded', JSON.stringify(second.prerequisites));
+  assert.deepEqual(second.steps.map((step) => step.phase), ['initialize', 'maintenance', 'build']);
+});
+
+test('rejects environment files outside the project worktree', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  const first = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(first.status, 'succeeded', JSON.stringify(first.prerequisites));
+  writeFileSync(join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer', 'environment.yaml'), environmentYaml('node, scripts/environment.mjs, build'));
+
+  const report = await runIsolatedBuild(inputFor(fixture, { environmentFile: '../environment.yaml' }));
+  assert.equal(report.status, 'blocked');
+  assert.equal(report.prerequisites[0].code, 'environment-config-invalid');
+  assert.equal(report.steps.length, 0);
+});
+
+test('rejects credentials that replace sandbox runtime or proxy controls', async (t) => {
+  const credentials = `    credentials:
+      - name: path-token
+        env: PATH
+        scopes: [fixture:read]
+        ttlSeconds: 300
+`;
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, credential', { credentials });
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(report.status, 'blocked');
+  assert.equal(report.prerequisites[0].code, 'environment-config-invalid');
+  assert.match(report.prerequisites[0].detail, /must not replace sandbox runtime or proxy controls/);
+  assert.equal(report.steps.length, 0);
+});
+
+test('recovers a stale workspace lock left by an interrupted build', async (t) => {
+  const fixture = fixtureProject(t);
+  const workspaceBase = join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer');
+  mkdirSync(join(workspaceBase, '.lock'), { recursive: true });
+  writeFileSync(join(workspaceBase, '.lock', 'interrupted.claim'), JSON.stringify({ pid: 99999999, createdAt: new Date().toISOString() }));
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  assert.equal(existsSync(join(workspaceBase, '.lock')), false);
+});
+
+test('mounts git metadata read-only inside the sandbox for repository-aware build commands', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, git-metadata');
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites) + readFileSync(report.evidence.path, 'utf8'));
+  assert.match(readFileSync(report.evidence.path, 'utf8'), /git metadata mounted/);
+});
+
+test('limits sandbox git metadata to objects reachable from the requested revision', async (t) => {
+  const fixture = fixtureProject(t);
+  writeFileSync(join(fixture.repository, 'unselected-work.txt'), 'unselected work\n');
+  git(fixture.repository, 'add', 'unselected-work.txt');
+  git(fixture.repository, 'stash', 'push', '-qm', 'unselected work');
+  const stashCommit = git(fixture.repository, 'rev-parse', 'stash@{0}').trim();
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  const metadata = join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer', 'git-metadata');
+  assert.equal(existsSync(join(metadata, 'HEAD')), true);
+  const copiedStash = spawnSync('git', ['--git-dir', metadata, 'cat-file', '-e', stashCommit], { encoding: 'utf8' });
+  assert.notEqual(copiedStash.status, 0, 'unselected stash objects must not be visible inside the sandbox metadata');
+});
+
+test('denies commands outside the role permission policy before they execute', async (t) => {
+  const fixture = fixtureProject(t, 'sh, -c, echo forbidden');
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(report.status, 'blocked');
+  assert.ok(report.prerequisites.some((item) => item.code === 'command-denied'));
+  assert.equal(report.steps.length, 0);
+  assert.equal(existsSync(join(report.workspace.path, 'build-output.txt')), false);
+});
+
+test('denies network egress by default and permits only the configured allowlist through the sandbox proxy', async (t) => {
+  const deniedFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, network-denied');
+  const { runIsolatedBuild } = await builder();
+  const denied = await runIsolatedBuild(inputFor(deniedFixture));
+  assert.equal(denied.status, 'failed');
+  assert.match(readFileSync(denied.evidence.path, 'utf8'), /network denied/);
+
+  const server = http.createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/plain' });
+    response.end('proxied-ok');
+  });
+  await new Promise((resolve) => server.listen(18389, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const network = `    network: allowlist
+    allowHosts: [127.0.0.1]
+    allowLocalNetwork: true
+`;
+  const allowedFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, network-positive', { network });
+  const allowed = await runIsolatedBuild(inputFor(allowedFixture));
+  assert.equal(allowed.status, 'succeeded', JSON.stringify(allowed.prerequisites) + readFileSync(allowed.evidence.path, 'utf8'));
+  assert.match(readFileSync(allowed.evidence.path, 'utf8'), /allowlisted network reached/);
+
+  const localDeniedNetwork = `    network: allowlist
+    allowHosts: [127.0.0.1]
+`;
+  const localDeniedFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, network-positive', { network: localDeniedNetwork });
+  const localDenied = await runIsolatedBuild(inputFor(localDeniedFixture));
+  assert.equal(localDenied.status, 'failed');
+  assert.match(readFileSync(localDenied.evidence.path, 'utf8'), /proxy status 403/);
+
+  const connectFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, network-connect', { network });
+  const connect = await runIsolatedBuild(inputFor(connectFixture));
+  assert.equal(connect.status, 'succeeded', JSON.stringify(connect.prerequisites) + readFileSync(connect.evidence.path, 'utf8'));
+  assert.match(readFileSync(connect.evidence.path, 'utf8'), /connect tunnel reached/);
+});
+
+test('mounts the workspace read-only for the reviewer role', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture, { role: 'reviewer' }));
+
+  assert.equal(report.status, 'failed');
+  assert.match(readFileSync(report.evidence.path, 'utf8'), /read-only|EROFS|permission denied/i);
+});
+
+test('refreshes narrowly scoped short-lived credentials for each command and redacts them from evidence', async (t) => {
+  const credentials = `    credentials:
+      - name: fixture-token
+        env: FIXTURE_TOKEN
+        scopes: [fixture:read]
+        ttlSeconds: 300
+`;
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, credential', { credentials });
+  const { runIsolatedBuild } = await builder();
+  const requests = [];
+  const report = await runIsolatedBuild(inputFor(fixture), {
+    credentialBroker: async (request) => {
+      requests.push(request);
+      return {
+        env: { FIXTURE_TOKEN: 'fixture-short-token' },
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        scopes: ['fixture:read'],
+      };
+    },
+  });
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites) + readFileSync(report.evidence.path, 'utf8'));
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].name, 'fixture-token');
+  assert.deepEqual(requests[0].scopes, ['fixture:read']);
+  assert.match(readFileSync(report.evidence.path, 'utf8'), /credential present/);
+  assert.doesNotMatch(JSON.stringify(report), /fixture-short-token/);
+  assert.doesNotMatch(readFileSync(report.evidence.path, 'utf8'), /fixture-short-token/);
+});
+
+test('refreshes credentials again at the start of each credentialed step', async (t) => {
+  const credentialBlock = `    credentials:
+      - name: fixture-token
+        env: FIXTURE_TOKEN
+        scopes: [fixture:read]
+        ttlSeconds: 300
+`;
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, credential', {
+    credentials: credentialBlock,
+    maintenanceCredentials: credentialBlock,
+  });
+  const { runIsolatedBuild } = await builder();
+  const requests = [];
+  const report = await runIsolatedBuild(inputFor(fixture), {
+    credentialBroker: async (request) => {
+      requests.push({ ...request, sequence: requests.length });
+      return {
+        env: { FIXTURE_TOKEN: 'fixture-short-token' },
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        scopes: ['fixture:read'],
+      };
+    },
+  });
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.map((request) => request.name), ['fixture-token', 'fixture-token']);
+  assert.doesNotMatch(JSON.stringify(report), /fixture-short-token/);
+});
+
+test('blocks the step when credential refresh fails, expires or exceeds the approved scope', async (t) => {
+  const credentials = `    credentials:
+      - name: fixture-token
+        env: FIXTURE_TOKEN
+        scopes: [fixture:read]
+        ttlSeconds: 300
+`;
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, credential', { credentials });
+  const { runIsolatedBuild } = await builder();
+
+  for (const [name, broker, code] of [
+    ['refresh failure', async () => { throw new Error('broker unavailable'); }, 'credential-refresh-failed'],
+    ['expired credential', async () => ({
+      env: { FIXTURE_TOKEN: 'x' }, expiresAt: new Date(Date.now() - 1000).toISOString(), scopes: ['fixture:read'],
+    }), 'credential-refresh-failed'],
+    ['broad scope', async () => ({
+      env: { FIXTURE_TOKEN: 'x' }, expiresAt: new Date(Date.now() + 60_000).toISOString(), scopes: ['fixture:read', 'fixture:write'],
+    }), 'credential-scope-denied'],
+  ]) {
+    const report = await runIsolatedBuild(inputFor(fixture, { run: name === 'refresh failure' ? 10 : name === 'expired credential' ? 11 : 12 }), {
+      credentialBroker: broker,
+    });
+    assert.equal(report.status, 'blocked', name);
+    assert.ok(report.prerequisites.some((item) => item.code === code), `${name}: ${JSON.stringify(report.prerequisites)}`);
+    assert.equal(report.steps.some((step) => step.phase === 'build'), false);
+  }
+});
+
+test('reports a failed build with actionable prerequisite guidance and preserved output evidence', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, fail');
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(report.status, 'failed');
+  assert.equal(report.failure.step, 'build');
+  assert.equal(report.failure.exitCode, 1);
+  assert.ok(report.prerequisites.some((item) =>
+    item.code === 'build-prerequisite'
+    && /Dependencies are missing/.test(item.detail)
+    && /Add npm ci to maintenance/.test(item.action)));
+  const evidence = readFileSync(report.evidence.path, 'utf8');
+  assert.match(evidence, /build failed before compilation/);
+  assert.match(evidence, /Dependencies are missing/);
+
+  writeFileSync(join(report.workspace.path, 'environment.yaml'), environmentYaml('node, scripts/environment.mjs, build'));
+  const retry = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(retry.status, 'succeeded', JSON.stringify(retry.prerequisites));
+  assert.deepEqual(retry.steps.map((step) => step.phase), ['maintenance', 'build']);
+  assert.equal(lines(join(report.workspace.path, '.initialize-count')), 1);
+});
+
+test('blocks before starting when the sandbox isolation prerequisite is unavailable', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture), { dockerBinary: 'definitely-missing-docker' });
+
+  assert.equal(report.status, 'blocked');
+  assert.ok(report.prerequisites.some((item) => item.code === 'docker-unavailable'));
+  assert.ok(report.prerequisites.some((item) => /Install or start Docker/.test(item.action)));
+  assert.equal(report.steps.length, 0);
+});
+
+test('cleanup removes the dedicated worktree and workspace artifacts when explicitly requested', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture, { cleanup: true }));
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  assert.equal(report.workspace.removed, true);
+  assert.equal(existsSync(report.workspace.path), false);
+  assert.equal(existsSync(join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer')), false);
+  assert.deepEqual(readdirSync(fixture.workspaceRoot), []);
+});
+
+test('CLI runs a build request, atomically writes the report and exits nonzero for a failed build', async (t) => {
+  const fixture = fixtureProject(t);
+  const cli = new URL('../dist/run-isolated-build.js', import.meta.url);
+  const requestPath = join(fixture.root, 'request.json');
+  const reportPath = join(fixture.root, 'report.json');
+  writeFileSync(requestPath, JSON.stringify(inputFor(fixture)));
+
+  const succeeded = spawnSync(process.execPath, [cli.pathname, requestPath, reportPath], { encoding: 'utf8' });
+  assert.equal(succeeded.status, 0, succeeded.stderr + succeeded.stdout);
+  const output = JSON.parse(succeeded.stdout);
+  assert.equal(output.build, 'completed');
+  assert.equal(output.record.status, 'succeeded');
+  assert.deepEqual(JSON.parse(readFileSync(reportPath, 'utf8')), output.record);
+
+  const failedFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, fail');
+  writeFileSync(requestPath, JSON.stringify(inputFor(failedFixture)));
+  const failed = spawnSync(process.execPath, [cli.pathname, requestPath, reportPath], { encoding: 'utf8' });
+  assert.equal(failed.status, 1, failed.stderr + failed.stdout);
+  assert.equal(JSON.parse(failed.stdout).record.status, 'failed');
+
+  const aliased = spawnSync(process.execPath, [cli.pathname, requestPath, requestPath], { encoding: 'utf8' });
+  assert.equal(aliased.status, 2);
+  assert.match(aliased.stderr, /use different files/);
+});
+
+test('CLI does not copy broker stderr secrets into blocked build evidence', async (t) => {
+  const credentials = `    credentials:
+      - name: fixture-token
+        env: FIXTURE_TOKEN
+        scopes: [fixture:read]
+        ttlSeconds: 300
+`;
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, credential', { credentials });
+  const brokerPath = join(fixture.root, 'broken-broker.mjs');
+  writeFileSync(brokerPath, `console.error('upstream rejected fixture-secret-stderr');
+process.exit(1);
+`);
+  chmodSync(brokerPath, 0o700);
+  const cli = new URL('../dist/run-isolated-build.js', import.meta.url);
+  const requestPath = join(fixture.root, 'request.json');
+  const reportPath = join(fixture.root, 'report.json');
+  writeFileSync(requestPath, JSON.stringify(inputFor(fixture)));
+
+  const run = spawnSync(process.execPath, [cli.pathname, requestPath, reportPath], {
+    encoding: 'utf8',
+    env: { ...process.env, PC_ERWIN_CREDENTIAL_BROKER_COMMAND: `${process.execPath} ${brokerPath}` },
+  });
+  assert.equal(run.status, 1, run.stderr + run.stdout);
+  const record = JSON.parse(readFileSync(reportPath, 'utf8'));
+  assert.equal(record.prerequisites[0].code, 'credential-refresh-failed');
+  assert.doesNotMatch(JSON.stringify(record), /fixture-secret-stderr/);
+  assert.doesNotMatch(readFileSync(record.evidence.path, 'utf8'), /fixture-secret-stderr/);
+});
+
+test('CLI refreshes credentials through the configured broker command without writing secret material', async (t) => {
+  const credentials = `    credentials:
+      - name: fixture-token
+        env: FIXTURE_TOKEN
+        scopes: [fixture:read]
+        ttlSeconds: 300
+`;
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, credential', { credentials });
+  const brokerPath = join(fixture.root, 'broker.mjs');
+  writeFileSync(brokerPath, `const request = JSON.parse(process.argv[2]);
+if (request.name !== 'fixture-token') process.exit(3);
+console.log(JSON.stringify({
+  env: { FIXTURE_TOKEN: 'fixture-short-token' },
+  expiresAt: new Date(Date.now() + 120000).toISOString(),
+  scopes: ['fixture:read'],
+}));
+`);
+  chmodSync(brokerPath, 0o700);
+  const cli = new URL('../dist/run-isolated-build.js', import.meta.url);
+  const requestPath = join(fixture.root, 'request.json');
+  const reportPath = join(fixture.root, 'report.json');
+  writeFileSync(requestPath, JSON.stringify(inputFor(fixture)));
+
+  const run = spawnSync(process.execPath, [cli.pathname, requestPath, reportPath], {
+    encoding: 'utf8',
+    env: { ...process.env, PC_ERWIN_CREDENTIAL_BROKER_COMMAND: `${process.execPath} ${brokerPath}` },
+  });
+  assert.equal(run.status, 0, run.stderr + run.stdout);
+  assert.equal(JSON.parse(run.stdout).record.status, 'succeeded');
+  assert.doesNotMatch(readFileSync(reportPath, 'utf8'), /fixture-short-token/);
+});

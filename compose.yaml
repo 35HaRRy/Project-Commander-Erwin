@@ -15,6 +15,7 @@ services:
       - ./db/006-budgets.sql:/docker-entrypoint-initdb.d/006-budgets.sql:ro
       - ./db/007-clarity-task-plans.sql:/docker-entrypoint-initdb.d/007-clarity-task-plans.sql:ro
       - ./db/008-run-cancellation.sql:/docker-entrypoint-initdb.d/008-run-cancellation.sql:ro
+      - ./db/009-native-implementation.sql:/docker-entrypoint-initdb.d/009-native-implementation.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s
@@ -46,6 +47,23 @@ services:
     environment:
       TEMPORAL_ADDRESS: temporal:7233
       DATABASE_URL: postgresql://event_writer:local-event-writer@postgres:5432/erwin
+      PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-http://127.0.0.1:3000}
+      CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND: ${CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND:-}
+      CLAUDE_CODE_IMPLEMENTER_ACP_ARGS: ${CLAUDE_CODE_IMPLEMENTER_ACP_ARGS:-}
+      CLAUDE_CODE_IMPLEMENTER_ACP_ENV: ${CLAUDE_CODE_IMPLEMENTER_ACP_ENV:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      IMPLEMENTATION_REPOSITORY_PATH: ${IMPLEMENTATION_REPOSITORY_PATH:-}
+      IMPLEMENTATION_WORKSPACE_ROOT: ${IMPLEMENTATION_WORKSPACE_ROOT:-}
+      IMPLEMENTATION_REF: ${IMPLEMENTATION_REF:-}
+      IMPLEMENTATION_ENVIRONMENT_FILE: ${IMPLEMENTATION_ENVIRONMENT_FILE:-}
+      IMPLEMENTATION_PROTECTED_BRANCHES: ${IMPLEMENTATION_PROTECTED_BRANCHES:-}
+      IMPLEMENTATION_GITHUB_REPOSITORY: ${IMPLEMENTATION_GITHUB_REPOSITORY:-}
+      IMPLEMENTATION_GITHUB_BASE_BRANCH: ${IMPLEMENTATION_GITHUB_BASE_BRANCH:-}
+      IMPLEMENTATION_GITHUB_API_URL: ${IMPLEMENTATION_GITHUB_API_URL:-}
+      IMPLEMENTATION_GITHUB_PUSH_REMOTE: ${IMPLEMENTATION_GITHUB_PUSH_REMOTE:-}
+      PC_ERWIN_CREDENTIAL_BROKER_COMMAND: ${PC_ERWIN_CREDENTIAL_BROKER_COMMAND:-}
+      GH_TOKEN: ${GH_TOKEN:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
     depends_on:
       temporal:
         condition: service_healthy

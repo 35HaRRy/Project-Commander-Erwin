@@ -12,6 +12,7 @@ import {
 import type { createJiraActivities } from './jira-activities';
 import type { ReadinessAssessment } from './readiness';
 import type { TriageOutcome } from './triage';
+import type { DependencyChange } from './implementation-store';
 
 const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -26,6 +27,12 @@ const { cleanupCancelledRun, cleanupFailedRunArtifacts } = proxyActivities<Retur
 
 const { failTaskPlan, finishTaskPlan, produceTaskPlan } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '5 minutes',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { failNativeImplementation, implementNativeChange } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 minutes',
+  heartbeatTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
@@ -222,6 +229,22 @@ function planApprovalRequest(
   };
 }
 
+function dependencyApprovalRequest(
+  identity: RunIdentity,
+  revision: string,
+  dependencies: DependencyChange[],
+  evidenceBaseUrl: string | undefined,
+): DecisionRequest {
+  const names = dependencies.map((item) => `${item.name} (${item.manifest})`).join(', ');
+  return {
+    gate: 'dependency-approval',
+    revision,
+    reason: `Native implementation added new dependencies: ${names}. Approval is required before they are committed.`,
+    evidenceUrl: `${decisionEvidenceBase(evidenceBaseUrl)}/runs/${encodeURIComponent(identity.jiraKey)}/${identity.run}/implementation`,
+    actions: ['approve', 'reject'],
+  };
+}
+
 async function runBudgetedStep(
   input: Simulation,
   identity: RunIdentity,
@@ -230,6 +253,7 @@ async function runBudgetedStep(
   supervisor: string | undefined,
   registry: ReturnType<typeof installDecisionHandler>,
   planningEnabled: boolean,
+  nativeImplementationEnabled: boolean,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
 ): Promise<StepExecution> {
@@ -285,6 +309,44 @@ async function runBudgetedStep(
       };
     }
 
+    if (scenario === 'success' && planningEnabled && nativeImplementationEnabled && step === 'implement' && planning.plan?.reassessment.mode === 'native') {
+      let implementation = await implementNativeChange(identity, index, input.task, planning.plan);
+      if (implementation.status !== 'unavailable') {
+        if (implementation.status === 'dependency-approval-required') {
+          const fingerprint = implementation.dependency.fingerprint;
+          if (!fingerprint) {
+            const detail = 'Native implementation requested dependency approval without a dependency fingerprint';
+            await failNativeImplementation(identity, index, detail);
+            throw ApplicationFailure.nonRetryable(detail, 'DependencyApprovalFingerprintMissing');
+          }
+          if (!supervisor) {
+            const detail = 'New dependencies require human approval, but no supervisor is configured';
+            await failNativeImplementation(identity, index, detail);
+            throw ApplicationFailure.nonRetryable(detail, 'DependencyApprovalSupervisorUnavailable');
+          }
+          const approval = await resolveHumanDecision(
+            identity,
+            dependencyApprovalRequest(identity, fingerprint, implementation.dependency.newDependencies ?? [], evidenceBaseUrl),
+            supervisor,
+            registry,
+          );
+          implementation = await implementNativeChange(identity, index, input.task, planning.plan, approval);
+        }
+        if (implementation.status === 'dependency-approval-required') {
+          const detail = 'Native implementation still requires dependency approval after the recorded decision';
+          await failNativeImplementation(identity, index, detail);
+          throw ApplicationFailure.nonRetryable(detail, 'DependencyApprovalInvalid');
+        }
+        if (implementation.status === 'unavailable') {
+          const detail = 'Native implementation became unavailable during dependency approval';
+          await failNativeImplementation(identity, index, detail);
+          throw ApplicationFailure.nonRetryable(detail, 'NativeImplementationUnavailable');
+        }
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        return { status: implementation.status === 'rejected' ? 'rejected' : 'continue' };
+      }
+    }
+
     const output = await simulateStep(identity, index, step, scenario, input.task, input.plan);
     await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
     return { status: 'continue', triageOutcome: output?.triageOutcome };
@@ -318,6 +380,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const registry = installDecisionHandler(identity);
   const budgeted = patched('task-step-budget-reservations');
   const planningEnabled = patched('clarity-gate-and-task-planning');
+  const nativeImplementationEnabled = patched('native-implementation-pilot');
   const planning: PlanningState = {};
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -327,7 +390,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       currentStepNumber = stepNumber;
       currentStep = step;
       const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, planning, evidenceBaseUrl)
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, planning, evidenceBaseUrl)
         : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;

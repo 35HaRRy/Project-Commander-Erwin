@@ -48,6 +48,8 @@ docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
   -f /docker-entrypoint-initdb.d/006-budgets.sql
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
   -f /docker-entrypoint-initdb.d/008-run-cancellation.sql
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
+  -f /docker-entrypoint-initdb.d/009-native-implementation.sql
 ```
 
 ## Cancel a Run or stop all workflows

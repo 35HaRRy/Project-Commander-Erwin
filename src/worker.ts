@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { Pool } from 'pg';
-import { createActivities, type PlannerActivityConfig } from './activities';
+import { createActivities, type ImplementationActivityConfig, type PlannerActivityConfig } from './activities';
 import { taskQueue } from './contracts';
 import { decisionStore } from './decision-store';
 import { createJiraActivities } from './jira-activities';
@@ -46,6 +46,72 @@ function slackActivities({ N8N_DECISION_URL, N8N_DECISION_TOKEN }: NodeJS.Proces
   return createSlackActivities({ url: url.href, token: N8N_DECISION_TOKEN });
 }
 
+function nonempty(value: string | undefined): string | undefined {
+  return value?.trim() ? value : undefined;
+}
+
+function jsonStringArray(value: string | undefined, name: string): string[] {
+  if (!value) return [];
+  const parsed = JSON.parse(value) as unknown;
+  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
+    throw new Error(`${name} must be a JSON array of strings.`);
+  }
+  return parsed;
+}
+
+function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityConfig {
+  const keys = [
+    'CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND', 'IMPLEMENTATION_REPOSITORY_PATH', 'IMPLEMENTATION_WORKSPACE_ROOT',
+    'IMPLEMENTATION_GITHUB_REPOSITORY', 'IMPLEMENTATION_GITHUB_BASE_BRANCH',
+  ];
+  if (!keys.some((key) => env[key])) return {};
+  const command = nonempty(env.CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND) ?? nonempty(env.CLAUDE_CODE_ACP_COMMAND);
+  const repositoryPath = nonempty(env.IMPLEMENTATION_REPOSITORY_PATH);
+  const workspaceRoot = nonempty(env.IMPLEMENTATION_WORKSPACE_ROOT);
+  const repository = nonempty(env.IMPLEMENTATION_GITHUB_REPOSITORY);
+  const baseBranch = nonempty(env.IMPLEMENTATION_GITHUB_BASE_BRANCH);
+  const token = nonempty(env.GH_TOKEN) ?? nonempty(env.GITHUB_TOKEN);
+  if (!command || !repositoryPath || !workspaceRoot || !repository || !baseBranch || !token
+    || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+    throw new Error('Native implementation requires CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND, IMPLEMENTATION_REPOSITORY_PATH, IMPLEMENTATION_WORKSPACE_ROOT, IMPLEMENTATION_GITHUB_REPOSITORY, IMPLEMENTATION_GITHUB_BASE_BRANCH and GH_TOKEN or GITHUB_TOKEN.');
+  }
+  const args = jsonStringArray(
+    nonempty(env.CLAUDE_CODE_IMPLEMENTER_ACP_ARGS) ?? nonempty(env.CLAUDE_CODE_ACP_ARGS),
+    'CLAUDE_CODE_IMPLEMENTER_ACP_ARGS',
+  );
+  const childEnv: NodeJS.ProcessEnv = {
+    PATH: env.PATH ?? '',
+    HOME: env.HOME ?? '/tmp',
+  };
+  const envNames = nonempty(env.CLAUDE_CODE_IMPLEMENTER_ACP_ENV) ?? nonempty(env.CLAUDE_CODE_ACP_ENV) ?? '';
+  for (const key of envNames.split(',').map((item) => item.trim()).filter(Boolean)) {
+    if (!/^[A-Z][A-Z0-9_]{0,99}$/.test(key)) throw new Error(`Invalid implementation ACP environment entry ${key}.`);
+    if (env[key] !== undefined) childEnv[key] = env[key];
+  }
+  const protectedBranches = env.IMPLEMENTATION_PROTECTED_BRANCHES
+    ? jsonStringArray(env.IMPLEMENTATION_PROTECTED_BRANCHES, 'IMPLEMENTATION_PROTECTED_BRANCHES')
+    : [baseBranch];
+  return {
+    command,
+    args,
+    env: childEnv,
+    repositoryPath,
+    workspaceRoot,
+    ref: nonempty(env.IMPLEMENTATION_REF),
+    environmentFile: nonempty(env.IMPLEMENTATION_ENVIRONMENT_FILE),
+    protectedBranches,
+    github: {
+      repository,
+      baseBranch,
+      token,
+      apiUrl: nonempty(env.IMPLEMENTATION_GITHUB_API_URL),
+      pushRemote: nonempty(env.IMPLEMENTATION_GITHUB_PUSH_REMOTE),
+    },
+    evidenceBaseUrl: nonempty(env.PC_ERWIN_PUBLIC_API_URL),
+    credentialBrokerCommand: nonempty(env.PC_ERWIN_CREDENTIAL_BROKER_COMMAND),
+  };
+}
+
 function plannerConfig(env: NodeJS.ProcessEnv): PlannerActivityConfig {
   const command = env.CLAUDE_CODE_ACP_COMMAND;
   if (!command) return {};
@@ -87,7 +153,7 @@ async function main() {
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       activities: {
-        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env)),
+        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementationConfig(process.env)),
         ...jiraActivities(pool, process.env), recordHumanDecision,
         ...slackActivities(process.env),
       },

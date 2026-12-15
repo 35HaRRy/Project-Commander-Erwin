@@ -1,74 +1,12 @@
-import { spawn } from 'node:child_process';
 import { Pool } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
-  isolatedBuildRoles, runIsolatedBuild, type CredentialMaterial, type CredentialRequest, type IsolatedBuildInput,
+  isolatedBuildRoles, runIsolatedBuild, type IsolatedBuildInput,
 } from './isolated-build.js';
 import { pgCancellationStore } from './cancellation-store.js';
-
-function splitCommandLine(value: string): string[] {
-  const parts: string[] = [];
-  let current = '';
-  let quote: 'single' | 'double' | null = null;
-  for (let i = 0; i < value.length; i++) {
-    const char = value[i];
-    if (quote === 'double' && char === '\\') {
-      current += value[i + 1] ?? '';
-      i++;
-    } else if (quote === 'double' && char === '"') {
-      quote = null;
-    } else if (quote === 'single' && char === "'") {
-      quote = null;
-    } else if (!quote && char === '"') {
-      quote = 'double';
-    } else if (!quote && char === "'") {
-      quote = 'single';
-    } else if (!quote && /\s/.test(char)) {
-      if (current) {
-        parts.push(current);
-        current = '';
-      }
-    } else {
-      current += char;
-    }
-  }
-  if (quote) throw new Error('PC_ERWIN_CREDENTIAL_BROKER_COMMAND has an unterminated quote.');
-  if (current) parts.push(current);
-  return parts;
-}
-
-async function invokeBroker(commandLine: string, request: CredentialRequest): Promise<CredentialMaterial> {
-  const [command, ...args] = splitCommandLine(commandLine);
-  if (!command) throw new Error('PC_ERWIN_CREDENTIAL_BROKER_COMMAND is empty.');
-  return new Promise((resolvePromise, reject) => {
-    const child = spawn(command, [...args, JSON.stringify(request)], { stdio: ['ignore', 'pipe', 'ignore'] });
-    let stdout = '';
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error('The credential broker timed out.'));
-    }, 15_000);
-    timer.unref();
-    child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
-    child.on('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (code !== 0) {
-        reject(new Error(`The credential broker exited ${code}; broker stderr is intentionally not recorded.`));
-        return;
-      }
-      try {
-        resolvePromise(JSON.parse(stdout) as CredentialMaterial);
-      } catch {
-        reject(new Error('The credential broker did not return a JSON object.'));
-      }
-    });
-  });
-}
+import { invokeCredentialBroker } from './credential-broker.js';
 
 async function pathsAlias(left: string, right: string): Promise<boolean> {
   if (resolve(left) === resolve(right)) return true;
@@ -127,7 +65,7 @@ async function main() {
   try {
     const cancellationStore = artifactPool ? pgCancellationStore(artifactPool) : null;
     record = await runIsolatedBuild(parseInput(input), {
-      credentialBroker: brokerCommand ? (request) => invokeBroker(brokerCommand, request) : undefined,
+      credentialBroker: brokerCommand ? (request) => invokeCredentialBroker(brokerCommand, request) : undefined,
       artifactRegistrar: cancellationStore
         ? (artifact) => cancellationStore.registerRunArtifact(
           artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail,

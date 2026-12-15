@@ -19,6 +19,9 @@ import {
   writeTaskPlanArtifacts,
 } from './claude-planner';
 import type { ExecutionModeDecision, TriageOutcome } from './triage';
+import { runNativeImplementation, type ImplementationGitHubConfig, type NativeImplementationResult } from './implementation';
+import { ImplementerCancelledError } from './claude-implementer';
+import { pgImplementationStore } from './implementation-store';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -62,6 +65,20 @@ export interface PlannerActivityConfig {
   env?: NodeJS.ProcessEnv;
 }
 
+export interface ImplementationActivityConfig {
+  command?: string;
+  args?: string[];
+  env?: NodeJS.ProcessEnv;
+  repositoryPath?: string;
+  workspaceRoot?: string;
+  ref?: string;
+  environmentFile?: string;
+  protectedBranches?: string[];
+  github?: ImplementationGitHubConfig;
+  evidenceBaseUrl?: string;
+  credentialBrokerCommand?: string;
+}
+
 export interface ProducedTaskPlan {
   record: TaskPlanRecord;
   reassessment: ExecutionModeDecision;
@@ -71,11 +88,13 @@ export function createActivities(
   pool: Pool,
   getCurrentBundle: () => Stage1Bundle | Promise<Stage1Bundle> = () => defaultStage1Bundle(),
   plannerConfig: PlannerActivityConfig = {},
+  implementationConfig: ImplementationActivityConfig = {},
 ) {
   const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
   const budgetStore = pgBudgetStore(pool);
   const planStore = pgTaskPlanStore(pool);
   const cancellationStore = pgCancellationStore(pool);
+  const implementationStore = pgImplementationStore(pool);
   return {
     async cleanupCancelledRun(
       run: RunIdentity,
@@ -214,6 +233,132 @@ export function createActivities(
     },
     async failTaskPlan(run: RunIdentity, index: number, detail: string) {
       await recordOutcome(pool, run, index, 'failed', detail);
+    },
+    async implementNativeChange(
+      run: RunIdentity,
+      index: number,
+      task: SimulatedTaskInput | undefined,
+      produced: ProducedTaskPlan,
+      dependencyApproval?: DecisionOutcome,
+    ): Promise<NativeImplementationResult | { status: 'unavailable' }> {
+      const command = implementationConfig.command;
+      const repositoryPath = implementationConfig.repositoryPath;
+      const workspaceRoot = implementationConfig.workspaceRoot;
+      const github = implementationConfig.github;
+      if (!command || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
+      await recordStart(pool, run, index, 'implement', false);
+      const existing = await implementationStore.read(run);
+      const activity = currentActivityContext();
+      const heartbeats = setInterval(() => activity?.heartbeat('Claude Code implementation'), 1_000);
+      heartbeats.unref();
+      try {
+        const result = await runNativeImplementation({
+          run,
+          task,
+          plan: produced.record,
+          acp: {
+            command,
+            args: implementationConfig.args,
+            env: implementationConfig.env ?? {},
+          },
+          repositoryPath,
+          workspaceRoot,
+          ref: implementationConfig.ref,
+          environmentFile: implementationConfig.environmentFile,
+          protectedBranches: implementationConfig.protectedBranches,
+          github,
+          evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
+          credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+          dependencyApproval,
+          cancellationSignal: activity?.cancellationSignal,
+          resume: existing ? {
+            branch: existing.branch,
+            baseRef: existing.baseRef,
+            checkpoints: existing.checkpoints,
+            dependency: existing.dependency,
+            modelUsage: existing.modelUsage,
+            pullRequest: existing.pullRequest,
+          } : undefined,
+        }, {
+          artifactRegistrar: async (artifact) => {
+            await cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail);
+          },
+          onCheckpoint: async (checkpoint, state) => {
+            const latest = await implementationStore.read(run);
+            await implementationStore.save(run, {
+              status: 'in-progress',
+              planSha256: produced.record.planSha256,
+              baseRef: state.baseRef,
+              branch: state.branch,
+              detail: `${checkpoint.phase} TDD checkpoint recorded: ${checkpoint.status}`,
+              checkpoints: { ...(latest?.checkpoints ?? {}), ...state.checkpoints },
+              dependency: latest?.dependency ?? {},
+              modelUsage: { ...(latest?.modelUsage ?? {}), ...state.modelUsage },
+              pullRequest: latest?.pullRequest ?? null,
+            });
+          },
+        });
+        if (result.status === 'succeeded') {
+          await cancellationStore.registerRunArtifact(run, 'branch', result.branch, { commitSha: result.commitSha });
+          if (result.pullRequest) {
+            await cancellationStore.registerRunArtifact(run, 'pull-request', result.pullRequest.url, {
+              number: result.pullRequest.number,
+              title: result.pullRequest.title,
+            });
+          }
+        }
+        await implementationStore.save(run, {
+          status: result.status,
+          planSha256: produced.record.planSha256,
+          baseRef: result.baseRef,
+          branch: result.branch,
+          detail: result.detail,
+          checkpoints: result.checkpoints,
+          dependency: result.dependency,
+          modelUsage: result.modelUsage,
+          pullRequest: result.pullRequest,
+        });
+        if (result.status === 'succeeded') await recordOutcome(pool, run, index, 'succeeded', result.detail, false);
+        if (result.status === 'rejected') await recordOutcome(pool, run, index, 'rejected', result.detail, false);
+        return result;
+      } catch (error) {
+        if (error instanceof ImplementerCancelledError) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        const detail = `Native implementation failed: ${message.slice(0, 500)}`;
+        const latest = await implementationStore.read(run).catch(() => null);
+        await implementationStore.save(run, {
+          status: 'failed',
+          planSha256: produced.record.planSha256,
+          baseRef: latest?.baseRef ?? existing?.baseRef ?? null,
+          branch: latest?.branch ?? existing?.branch ?? null,
+          detail,
+          checkpoints: latest?.checkpoints ?? existing?.checkpoints ?? {},
+          dependency: latest?.dependency ?? existing?.dependency ?? {},
+          modelUsage: latest?.modelUsage ?? existing?.modelUsage ?? {},
+          pullRequest: latest?.pullRequest ?? existing?.pullRequest ?? null,
+        }).catch(() => undefined);
+        await recordOutcome(pool, run, index, 'failed', detail, false);
+        throw ApplicationFailure.nonRetryable(detail, 'NativeImplementationFailed');
+      } finally {
+        clearInterval(heartbeats);
+      }
+    },
+    async failNativeImplementation(run: RunIdentity, index: number, detail: string) {
+      const latest = await implementationStore.read(run);
+      if (latest) {
+        await implementationStore.save(run, {
+          status: 'failed',
+          planSha256: latest.planSha256,
+          baseRef: latest.baseRef,
+          branch: latest.branch,
+          detail,
+          checkpoints: latest.checkpoints,
+          dependency: latest.dependency,
+          modelUsage: latest.modelUsage,
+          pullRequest: latest.pullRequest,
+        });
+      }
+      await recordOutcome(pool, run, index, 'failed', detail, false);
     },
     async finishTaskPlan(
       run: RunIdentity,

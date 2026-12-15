@@ -23,6 +23,19 @@ if (mode === 'initialize') {
     console.error('build failed before compilation');
     process.exit(1);
   }
+  if (detail === 'test-fail') {
+    console.log('ℹ fail 1');
+    process.exit(1);
+  }
+  if (detail === 'tap-fail') {
+    console.log('# fail 1');
+    process.exit(1);
+  }
+  if (detail === 'tap-pass-then-fail') {
+    console.log('# fail 0');
+    console.log('# fail 1');
+    process.exit(1);
+  }
   if (detail === 'slow') {
     setTimeout(() => {
       writeFileSync('build-output.txt', 'slow build\\n');
@@ -570,6 +583,7 @@ test('reports a failed build with actionable prerequisite guidance and preserved
   const evidence = readFileSync(report.evidence.path, 'utf8');
   assert.match(evidence, /build failed before compilation/);
   assert.match(evidence, /Dependencies are missing/);
+  assert.equal(report.evidence.summary.testsFailed, null);
 
   writeFileSync(join(report.workspace.path, 'environment.yaml'), environmentYaml('node, scripts/environment.mjs, build'));
   const retry = await runIsolatedBuild(inputFor(fixture));
@@ -599,6 +613,32 @@ test('cleanup removes the dedicated worktree and workspace artifacts when explic
   assert.equal(existsSync(report.workspace.path), false);
   assert.equal(existsSync(join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer')), false);
   assert.deepEqual(readdirSync(fixture.workspaceRoot), []);
+});
+
+
+test('parses a failing test count separately from an infrastructure build failure', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, test-fail');
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(report.status, 'failed');
+  assert.equal(report.failure.step, 'build');
+  assert.equal(report.evidence.summary.testsFailed, 1);
+});
+
+test('parses Node TAP failing test counts', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, tap-fail');
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(report.status, 'failed');
+  assert.equal(report.evidence.summary.testsFailed, 1);
+});
+
+test('does not mask a later TAP failure after a passing suite', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, tap-pass-then-fail');
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(report.status, 'failed');
+  assert.equal(report.evidence.summary.testsFailed, 1);
 });
 
 test('CLI runs a build request, atomically writes the report and exits nonzero for a failed build', async (t) => {

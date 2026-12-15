@@ -133,6 +133,49 @@ function handle(message) {
   if (message.method === 'session/prompt') {
     const sessionId = message.params.sessionId;
     if (profile === 'planner-hang') return;
+    if (profile.startsWith('implementer')) {
+      const promptText = message.params.prompt?.map((part) => part.text ?? '').join('\n') ?? '';
+      const phase = promptText.includes('red TDD phase') ? 'red' : 'green';
+      let config = {};
+      try {
+        config = JSON.parse(process.env.FAKE_ACP_IMPLEMENTATION ?? '{}')[phase] ?? {};
+      } catch {
+        config = {};
+      }
+      const writes = [...(config.writes ?? [])];
+      if (profile === 'implementer-outside-scope') writes.push({ path: 'src/evil.ts', content: 'outside scope' });
+      if (profile === 'implementer-git-metadata') writes.push({ path: '.git', content: 'controlled metadata' });
+      const finish = () => {
+        sessionUpdate(sessionId, {
+          sessionUpdate: 'usage_update',
+          used: phase === 'red' ? 64 : 160,
+          size: 200000,
+          cost: { amount: phase === 'red' ? 0.0005 : 0.0012, currency: 'USD' },
+        });
+        sessionUpdate(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: config.text ?? `${phase} phase complete` },
+        });
+        result(message.id, { stopReason: 'end_turn' });
+      };
+      const fail = (text) => rpcError(message.id, -32000, text);
+      const writeNext = (index) => {
+        if (index >= writes.length) {
+          finish();
+          return;
+        }
+        const item = writes[index];
+        sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
+          path: `${process.cwd()}/${item.path}`,
+          content: item.content,
+        }, (reply) => {
+          if (reply.error) fail(`implementer host rejected ${item.path}: ${reply.error.message}`);
+          else writeNext(index + 1);
+        });
+      };
+      writeNext(0);
+      return;
+    }
     if (profile === 'planner') {
       const finish = () => {
         sessionUpdate(sessionId, {

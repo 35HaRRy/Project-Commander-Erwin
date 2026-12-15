@@ -40,6 +40,7 @@ Development follows a vertical-slice principle: **start with a single task, end-
 - [Run isolated project builds](docs/isolated-build.md) — Reusable worktrees, sandboxed setup/build commands, network and credential restrictions, and evidence records.
 - [Stage 1 Task triage](docs/stage-1-triage.md) — Pinned rule/skill/prompt/routing versions, risk triggers, execution-mode reassessment and retrospective decision log.
 - [Clarity gate and Task planning](docs/clarity-task-planning.md) — readiness decisions, Slack grilling, constrained Claude Code plans and risk plan approval.
+- [Native implementation pilot](docs/native-implementation.md) — red/green TDD checkpoints, role permissions, dependency approval, budget settlement and traceable PR evidence.
 - [Project Brief](docs/PC%20Erwin.md) — full scope, architecture, task lifecycle, roles, routing, budget, memory, and operations.
 - [Architecture Decision Records (ADRs)](docs/architecture/) — rationale behind key system design decisions.
 - [Detailed Roadmap (TR)](docs/02-pc-erwin-yol-haritasi.md) — phase-by-phase breakdown, exit criteria, and estimated timeline.

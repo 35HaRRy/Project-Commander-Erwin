@@ -53,7 +53,7 @@ export interface CredentialMaterial {
 
 export interface IsolatedRunArtifact {
   run: { jiraKey: string; run: number };
-  artifactType: 'worktree';
+  artifactType: 'worktree' | 'branch' | 'pull-request';
   artifactKey: string;
   detail: Record<string, unknown>;
 }
@@ -103,7 +103,7 @@ export interface IsolatedBuildReport {
     maintenance: 'run' | 'not-run';
   };
   steps: StepEvidence[];
-  evidence: { path: string; sha256: string; summary: { testsPassed: number | null } };
+  evidence: { path: string; sha256: string; summary: { testsPassed: number | null; testsFailed: number | null } };
   prerequisites: Prerequisite[];
   failure: null | { step: string; exitCode: number | null; detail: string };
 }
@@ -769,6 +769,51 @@ async function docker(dockerBinary: string, args: string[], timeoutMs = 15_000):
   return runProcess(dockerBinary, args, { timeoutMs, maxOutput: 100_000 });
 }
 
+interface ProxyNetworkBinding {
+  host: string;
+  disconnect: () => Promise<void>;
+}
+
+async function proxyNetworkBinding(
+  dockerBinary: string,
+  networkName: string,
+  gateway: string,
+): Promise<ProxyNetworkBinding> {
+  const hostBinding = { host: gateway, disconnect: async () => undefined };
+  if (!(await pathExists('/.dockerenv'))) return hostBinding;
+  const containerName = process.env.HOSTNAME;
+  if (!containerName) return hostBinding;
+  const self = await docker(dockerBinary, ['inspect', containerName]);
+  if (self.code !== 0) return hostBinding;
+  let containerId: string | undefined;
+  try {
+    containerId = (JSON.parse(self.stdout) as { Id?: string }[])[0]?.Id;
+  } catch {
+    return hostBinding;
+  }
+  if (!containerId) return hostBinding;
+  const connected = await docker(dockerBinary, ['network', 'connect', networkName, containerId]);
+  if (connected.code !== 0) {
+    throw new Error(`Docker could not connect the worker to the sandbox network: ${connected.stderr.trim() || connected.stdout.trim()}`);
+  }
+  const disconnect = async () => {
+    await docker(dockerBinary, ['network', 'disconnect', '-f', networkName, containerId]).catch(() => undefined);
+  };
+  try {
+    const inspected = await docker(dockerBinary, ['network', 'inspect', networkName]);
+    if (inspected.code !== 0) throw new Error(inspected.stderr.trim() || 'Docker network inspection failed.');
+    const information = JSON.parse(inspected.stdout) as {
+      Containers?: Record<string, { IPv4Address?: string }>;
+    }[];
+    const address = information[0]?.Containers?.[containerId]?.IPv4Address?.split('/')[0];
+    if (!address) throw new Error('Docker did not assign the worker an address on the sandbox network.');
+    return { host: address, disconnect };
+  } catch (error) {
+    await disconnect();
+    throw error;
+  }
+}
+
 async function prepareNetwork(
   dockerBinary: string,
   command: EnvironmentCommand,
@@ -784,14 +829,16 @@ async function prepareNetwork(
     throw new Error(`Docker could not create an internal sandbox network: ${created.stderr.trim() || created.stdout.trim()}`);
   }
   let proxy: EgressProxy | undefined;
+  let binding: ProxyNetworkBinding | undefined;
   try {
     const inspected = await docker(dockerBinary, ['network', 'inspect', networkName]);
     if (inspected.code !== 0) throw new Error(inspected.stderr.trim() || 'Docker network inspection failed.');
     const information = JSON.parse(inspected.stdout) as { IPAM?: { Config?: { Gateway?: string }[] } }[];
     const gateway = information[0]?.IPAM?.Config?.[0]?.Gateway;
     if (!gateway) throw new Error('Docker did not provide a sandbox network gateway.');
-    proxy = await startEgressProxy(gateway, command.allowHosts, command.allowLocalNetwork);
-    const proxyUrl = `http://${gateway}:${proxy.port}`;
+    binding = await proxyNetworkBinding(dockerBinary, networkName, gateway);
+    proxy = await startEgressProxy(binding.host, command.allowHosts, command.allowLocalNetwork);
+    const proxyUrl = `http://${binding.host}:${proxy.port}`;
     return {
       dockerArgs: ['--network', networkName],
       env: {
@@ -805,11 +852,13 @@ async function prepareNetwork(
       },
       close: async () => {
         await proxy?.close();
+        await binding?.disconnect();
         await docker(dockerBinary, ['network', 'rm', networkName]).catch(() => undefined);
       },
     };
   } catch (error) {
     await proxy?.close();
+    await binding?.disconnect();
     await docker(dockerBinary, ['network', 'rm', networkName]).catch(() => undefined);
     throw error;
   }
@@ -860,7 +909,7 @@ async function pathExists(path: string): Promise<boolean> {
 }
 
 async function git(repositoryPath: string, args: string[]): Promise<ProcessResult> {
-  return runProcess('git', ['-C', repositoryPath, ...args], { timeoutMs: 20_000, maxOutput: 100_000 });
+  return runProcess('git', ['-c', `safe.directory=${resolve(repositoryPath)}`, '-C', repositoryPath, ...args], { timeoutMs: 20_000, maxOutput: 100_000 });
 }
 
 class WorkspaceRefMismatchError extends Error {}
@@ -882,11 +931,18 @@ async function prepareGitMetadata(repositoryPath: string, worktree: string, head
   }
   const sourceRepository = commonDirResult.stdout.trim();
   const temporary = `${metadataDirectory}.${process.pid}.${randomUUID()}.tmp`;
+  const safeGitConfig = `${temporary}.gitconfig`;
   await rm(temporary, { recursive: true, force: true }).catch(() => undefined);
+  await rm(safeGitConfig, { force: true }).catch(() => undefined);
   try {
-    const init = await runProcess('git', ['-c', 'init.defaultRefFormat=files', 'init', '-q', '--bare', `--object-format=${objectFormat}`, temporary], { timeoutMs: 20_000, maxOutput: 20_000 });
+    for (const directory of new Set([resolve(repositoryPath), sourceRepository])) {
+      const configured = await runProcess('git', ['config', '--file', safeGitConfig, '--add', 'safe.directory', directory], { timeoutMs: 20_000, maxOutput: 20_000 });
+      if (configured.code !== 0) throw new Error(`git safe-directory preparation failed: ${configured.stderr.trim() || configured.stdout.trim()}`);
+    }
+    const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: safeGitConfig };
+    const init = await runProcess('git', ['-c', 'init.defaultRefFormat=files', 'init', '-q', '--bare', `--object-format=${objectFormat}`, temporary], { env: gitEnv, timeoutMs: 20_000, maxOutput: 20_000 });
     if (init.code !== 0) throw new Error(`git metadata initialization failed: ${init.stderr.trim() || init.stdout.trim()}`);
-    const fetch = await runProcess('git', ['--git-dir', temporary, 'fetch', '-q', '--depth=1', '--no-tags', sourceRepository, head], { timeoutMs: 60_000, maxOutput: 50_000 });
+    const fetch = await runProcess('git', ['--git-dir', temporary, 'fetch', '-q', '--depth=1', '--no-tags', sourceRepository, head], { env: gitEnv, timeoutMs: 60_000, maxOutput: 50_000 });
     if (fetch.code !== 0) throw new Error(`git metadata fetch failed: ${fetch.stderr.trim() || fetch.stdout.trim()}`);
     const updateRef = await runProcess('git', ['--git-dir', temporary, 'update-ref', 'refs/heads/pc-erwin-build', 'FETCH_HEAD'], { timeoutMs: 20_000, maxOutput: 20_000 });
     const symbolicRef = updateRef.code === 0
@@ -907,7 +963,10 @@ async function prepareGitMetadata(repositoryPath: string, worktree: string, head
     return { directory: metadataDirectory, containerGitDir: '/pc-erwin-git' };
   } catch (error) {
     await rm(temporary, { recursive: true, force: true }).catch(() => undefined);
+    await rm(safeGitConfig, { force: true }).catch(() => undefined);
     throw error;
+  } finally {
+    await rm(safeGitConfig, { force: true }).catch(() => undefined);
   }
 }
 
@@ -1136,8 +1195,8 @@ async function runSandboxedCommand(
       const envHandle = await open(envFile, 'r');
       await rm(envFile, { force: true });
       let result: ProcessResult;
+      const gitDirFile = join(dirname(worktree), `.sandbox-gitdir-${randomUUID()}`);
       try {
-        const gitDirFile = join(envDirectory, 'gitdir');
         await writeFile(gitDirFile, `gitdir: ${gitMetadata.containerGitDir}\n`, { encoding: 'utf8', mode: 0o600 });
         const dockerArgs = [
           'run', '--rm', '--init', '--pull', 'never', '--name', containerName,
@@ -1162,6 +1221,7 @@ async function runSandboxedCommand(
         });
       } finally {
         await envHandle.close().catch(() => undefined);
+        await rm(gitDirFile, { force: true }).catch(() => undefined);
       }
       const stdout = redact(result.stdout, secrets).slice(-8_000);
       const stderr = redact(result.stderr, secrets).slice(-8_000);
@@ -1205,7 +1265,7 @@ function emptyReport(input: IsolatedBuildInput, role: IsolatedBuildRole, paths: 
     },
     environment: { image: null, initialize: 'not-run', maintenance: 'not-run' },
     steps: [],
-    evidence: { path: '', sha256: '', summary: { testsPassed: null } },
+    evidence: { path: '', sha256: '', summary: { testsPassed: null, testsFailed: null } },
     prerequisites: [],
     failure: null,
   };
@@ -1237,6 +1297,16 @@ async function finalizeEvidence(
       testsPassed: (() => {
         const build = report.steps.findLast((step) => step.phase === 'build');
         const match = /(?:tests:\s*)?(\d+)\s+(?:tests\s+)?passed/i.exec(build?.stdout ?? '');
+        return match ? Number(match[1]) : null;
+      })(),
+      testsFailed: (() => {
+        const build = report.steps.findLast((step) => step.phase === 'build');
+        const output = `${build?.stdout ?? ''}\n${build?.stderr ?? ''}`;
+        const tapFailures = [...output.matchAll(/(?:^|\n)\s*(?:(?:ℹ|#)\s*)?fail\s+(\d+)\s*(?=\n|$)/g)]
+          .map((match) => Number(match[1]));
+        if (tapFailures.length) return Math.max(...tapFailures);
+        const match = /(\d+)\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/i.exec(output)
+          ?? /(?:failures?|failed)\s*[:=]\s*(\d+)\b/i.exec(output);
         return match ? Number(match[1]) : null;
       })(),
     },

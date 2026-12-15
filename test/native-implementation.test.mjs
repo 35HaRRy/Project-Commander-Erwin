@@ -1,0 +1,467 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+
+const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
+
+function git(cwd, args) {
+  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+}
+
+async function repository() {
+  const root = await mkdtemp(join(tmpdir(), 'erwin-native-repo-'));
+  execFileSync('git', ['init', '-q', '-b', 'master', root]);
+  execFileSync('git', ['-C', root, 'config', 'user.name', 'PC Erwin Test']);
+  execFileSync('git', ['-C', root, 'config', 'user.email', 'erwin@example.test']);
+  await mkdir(join(root, 'src'));
+  await mkdir(join(root, 'test'));
+  await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'native-fixture', dependencies: {} }, null, 2) + '\n');
+  await writeFile(join(root, 'src/feature.js'), 'export function feature() { return false; }\n');
+  await writeFile(join(root, 'test/feature.test.js'), '// placeholder\n');
+  execFileSync('git', ['-C', root, 'add', '.']);
+  execFileSync('git', ['-C', root, 'commit', '-q', '-m', 'initial']);
+  return root;
+}
+
+function planRecord(intendedFiles) {
+  return {
+    jiraKey: 'PILOT-13',
+    run: 1,
+    workflowId: 'lead/PILOT-13/1',
+    executionId: crypto.randomUUID(),
+    plannerAgent: 'claude-code',
+    plannerMode: 'simulated',
+    planSha256: 'a'.repeat(64),
+    plan: {
+      specification: '# Plan\n\n## Goal\n\nMake the feature true.\n\n## Scope\n\nSmall.\n\n## Verification\n\nTest passes.',
+      acceptanceCriteria: ['The feature returns true and its test passes'],
+      subtasks: [{ id: 'implement', files: intendedFiles }],
+      intendedFiles,
+    },
+    appliedStandards: {
+      requiredSpecificationSections: ['Goal', 'Scope', 'Verification'],
+      plannerInstructions: ['Use TDD'],
+    },
+    clarity: { status: 'complete', action: null, answer: null },
+    writeScope: [],
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function inputFor(repo, workspaceRoot, implementationConfig, overrides = {}) {
+  return {
+    run: {
+      jiraKey: 'PILOT-13',
+      run: 1,
+      workflowId: 'lead/PILOT-13/1',
+      executionId: crypto.randomUUID(),
+    },
+    task: {
+      title: 'Make the feature true',
+      description: 'A low-risk pilot change',
+      acceptanceCriteria: ['The feature returns true and its test passes'],
+      project: { permittedProviders: ['anthropic'] },
+    },
+    plan: planRecord(['src/feature.js', 'test/feature.test.js']),
+    acp: {
+      command: process.execPath,
+      args: [fixture, implementationConfig.profile ?? 'implementer'],
+      env: {
+        ...process.env,
+        FAKE_ACP_IMPLEMENTATION: JSON.stringify(implementationConfig),
+      },
+    },
+    repositoryPath: repo,
+    workspaceRoot,
+    ref: 'master',
+    protectedBranches: ['master'],
+    github: {
+      repository: 'example/pilot',
+      baseBranch: 'master',
+      token: 'fake-token',
+    },
+    evidenceBaseUrl: 'https://erwin.example.test',
+    ...overrides,
+  };
+}
+
+function verification() {
+  const calls = [];
+  return {
+    calls,
+    async runner(phase) {
+      calls.push(phase);
+      return phase === 'red'
+        ? { status: 'failed', evidencePath: `/evidence/${phase}.json`, evidenceSha256: `${phase}-sha`, testsPassed: 0, testsFailed: 1, detail: '1 failing test' }
+        : { status: 'succeeded', evidencePath: `/evidence/${phase}.json`, evidenceSha256: `${phase}-sha`, testsPassed: 1, testsFailed: 0, detail: '1 passed' };
+    },
+  };
+}
+
+function prClient(overrides = {}) {
+  const state = { created: [], createAttempts: 0, findAttempts: 0, ...overrides };
+  return {
+    state,
+    client: {
+      async findPullRequestForHead() {
+        state.findAttempts++;
+        return state.created[0] ?? null;
+      },
+      async createPullRequest(input) {
+        state.createAttempts++;
+        if (!state.created.length) {
+          state.created.push({ number: 42, url: 'https://github.test/example/pilot/pull/42', title: input.title, body: input.body });
+        }
+        if (state.failAfterCreate) throw new Error('response lost after GitHub created the PR');
+        return state.created[0];
+      },
+    },
+  };
+}
+
+const writes = {
+  red: {
+    writes: [{
+      path: 'test/feature.test.js',
+      content: 'import assert from "node:assert/strict";\nimport { feature } from "../src/feature.js";\nassert.equal(feature(), true);\n',
+    }],
+    text: 'wrote a failing feature test',
+  },
+  green: {
+    writes: [{ path: 'src/feature.js', content: 'export function feature() { return true; }\n' }],
+    text: 'implemented the feature',
+  },
+};
+
+test('native implementer records red and green TDD checkpoints, model usage and one traceable PR', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const verify = verification();
+  const pr = prClient();
+  const result = await runNativeImplementation(inputFor(repo, workspaceRoot, writes), {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  });
+
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(verify.calls, ['red', 'green']);
+  assert.equal(result.checkpoints.red.status, 'failing-test-observed');
+  assert.equal(result.checkpoints.red.evidenceSha256, 'red-sha');
+  assert.equal(result.checkpoints.green.status, 'passing-test-observed');
+  assert.equal(result.modelUsage.status, 'recorded');
+  assert.equal(result.modelUsage.latestContextTokens, 160);
+  assert.equal(result.modelUsage.contextWindowTokens, 200000);
+  assert.equal(result.modelUsage.costUsd, 0.0012);
+  assert.equal(result.pullRequest.number, 42);
+  assert.equal(pr.state.createAttempts, 1);
+  assert.match(pr.state.created[0].body, /Implementation evidence: https:\/\/erwin\.example\.test\/runs\/PILOT-13\/1\/implementation/);
+  assert.match(pr.state.created[0].body, /Red TDD checkpoint: failing-test-observed/);
+  assert.match(result.branch, /^pc-erwin\/pilot-13\/run-1$/);
+  const head = git(result.workspace, ['rev-parse', 'HEAD']);
+  const master = git(repo, ['rev-parse', 'master']);
+  assert.notEqual(head, master);
+  assert.equal(git(result.workspace, ['show', '--format=%s', '--no-patch', 'HEAD']), 'Implement PILOT-13 pilot task');
+});
+
+test('lost GitHub PR creation response recovers the existing single PR instead of duplicating it', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const verify = verification();
+  const pr = prClient({ failAfterCreate: true });
+  const result = await runNativeImplementation(inputFor(repo, workspaceRoot, writes), {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  });
+
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.pullRequest.number, 42);
+  assert.equal(pr.state.createAttempts, 1);
+  assert.equal(pr.state.created.length, 1);
+  assert.ok(pr.state.findAttempts >= 2);
+});
+
+test('a retry after commit and PR creation recovers the existing PR without repeating TDD or duplicating it', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const verify = verification();
+  const pr = prClient();
+  const input = inputFor(repo, workspaceRoot, writes);
+  const first = await runNativeImplementation(input, {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  });
+  assert.equal(first.status, 'succeeded');
+
+  const retried = await runNativeImplementation({
+    ...input,
+    resume: {
+      branch: first.branch,
+      checkpoints: first.checkpoints,
+      dependency: first.dependency,
+      modelUsage: first.modelUsage,
+      pullRequest: null,
+    },
+  }, {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  });
+
+  assert.equal(retried.status, 'succeeded');
+  assert.equal(retried.pullRequest.number, 42);
+  assert.deepEqual(verify.calls, ['red', 'green']);
+  assert.equal(pr.state.createAttempts, 1);
+  assert.equal(pr.state.created.length, 1);
+});
+
+test('a new dependency requires human approval before commit and PR creation', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const verify = verification();
+  const pr = prClient();
+  const dependencyWrites = {
+    red: writes.red,
+    green: {
+      writes: [
+        ...writes.green.writes,
+        {
+          path: 'package.json',
+          content: JSON.stringify({ name: 'native-fixture', dependencies: { 'left-pad': '1.3.0' } }, null, 2) + '\n',
+        },
+      ],
+      text: 'implemented with a dependency',
+    },
+  };
+  const input = inputFor(repo, workspaceRoot, dependencyWrites);
+  input.plan = planRecord(['src/feature.js', 'test/feature.test.js', 'package.json']);
+
+  const first = await runNativeImplementation(input, {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  });
+  assert.equal(first.status, 'dependency-approval-required');
+  assert.equal(first.dependency.newDependencies.length, 1);
+  assert.equal(first.dependency.newDependencies[0].name, 'left-pad');
+  assert.equal(pr.state.createAttempts, 0);
+
+  const approved = await runNativeImplementation({
+    ...input,
+    dependencyApproval: {
+      actor: 'supervisor',
+      action: 'approve',
+      gate: 'dependency-approval',
+      revision: first.dependency.fingerprint,
+      decidedAt: new Date().toISOString(),
+    },
+    resume: first,
+  }, {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  });
+  assert.equal(approved.status, 'succeeded');
+  assert.equal(approved.pullRequest.number, 42);
+  assert.equal(pr.state.createAttempts, 1);
+  assert.equal(approved.dependency.approval.actor, 'supervisor');
+});
+
+
+test('dependency approval resumes against the pinned base after the base branch advances', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const verify = verification();
+  const pr = prClient();
+  const dependencyWrites = {
+    red: writes.red,
+    green: {
+      writes: [
+        ...writes.green.writes,
+        {
+          path: 'package.json',
+          content: JSON.stringify({ name: 'native-fixture', dependencies: { 'left-pad': '1.3.0' } }, null, 2) + '\n',
+        },
+      ],
+      text: 'implemented with a dependency',
+    },
+  };
+  const input = inputFor(repo, workspaceRoot, dependencyWrites);
+  input.plan = planRecord(['src/feature.js', 'test/feature.test.js', 'package.json']);
+  const first = await runNativeImplementation(input, {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  });
+  assert.equal(first.status, 'dependency-approval-required');
+
+  await writeFile(join(repo, 'unrelated.txt'), 'base advanced\n');
+  git(repo, ['add', 'unrelated.txt']);
+  git(repo, ['commit', '-q', '-m', 'advance master']);
+
+  const approved = await runNativeImplementation({
+    ...input,
+    dependencyApproval: {
+      actor: 'supervisor',
+      action: 'approve',
+      gate: 'dependency-approval',
+      revision: first.dependency.fingerprint,
+      decidedAt: new Date().toISOString(),
+    },
+    resume: { ...first, baseRef: first.baseRef },
+  }, {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  });
+  assert.equal(approved.status, 'succeeded');
+  assert.equal(approved.baseRef, first.baseRef);
+  assert.equal(pr.state.createAttempts, 1);
+});
+
+test('rejected dependency approval ends implementation before commit and PR creation', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const verify = verification();
+  const dependencyWrites = {
+    red: writes.red,
+    green: {
+      writes: [
+        ...writes.green.writes,
+        { path: 'package.json', content: JSON.stringify({ name: 'native-fixture', dependencies: { 'left-pad': '1.3.0' } }) + '\n' },
+      ],
+    },
+  };
+  const input = inputFor(repo, workspaceRoot, dependencyWrites);
+  input.plan = planRecord(['src/feature.js', 'test/feature.test.js', 'package.json']);
+  const first = await runNativeImplementation(input, {
+    verificationRunner: verify.runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  });
+  const rejected = await runNativeImplementation({
+    ...input,
+    dependencyApproval: {
+      actor: 'supervisor',
+      action: 'reject',
+      gate: 'dependency-approval',
+      revision: first.dependency.fingerprint,
+      reason: 'Use the standard library',
+      decidedAt: new Date().toISOString(),
+    },
+    resume: first,
+  }, {
+    verificationRunner: verify.runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  });
+  assert.equal(rejected.status, 'rejected');
+  assert.match(rejected.detail, /rejected by supervisor/);
+  assert.equal(git(repo, ['rev-list', '--count', 'master']), '1');
+});
+
+
+
+
+
+test('setup or compile failure does not satisfy the red TDD checkpoint', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const pr = prClient();
+  await assert.rejects(() => runNativeImplementation(inputFor(repo, workspaceRoot, writes), {
+    verificationRunner: async () => ({
+      status: 'failed', evidencePath: '/evidence/red.json', evidenceSha256: 'red-sha', testsPassed: null, testsFailed: null,
+      detail: 'compilation failed before tests ran',
+    }),
+    pullRequestClient: pr.client,
+    pushBranch: async () => {},
+  }), /red TDD checkpoint did not observe a failing test/);
+  assert.equal(pr.state.createAttempts, 0);
+});
+
+test('cancellation after push stops before pull request publication', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const verify = verification();
+  const pr = prClient();
+  const controller = new AbortController();
+  const artifacts = [];
+  await assert.rejects(() => runNativeImplementation(inputFor(repo, workspaceRoot, writes, {
+    cancellationSignal: controller.signal,
+  }), {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => controller.abort(),
+    artifactRegistrar: async (artifact) => artifacts.push(artifact),
+  }), /implementer cancelled/i);
+  assert.equal(pr.state.createAttempts, 0);
+  assert.ok(artifacts.some((artifact) => artifact.artifactType === 'branch' && artifact.artifactKey.startsWith('pc-erwin/pilot-13/')));
+});
+
+test('staging treats planned filenames as literals rather than glob patterns', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const literalWrites = {
+    red: writes.red,
+    green: {
+      writes: [{ path: 'src/glob-*.js', content: 'export function globLiteral() { return true; }\n' }],
+      text: 'implemented a literal glob filename',
+    },
+  };
+  const input = inputFor(repo, workspaceRoot, literalWrites);
+  input.plan = planRecord(['test/feature.test.js', 'src/glob-*.js']);
+  const result = await runNativeImplementation(input, {
+    verificationRunner: verification().runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  });
+  assert.equal(result.status, 'succeeded');
+  assert.match(git(result.workspace, ['show', '--name-only', '--format=', 'HEAD']), /^src\/glob-\*\.js$/m);
+});
+
+test('implementer cannot write git metadata even when prompted to', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  await assert.rejects(() => runNativeImplementation(inputFor(repo, workspaceRoot, { ...writes, profile: 'implementer-git-metadata' }), {
+    verificationRunner: verification().runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  }), /implementer ACP request failed/);
+  const gitLink = await readFile(join(workspaceRoot, 'PILOT-13', '1', 'implementer', 'worktree', '.git'), 'utf8');
+  assert.match(gitLink, /^gitdir: /);
+});
+
+test('implementer write scope and protected branches are enforced', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  await assert.rejects(() => runNativeImplementation(inputFor(repo, workspaceRoot, { ...writes, profile: 'implementer-outside-scope' }), {
+    verificationRunner: verification().runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  }), /implementer ACP request failed/);
+
+  await assert.rejects(() => runNativeImplementation(inputFor(repo, workspaceRoot, writes, {
+    resume: { branch: 'master' },
+  }), {
+    verificationRunner: verification().runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  }), /must not be a protected branch/);
+});

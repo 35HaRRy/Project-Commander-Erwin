@@ -111,7 +111,7 @@ test('smoke: validates intake and completes the eleven simulated steps once per 
 });
 
 test('budget denial before intake preserves the Run identity', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
-  const jiraKey = `BUDGET-DENIED-${suffix}`;
+  const jiraKey = `BUDGETD-${suffix}`;
   const input = { jiraKey, run: 1, budget: { taskCeilingMicros: 1 } };
   const first = (await request('/simulated-runs', input)).body;
   const rows = await until(() => events(first), (timeline) => timeline.length === 1);

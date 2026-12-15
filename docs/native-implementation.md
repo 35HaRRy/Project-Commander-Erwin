@@ -70,7 +70,7 @@ export IMPLEMENTATION_WORKSPACE_ROOT=/implementation-workspaces
 docker compose -f compose.yaml -f compose.native.yaml up --build --wait
 ```
 
-The project checkout must provide the same constrained `environment.yaml` used by isolated builds. Verification therefore uses the implementer role executable allowlist, read-write workspace mount, sandbox network policy, credential broker and evidence format documented in [isolated project builds](isolated-build.md).
+For an existing local simulation database, apply `009-native-implementation.sql` before starting the updated stack; fresh volumes run it automatically. The project checkout must provide the same constrained `environment.yaml` used by isolated builds. Verification therefore uses the implementer role executable allowlist, read-write workspace mount, sandbox network policy, credential broker and evidence format documented in [isolated project builds](isolated-build.md).
 
 ## Retry behavior
 

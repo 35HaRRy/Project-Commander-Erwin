@@ -472,6 +472,55 @@ test('GitHub pull request base lookup uses the current retargeted branch', async
   }
 });
 
+
+test('the verified PR head is fetched before collecting initial review evidence', async () => {
+  const source = mkdtempSync(join(tmpdir(), 'erwin-review-source-'));
+  const central = mkdtempSync(join(tmpdir(), 'erwin-review-central-'));
+  const remote = mkdtempSync(join(tmpdir(), 'erwin-review-remote-'));
+  rmSync(central, { recursive: true, force: true });
+  try {
+    execFileSync('git', ['init', '--bare'], { cwd: remote });
+    const gitSource = (...args) => execFileSync('git', args, { cwd: source, encoding: 'utf8' });
+    gitSource('init');
+    gitSource('config', 'user.email', 'test@example.com');
+    gitSource('config', 'user.name', 'Test');
+    writeFileSync(join(source, 'feature.ts'), 'base\n');
+    gitSource('add', 'feature.ts');
+    gitSource('commit', '-m', 'base');
+    gitSource('branch', '-M', 'master');
+    gitSource('remote', 'add', 'origin', remote);
+    gitSource('push', '-u', 'origin', 'master');
+    execFileSync('git', ['clone', remote, central]);
+    gitSource('checkout', '-b', 'pc-erwin/pilot-15/run-1');
+    writeFileSync(join(source, 'feature.ts'), 'externally pushed\n');
+    gitSource('add', 'feature.ts');
+    gitSource('commit', '-m', 'external head');
+    gitSource('push', 'origin', 'pc-erwin/pilot-15/run-1');
+    const headSha = gitSource('rev-parse', 'HEAD').trim();
+    execFileSync('git', ['cat-file', '-e', `${headSha}^{commit}`], { cwd: source });
+    assert.throws(() => execFileSync('git', ['cat-file', '-e', `${headSha}^{commit}`], { cwd: central, stdio: 'pipe' }));
+
+    const { fetchVerifiedIndependentReviewHead } = await import('../dist/independent-review-activities.js');
+    assert.equal(await fetchVerifiedIndependentReviewHead({
+      repositoryPath: central,
+      remote: 'origin',
+      branch: 'pc-erwin/pilot-15/run-1',
+      headSha,
+    }), headSha);
+    execFileSync('git', ['cat-file', '-e', `${headSha}^{commit}`], { cwd: central });
+    await assert.rejects(() => fetchVerifiedIndependentReviewHead({
+      repositoryPath: central,
+      remote: 'origin',
+      branch: 'pc-erwin/pilot-15/run-1',
+      headSha: 'f'.repeat(40),
+    }), /changed|stale|does not match/i);
+  } finally {
+    rmSync(source, { recursive: true, force: true });
+    rmSync(central, { recursive: true, force: true });
+    rmSync(remote, { recursive: true, force: true });
+  }
+});
+
 test('remote branch head and review base resolution use the GitHub target refs', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-remote-'));
   const remote = mkdtempSync(join(tmpdir(), 'erwin-review-bare-'));

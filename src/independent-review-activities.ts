@@ -177,6 +177,25 @@ export async function fetchRemoteBranchHead(input: {
   throw new Error(`Remote branch ${input.branch} at ${input.remote} did not converge while fetching its head`);
 }
 
+export async function fetchVerifiedIndependentReviewHead(input: {
+  repositoryPath: string;
+  remote: string;
+  branch: string;
+  headSha: string;
+  secret?: string;
+}): Promise<string> {
+  const remoteHead = await fetchRemoteBranchHead({
+    repositoryPath: input.repositoryPath,
+    remote: input.remote,
+    branch: input.branch,
+    secret: input.secret,
+  });
+  if (remoteHead !== input.headSha) {
+    throw new Error(`The PR head changed from verified revision ${input.headSha} to ${remoteHead}; independent review cannot use stale evidence.`);
+  }
+  return remoteHead;
+}
+
 export async function correctionStartedInCheckout(input: {
   workspace: string;
   reviewedHeadSha: string;
@@ -485,6 +504,13 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           await recordOutcome(pool, run, index, previous.status === 'approved' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
         }
+        await fetchVerifiedIndependentReviewHead({
+          repositoryPath,
+          remote: github.pushRemote ?? 'origin',
+          branch: implementation.branch,
+          headSha: initialHeadSha,
+          secret: github.token,
+        });
         const initialChangeEvidence = await collectIndependentReviewChangeEvidence({
           workspace,
           baseRef: reviewBaseRef,

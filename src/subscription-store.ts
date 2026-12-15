@@ -1,0 +1,538 @@
+import { randomUUID } from 'node:crypto';
+import type { Pool, PoolClient } from 'pg';
+import type { AgentConnectionInput, AgentProvider } from './acp-validation.js';
+
+type ValidationConnection = Awaited<ReturnType<typeof import('./acp-validation.js').validateAgentConnections>>['connections'][number];
+
+export type SubscriptionConnectionState = 'available' | 'unavailable' | 'disconnected';
+export type SubscriptionValidationStatus = 'available' | 'unavailable';
+
+export interface SubscriptionConnectionInput {
+  provider: AgentProvider;
+  accountAlias: string;
+  command?: string;
+  args?: string[];
+  workspace?: string;
+  configHome?: string;
+  billing: AgentConnectionInput['billing'];
+}
+
+interface StoredConnectionConfig {
+  command?: string;
+  args?: string[];
+  workspace?: string;
+  configHome?: string;
+}
+
+interface AccountRow {
+  account_id: string;
+  provider: AgentProvider;
+  account_alias: string;
+  connection_state: SubscriptionConnectionState;
+  connection_revision: string;
+  validation_status: SubscriptionValidationStatus;
+  billing: AgentConnectionInput['billing'];
+  connection_config: StoredConnectionConfig;
+  capabilities: ValidationConnection['capabilities'];
+  validation_sample: ValidationConnection['sample'];
+  unavailable_reasons: ValidationConnection['unavailableReasons'];
+  validation_id: string | null;
+  validated_at: Date | null;
+  connected_at: Date;
+  disconnected_at: Date | null;
+  disconnect_actor: string | null;
+  disconnect_reason: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+interface ReferenceRow {
+  jira_key: string;
+  run: number;
+  role: string;
+  pinned_at: Date;
+}
+
+export interface SubscriptionRunReference {
+  jiraKey: string;
+  run: number;
+  role: string;
+  pinnedAt: string;
+}
+
+export interface PublicSubscriptionAccount {
+  accountId: string;
+  provider: AgentProvider;
+  accountAlias: string;
+  connectionState: SubscriptionConnectionState;
+  billing: AgentConnectionInput['billing'];
+  capabilities: ValidationConnection['capabilities'];
+  validation: {
+    validationId: string | null;
+    status: SubscriptionValidationStatus;
+    validatedAt: string | null;
+    unavailableReasons: ValidationConnection['unavailableReasons'];
+    sample: ValidationConnection['sample'];
+  };
+  connectedAt: string;
+  disconnectedAt: string | null;
+  disconnectActor: string | null;
+  disconnectReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+  runReferences: SubscriptionRunReference[];
+}
+
+export class SubscriptionAccountError extends Error {
+  constructor(
+    message: string,
+    readonly statusCode: number,
+    readonly code: string,
+  ) {
+    super(message);
+  }
+}
+
+type Queryable = Pick<Pool, 'query'> | Pick<PoolClient, 'query'>;
+
+async function transact<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await work(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+function reference(row: ReferenceRow): SubscriptionRunReference {
+  return {
+    jiraKey: row.jira_key,
+    run: row.run,
+    role: row.role,
+    pinnedAt: row.pinned_at.toISOString(),
+  };
+}
+
+function publicAccount(row: AccountRow, references: SubscriptionRunReference[]): PublicSubscriptionAccount {
+  return {
+    accountId: row.account_id,
+    provider: row.provider,
+    accountAlias: row.account_alias,
+    connectionState: row.connection_state,
+    billing: row.billing,
+    capabilities: row.capabilities,
+    validation: {
+      validationId: row.validation_id,
+      status: row.validation_status,
+      validatedAt: row.validated_at?.toISOString() ?? null,
+      unavailableReasons: row.unavailable_reasons,
+      sample: row.validation_sample,
+    },
+    connectedAt: row.connected_at.toISOString(),
+    disconnectedAt: row.disconnected_at?.toISOString() ?? null,
+    disconnectActor: row.disconnect_actor,
+    disconnectReason: row.disconnect_reason,
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+    runReferences: references,
+  };
+}
+
+function validationEvidence(result: ValidationConnection): Record<string, unknown> {
+  const report: Record<string, unknown> = { ...result };
+  delete report.log;
+  return report;
+}
+
+function validationInput(accountId: string, row: AccountRow): AgentConnectionInput {
+  return {
+    id: accountId,
+    provider: row.provider,
+    accountAlias: row.account_alias,
+    ...row.connection_config,
+    billing: row.billing,
+  };
+}
+
+function storedConfig(input: SubscriptionConnectionInput | AgentConnectionInput): StoredConnectionConfig {
+  return {
+    ...(input.command !== undefined && { command: input.command }),
+    ...(input.args !== undefined && { args: input.args }),
+    ...(input.workspace !== undefined && { workspace: input.workspace }),
+    ...(input.configHome !== undefined && { configHome: input.configHome }),
+  };
+}
+
+async function referencesFor(db: Queryable, accountId: string): Promise<SubscriptionRunReference[]> {
+  const { rows } = await db.query<ReferenceRow>(
+    `SELECT jira_key, run, role, pinned_at
+     FROM run_subscription_account_references
+     WHERE account_id = $1
+     ORDER BY jira_key, run, role`,
+    [accountId],
+  );
+  return rows.map(reference);
+}
+
+async function readRow(db: Queryable, accountId: string): Promise<AccountRow | null> {
+  const { rows } = await db.query<AccountRow>(
+    'SELECT * FROM subscription_accounts WHERE account_id = $1',
+    [accountId],
+  );
+  return rows[0] ?? null;
+}
+
+async function insertValidation(
+  db: Queryable,
+  accountId: string,
+  result: ValidationConnection,
+): Promise<void> {
+  if (!result.validationId) throw new Error('Validation result is missing its validation id');
+  await db.query(
+    `INSERT INTO subscription_account_validations (validation_id, account_id, status, report, validated_at)
+     VALUES ($1, $2, $3, $4::jsonb, $5)`,
+    [result.validationId, accountId, result.status, JSON.stringify(validationEvidence(result)), result.validatedAt],
+  );
+}
+
+export interface SubscriptionAuditInput {
+  action:
+    | 'subscription-connect'
+    | 'subscription-sign-in'
+    | 'subscription-sign-out'
+    | 'subscription-disconnect'
+    | 'subscription-remove';
+  actor: string;
+  detail?: Record<string, unknown>;
+}
+
+async function insertAudit(db: Queryable, audit: SubscriptionAuditInput): Promise<void> {
+  await db.query(
+    `INSERT INTO control_actions (action_id, action, actor, detail)
+     VALUES ($1, $2, $3, $4::jsonb)`,
+    [randomUUID(), audit.action, audit.actor, JSON.stringify(audit.detail ?? {})],
+  );
+}
+
+function normalizedBilling(billing: AgentConnectionInput['billing']): AgentConnectionInput['billing'] {
+  return {
+    ...billing,
+    paidApiOptIn: billing.choice === 'paid-api' ? billing.paidApiOptIn === true : false,
+  };
+}
+
+export function connectionInputForValidation(
+  accountId: string,
+  input: SubscriptionConnectionInput,
+): AgentConnectionInput {
+  return {
+    id: accountId,
+    provider: input.provider,
+    accountAlias: input.accountAlias,
+    ...(input.command !== undefined && { command: input.command }),
+    ...(input.args !== undefined && { args: input.args }),
+    ...(input.workspace !== undefined && { workspace: input.workspace }),
+    ...(input.configHome !== undefined && { configHome: input.configHome }),
+    billing: input.billing,
+  };
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === '23505';
+}
+
+export function pgSubscriptionStore(pool: Pool) {
+  return {
+    async accountIdFor(provider: AgentProvider, accountAlias: string): Promise<string> {
+      const { rows } = await pool.query<{ account_id: string }>(
+        'SELECT account_id FROM subscription_accounts WHERE provider = $1 AND account_alias = $2',
+        [provider, accountAlias],
+      );
+      return rows[0]?.account_id ?? randomUUID();
+    },
+
+    async connectionRevision(accountId: string): Promise<string | null> {
+      const { rows } = await pool.query<{ connection_revision: string }>(
+        'SELECT connection_revision FROM subscription_accounts WHERE account_id = $1',
+        [accountId],
+      );
+      return rows[0]?.connection_revision ?? null;
+    },
+
+    async configHomeInUse(
+      provider: AgentProvider,
+      accountAlias: string,
+      configHome: string | undefined,
+    ): Promise<boolean> {
+      const { rows } = await pool.query<{ exists: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1 FROM subscription_accounts
+           WHERE provider = $1
+             AND account_alias <> $2
+             AND connection_config->>'configHome' IS NOT DISTINCT FROM $3
+         ) AS exists`,
+        [provider, accountAlias, configHome ?? null],
+      );
+      return rows[0]?.exists === true;
+    },
+
+    async upsertValidation(
+      accountId: string,
+      input: SubscriptionConnectionInput,
+      result: ValidationConnection,
+      actor: string,
+      priorRevision: string | null,
+    ): Promise<PublicSubscriptionAccount> {
+      try {
+        return await transact(pool, async (client) => {
+        const config = storedConfig(input);
+        const { rows } = await client.query<AccountRow>(
+          `INSERT INTO subscription_accounts (
+             account_id, provider, account_alias, connection_state, validation_status,
+             billing, connection_config, capabilities, validation_sample, unavailable_reasons,
+             validation_id, validated_at
+           ) VALUES ($1, $2, $3, $4, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11)
+           ON CONFLICT (provider, account_alias) DO UPDATE SET
+             connection_state = CASE
+               WHEN subscription_accounts.connection_state = 'disconnected'
+                 AND subscription_accounts.connection_revision IS DISTINCT FROM $12::uuid
+               THEN subscription_accounts.connection_state
+               ELSE EXCLUDED.connection_state
+             END,
+             validation_status = EXCLUDED.validation_status,
+             billing = EXCLUDED.billing,
+             connection_config = EXCLUDED.connection_config,
+             capabilities = EXCLUDED.capabilities,
+             validation_sample = EXCLUDED.validation_sample,
+             unavailable_reasons = EXCLUDED.unavailable_reasons,
+             validation_id = EXCLUDED.validation_id,
+             validated_at = EXCLUDED.validated_at,
+             connected_at = CASE
+               WHEN subscription_accounts.connection_state = 'disconnected'
+                 AND subscription_accounts.connection_revision IS DISTINCT FROM $12::uuid
+               THEN subscription_accounts.connected_at
+               ELSE clock_timestamp()
+             END,
+             disconnected_at = CASE
+               WHEN subscription_accounts.connection_state = 'disconnected'
+                 AND subscription_accounts.connection_revision IS DISTINCT FROM $12::uuid
+               THEN subscription_accounts.disconnected_at
+               ELSE NULL
+             END,
+             disconnect_actor = CASE
+               WHEN subscription_accounts.connection_state = 'disconnected'
+                 AND subscription_accounts.connection_revision IS DISTINCT FROM $12::uuid
+               THEN subscription_accounts.disconnect_actor
+               ELSE NULL
+             END,
+             disconnect_reason = CASE
+               WHEN subscription_accounts.connection_state = 'disconnected'
+                 AND subscription_accounts.connection_revision IS DISTINCT FROM $12::uuid
+               THEN subscription_accounts.disconnect_reason
+               ELSE NULL
+             END,
+             connection_revision = gen_random_uuid(),
+             updated_at = clock_timestamp()
+           RETURNING *`,
+          [
+            accountId,
+            input.provider,
+            input.accountAlias,
+            result.status,
+            JSON.stringify(normalizedBilling(input.billing)),
+            JSON.stringify(config),
+            JSON.stringify(result.capabilities),
+            JSON.stringify(result.sample),
+            JSON.stringify(result.unavailableReasons),
+            result.validationId,
+            result.validatedAt,
+            priorRevision,
+          ],
+        );
+        const row = rows[0];
+        if (!row) throw new Error('Subscription account could not be stored');
+        await insertValidation(client, row.account_id, result);
+        await insertAudit(client, {
+          action: 'subscription-connect',
+          actor,
+          detail: {
+            accountId: row.account_id,
+            provider: input.provider,
+            accountAlias: input.accountAlias,
+            billingChoice: input.billing.choice,
+            paidApiOptIn: input.billing.choice === 'paid-api' ? input.billing.paidApiOptIn === true : false,
+          },
+        });
+        return publicAccount(row, await referencesFor(client, row.account_id));
+        });
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          throw new SubscriptionAccountError(
+            'Another account for this provider uses the same credential-store location; choose a distinct configHome or remove the previous account first.',
+            409,
+            'credential-store-not-isolated',
+          );
+        }
+        throw error;
+      }
+    },
+
+    async readForValidation(accountId: string): Promise<AgentConnectionInput | null> {
+      const row = await readRow(pool, accountId);
+      return row ? validationInput(accountId, row) : null;
+    },
+
+    async connectionState(accountId: string): Promise<SubscriptionConnectionState | null> {
+      const row = await readRow(pool, accountId);
+      return row?.connection_state ?? null;
+    },
+
+    async recordValidation(
+      accountId: string,
+      result: ValidationConnection,
+      expectedInput: AgentConnectionInput,
+      audit?: SubscriptionAuditInput,
+    ): Promise<PublicSubscriptionAccount> {
+      return transact(pool, async (client) => {
+        const current = await readRow(client, accountId);
+        if (!current) throw new SubscriptionAccountError('Subscription account not found', 404, 'not-found');
+        const { rows } = await client.query<AccountRow>(
+          `UPDATE subscription_accounts SET
+             connection_state = CASE WHEN connection_state = 'disconnected' THEN connection_state ELSE $2 END,
+             validation_status = $2,
+             capabilities = $3::jsonb,
+             validation_sample = $4::jsonb,
+             unavailable_reasons = $5::jsonb,
+             validation_id = $6,
+             validated_at = $7,
+             updated_at = clock_timestamp()
+           WHERE account_id = $1
+             AND connection_config = $8::jsonb
+             AND billing = $9::jsonb
+           RETURNING *`,
+          [
+            accountId,
+            result.status,
+            JSON.stringify(result.capabilities),
+            JSON.stringify(result.sample),
+            JSON.stringify(result.unavailableReasons),
+            result.validationId,
+            result.validatedAt,
+            JSON.stringify(storedConfig(expectedInput)),
+            JSON.stringify(normalizedBilling(expectedInput.billing)),
+          ],
+        );
+        const row = rows[0] ?? current;
+        await insertValidation(client, accountId, result);
+        if (audit) await insertAudit(client, audit);
+        return publicAccount(row, await referencesFor(client, accountId));
+      });
+    },
+
+    async list(includeDisconnected: boolean): Promise<PublicSubscriptionAccount[]> {
+      const { rows } = await pool.query<AccountRow>(
+        `SELECT * FROM subscription_accounts
+         ${includeDisconnected ? '' : "WHERE connection_state <> 'disconnected'"}
+         ORDER BY provider, account_alias`,
+      );
+      return Promise.all(rows.map(async (row) => publicAccount(row, await referencesFor(pool, row.account_id))));
+    },
+
+    async disconnect(
+      accountId: string,
+      actor: string,
+      reason?: string,
+      action: 'subscription-disconnect' | 'subscription-sign-out' = 'subscription-disconnect',
+    ): Promise<PublicSubscriptionAccount | null> {
+      return transact(pool, async (client) => {
+        const existing = await readRow(client, accountId);
+        if (!existing) return null;
+        await client.query(
+          `UPDATE subscription_accounts SET
+             connection_state = 'disconnected',
+             disconnected_at = COALESCE(disconnected_at, clock_timestamp()),
+             disconnect_actor = COALESCE(disconnect_actor, $2),
+             disconnect_reason = COALESCE(disconnect_reason, $3),
+             connection_revision = gen_random_uuid(),
+             updated_at = clock_timestamp()
+           WHERE account_id = $1`,
+          [accountId, actor, reason ?? null],
+        );
+        await insertAudit(client, {
+          action,
+          actor,
+          detail: {
+            accountId,
+            provider: existing.provider,
+            accountAlias: existing.account_alias,
+            ...(reason ? { reason } : {}),
+          },
+        });
+        const row = await readRow(client, accountId);
+        return row ? publicAccount(row, await referencesFor(client, accountId)) : null;
+      });
+    },
+
+    async remove(accountId: string, actor: string, reason?: string): Promise<
+      { status: 'removed'; accountId: string }
+      | { status: 'disconnected'; removal: 'retained-for-run-history'; account: PublicSubscriptionAccount }
+      | null
+    > {
+      return transact(pool, async (client) => {
+        const existing = await readRow(client, accountId);
+        if (!existing) return null;
+        const references = await referencesFor(client, accountId);
+        if (references.length > 0) {
+          await client.query(
+            `UPDATE subscription_accounts SET
+               connection_state = 'disconnected',
+               disconnected_at = COALESCE(disconnected_at, clock_timestamp()),
+               disconnect_actor = COALESCE(disconnect_actor, $2),
+               disconnect_reason = COALESCE(disconnect_reason, $3),
+               connection_revision = gen_random_uuid(),
+               updated_at = clock_timestamp()
+             WHERE account_id = $1`,
+            [accountId, actor, reason ?? null],
+          );
+          await insertAudit(client, {
+            action: 'subscription-remove',
+            actor,
+            detail: {
+              accountId,
+              provider: existing.provider,
+              accountAlias: existing.account_alias,
+              outcome: 'retained-for-run-history',
+              ...(reason ? { reason } : {}),
+            },
+          });
+          const row = await readRow(client, accountId);
+          if (!row) throw new Error('Referenced subscription account disappeared during removal');
+          return {
+            status: 'disconnected' as const,
+            removal: 'retained-for-run-history' as const,
+            account: publicAccount(row, references),
+          };
+        }
+        await insertAudit(client, {
+          action: 'subscription-remove',
+          actor,
+          detail: {
+            accountId,
+            provider: existing.provider,
+            accountAlias: existing.account_alias,
+            outcome: 'removed',
+            ...(reason ? { reason } : {}),
+          },
+        });
+        await client.query('DELETE FROM subscription_accounts WHERE account_id = $1', [accountId]);
+        return { status: 'removed' as const, accountId };
+      });
+    },
+  };
+}

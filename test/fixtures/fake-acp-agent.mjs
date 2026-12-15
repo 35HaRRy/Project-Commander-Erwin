@@ -1,17 +1,31 @@
 #!/usr/bin/env node
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const profile = process.argv[2] ?? process.env.FAKE_ACP_PROFILE ?? 'full';
-const name = process.env.FAKE_ACP_NAME ?? 'fake-acp-agent';
+const configHome = process.env.CLAUDE_CONFIG_DIR ?? process.env.CODEX_HOME;
+const name = process.argv[5] ?? process.env.FAKE_ACP_NAME ?? (configHome ? `fake-acp-${basename(configHome)}` : 'fake-acp-agent');
 const limited = profile === 'limited';
 const secretError = profile === 'secret-error';
 const nullCapabilities = profile === 'null-capabilities';
 const apiAccount = profile === 'api-account';
 const spawnError = profile === 'spawn-error';
 const promptAuthError = profile === 'prompt-auth-error';
+const slowValidation = profile === 'slow-validation';
 const modelAccessDenied = profile === 'model-access-denied';
+const envProbe = profile === 'env-probe';
 const pendingPermissions = new Map();
 const pendingHostRequests = new Map();
+const authStatePath = process.argv[3];
+let authenticated = authStatePath ? existsSync(authStatePath) : profile !== 'auth-required';
+
+function setAuthenticated(value) {
+  authenticated = value;
+  if (!authStatePath) return;
+  if (value) writeFileSync(authStatePath, 'authenticated\n', { mode: 0o600 });
+  else rmSync(authStatePath, { force: true });
+}
 
 if (profile === 'exit-immediately') process.exit(0);
 let nextPermissionId = 100;
@@ -70,8 +84,12 @@ function finishPermissionRequest(message) {
     rpcError(pending.promptId, -32001, 'authentication_required');
     return;
   }
-  sessionUpdate(pending.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });
-  result(pending.promptId, { stopReason: profile === 'max-tokens' ? 'max_tokens' : 'end_turn' });
+  const complete = () => {
+    sessionUpdate(pending.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });
+    result(pending.promptId, { stopReason: profile === 'max-tokens' ? 'max_tokens' : 'end_turn' });
+  };
+  if (slowValidation) setTimeout(complete, 1_000);
+  else complete();
 }
 
 function handle(message) {
@@ -93,18 +111,44 @@ function handle(message) {
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { embeddedContext: true },
-        ...(profile === 'no-auth-status' ? {} : { auth: { status: nullCapabilities ? null : {} } }),
+        ...(profile === 'no-auth-status' ? {} : {
+          auth: {
+            status: nullCapabilities ? null : {},
+            ...(nullCapabilities ? {} : { logout: {} }),
+          },
+        }),
         ...(limited ? {} : { sessionCapabilities: { close: nullCapabilities ? null : {} } }),
       },
       agentInfo: {
         name,
-        title: secretError ? `Fake ${name} token ${process.env.OPENAI_API_KEY ?? 'missing'}` : `Fake ${name}`,
+        title: secretError
+          ? `Fake ${name} token ${process.env.OPENAI_API_KEY ?? 'missing'}`
+          : envProbe
+            ? `Fake ${name} ${process.env.DATABASE_URL ? 'database-url-visible' : 'database-url-hidden'} ${process.env.ANTHROPIC_API_KEY ? 'anthropic-key-visible' : 'anthropic-key-hidden'}`
+            : `Fake ${name}`,
         version: '1.0.0',
       },
-      authMethods: message.params?.clientCapabilities?.auth?.terminal === true
-        ? [{ id: `${name}-login`, name: `Log in with ${name}`, type: 'terminal' }]
-        : [],
+      authMethods: nullCapabilities ? [] : [
+        { id: 'agent-login', name: `Log in with ${name}`, type: 'agent' },
+        ...(message.params?.clientCapabilities?.auth?.terminal === true
+          ? [{ id: `${name}-terminal-login`, name: `Log in with ${name} in a terminal`, type: 'terminal' }]
+          : []),
+      ],
     });
+    return;
+  }
+  if (message.method === 'authenticate') {
+    if (message.params?.methodId !== 'agent-login') {
+      rpcError(message.id, -32602, 'unknown authentication method');
+      return;
+    }
+    setAuthenticated(true);
+    result(message.id, {});
+    return;
+  }
+  if (message.method === 'logout') {
+    setAuthenticated(false);
+    result(message.id, {});
     return;
   }
   if (message.method === 'auth/status') {
@@ -113,7 +157,7 @@ function handle(message) {
       return;
     }
     result(message.id, {
-      state: 'authenticated',
+      state: authenticated ? 'authenticated' : 'unauthenticated',
       accounts: [{
         label: apiAccount ? 'OpenAI API key' : 'Claude Max subscription',
         active: true,
@@ -123,7 +167,7 @@ function handle(message) {
     return;
   }
   if (message.method === 'session/new') {
-    if (profile === 'auth-required') {
+    if (!authenticated) {
       rpcError(message.id, -32001, 'auth_required');
       return;
     }
@@ -132,6 +176,7 @@ function handle(message) {
   }
   if (message.method === 'session/prompt') {
     const sessionId = message.params.sessionId;
+    if (slowValidation && process.argv[4]) writeFileSync(process.argv[4], 'prompt started\n');
     if (profile === 'planner-hang') return;
     if (profile.startsWith('implementer')) {
       const promptText = message.params.prompt?.map((part) => part.text ?? '').join('\n') ?? '';

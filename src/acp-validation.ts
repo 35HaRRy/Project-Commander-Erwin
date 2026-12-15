@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
-import { basename, resolve } from 'node:path';
+import { basename, posix, resolve } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
 
 export const agentProviders = ['claude-code', 'codex'] as const;
@@ -22,6 +22,7 @@ export interface AgentConnectionInput {
   command?: string;
   args?: string[];
   workspace?: string;
+  configHome?: string;
   billing: {
     choice: BillingChoice;
     subscriptionAutomation?: SubscriptionAutomationInput;
@@ -75,7 +76,7 @@ interface LogEntry {
   error?: { code?: number; message: string; data?: unknown };
 }
 
-const providerProfiles: Record<AgentProvider, { displayName: string; defaultCommand: string; apiCredentialKeys: string[] }> = {
+export const providerProfiles: Record<AgentProvider, { displayName: string; defaultCommand: string; apiCredentialKeys: string[] }> = {
   'claude-code': {
     displayName: 'Claude Code',
     defaultCommand: 'claude-agent-acp',
@@ -87,6 +88,65 @@ const providerProfiles: Record<AgentProvider, { displayName: string; defaultComm
     apiCredentialKeys: ['OPENAI_API_KEY'],
   },
 };
+
+const providerEnvironmentKeys = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TERM',
+  'COLORTERM',
+  'NO_COLOR',
+  'BROWSER',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'CLAUDE_CONFIG_DIR',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_MODEL',
+  'CODEX_HOME',
+  'OPENAI_BASE_URL',
+] as const;
+
+export function providerChildEnvironment(
+  provider: AgentProvider,
+  billing: AgentConnectionInput['billing'],
+  env: NodeJS.ProcessEnv,
+  configHome?: string,
+): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = {};
+  const keys = new Set<string>(providerEnvironmentKeys);
+  if (billing.choice === 'paid-api') {
+    for (const key of providerProfiles[provider].apiCredentialKeys) keys.add(key);
+  }
+  for (const key of keys) {
+    if (env[key] !== undefined) childEnv[key] = env[key];
+  }
+  for (const [key, value] of Object.entries(env)) {
+    if (key.startsWith('FAKE_ACP_') && value !== undefined) childEnv[key] = value;
+  }
+  if (configHome !== undefined) {
+    childEnv[provider === 'claude-code' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME'] = configHome;
+  }
+  return childEnv;
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -128,9 +188,20 @@ function parseTerms(value: unknown, name: string): SubscriptionAutomationInput |
   };
 }
 
+function providerConfigHome(value: unknown, name: string): string | undefined {
+  const text = optionalString(value, name, 2000);
+  if (text === undefined) return undefined;
+  if (!posix.isAbsolute(text)) throw new Error(`${name} must be an absolute path inside the provider execution environment.`);
+  if (text.split('/').includes('..')) {
+    throw new Error(`${name} must not contain parent traversal; use the canonical provider credential-store path.`);
+  }
+  const normalized = posix.normalize(text);
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
+}
+
 function parseConnection(value: unknown, index: number): AgentConnectionInput {
   if (!isObject(value)) throw new Error(`connections[${index}] must be an object.`);
-  const allowed = new Set(['id', 'provider', 'accountAlias', 'command', 'args', 'workspace', 'billing']);
+  const allowed = new Set(['id', 'provider', 'accountAlias', 'command', 'args', 'workspace', 'configHome', 'billing']);
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) throw new Error(`connections[${index}] contains unsupported field ${key}.`);
   }
@@ -165,6 +236,7 @@ function parseConnection(value: unknown, index: number): AgentConnectionInput {
     command: optionalString(value.command, `connections[${index}].command`, 1000),
     args: value.args as string[] | undefined,
     workspace: optionalString(value.workspace, `connections[${index}].workspace`, 2000),
+    configHome: providerConfigHome(value.configHome, `connections[${index}].configHome`),
     billing: {
       choice,
       subscriptionAutomation: parseTerms(
@@ -331,6 +403,7 @@ async function validateOne(
       checkedAt,
       methods: [] as { id?: string; name?: string; type?: string }[],
       statusProbe: 'not-probed' as 'not-probed' | 'supported' | 'unsupported',
+      logout: 'unsupported' as 'supported' | 'unsupported',
       state: null as string | null,
       accountCount: 0,
       billingSource: 'unverified' as 'subscription' | 'api-credential' | 'unverified' | 'not-applicable',
@@ -377,9 +450,8 @@ async function validateOne(
   };
 
   const billing = connection.billing;
-  const childEnv: NodeJS.ProcessEnv = { ...options.env };
+  const childEnv = providerChildEnvironment(connection.provider, billing, options.env, connection.configHome);
   if (billing.choice === 'subscription') {
-    for (const key of profile.apiCredentialKeys) delete childEnv[key];
     const terms = billing.subscriptionAutomation;
     if (terms?.confirmed === true && terms.confirmedAt && terms.reference) {
       capabilities.subscriptionAutomation = {
@@ -537,6 +609,7 @@ async function validateOne(
       if (protocolVersion !== 1) reason('unsupported-acp-protocol', 'The agent did not agree to ACP protocol version 1.');
 
       const authCapabilities = isObject(agentCapabilities.auth) ? agentCapabilities.auth : {};
+      capabilities.authentication.logout = isObject(authCapabilities.logout) ? 'supported' : 'unsupported';
       if (isObject(authCapabilities.status)) {
         try {
           stage = 'auth/status';

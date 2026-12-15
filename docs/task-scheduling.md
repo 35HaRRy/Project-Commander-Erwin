@@ -20,9 +20,9 @@ Scheduling is a lease, then a dispatch, then a running execution:
 1. `POST /scheduler/evaluate` atomically leases eligible rows under a PostgreSQL transaction and advisory lock.
 2. The API dispatches the leased payload. For `simulated` dispatches the lease token is passed to the Lead workflow, which records the start inside the workflow and releases capacity in a non-cancellable terminal step.
 3. Completion, failure, and cancellation all call the idempotent scheduler finish operation. The first active-to-terminal transition emits exactly one `capacity-released` event; duplicate finish retries and repeated cancellation cleanup do not release capacity again.
-4. If dispatch fails, the lease is aborted and the Task returns to the queue. Expired leases are re-queued before new eligibility is calculated.
+4. If dispatch fails transiently, the lease is aborted and the Task returns to the queue. Expired leases are re-queued before new eligibility is calculated. A permanently undispatchable payload or a duplicate Lead that does not own the current lease finishes as `failed` and releases capacity instead of starving later work.
 
-A stale workflow carrying an old lease token cannot release capacity owned by a newer lease.
+A stale workflow carrying an old lease token cannot release capacity owned by a newer lease. Scheduler-started Leads also carry the lease token in Temporal memo so a duplicate start is adopted only when it is active and owns the same lease.
 
 ## Configuration and calibration
 

@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import {
   chooseEligibleTasks,
   modulesForPlannerFiles,
+  planFilesMatchPayload,
   priorityRank,
   resolveSchedulerLimits,
   schedulerTerminalOutcomes,
@@ -41,6 +42,7 @@ export interface SchedulerLeaseOptions {
 export interface SchedulerPlanUpdate {
   plannedFiles: string[];
   planRevision: string;
+  payload?: Record<string, unknown>;
 }
 
 export interface SchedulerFinishResult {
@@ -191,9 +193,14 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
         throw new Error('planRevision must be a nonempty string of at most 200 characters');
       }
       const modules = modulesForPlannerFiles(update.plannedFiles);
+      const payload = update.payload ?? task.payload;
+      if (!planFilesMatchPayload(update.plannedFiles, payload)) {
+        throw new Error(`Plan files for Task ${key.jiraKey} Run ${key.run} do not match its dispatch plan fixture`);
+      }
       task.modules = modules;
       task.planRevision = update.planRevision.trim();
-      append(task, 'plan-updated', { modules, planRevision: task.planRevision });
+      if (update.payload) task.payload = clone(update.payload);
+      append(task, 'plan-updated', { modules, planRevision: task.planRevision, payloadUpdated: update.payload !== undefined });
       return clone(task);
     },
 
@@ -522,12 +529,26 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
           throw new Error(`Cannot change the plan of terminal Task ${key.jiraKey} Run ${key.run}`);
         }
         const modules = modulesForPlannerFiles(update.plannedFiles);
+        const payload = update.payload ?? current.payload;
+        if (!planFilesMatchPayload(update.plannedFiles, payload)) {
+          throw new Error(`Plan files for Task ${key.jiraKey} Run ${key.run} do not match its dispatch plan fixture`);
+        }
         const updated = await client.query<SchedulerTaskRow>(
-          `UPDATE task_scheduler_tasks SET modules = $3::jsonb, plan_revision = $4
+          `UPDATE task_scheduler_tasks SET modules = $3::jsonb, plan_revision = $4, payload = COALESCE($5::jsonb, payload)
            WHERE jira_key = $1 AND run = $2 RETURNING ${schedulerTaskColumns}`,
-          [key.jiraKey, key.run, JSON.stringify(modules), update.planRevision.trim()],
+          [
+            key.jiraKey,
+            key.run,
+            JSON.stringify(modules),
+            update.planRevision.trim(),
+            update.payload ? JSON.stringify(update.payload) : null,
+          ],
         );
-        await insertSchedulerEvent(client, key, 'plan-updated', { modules, planRevision: update.planRevision.trim() });
+        await insertSchedulerEvent(client, key, 'plan-updated', {
+          modules,
+          planRevision: update.planRevision.trim(),
+          payloadUpdated: update.payload !== undefined,
+        });
         return rowToTask(updated.rows[0]);
       });
     },

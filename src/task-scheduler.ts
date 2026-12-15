@@ -142,13 +142,47 @@ function collapseModules(modules: Iterable<string>): string[] {
   return collapsed.sort();
 }
 
+export function normalizePlannerFile(file: string, index = 0): string {
+  return assertPlannerPath(file, index);
+}
+
 export function modulesForPlannerFiles(files: string[] = []): string[] {
   const modules = files.map((file, index) => {
-    const normalized = assertPlannerPath(file, index);
+    const normalized = normalizePlannerFile(file, index);
     const directory = posix.dirname(normalized);
     return directory === '.' ? posix.basename(normalized) : directory;
   });
   return collapseModules(modules);
+}
+
+function objectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function payloadPlanFixtureFiles(payload: Record<string, unknown>): string[] {
+  const dispatch = payload.dispatch;
+  if (!objectRecord(dispatch) || !objectRecord(dispatch.input)) return [];
+  const plan = dispatch.input.plan;
+  if (!objectRecord(plan) || !Array.isArray(plan.subtasks)) return [];
+  const files: string[] = [];
+  for (const subtask of plan.subtasks) {
+    if (!objectRecord(subtask) || !Array.isArray(subtask.files)) continue;
+    files.push(...subtask.files.filter((file): file is string => typeof file === 'string'));
+  }
+  return [...new Set(files)];
+}
+
+export function planFilesMatchPayload(plannedFiles: string[], payload: Record<string, unknown>): boolean {
+  const fixtureFiles = payloadPlanFixtureFiles(payload);
+  if (!fixtureFiles.length) return true;
+  try {
+    const normalize = (files: string[]) => files.map((file, index) => normalizePlannerFile(file, index)).sort();
+    const expected = normalize(plannedFiles);
+    const actual = normalize(fixtureFiles);
+    return expected.length === actual.length && expected.every((file, index) => file === actual[index]);
+  } catch {
+    return false;
+  }
 }
 
 export function modulesOverlap(left: string, right: string): boolean {
@@ -169,6 +203,10 @@ export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSch
   if (input.planRevision !== undefined && (!input.planRevision.trim() || input.planRevision.length > 200)) {
     throw new Error('planRevision must be a nonempty string of at most 200 characters');
   }
+  const payload = input.payload ? structuredClone(input.payload) : {};
+  if (!planFilesMatchPayload(input.plannedFiles ?? [], payload)) {
+    throw new Error('plannedFiles must match the dispatch plan fixture files');
+  }
   return {
     jiraKey: input.jiraKey,
     run: input.run,
@@ -178,7 +216,7 @@ export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSch
     blockedBy,
     plannedFiles: [...new Set(input.plannedFiles ?? [])],
     planRevision: input.planRevision?.trim() ?? null,
-    payload: input.payload ? structuredClone(input.payload) : {},
+    payload,
   };
 }
 

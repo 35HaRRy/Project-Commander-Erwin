@@ -361,4 +361,38 @@ test('HTTP scheduler API updates plans, Jira blockers and concurrency configurat
   assert.deepEqual(plan.json().modules, ['src/reporting']);
   const task = await app.inject({ method: 'GET', url: '/scheduler/tasks/ALPHA-1/1' });
   assert.equal(task.json().planRevision, 'plan-2');
+
+  const fixturePayload = (file) => ({
+    dispatch: {
+      type: 'simulated',
+      input: { jiraKey: 'ALPHA-2', run: 2, plan: { subtasks: [{ id: 'fixture', files: [file] }] } },
+    },
+  });
+  const fixtureEnqueue = await app.inject({
+    method: 'POST', url: '/scheduler/tasks',
+    payload: enqueueInput({
+      jiraKey: 'ALPHA-2', run: 2, plannedFiles: ['src/payments/ledger.ts'], payload: fixturePayload('src/payments/ledger.ts'),
+    }),
+  });
+  assert.equal(fixtureEnqueue.statusCode, 202, fixtureEnqueue.body);
+  const missingReplacement = await app.inject({
+    method: 'POST', url: '/scheduler/tasks/ALPHA-2/2/plan',
+    payload: { plannedFiles: ['src/reporting/report.ts'], planRevision: 'plan-3' },
+  });
+  assert.equal(missingReplacement.statusCode, 409);
+  const mismatchedReplacement = await app.inject({
+    method: 'POST', url: '/scheduler/tasks/ALPHA-2/2/plan',
+    payload: {
+      plannedFiles: ['src/reporting/report.ts'], planRevision: 'plan-3', payload: fixturePayload('src/payments/ledger.ts'),
+    },
+  });
+  assert.equal(mismatchedReplacement.statusCode, 400);
+  const replacement = await app.inject({
+    method: 'POST', url: '/scheduler/tasks/ALPHA-2/2/plan',
+    payload: {
+      plannedFiles: ['src/reporting/report.ts'], planRevision: 'plan-3', payload: fixturePayload('src/reporting/report.ts'),
+    },
+  });
+  assert.equal(replacement.statusCode, 200, replacement.body);
+  assert.equal(replacement.json().payload.dispatch.input.plan.subtasks[0].files[0], 'src/reporting/report.ts');
 });

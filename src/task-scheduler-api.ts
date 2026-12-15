@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { TaskSchedulerStore } from './task-scheduler-store';
 import {
-  jiraPriorities, SchedulerPermanentDispatchError, schedulerTerminalOutcomes, type SchedulerTask,
+  jiraPriorities, planFilesMatchPayload, SchedulerPermanentDispatchError, schedulerTerminalOutcomes, type SchedulerTask,
 } from './task-scheduler';
 
 export type SchedulerDispatchResult = string | { executionId: string };
@@ -21,6 +21,26 @@ const runSchema = { type: 'integer', minimum: 1, maximum: 2_147_483_647 };
 const runParamSchema = { type: 'string', pattern: '^[1-9][0-9]{0,9}$' };
 const actorSchema = { type: 'string', minLength: 1, maxLength: 200, pattern: '\\S' };
 
+const schedulerPayloadSchema = {
+  type: 'object',
+  required: ['dispatch'],
+  properties: {
+    dispatch: {
+      type: 'object',
+      required: ['type', 'input'],
+      additionalProperties: false,
+      properties: {
+        type: { type: 'string', enum: ['simulated'] },
+        input: {
+          type: 'object',
+          required: ['jiraKey', 'run'],
+          properties: { jiraKey: jiraKeySchema, run: runSchema },
+        },
+      },
+    },
+  },
+};
+
 const enqueueSchema = {
   type: 'object',
   required: ['jiraKey', 'run', 'projectKey', 'priority', 'readyAt', 'payload'],
@@ -34,25 +54,7 @@ const enqueueSchema = {
     blockedBy: { type: 'array', maxItems: 100, uniqueItems: true, items: jiraKeySchema },
     plannedFiles: { type: 'array', maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
     planRevision: { type: 'string', minLength: 1, maxLength: 200 },
-    payload: {
-      type: 'object',
-      required: ['dispatch'],
-      properties: {
-        dispatch: {
-          type: 'object',
-          required: ['type', 'input'],
-          additionalProperties: false,
-          properties: {
-            type: { type: 'string', enum: ['simulated'] },
-            input: {
-              type: 'object',
-              required: ['jiraKey', 'run'],
-              properties: { jiraKey: jiraKeySchema, run: runSchema },
-            },
-          },
-        },
-      },
-    },
+    payload: schedulerPayloadSchema,
   },
 };
 
@@ -111,13 +113,16 @@ function dispatchExecutionId(result: SchedulerDispatchResult): string {
   return executionId;
 }
 
+function objectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function dispatchMatchesRun(body: { jiraKey: string; run: number; payload?: Record<string, unknown> }): boolean {
   const dispatch = body.payload?.dispatch;
-  if (typeof dispatch !== 'object' || dispatch === null || Array.isArray(dispatch)) return false;
-  const input = (dispatch as { input?: unknown }).input;
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) return false;
-  const key = input as { jiraKey?: unknown; run?: unknown };
-  return key.jiraKey === body.jiraKey && key.run === body.run;
+  if (!objectRecord(dispatch)) return false;
+  const input = dispatch.input;
+  if (!objectRecord(input)) return false;
+  return input.jiraKey === body.jiraKey && input.run === body.run;
 }
 
 export async function registerTaskScheduler(
@@ -174,7 +179,10 @@ export async function registerTaskScheduler(
     return task;
   });
 
-  app.post<{ Params: { jiraKey: string; run: string }; Body: { plannedFiles: string[]; planRevision: string } }>(
+  app.post<{
+    Params: { jiraKey: string; run: string };
+    Body: { plannedFiles: string[]; planRevision: string; payload?: Record<string, unknown> };
+  }>(
     '/scheduler/tasks/:jiraKey/:run/plan',
     {
       schema: {
@@ -186,6 +194,7 @@ export async function registerTaskScheduler(
           properties: {
             plannedFiles: { type: 'array', maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
             planRevision: { type: 'string', minLength: 1, maxLength: 200 },
+            payload: schedulerPayloadSchema,
           },
         },
       },
@@ -193,6 +202,19 @@ export async function registerTaskScheduler(
     async (request, reply) => {
       const key = parseRunParams(request.params);
       if (!key) return reply.code(400).send({ message: 'Run number is out of range' });
+      const existing = await store.readTask(key);
+      if (!existing) return reply.code(404).send({ message: 'No scheduled Task found for this Run' });
+      const replacement = request.body.payload;
+      if (replacement) {
+        if (!dispatchMatchesRun({ ...key, payload: replacement })) {
+          return reply.code(400).send({ message: 'Scheduled dispatch input must match the queued Task Run' });
+        }
+        if (!planFilesMatchPayload(request.body.plannedFiles, replacement)) {
+          return reply.code(400).send({ message: 'Replacement dispatch plan files must match plannedFiles' });
+        }
+      } else if (!planFilesMatchPayload(request.body.plannedFiles, existing.payload)) {
+        return reply.code(409).send({ message: 'This plan change requires a replacement dispatch payload because the existing plan fixture names different files' });
+      }
       return store.updatePlan(key, request.body);
     },
   );

@@ -9,7 +9,7 @@ Install the ACP adapters according to their providers and make their commands av
 - Claude Code: `claude-agent-acp` from `@zed-industries/claude-agent-acp`
 - Codex: `codex-acp` from `codex-acp`
 
-Complete the provider's supported sign-in flow before validation when using a subscription. The validator reports `authentication-unverified` when ACP says the account is missing, expired, or unauthenticated; rerun the provider sign-in flow and validate again. The command never stores or prints tokens.
+Complete the provider's supported sign-in flow before validation when using a subscription. The validator reports `authentication-unverified` when ACP says the account is missing, expired, or unauthenticated; rerun the provider sign-in flow and validate again. It reports `agent-authorization-failed` when a signed-in account lacks access to the sample operation or model; grant that account access instead of repeating sign-in. The command never stores or prints tokens.
 
 ## 2. Write the connection settings outside the repository
 
@@ -76,7 +76,7 @@ Each connection receives a `validationId`, `validatedAt`, `status`, capability s
 6. `session/close` when advertised, followed by stdin shutdown and an unforced exit code `0` where possible.
 7. Heartbeats around long-running ACP requests.
 
-A connection is `available` when billing is explicit and respected, authentication and the sample session succeed, streaming and permission handling are observed, the turn completes with `end_turn`, and shutdown is clean. Optional capability limitations are still usable but visible in the dated record: for example missing `session/close`, missing `usage_update`, or no `auth/status` advertisement on a paid-API connection. Hard validation failures make the connection `unavailable`: for example missing subscription automation terms, an unconfirmed subscription billing source, an active API credential despite subscription billing, missing paid-API opt-in, unauthenticated accounts, no observed permission request, an incomplete sample turn, protocol mismatch, or a command that cannot start.
+A connection is `available` when billing is explicit and respected, authentication and the sample session succeed, streaming and permission handling are observed, the turn completes with `end_turn`, and shutdown is clean. Optional capability limitations are still usable but visible in the dated record: for example missing `session/close`, missing `usage_update`, or no `auth/status` advertisement on a paid-API connection. Hard validation failures make the connection `unavailable`: for example missing subscription automation terms, an unconfirmed subscription billing source, an active API credential despite subscription billing, missing paid-API opt-in, unauthenticated accounts, an account without access to the sample operation or model, no observed permission request, an incomplete sample turn, protocol mismatch, or a command that cannot start.
 
 The log correlates events by validation, connection, method, and session where applicable. It records usage and classified error details but not credential values, credential-like fields, command-line environment values, raw agent stderr, raw provider error payloads, or account display fields such as email, name, or organization. Provider error messages are reduced to safe categories because they can contain credentials unknown to the validator. Keep the record outside version control because it still describes account aliases and provider capabilities.
 

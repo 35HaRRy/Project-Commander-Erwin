@@ -9,6 +9,7 @@ const nullCapabilities = profile === 'null-capabilities';
 const apiAccount = profile === 'api-account';
 const spawnError = profile === 'spawn-error';
 const promptAuthError = profile === 'prompt-auth-error';
+const modelAccessDenied = profile === 'model-access-denied';
 const pendingPermissions = new Map();
 
 if (profile === 'exit-immediately') process.exit(0);
@@ -44,6 +45,10 @@ function finishPermissionRequest(message) {
   }
   if (spawnError) {
     rpcError(pending.promptId, -32000, 'spawn helper failed');
+    return;
+  }
+  if (modelAccessDenied) {
+    rpcError(pending.promptId, -32001, 'signed-in account is not authorized to use the requested model');
     return;
   }
   if (promptAuthError) {

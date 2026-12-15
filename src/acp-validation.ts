@@ -261,6 +261,14 @@ function authMethods(value: unknown, secrets: readonly string[]): { id?: string;
   });
 }
 
+function isAuthenticationFailureMessage(message: string): boolean {
+  return /unauthenticated|not authenticated|unauthorized|authentication (?:missing|expired|required|failed|invalid)|invalid (?:api[- ]?key|token|credentials?)|\b401\b/i.test(message);
+}
+
+function isAuthorizationFailureMessage(message: string): boolean {
+  return /not authorized|forbidden|permission denied|access denied|\b403\b/i.test(message);
+}
+
 function safeRpcErrorMessage(error: AcpRpcError): string {
   const text = error.message.toLowerCase();
   if (error.code === -32601 || text.includes('method not found')) {
@@ -629,9 +637,11 @@ async function validateOne(
         reason('agent-command-unavailable', 'The configured ACP adapter command could not be started.');
       } else if (method === 'auth/status' || method === 'billing-source') {
         // The nested authentication and billing-source checks already recorded the precise failure.
-      } else if (method === 'session/new' && /auth/i.test(rawMessage)) {
+      } else if ((method === 'session/new' || method === 'session/prompt') && isAuthorizationFailureMessage(rawMessage)) {
+        reason('agent-authorization-failed', 'ACP reported that the signed-in account is not authorized for the sample operation or model.');
+      } else if (method === 'session/new' && isAuthenticationFailureMessage(rawMessage)) {
         reason('authentication-unverified', 'ACP rejected the sample session because authentication is missing or expired.');
-      } else if (method === 'session/prompt' && (details.code === -32001 || /auth|unauthorized|\b401\b/i.test(rawMessage))) {
+      } else if (method === 'session/prompt' && isAuthenticationFailureMessage(rawMessage)) {
         capabilities.authentication = {
           ...capabilities.authentication,
           status: 'unverified',

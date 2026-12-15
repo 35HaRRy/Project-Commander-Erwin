@@ -331,6 +331,22 @@ test('marks authentication unverified when the sample prompt fails because authe
   assert.ok(result.unavailableReasons.some(({ code }) => code === 'authentication-unverified'));
 });
 
+test('does not misreport model access denial as expired authentication', async (t) => {
+  const directory = workspace(t);
+  const { validateAgentConnections } = await validator();
+  const report = await validateAgentConnections({
+    connections: [connection('codex', directory)],
+  }, {
+    env: validationEnv({ FAKE_ACP_PROFILE: 'model-access-denied' }),
+    heartbeatIntervalMs: 2,
+  });
+  const [result] = report.connections;
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.capabilities.authentication.status, 'verified');
+  assert.ok(result.unavailableReasons.some(({ code }) => code === 'agent-authorization-failed'));
+  assert.equal(result.unavailableReasons.some(({ code }) => code === 'authentication-unverified'), false);
+});
+
 test('redacts credential values and credential-like fields from correlated ACP errors', async (t) => {
   const directory = workspace(t);
   const { validateAgentConnections } = await validator();

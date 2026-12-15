@@ -66,6 +66,13 @@ CREATE TABLE IF NOT EXISTS maintenance_audit_archive (
 
 ALTER TABLE maintenance_audit_archive ALTER COLUMN duration_ms TYPE bigint;
 
+CREATE OR REPLACE VIEW lead_events_with_archive AS
+SELECT jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail
+FROM lead_events
+UNION ALL
+SELECT jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail
+FROM maintenance_audit_archive;
+
 GRANT CREATE ON DATABASE erwin TO maintenance_writer;
 
 DO $$

@@ -268,6 +268,19 @@ test('rejects credentials that replace sandbox runtime or proxy controls', async
   assert.equal(report.steps.length, 0);
 });
 
+test('recovers a stale workspace lock left by an interrupted build', async (t) => {
+  const fixture = fixtureProject(t);
+  const workspaceBase = join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer');
+  mkdirSync(workspaceBase, { recursive: true });
+  writeFileSync(join(workspaceBase, '.lock'), JSON.stringify({ pid: 99999999, createdAt: new Date().toISOString() }));
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture));
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+  assert.equal(existsSync(join(workspaceBase, '.lock')), false);
+});
+
 test('denies commands outside the role permission policy before they execute', async (t) => {
   const fixture = fixtureProject(t, 'sh, -c, echo forbidden');
   const { runIsolatedBuild } = await builder();

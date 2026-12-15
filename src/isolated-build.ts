@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -1144,6 +1144,50 @@ async function finalizeEvidence(
   };
 }
 
+function lockProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+async function workspaceLockIsStale(path: string): Promise<boolean> {
+  try {
+    const metadata = JSON.parse(await readFile(path, 'utf8')) as { pid?: unknown };
+    if (typeof metadata.pid === 'number') return !lockProcessAlive(metadata.pid);
+  } catch {
+    // Older or partially written locks carry no owner. Treat only very young
+    // locks as active so a crash does not make the workspace permanently busy.
+  }
+  try {
+    const information = await stat(path);
+    return Date.now() - information.mtimeMs > 2_000;
+  } catch {
+    return false;
+  }
+}
+
+async function acquireWorkspaceLock(path: string): Promise<boolean> {
+  const content = JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }) + '\n';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600 });
+    try {
+      await link(temporary, path);
+      await rm(temporary, { force: true }).catch(() => undefined);
+      return true;
+    } catch {
+      await rm(temporary, { force: true }).catch(() => undefined);
+      if (!(await workspaceLockIsStale(path))) return false;
+      await rm(path, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+  return false;
+}
+
 async function removeEmptyParents(workspaceRoot: string, base: string) {
   let current = dirname(base);
   const root = resolve(workspaceRoot);
@@ -1172,10 +1216,8 @@ export async function runIsolatedBuild(
 
   try {
     await mkdir(paths.base, { recursive: true });
-    try {
-      await mkdir(paths.lock);
-      lockHeld = true;
-    } catch {
+    lockHeld = await acquireWorkspaceLock(paths.lock);
+    if (!lockHeld) {
       report.prerequisites.push(prerequisite(
         'workspace-busy',
         'Another build is already using this exact workspace.',

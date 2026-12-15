@@ -321,6 +321,24 @@ test('rejected dependency approval ends implementation before commit and PR crea
 
 
 
+
+test('cancellation after push stops before pull request publication', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const verify = verification();
+  const pr = prClient();
+  const controller = new AbortController();
+  await assert.rejects(() => runNativeImplementation(inputFor(repo, workspaceRoot, writes, {
+    cancellationSignal: controller.signal,
+  }), {
+    verificationRunner: verify.runner,
+    pullRequestClient: pr.client,
+    pushBranch: async () => controller.abort(),
+  }), /implementer cancelled/i);
+  assert.equal(pr.state.createAttempts, 0);
+});
+
 test('staging treats planned filenames as literals rather than glob patterns', async () => {
   const { runNativeImplementation } = await import('../dist/implementation.js');
   const repo = await repository();

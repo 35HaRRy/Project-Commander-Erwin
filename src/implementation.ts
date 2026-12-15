@@ -4,7 +4,7 @@ import { mkdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import type { DecisionOutcome } from './human-decision';
-import { runClaudeCodeImplementer, type ImplementerPhaseResult, type ModelUsageUpdate } from './claude-implementer';
+import { runClaudeCodeImplementer, throwIfImplementerCancelled, type ImplementerPhaseResult, type ModelUsageUpdate } from './claude-implementer';
 import { runIsolatedBuild, type IsolatedRunArtifact } from './isolated-build';
 import { stableJson, type TaskPlan } from './planner';
 import type { TaskPlanRecord } from './planner-store';
@@ -810,10 +810,13 @@ export async function runNativeImplementation(
     }
   }
 
+  throwIfImplementerCancelled(input.cancellationSignal);
   await assertCurrentBranchIsNotProtected(workspace, input);
   const commitSha = await commitImplementation(workspace, branch, baseRef, input.plan.plan, input.run.jiraKey, changed);
+  throwIfImplementerCancelled(input.cancellationSignal);
   const remote = input.github.pushRemote ?? 'origin';
   await (options.pushBranch ?? defaultPushBranch)(workspace, branch, remote, input.github.token);
+  throwIfImplementerCancelled(input.cancellationSignal);
   const client = options.pullRequestClient ?? githubPullRequestClient(input.github);
   const pullRequest = input.resume?.pullRequest ?? await createOrFindPullRequest(client, {
     title: `${input.run.jiraKey}: ${input.task?.title?.trim() || 'Implement planned task'}`.slice(0, 250),

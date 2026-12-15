@@ -1,0 +1,160 @@
+import { createHash } from 'node:crypto';
+import type { TaskPlan } from './planner';
+
+export interface AcceptanceTestWrite {
+  path: string;
+  content: string;
+}
+
+export interface AcceptanceTestFileRecord {
+  path: string;
+  sha256: string;
+  bytes: number;
+}
+
+export interface AcceptanceTestFailure {
+  name: string;
+  file: string;
+  criterion: string;
+  detail: string;
+}
+
+export interface AcceptanceTestCatalog {
+  files: AcceptanceTestFileRecord[];
+  failingTests: AcceptanceTestFailure[];
+}
+
+const jiraKeyPattern = /^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/;
+const testExtensionPattern = /\.test\.(?:cjs|js|mjs|ts|tsx)$/;
+
+function assertJiraKey(jiraKey: string): void {
+  if (!jiraKeyPattern.test(jiraKey)) throw new Error('A valid Jira key is required for the acceptance test write scope.');
+}
+
+export function sha256Text(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+export function acceptanceTestWriteScope(jiraKey: string): string {
+  assertJiraKey(jiraKey);
+  return `test/acceptance/${jiraKey}/`;
+}
+
+function normalizeProjectPath(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > 500 || value.includes('\0')) {
+    throw new Error(`${field} must be a nonempty project-relative path of at most 500 characters.`);
+  }
+  const path = value.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (path.startsWith('/') || /^[A-Za-z]:\//.test(path) || path.split('/').some((part) => !part || part === '.' || part === '..')) {
+    throw new Error(`${field} must be a project-relative path inside the repository.`);
+  }
+  return path;
+}
+
+export function validateAcceptanceTestWrites(jiraKey: string, writes: unknown): AcceptanceTestWrite[] {
+  const scope = acceptanceTestWriteScope(jiraKey);
+  if (!Array.isArray(writes) || writes.length === 0 || writes.length > 20) {
+    throw new Error('The Test writer must produce at least one and at most 20 acceptance test files.');
+  }
+  const seen = new Set<string>();
+  return writes.map((candidate, index) => {
+    if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
+      throw new Error(`Acceptance test write ${index + 1} must be an object.`);
+    }
+    const write = candidate as Record<string, unknown>;
+    const path = normalizeProjectPath(write.path, `Acceptance test write path ${index + 1}`);
+    if (!path.startsWith(scope) || !testExtensionPattern.test(path)) {
+      throw new Error(`${path} is outside the acceptance test write scope or is not an acceptance test file.`);
+    }
+    if (seen.has(path)) throw new Error(`Duplicate acceptance test file ${path}.`);
+    seen.add(path);
+    if (typeof write.content !== 'string' || !write.content.trim() || write.content.length > 100_000) {
+      throw new Error(`${path} must have nonempty text content of at most 100000 characters.`);
+    }
+    if (!/\b(?:test|it)\s*\(/.test(write.content)) {
+      throw new Error(`${path} does not look like an acceptance test file.`);
+    }
+    return { path, content: write.content };
+  });
+}
+
+export function validateAcceptanceTestFailures(value: unknown, files: AcceptanceTestFileRecord[]): AcceptanceTestFailure[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 100) {
+    throw new Error('The Test writer must record at least one failing acceptance test.');
+  }
+  const paths = new Set(files.map((file) => file.path));
+  return value.map((candidate, index) => {
+    if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
+      throw new Error(`Failing acceptance test ${index + 1} must be an object.`);
+    }
+    const failure = candidate as Record<string, unknown>;
+    for (const field of ['name', 'file', 'criterion', 'detail'] as const) {
+      if (typeof failure[field] !== 'string' || !(failure[field] as string).trim() || (failure[field] as string).length > 1000) {
+        throw new Error(`Failing acceptance test ${index + 1} must include a nonempty ${field}.`);
+      }
+    }
+    const file = normalizeProjectPath(failure.file, `Failing acceptance test file ${index + 1}`);
+    if (!paths.has(file)) throw new Error(`Failing acceptance test ${index + 1} refers to unwritten file ${file}.`);
+    return {
+      name: (failure.name as string).trim(),
+      file,
+      criterion: (failure.criterion as string).trim(),
+      detail: (failure.detail as string).trim(),
+    };
+  });
+}
+
+export function catalogFromWrites(jiraKey: string, writes: unknown, failures: unknown): AcceptanceTestCatalog {
+  const validatedWrites = validateAcceptanceTestWrites(jiraKey, writes);
+  const files = validatedWrites.map((write) => ({
+    path: write.path,
+    sha256: sha256Text(write.content),
+    bytes: Buffer.byteLength(write.content, 'utf8'),
+  }));
+  return { files, failingTests: validateAcceptanceTestFailures(failures, files) };
+}
+
+function testName(criterion: string): string {
+  const cleaned = criterion.replace(/\s+/g, ' ').trim();
+  return `acceptance: ${cleaned}`;
+}
+
+function escapeJsString(text: string): string {
+  return JSON.stringify(text);
+}
+
+export function createSimulatedAcceptanceTestCatalog(jiraKey: string, plan: TaskPlan): AcceptanceTestCatalog {
+  const path = `${acceptanceTestWriteScope(jiraKey)}acceptance.test.mjs`;
+  const content = [
+    'import assert from "node:assert/strict";',
+    'import test from "node:test";',
+    '',
+    ...plan.acceptanceCriteria.flatMap((criterion) => [
+      `test(${escapeJsString(testName(criterion))}, () => {`,
+      `  assert.fail(${escapeJsString(`Acceptance test written before implementation; expected to fail: ${criterion}`)});`,
+      '});',
+      '',
+    ]),
+  ].join('\n');
+  return catalogFromWrites(jiraKey, [{ path, content }], plan.acceptanceCriteria.map((criterion) => ({
+    name: testName(criterion),
+    file: path,
+    criterion,
+    detail: 'Expected to fail before implementation because the Implementer has not started.',
+  })));
+}
+
+export function createTestWriterPrompt(jiraKey: string, plan: TaskPlan): string {
+  const scope = acceptanceTestWriteScope(jiraKey);
+  return [
+    `Write independent acceptance tests for Jira Task ${jiraKey} before any implementation exists.`,
+    'Use only the planner specification and acceptance criteria below. Do not inspect or infer implementation state.',
+    `You may write only acceptance test files below ${scope}. Each filename must end in .test.mjs, .test.js, .test.cjs, .test.ts or .test.tsx.`,
+    'Do not write production code, package/configuration files, specifications, or anything outside that scope. Do not implement the plan.',
+    'Write the tests through the host filesystem, then return exactly one JSON object and no Markdown fence or commentary.',
+    'The object must contain exactly one key, failingTests, an array of objects with name, file, criterion and detail.',
+    'Every failingTests entry must reference a file you wrote. The tests are expected to fail now because implementation has not started.',
+    `Specification:\n${plan.specification}`,
+    `Acceptance criteria:\n${plan.acceptanceCriteria.map((item, index) => `${index + 1}. ${item}`).join('\n')}`,
+  ].join('\n\n');
+}

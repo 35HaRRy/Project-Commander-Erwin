@@ -22,9 +22,12 @@ function plain(text: string) {
   return { type: 'plain_text', text };
 }
 
-export function evidenceLink(value: string) {
+export function evidenceLink(value: string, allowLoopbackHttp = false) {
   const url = URL.parse(value);
-  return url?.protocol === 'https:' && !url.username && !url.password ? url : null;
+  if (!url || url.username || url.password) return null;
+  if (url.protocol === 'https:') return url;
+  const loopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(url.hostname);
+  return allowLoopbackHttp && url.protocol === 'http:' && loopback ? url : null;
 }
 
 export function createSlackActivities(config: { url: string; token: string }, send = fetch) {
@@ -33,8 +36,8 @@ export function createSlackActivities(config: { url: string; token: string }, se
       const { jiraKey, run: runNumber, executionId } = run;
       const { gate, revision, reason, actions } = request;
       const binding: DecisionBinding = { jiraKey, run: runNumber, executionId, gate, revision };
-      const url = evidenceLink(request.evidenceUrl);
-      if (!url) throw new Error('Human decision evidence must be an HTTPS link.');
+      const url = evidenceLink(request.evidenceUrl, true);
+      if (!url) throw new Error('Human decision evidence must be an HTTPS link, or loopback HTTP for local evidence.');
       const text = `${reminder ? 'Reminder: ' : ''}${jiraKey} Run ${runNumber} — ${reason}`;
       const response = await send(config.url, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
@@ -153,7 +156,7 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
         const grill = action === 'grill';
         return { open: { trigger_id: payload.trigger_id, view: {
           type: 'modal', callback_id: textCallback,
-          title: plain(grill ? 'Answer readiness questions' : 'Reject decision'),
+          title: plain(grill ? 'Readiness answers' : 'Reject decision'),
           submit: plain(grill ? 'Send answers' : 'Reject'),
           private_metadata: JSON.stringify(binding),
           blocks: [{ type: 'input', block_id: 'reason', label: plain(grill ? 'Answers' : 'Reason'),

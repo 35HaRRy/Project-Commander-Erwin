@@ -29,6 +29,15 @@ const decisionSchema = {
     actions: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', enum: decisionActions } },
   },
 };
+function publicApiBaseUrl(value: string | undefined): string {
+  if (!value) return '';
+  const url = evidenceLink(value, true);
+  if (!url || url.search || url.hash) {
+    throw new Error('PC_ERWIN_PUBLIC_API_URL must be an HTTPS URL, or loopback HTTP for local use, without credentials, query or fragment.');
+  }
+  return url.href.replace(/\/+$/, '');
+}
+
 const taskSchema = {
   type: 'object',
   additionalProperties: false,
@@ -164,6 +173,7 @@ async function main() {
   const taskPlanStore = pgTaskPlanStore(pool);
   const budgetStore = pgBudgetStore(pool);
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
+  const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
   if (SLACK_SIGNING_SECRET || SLACK_TEAM_ID || SLACK_SUPERVISOR_ID) {
     if (!SLACK_SIGNING_SECRET || !SLACK_TEAM_ID || !slackTeamId.test(SLACK_TEAM_ID)
       || !SLACK_SUPERVISOR_ID || !slackUserId.test(SLACK_SUPERVISOR_ID)) {
@@ -236,7 +246,7 @@ async function main() {
     if (!executionId) {
       try {
         const handle = await temporal.workflow.start<typeof lead>('lead', {
-          args: SLACK_SUPERVISOR_ID ? [input, SLACK_SUPERVISOR_ID] : [input],
+          args: SLACK_SUPERVISOR_ID ? [input, SLACK_SUPERVISOR_ID, decisionEvidenceBaseUrl] : [input],
           taskQueue,
           workflowId,
           workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,

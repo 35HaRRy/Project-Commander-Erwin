@@ -9,7 +9,7 @@ A complete Task proceeds directly to planning. When required information is miss
 - **Grill** opens a Slack modal for the supervisor's answers. The Lead stores the `grill` decision and answer, then includes the answer in the Planner context.
 - **Start as is** records the supervisor's deliberate choice to continue without the missing information.
 
-Both choices are persisted in `human_decisions` with the Run, gate and revision binding. The stored Task plan also records whether the clarity check was complete and which path the supervisor chose. As with other human gates, reminders repeat after 24 hours and then every 7 days; nothing is cancelled automatically.
+Both choices are persisted in `human_decisions` with the Run, gate and revision binding. The stored Task plan also records whether the clarity check was complete and which path the supervisor chose. As with other human gates, reminders repeat after 24 hours and then every 7 days; nothing is cancelled automatically. Internally generated evidence links use `PC_ERWIN_PUBLIC_API_URL`; Compose defaults it to the local API and loopback HTTP is allowed only for that local evidence base.
 
 ## Claude Code Planner output
 
@@ -29,7 +29,7 @@ Any extra field, missing field, unsafe path or subtask file absent from `intende
 - `specs/<JIRA-KEY>/subtasks.md`
 - `specs/<JIRA-KEY>/intended-files.json`
 
-Project code remains read-only. The validated plan, its SHA-256, applied standards, clarity resolution, Planner identity and write scope are inserted once per Run into `task_plans`. Read it with:
+Project code remains read-only. After validation, the Planner host materializes the returned JSON into the four scoped artifact paths so the workspace files match the stored plan. The validated plan, its SHA-256, applied standards, clarity resolution, Planner identity and write scope are inserted once per Run into `task_plans`. Read it with:
 
 ```text
 GET /runs/:jiraKey/:run/plan
@@ -39,4 +39,4 @@ The plan step also reassesses native versus subagent-driven execution using the 
 
 ## Risk-labelled work
 
-If triage marked the Task as risk-labelled, production of the plan is not enough to start implementation. The Lead leaves the plan step open, sends a Slack approval request bound to the plan hash, and waits for the supervisor. Approval records the decision and allows implementation to start; rejection ends the Run before implementation. Without a configured supervisor the Run fails closed before implementation.
+If triage marked the Task as risk-labelled, production of the plan is not enough to start implementation. The Lead leaves the plan step open, sends a Slack approval request bound to the plan hash and linking to `GET /runs/:jiraKey/:run/plan`, and waits for the supervisor. Approval records the decision and allows implementation to start; rejection ends the Run before implementation. Without a configured supervisor the Run fails closed before implementation.

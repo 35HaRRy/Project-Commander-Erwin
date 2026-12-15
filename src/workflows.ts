@@ -171,7 +171,22 @@ type StepExecution = {
   plan?: ProducedTaskPlan;
 };
 
-function clarityDecisionRequest(identity: RunIdentity, assessment: ReadinessAssessment): DecisionRequest {
+function decisionEvidenceBase(evidenceBaseUrl: string | undefined): string {
+  const base = evidenceBaseUrl?.trim().replace(/\/+$/, '');
+  if (!base) {
+    throw ApplicationFailure.nonRetryable(
+      'PC_ERWIN_PUBLIC_API_URL is required before requesting clarity or plan approval evidence',
+      'DecisionEvidenceBaseUnavailable',
+    );
+  }
+  return base;
+}
+
+function clarityDecisionRequest(
+  identity: RunIdentity,
+  assessment: ReadinessAssessment,
+  evidenceBaseUrl: string | undefined,
+): DecisionRequest {
   const fields = assessment.missing.map(({ field }) => field);
   const questions = assessment.missing.map(({ question }) => question).join(' ');
   const reason = `Definition of Ready is missing ${fields.join(', ')}. Choose Grill to answer the readiness questions or Start as is. Questions: ${questions}`;
@@ -179,17 +194,21 @@ function clarityDecisionRequest(identity: RunIdentity, assessment: ReadinessAsse
     gate: 'clarity-gate',
     revision: fields.join('-').slice(0, 120) || 'complete',
     reason: reason.slice(0, 500),
-    evidenceUrl: `https://example.com/pc-erwin/clarity/${encodeURIComponent(identity.jiraKey)}/${identity.run}`,
+    evidenceUrl: `${decisionEvidenceBase(evidenceBaseUrl)}/simulated-runs/${encodeURIComponent(identity.jiraKey)}/${identity.run}/events`,
     actions: ['grill', 'start-as-is'],
   };
 }
 
-function planApprovalRequest(identity: RunIdentity, produced: ProducedTaskPlan): DecisionRequest {
+function planApprovalRequest(
+  identity: RunIdentity,
+  produced: ProducedTaskPlan,
+  evidenceBaseUrl: string | undefined,
+): DecisionRequest {
   return {
     gate: 'plan-approval',
     revision: produced.record.planSha256,
     reason: `Risk-labelled Task plan ${produced.record.planSha256.slice(0, 12)} is ready. Approval is required before implementation.`,
-    evidenceUrl: `https://example.com/pc-erwin/plans/${encodeURIComponent(identity.jiraKey)}/${identity.run}/${produced.record.planSha256}`,
+    evidenceUrl: `${decisionEvidenceBase(evidenceBaseUrl)}/runs/${encodeURIComponent(identity.jiraKey)}/${identity.run}/plan`,
     actions: ['approve', 'reject'],
   };
 }
@@ -203,6 +222,7 @@ async function runBudgetedStep(
   registry: ReturnType<typeof installDecisionHandler>,
   planningEnabled: boolean,
   planning: PlanningState,
+  evidenceBaseUrl: string | undefined,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
   await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry);
@@ -227,7 +247,7 @@ async function runBudgetedStep(
         throw ApplicationFailure.nonRetryable(detail, 'ClaritySupervisorUnavailable');
       }
       const decision = await resolveHumanDecision(
-        identity, clarityDecisionRequest(identity, evaluated.assessment), supervisor, registry,
+        identity, clarityDecisionRequest(identity, evaluated.assessment, evidenceBaseUrl), supervisor, registry,
       );
       const clarity = await finishClarity(identity, index, evaluated.assessment, decision);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
@@ -246,7 +266,7 @@ async function runBudgetedStep(
           await failTaskPlan(identity, index, detail);
           throw ApplicationFailure.nonRetryable(detail, 'PlanApprovalSupervisorUnavailable');
         }
-        approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced), supervisor, registry);
+        approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced, evidenceBaseUrl), supervisor, registry);
       }
       await finishTaskPlan(identity, index, produced, approval);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
@@ -283,7 +303,7 @@ async function runUnbudgetedStep(
   return 'continue';
 }
 
-export async function lead(input: Simulation, supervisor?: string): Promise<void> {
+export async function lead(input: Simulation, supervisor?: string, evidenceBaseUrl?: string): Promise<void> {
   const { workflowId, runId } = workflowInfo();
   const identity = { jiraKey: input.jiraKey, run: input.run, workflowId, executionId: runId };
   const registry = installDecisionHandler(identity);
@@ -293,7 +313,7 @@ export async function lead(input: Simulation, supervisor?: string): Promise<void
   for (const [index, step] of steps.entries()) {
     const stepNumber = index + 1;
     const execution = budgeted
-      ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, planning)
+      ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, planning, evidenceBaseUrl)
       : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
     if (execution.clarity) planning.clarity = execution.clarity;
     if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;

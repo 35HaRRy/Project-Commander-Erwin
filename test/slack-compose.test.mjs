@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const env = {
   ...process.env, SLACK_SIGNING_SECRET: 'synthetic-signing-secret', SLACK_TEAM_ID: 'T123456',
   SLACK_SUPERVISOR_ID: 'U123456', N8N_DECISION_TOKEN: 'synthetic-webhook',
+  PC_ERWIN_PUBLIC_API_URL: 'http://127.0.0.1:3106',
   N8N_DECISION_URL: 'http://n8n:5678/webhook/slack-decision-delivery',
 };
 const api = 'http://127.0.0.1:3106';
@@ -285,6 +286,8 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   state = await until(() => json(fake), (row) => row.deliveries.length >= 8);
   const planDelivery = state.deliveries.at(-1);
   assert.match(planDelivery.text, /RISK-11.*Risk-labelled Task plan/);
+  assert.ok(JSON.stringify(planDelivery.blocks).includes(`${api}/runs/RISK-11/1/plan`),
+    'plan approval evidence must link to the stored plan');
   const riskEvents = () => json(`${api}/simulated-runs/RISK-11/1/events`);
   const waitingRows = await until(riskEvents, (rows) =>
     rows.some(({ step, outcome }) => step === 'plan' && outcome === 'started'));

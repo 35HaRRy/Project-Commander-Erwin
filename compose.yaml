@@ -59,6 +59,7 @@ services:
     environment:
       TEMPORAL_ADDRESS: temporal:7233
       DATABASE_URL: postgresql://event_reader:local-event-reader@postgres:5432/erwin
+      PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-http://127.0.0.1:3000}
     depends_on:
       temporal:
         condition: service_healthy

@@ -120,6 +120,7 @@ test('Slack grilling uses an answer modal and submits the grill decision with it
   assert.equal(opened.statusCode, 200);
   const modal = opened.json().open;
   assert.equal(modal.view.callback_id, 'erwin-decision-grill');
+  assert.ok(modal.view.title.text.length <= 24, `Slack modal title is too long: ${modal.view.title.text}`);
   assert.match(modal.view.blocks[0].label.text, /answer/i);
   assert.equal(calls.length, 0);
 

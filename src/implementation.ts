@@ -155,7 +155,7 @@ function runProcess(file: string, args: string[], options: { cwd?: string; timeo
 }
 
 async function git(cwd: string, args: string[]): Promise<ProcessResult> {
-  return runProcess('git', ['-C', cwd, ...args], { timeoutMs: 30_000 });
+  return runProcess('git', ['-c', `safe.directory=${resolve(cwd)}`, '-C', cwd, ...args], { timeoutMs: 30_000 });
 }
 
 async function gitOutput(cwd: string, args: string[], failure: string): Promise<string> {

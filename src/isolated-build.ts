@@ -860,7 +860,7 @@ async function pathExists(path: string): Promise<boolean> {
 }
 
 async function git(repositoryPath: string, args: string[]): Promise<ProcessResult> {
-  return runProcess('git', ['-C', repositoryPath, ...args], { timeoutMs: 20_000, maxOutput: 100_000 });
+  return runProcess('git', ['-c', `safe.directory=${resolve(repositoryPath)}`, '-C', repositoryPath, ...args], { timeoutMs: 20_000, maxOutput: 100_000 });
 }
 
 class WorkspaceRefMismatchError extends Error {}

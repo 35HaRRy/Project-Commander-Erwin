@@ -107,7 +107,6 @@ BEGIN
     SELECT jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail
     FROM public.lead_events
     WHERE execution_id = ANY(target_execution_ids)
-      AND public.lead_events_retention_expired(execution_id)
     ON CONFLICT DO NOTHING;
     GET DIAGNOSTICS archived_count = ROW_COUNT;
     RETURN archived_count;

@@ -3,13 +3,11 @@ import type { RunIdentity, RunKey } from './contracts';
 import {
   assertPlannerWriteScope,
   plannerWriteScope,
-  stableJson,
   taskPlanSha256,
   validatePlannerOutput,
   type TaskPlan,
 } from './planner';
 import type { PlanningStandards } from './readiness';
-import { createHash } from 'node:crypto';
 
 export interface PlanClarityRecord {
   status: 'complete' | 'missing-information';
@@ -134,8 +132,4 @@ export function inMemoryTaskPlanStore(): TaskPlanStore {
       return record ? structuredClone(record) : null;
     },
   };
-}
-
-export function auditLogSha256(value: unknown): string {
-  return createHash('sha256').update(stableJson(value)).digest('hex');
 }

@@ -101,9 +101,9 @@ export function createActivities(
         answer: clarity.decision?.action === 'grill' ? clarity.decision.reason ?? null : null,
       };
       const input = { jiraKey: run.jiraKey, task, standards, clarity: resolution, planFixture };
+      let plan;
+      let plannerMode: 'acp' | 'simulated' = 'simulated';
       try {
-        let plan;
-        let plannerMode: 'acp' | 'simulated' = 'simulated';
         if (plannerConfig.command) {
           plan = (await runClaudeCodePlanner({
             command: plannerConfig.command,
@@ -117,25 +117,24 @@ export function createActivities(
         } else {
           plan = createTaskPlan(input);
         }
-        const record = await planStore.savePlan(run, {
-          plan,
-          plannerAgent: 'claude-code',
-          plannerMode,
-          appliedStandards: standards,
-          clarity: {
-            status: clarity.assessment.status,
-            action: resolution.action,
-            answer: resolution.answer,
-          },
-        });
-        const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: record.plan.subtasks });
-        return { record, reassessment } satisfies ProducedTaskPlan;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         await recordOutcome(pool, run, index, 'failed', `Claude Code planning failed: ${message.slice(0, 500)}`);
-        if (error instanceof ApplicationFailure) throw error;
         throw ApplicationFailure.nonRetryable(`Claude Code planning failed: ${message}`, 'PlannerOutputInvalid');
       }
+      const record = await planStore.savePlan(run, {
+        plan,
+        plannerAgent: 'claude-code',
+        plannerMode,
+        appliedStandards: standards,
+        clarity: {
+          status: clarity.assessment.status,
+          action: resolution.action,
+          answer: resolution.answer,
+        },
+      });
+      const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: record.plan.subtasks });
+      return { record, reassessment } satisfies ProducedTaskPlan;
     },
     async failTaskPlan(run: RunIdentity, index: number, detail: string) {
       await recordOutcome(pool, run, index, 'failed', detail);

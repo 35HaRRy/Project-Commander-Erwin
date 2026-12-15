@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import type { TaskPlan } from './planner';
 
@@ -102,6 +102,9 @@ export async function writeAcceptanceTestFiles(cwd: string, jiraKey: string, can
     const existing = await lstat(path).catch(() => null);
     if (existing?.isSymbolicLink() || (existing?.nlink ?? 0) > 1) {
       throw new Error('The acceptance test write target must not be a link.');
+    }
+    if (existing?.isFile() && await readFile(path, 'utf8') !== write.content) {
+      throw new Error('The acceptance test write must not overwrite an existing acceptance test with different content.');
     }
     await writeFile(path, write.content, 'utf8');
   }

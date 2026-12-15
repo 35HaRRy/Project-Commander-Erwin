@@ -317,3 +317,21 @@ test('Test writer registers its worktree artifact even when the ACP writer fails
   assert.equal(artifacts[0].artifactType, 'worktree');
   assert.equal(artifacts[0].detail.role, 'test-writer');
 });
+
+test('acceptance test publication is idempotent but does not overwrite different existing tests', async () => {
+  const { writeAcceptanceTestFiles } = await import('../dist/test-writer.js');
+  const { mkdir, mkdtemp, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-test-writer-overwrite-'));
+  const path = 'test/acceptance/RISK-32/existing.test.mjs';
+  const original = 'import test from "node:test";\ntest("existing", () => { throw new Error("original"); });\n';
+  await mkdir(join(cwd, 'test/acceptance/RISK-32'), { recursive: true });
+  await writeFile(join(cwd, path), original);
+
+  await writeAcceptanceTestFiles(cwd, jiraKey, [{ path, content: original }]);
+  await assert.rejects(() => writeAcceptanceTestFiles(cwd, jiraKey, [{
+    path,
+    content: 'import test from "node:test";\ntest("replacement", () => { throw new Error("replacement"); });\n',
+  }]), /must not overwrite an existing acceptance test/);
+});

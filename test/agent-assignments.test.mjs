@@ -128,6 +128,8 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
     return;
   }
   t.after(() => {
+    psql(`UPDATE agent_assignment_versions SET status = 'superseded', superseded_at = clock_timestamp() WHERE assignments::text LIKE '%erwin-assignment-test-%' AND status <> 'superseded'`);
+    psql(`UPDATE subscription_accounts SET validation_status = 'unavailable' WHERE account_alias LIKE '${fixtureAliasPattern}'`);
     psql("UPDATE subscription_accounts SET validation_status = 'available' WHERE account_alias LIKE 'test-bootstrap-%'");
     execFileSync(process.execPath, ['test/fixtures/bootstrap-test-accounts.mjs'], { stdio: 'inherit' });
   });

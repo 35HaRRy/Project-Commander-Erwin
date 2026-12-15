@@ -302,6 +302,13 @@ test('HTTP scheduler API updates plans, Jira blockers and concurrency configurat
   const invalid = await app.inject({ method: 'PUT', url: '/scheduler/config', payload: { scope: 'global', key: 'not-allowed', limit: 2, actor: 'owner@example.com' } });
   assert.equal(invalid.statusCode, 400);
 
+  const mismatched = await app.inject({
+    method: 'POST', url: '/scheduler/tasks',
+    payload: enqueueInput({ payload: { dispatch: { type: 'simulated', input: { jiraKey: 'ALPHA-2', run: 1 } } } }),
+  });
+  assert.equal(mismatched.statusCode, 400);
+  assert.equal((await store.readTask({ jiraKey: 'ALPHA-1', run: 1 })), null);
+
   await app.inject({ method: 'POST', url: '/scheduler/tasks', payload: enqueueInput({ blockedBy: ['BETA-1'] }) });
   const plan = await app.inject({
     method: 'POST', url: '/scheduler/tasks/ALPHA-1/1/plan',

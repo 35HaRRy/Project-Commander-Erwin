@@ -101,6 +101,15 @@ function dispatchExecutionId(result: SchedulerDispatchResult): string {
   return executionId;
 }
 
+function dispatchMatchesRun(body: { jiraKey: string; run: number; payload?: Record<string, unknown> }): boolean {
+  const dispatch = body.payload?.dispatch;
+  if (typeof dispatch !== 'object' || dispatch === null || Array.isArray(dispatch)) return false;
+  const input = (dispatch as { input?: unknown }).input;
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) return false;
+  const key = input as { jiraKey?: unknown; run?: unknown };
+  return key.jiraKey === body.jiraKey && key.run === body.run;
+}
+
 export async function registerTaskScheduler(
   app: FastifyInstance,
   options: TaskSchedulerRoutesOptions,
@@ -136,6 +145,9 @@ export async function registerTaskScheduler(
   app.post<{ Body: Parameters<TaskSchedulerStore['enqueue']>[0] }>('/scheduler/tasks', {
     schema: { body: enqueueSchema },
   }, async (request, reply) => {
+    if (!dispatchMatchesRun(request.body)) {
+      return reply.code(400).send({ message: 'Scheduled dispatch input must match the queued Task Run' });
+    }
     const result = await store.enqueue(request.body);
     return reply.code(202).send(result);
   });

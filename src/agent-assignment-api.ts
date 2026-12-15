@@ -22,6 +22,7 @@ import {
   type AssignmentScopeType,
   type PullRequestEvidence,
 } from './agent-assignment-store.js';
+import { assignmentChangeApprovalMarker } from './agent-assignment-approval.js';
 import {
   githubApprovalVerifierFromEnv,
   type PullRequestApprovalVerifier,
@@ -402,7 +403,7 @@ export async function registerAgentAssignments(
         });
       }
       const change = await store.createChange({ scopeType, projectKey, projectPolicy, assignments, pullRequest, summary, actor });
-      return reply.code(201).send({ ...change, validation });
+      return reply.code(201).send({ ...change, approvalMarker: assignmentChangeApprovalMarker(change), validation });
     } catch (error) {
       return errorReply(error, reply);
     }
@@ -462,7 +463,12 @@ export async function registerAgentAssignments(
           code: 'pull-request-mismatch',
         });
       }
-      const approvalVerification = await approvalVerifier.verify({ pullRequest, approvedBy, approvedAt });
+      const approvalVerification = await approvalVerifier.verify({
+        pullRequest,
+        approvedBy,
+        approvedAt,
+        requiredBodyMarker: assignmentChangeApprovalMarker(change),
+      });
       if (approvalVerification.status !== 'verified') {
         return reply.code(422).send({
           message: 'GitHub pull request approval could not be verified',

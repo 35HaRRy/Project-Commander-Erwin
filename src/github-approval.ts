@@ -11,6 +11,7 @@ export interface PullRequestApprovalVerificationEvidence {
   submittedAt: string;
   state: 'APPROVED';
   commitId: string;
+  changeMarker?: string;
 }
 
 export type PullRequestApprovalVerification =
@@ -22,6 +23,7 @@ export interface PullRequestApprovalVerifier {
     pullRequest: PullRequestEvidence;
     approvedBy: string;
     approvedAt: string;
+    requiredBodyMarker?: string;
   }): Promise<PullRequestApprovalVerification>;
 }
 
@@ -48,6 +50,7 @@ function unverified(code: string, detail: string): PullRequestApprovalVerificati
 export function githubPullRequestApprovalVerifier(options: {
   apiUrl?: string;
   token?: string;
+  repository?: string;
   fetchImpl?: FetchLike;
   now?: () => Date;
 }): PullRequestApprovalVerifier {
@@ -70,6 +73,13 @@ export function githubPullRequestApprovalVerifier(options: {
         return unverified('pull-request-url-invalid', 'The pull request URL does not identify a GitHub repository pull request.');
       }
       const repository = `${owner}/${repo}`;
+      const expectedRepository = options.repository?.trim().toLowerCase();
+      if (!expectedRepository) {
+        return unverified('github-repository-missing', 'GitHub approval verification requires a configured approval repository.');
+      }
+      if (repository.toLowerCase() !== expectedRepository) {
+        return unverified('pull-request-repository-mismatch', `The pull request repository ${repository} is not the configured approval repository ${options.repository}.`);
+      }
       const base = `${apiUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${input.pullRequest.number}`;
       const headers = {
         accept: 'application/vnd.github+json',
@@ -97,6 +107,12 @@ export function githubPullRequestApprovalVerifier(options: {
       const authorLogin = isObject(pull.user) ? text(pull.user.login) : null;
       if (!headSha || !authorLogin) {
         return unverified('github-pull-request-invalid', 'GitHub pull request evidence is missing its author or head SHA.');
+      }
+      if (input.requiredBodyMarker) {
+        const body = text(pull.body) ?? '';
+        if (!body.includes(input.requiredBodyMarker)) {
+          return unverified('pull-request-change-marker-missing', 'The pull request body does not contain the assignment change approval marker.');
+        }
       }
       if (authorLogin.toLowerCase() === input.approvedBy.toLowerCase()) {
         return unverified('pull-request-self-approval', 'The pull request author cannot satisfy the human approval requirement.');
@@ -142,6 +158,7 @@ export function githubPullRequestApprovalVerifier(options: {
           submittedAt: review.submittedAt,
           state: 'APPROVED',
           commitId: headSha,
+          ...(input.requiredBodyMarker ? { changeMarker: input.requiredBodyMarker } : {}),
         },
       };
     },
@@ -152,5 +169,6 @@ export function githubApprovalVerifierFromEnv(env: NodeJS.ProcessEnv = process.e
   return githubPullRequestApprovalVerifier({
     apiUrl: env.AGENT_ASSIGNMENT_GITHUB_API_URL ?? env.GITHUB_API_URL,
     token: env.AGENT_ASSIGNMENT_GITHUB_TOKEN ?? env.GH_TOKEN ?? env.GITHUB_TOKEN,
+    repository: env.AGENT_ASSIGNMENT_GITHUB_REPOSITORY ?? env.GITHUB_REPOSITORY,
   });
 }

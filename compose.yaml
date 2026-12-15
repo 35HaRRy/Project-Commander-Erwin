@@ -94,6 +94,8 @@ services:
     image: erwin-simulation:local
     restart: unless-stopped
     command: ["node", "/fixtures/fake-github-api.mjs"]
+    ports:
+      - "127.0.0.1:3100:3000"
     volumes:
       - ./test/fixtures/fake-github-api.mjs:/fixtures/fake-github-api.mjs:ro
     healthcheck:
@@ -115,6 +117,7 @@ services:
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-http://127.0.0.1:3000}
       AGENT_ASSIGNMENT_GITHUB_API_URL: ${AGENT_ASSIGNMENT_GITHUB_API_URL:-http://github-stub:3000}
       AGENT_ASSIGNMENT_GITHUB_TOKEN: ${AGENT_ASSIGNMENT_GITHUB_TOKEN:-local-fixture-token}
+      AGENT_ASSIGNMENT_GITHUB_REPOSITORY: ${AGENT_ASSIGNMENT_GITHUB_REPOSITORY:-35HaRRy/Project-Commander-Erwin}
     depends_on:
       temporal:
         condition: service_healthy

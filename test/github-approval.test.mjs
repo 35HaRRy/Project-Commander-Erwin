@@ -6,10 +6,11 @@ const pullRequest = {
   number: 73,
 };
 
-function verifierWith({ author = 'change-author', head = 'head-sha', reviews = [] }) {
+function verifierWith({ author = 'change-author', head = 'head-sha', reviews = [], body = '' }) {
   return import('../dist/github-approval.js').then(({ githubPullRequestApprovalVerifier }) => githubPullRequestApprovalVerifier({
     apiUrl: 'https://github.example.test/api',
     token: 'token',
+    repository: '35HaRRy/Project-Commander-Erwin',
     now: () => new Date('2026-12-15T13:00:00.000Z'),
     fetchImpl: async (url) => {
       if (String(url).endsWith('/reviews?per_page=100')) {
@@ -18,6 +19,7 @@ function verifierWith({ author = 'change-author', head = 'head-sha', reviews = [
       return new Response(JSON.stringify({
         user: { login: author },
         head: { sha: head },
+        body,
       }), { status: 200 });
     },
   }));
@@ -84,6 +86,30 @@ test('GitHub approval verification rejects self-approval, stale-head approval an
   });
   assert.equal(bot.status, 'unverified');
   assert.equal(bot.code, 'pull-request-approval-not-found');
+});
+
+test('GitHub approval verification requires the assignment change marker when one is expected', async () => {
+  const verifier = await verifierWith({
+    reviews: [approvedReview],
+    body: 'Approved routing\n\nagent-assignment-sha256:abc123',
+  });
+  const verified = await verifier.verify({
+    pullRequest,
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-15T12:00:00.000Z',
+    requiredBodyMarker: 'agent-assignment-sha256:abc123',
+  });
+  assert.equal(verified.status, 'verified', JSON.stringify(verified));
+  assert.equal(verified.evidence.changeMarker, 'agent-assignment-sha256:abc123');
+
+  const missing = await verifier.verify({
+    pullRequest,
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-15T12:00:00.000Z',
+    requiredBodyMarker: 'agent-assignment-sha256:different',
+  });
+  assert.equal(missing.status, 'unverified');
+  assert.equal(missing.code, 'pull-request-change-marker-missing');
 });
 
 test('GitHub approval verification fails closed without a token', async () => {

@@ -64,3 +64,91 @@ test('re-evaluates module eligibility when the planner file list changes', async
 
   assert.deepEqual((await store.leaseEligible()).map(({ jiraKey }) => jiraKey), ['ALPHA-2']);
 });
+
+test('waits for Jira blockers and uses scheduler completion to re-evaluate eligibility', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const store = inMemoryTaskSchedulerStore();
+  await store.configureLimit({ scope: 'global', limit: 2, actor: 'scheduler-test' });
+  await store.configureLimit({ scope: 'project', limit: 2, actor: 'scheduler-test' });
+  await store.enqueue(enqueueInput({
+    jiraKey: 'ALPHA-1', priority: 'highest', blockedBy: ['BETA-1'],
+    plannedFiles: ['src/payments/ledger.ts'],
+  }));
+  await store.enqueue(enqueueInput({
+    jiraKey: 'BETA-1', projectKey: 'BETA', priority: 'low',
+    plannedFiles: ['src/reporting/report.ts'],
+  }));
+
+  assert.deepEqual((await store.leaseEligible()).map(({ jiraKey }) => jiraKey), ['BETA-1']);
+  assert.deepEqual(await store.leaseEligible(), []);
+
+  const lease = (await store.readTask({ jiraKey: 'BETA-1', run: 1 })).leaseToken;
+  assert.equal(await store.markStarted({ jiraKey: 'BETA-1', run: 1 }, lease, 'execution-beta'), true);
+  await store.finish({ jiraKey: 'BETA-1', run: 1 }, 'completed');
+
+  assert.deepEqual((await store.leaseEligible()).map(({ jiraKey }) => jiraKey), ['ALPHA-1']);
+});
+
+test('failure and cancellation release capacity exactly once and expose queue-time calibration metrics', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-15T12:00:00.000Z') });
+  await store.configureLimit({ scope: 'global', limit: 2, actor: 'scheduler-test' });
+  await store.configureLimit({ scope: 'project', limit: 2, actor: 'scheduler-test' });
+  await store.enqueue(enqueueInput({
+    jiraKey: 'ALPHA-1', priority: 'high', plannedFiles: ['src/payments/ledger.ts'],
+  }));
+  await store.enqueue(enqueueInput({
+    jiraKey: 'ALPHA-2', priority: 'medium', plannedFiles: ['src/reporting/report.ts'],
+  }));
+  await store.enqueue(enqueueInput({
+    jiraKey: 'ALPHA-3', priority: 'low', plannedFiles: ['src/notifications/email.ts'],
+  }));
+
+  const firstLeases = await store.leaseEligible();
+  assert.deepEqual(firstLeases.map(({ jiraKey }) => jiraKey), ['ALPHA-1', 'ALPHA-2']);
+  assert.deepEqual(await store.leaseEligible(), []);
+  for (const lease of firstLeases) {
+    assert.equal(await store.markStarted(lease, lease.leaseToken, `execution-${lease.jiraKey}`,
+      new Date('2026-12-15T12:05:00.000Z')), true);
+  }
+
+  const failed = await store.finish({ jiraKey: 'ALPHA-1', run: 1 }, 'failed', 'implementation failed');
+  assert.equal(failed.capacityReleased, true);
+  const failedAgain = await store.finish({ jiraKey: 'ALPHA-1', run: 1 }, 'failed', 'retry after uncertain response');
+  assert.equal(failedAgain.duplicate, true);
+  assert.equal(failedAgain.capacityReleased, false);
+
+  const replacement = await store.leaseEligible();
+  assert.deepEqual(replacement.map(({ jiraKey }) => jiraKey), ['ALPHA-3']);
+  assert.equal(await store.markStarted(replacement[0], replacement[0].leaseToken, 'execution-ALPHA-3'), true);
+  const cancelled = await store.finish({ jiraKey: 'ALPHA-2', run: 1 }, 'cancelled', 'human cancelled');
+  assert.equal(cancelled.capacityReleased, true);
+  await store.finish({ jiraKey: 'ALPHA-2', run: 1 }, 'cancelled', 'duplicate cancellation');
+
+  const releaseEvents = (await store.events()).filter(({ event }) => event === 'capacity-released');
+  assert.equal(releaseEvents.length, 2);
+  assert.deepEqual(releaseEvents.map(({ jiraKey }) => jiraKey).sort(), ['ALPHA-1', 'ALPHA-2']);
+
+  const metrics = await store.metrics();
+  assert.equal(metrics.startedCount, 3);
+  assert.deepEqual(metrics.queueTimesMs, [300000, 300000, 0]);
+  assert.equal(metrics.averageQueueTimeMs, 200000);
+  assert.equal(metrics.oldestQueueTimeMs, 300000);
+});
+
+test('project and module concurrency limits are configurable', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const store = inMemoryTaskSchedulerStore();
+  await store.configureLimit({ scope: 'global', limit: 3, actor: 'scheduler-test' });
+  await store.configureLimit({ scope: 'project', key: 'ALPHA', limit: 3, actor: 'scheduler-test' });
+  await store.configureLimit({ scope: 'module', key: 'src/payments', limit: 2, actor: 'scheduler-test' });
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-1', priority: 'high', plannedFiles: ['src/payments/ledger.ts'] }));
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-2', priority: 'medium', plannedFiles: ['src/payments/refunds/refund.ts'] }));
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-3', priority: 'low', plannedFiles: ['src/reporting/report.ts'] }));
+
+  const leased = await store.leaseEligible();
+  assert.deepEqual(leased.map(({ jiraKey }) => jiraKey), ['ALPHA-1', 'ALPHA-2', 'ALPHA-3']);
+  const config = await store.readConfig();
+  assert.equal(config.find(({ scope, key }) => scope === 'project' && key === 'ALPHA')?.limit, 3);
+  assert.equal(config.find(({ scope, key }) => scope === 'module' && key === 'src/payments')?.limit, 2);
+});

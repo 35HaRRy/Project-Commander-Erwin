@@ -204,6 +204,18 @@ function overlappingActiveCount(task: SchedulerTask, active: SchedulerTask[]): n
     && candidate.modules.some((module) => task.modules.some((other) => modulesOverlap(module, other)))).length;
 }
 
+function configuredModuleLimit(module: string, limits: SchedulerLimits): number {
+  let limit = limits.defaultModuleLimit;
+  let longest = -1;
+  for (const [key, configured] of Object.entries(limits.moduleLimits)) {
+    if ((module === key || module.startsWith(`${key}/`)) && key.length > longest) {
+      limit = configured;
+      longest = key.length;
+    }
+  }
+  return limit;
+}
+
 export function chooseEligibleTasks(
   tasks: SchedulerTask[],
   blockerStates: Record<string, JiraTaskStatus>,
@@ -230,7 +242,9 @@ export function chooseEligibleTasks(
     const projectLimit = limits.projectLimits[task.projectKey] ?? limits.defaultProjectLimit;
     if (projectUsed >= projectLimit) reasons.push('project-limit');
     const moduleUsed = overlappingActiveCount(task, effectiveActive);
-    const moduleLimit = Math.min(...task.modules.map((module) => limits.moduleLimits[module] ?? limits.defaultModuleLimit), limits.defaultModuleLimit);
+    const moduleLimit = task.modules.length
+      ? Math.min(...task.modules.map((module) => configuredModuleLimit(module, limits)))
+      : limits.defaultModuleLimit;
     if (task.modules.length && moduleUsed >= moduleLimit) reasons.push('module-limit');
 
     if (reasons.length) {

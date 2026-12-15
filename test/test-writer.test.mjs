@@ -456,3 +456,49 @@ test('Test writer worktree git commands use repository-safe directory configurat
   assert.match(args, new RegExp(`safe\\.directory=${repository.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   assert.match(args, new RegExp(`safe\\.directory=${worktree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
 });
+
+test('Test writer worker configuration can be independent of native implementation settings', async () => {
+  const { testWriterActivityConfig } = await import('../dist/test-writer-config.js');
+  const config = testWriterActivityConfig({
+    CLAUDE_CODE_TEST_WRITER_ACP_COMMAND: '/opt/claude-code-acp',
+    CLAUDE_CODE_TEST_WRITER_ACP_ARGS: '["--effort","high"]',
+    CLAUDE_CODE_TEST_WRITER_ACP_ENV: 'TEST_WRITER_TOKEN',
+    TEST_WRITER_TOKEN: 'fixture-token',
+    TEST_WRITER_REPOSITORY_PATH: '/srv/target-repo',
+    TEST_WRITER_WORKSPACE_ROOT: '/srv/test-writer-workspaces',
+    TEST_WRITER_REF: 'main',
+    TEST_WRITER_ENVIRONMENT_FILE: '/srv/environment.yaml',
+  });
+
+  assert.equal(config.command, '/opt/claude-code-acp');
+  assert.deepEqual(config.args, ['--effort', 'high']);
+  assert.equal(config.env.TEST_WRITER_TOKEN, 'fixture-token');
+  assert.equal(config.repositoryPath, '/srv/target-repo');
+  assert.equal(config.workspaceRoot, '/srv/test-writer-workspaces');
+  assert.equal(config.ref, 'main');
+  assert.equal(config.environmentFile, '/srv/environment.yaml');
+});
+
+test('Test writer worker configuration falls back to implementation infrastructure', async () => {
+  const { testWriterActivityConfig } = await import('../dist/test-writer-config.js');
+  const fallback = {
+    command: '/implementation-acp',
+    args: ['--implementation'],
+    env: { PATH: '/implementation-path' },
+    repositoryPath: '/implementation/repo',
+    workspaceRoot: '/implementation/workspaces',
+    ref: 'release',
+    environmentFile: '/implementation/environment.yaml',
+    credentialBrokerCommand: '/broker',
+  };
+
+  assert.deepEqual(testWriterActivityConfig({}, fallback), fallback);
+});
+
+test('Test writer worker configuration rejects partial independent settings', async () => {
+  const { testWriterActivityConfig } = await import('../dist/test-writer-config.js');
+  assert.throws(() => testWriterActivityConfig({
+    CLAUDE_CODE_TEST_WRITER_ACP_COMMAND: '/opt/claude-code-acp',
+    TEST_WRITER_REPOSITORY_PATH: '/srv/target-repo',
+  }), /TEST_WRITER_WORKSPACE_ROOT/);
+});

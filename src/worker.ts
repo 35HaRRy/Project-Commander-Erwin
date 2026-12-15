@@ -5,6 +5,7 @@ import { createActivities, type ImplementationActivityConfig, type PlannerActivi
 import { taskQueue } from './contracts';
 import { decisionStore } from './decision-store';
 import { createJiraActivities } from './jira-activities';
+import { testWriterActivityConfig } from './test-writer-config';
 import { createProjectAdmissionReader } from './project-intake.js';
 import { jiraRunStore } from './jira-runs';
 import { jiraFieldPattern } from './jira-webhook';
@@ -191,12 +192,13 @@ async function main() {
   pool.on('error', (error: Error) => console.error('Idle PostgreSQL connection lost', error));
   try {
     const { recordHumanDecision } = decisionStore(pool);
+    const implementation = implementationConfig(process.env);
     const worker = await Worker.create({
       connection,
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       activities: {
-        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementationConfig(process.env)),
+        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation)),
         ...jiraActivities(pool, process.env), recordHumanDecision,
         ...slackActivities(process.env),
       },

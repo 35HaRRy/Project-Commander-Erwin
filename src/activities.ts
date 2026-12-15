@@ -26,6 +26,7 @@ import { createIndependentReviewActivities, type IndependentReviewActivityConfig
 import { createVerificationActivities, type VerificationActivityConfig } from './verification-activities';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
+import { createPrApprovalActivities } from './pr-approval-activities';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -89,6 +90,7 @@ export function createActivities(
   const implementationStore = pgImplementationStore(pool);
   return {
     ...createVerificationActivities(pool, implementationConfig),
+    ...createPrApprovalActivities(pool, implementationConfig),
     async cleanupCancelledRun(
       run: RunIdentity,
       index: number,

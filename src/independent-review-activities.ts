@@ -19,6 +19,7 @@ import { runCodexReviewer, ReviewerCancelledError } from './codex-reviewer';
 import {
   codexReviewerPermitted,
   runIndependentReviewLoop,
+  type IndependentReviewContext,
   type IndependentReviewLoopRecord,
 } from './independent-review';
 import { pgIndependentReviewStore } from './independent-review-store';
@@ -59,6 +60,19 @@ function reviewContextHeadSha(ciEvidence: Record<string, unknown>): string | nul
     if (typeof headSha === 'string' && headSha.trim()) return headSha;
   }
   return null;
+}
+
+
+function independentReviewRecordHeadSha(record: { context: IndependentReviewContext } | null | undefined): string | null {
+  const changeEvidence = record?.context.changeEvidence;
+  if (typeof changeEvidence === 'object' && changeEvidence !== null) {
+    const headSha = (changeEvidence as Record<string, unknown>).headSha;
+    if (typeof headSha === 'string' && /^[0-9a-f]{40}$/i.test(headSha)) return headSha;
+  }
+  const ciEvidence = record?.context.ciEvidence;
+  return typeof ciEvidence === 'object' && ciEvidence !== null
+    ? reviewContextHeadSha(ciEvidence as Record<string, unknown>)
+    : null;
 }
 
 function redactSecret(value: string, secret?: string): string {
@@ -263,10 +277,13 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       const implementation = await implementationStore.read(run);
       const verified = await verificationStore.read(run);
       const previous = await reviewStore.read(run);
-      const resumedContext = previous?.mode === 'native' ? previous.context : null;
-      const initialHeadSha = resumedContext
-        ? reviewContextHeadSha(resumedContext.ciEvidence)
-        : latestVerificationHead(verified);
+      const verifiedHeadSha = latestVerificationHead(verified);
+      const previousHeadSha = previous?.mode === 'native' ? independentReviewRecordHeadSha(previous) : null;
+      const previousMatchesVerifiedHead = Boolean(previousHeadSha && verifiedHeadSha && previousHeadSha === verifiedHeadSha);
+      const resumedContext = previous?.mode === 'native' && previous.status === 'in-progress' && previousMatchesVerifiedHead
+        ? previous.context
+        : null;
+      const initialHeadSha = resumedContext ? previousHeadSha : verifiedHeadSha;
       if (!implementation?.pullRequest || !implementation.branch || !implementation.baseRef || !verified || !initialHeadSha) {
         return { status: 'unavailable' };
       }
@@ -464,7 +481,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       };
 
       try {
-        if (previous?.mode === 'native' && (previous.status === 'approved' || previous.status === 'blocked')) {
+        if (previous?.mode === 'native' && (previous.status === 'approved' || previous.status === 'blocked') && previousMatchesVerifiedHead) {
           await recordOutcome(pool, run, index, previous.status === 'approved' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
         }
@@ -579,7 +596,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               : { status: result.status, detail: result.detail };
           },
           persist,
-          resume: previous,
+          resume: previous?.mode === 'native' && previous.status === 'in-progress' && previousMatchesVerifiedHead ? previous : null,
         });
         await persist(result);
         await recordOutcome(pool, run, index, result.status === 'approved' ? 'succeeded' : 'failed', result.detail, false);

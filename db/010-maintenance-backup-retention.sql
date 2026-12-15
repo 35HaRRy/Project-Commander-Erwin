@@ -96,8 +96,12 @@ $$;
 ALTER TABLE lead_events ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS maintenance_read_lead_events ON lead_events;
 CREATE POLICY maintenance_read_lead_events ON lead_events
-    FOR SELECT TO maintenance_reader, maintenance_writer
+    FOR SELECT TO event_writer, event_reader, maintenance_reader, maintenance_writer
     USING (true);
+DROP POLICY IF EXISTS event_writer_insert_lead_events ON lead_events;
+CREATE POLICY event_writer_insert_lead_events ON lead_events
+    FOR INSERT TO event_writer
+    WITH CHECK (true);
 DROP POLICY IF EXISTS maintenance_writer_delete_expired_lead_events ON lead_events;
 CREATE POLICY maintenance_writer_delete_expired_lead_events ON lead_events
     FOR DELETE TO maintenance_writer

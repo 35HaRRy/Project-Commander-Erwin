@@ -18,7 +18,7 @@ A global active version replaces those defaults. Each project version replaces t
 
 ## Executable decision table
 
-Migration 014 seeds a decision catalog with the built-in role/agent/model rows PC Erwin knows how to execute. The catalog row is only a template until a subscription account for that agent is connected and validated. The executable decision table is the catalog crossed with connected accounts that have available state, verified ACP authentication, protocol v1 support, successful session creation evidence and verified session model selection. A row is offered for an account only when the account's validated ACP model inventory names that catalog model, so the table never advertises an assignment PC Erwin cannot apply.
+Migration 014 seeds a decision catalog with the built-in role/agent/model rows PC Erwin knows how to execute. Planner rows may use Claude Code or Codex. Implementer rows currently use Claude Code and Reviewer rows use Codex: Claude reviewer sessions lack enforced read-only sandbox metadata, so a reverse pair is not executable and no Codex Implementer row can satisfy independent review. The catalog row is only a template until a subscription account for that agent is connected and validated. The executable decision table is the catalog crossed with connected accounts that have available state, verified ACP authentication, protocol v1 support, successful session creation evidence and verified session model selection. A row is offered for an account only when the account's validated ACP model inventory names that catalog model, so the table never advertises an assignment PC Erwin cannot apply.
 
 `GET /agent-assignment-decision-table` returns:
 

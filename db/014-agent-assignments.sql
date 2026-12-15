@@ -57,11 +57,18 @@ VALUES
     ('implementer-claude-sonnet', 'implementer', 'claude-code', 'Sonnet', 'anthropic', 'mid', 1, '{"protocol":"acp","modelConfigId":"model"}'),
     ('implementer-claude-opus', 'implementer', 'claude-code', 'Opus', 'anthropic', 'top', 2, '{"protocol":"acp","modelConfigId":"model"}'),
     ('implementer-claude-haiku', 'implementer', 'claude-code', 'Haiku', 'anthropic', 'cheap', 3, '{"protocol":"acp","modelConfigId":"model"}'),
-    ('implementer-codex-gpt-5-1', 'implementer', 'codex', 'gpt-5.1-codex', 'openai', 'top', 4, '{"protocol":"acp","modelConfigId":"model"}'),
-    ('reviewer-codex-gpt-5-1', 'reviewer', 'codex', 'gpt-5.1-codex', 'openai', 'top', 1, '{"protocol":"acp","modelConfigId":"model"}'),
-    ('reviewer-claude-sonnet', 'reviewer', 'claude-code', 'Sonnet', 'anthropic', 'mid', 2, '{"protocol":"acp","modelConfigId":"model"}'),
-    ('reviewer-claude-opus', 'reviewer', 'claude-code', 'Opus', 'anthropic', 'top', 3, '{"protocol":"acp","modelConfigId":"model"}')
+    ('reviewer-codex-gpt-5-1', 'reviewer', 'codex', 'gpt-5.1-codex', 'openai', 'top', 1, '{"protocol":"acp","modelConfigId":"model"}')
 ON CONFLICT (decision_key) DO NOTHING;
+
+-- Older 014 previews offered reverse provider pairs, but Claude reviewer sessions do not
+-- have enforced read-only sandbox metadata and a Codex implementer therefore has no
+-- independent executable reviewer. Remove those unexecutable catalog rows idempotently.
+DELETE FROM agent_assignment_decision_options
+WHERE decision_key IN (
+    'implementer-codex-gpt-5-1',
+    'reviewer-claude-sonnet',
+    'reviewer-claude-opus'
+);
 
 CREATE TABLE IF NOT EXISTS run_agent_assignment_pins (
     jira_key text NOT NULL,

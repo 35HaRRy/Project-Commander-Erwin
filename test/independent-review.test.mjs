@@ -634,15 +634,19 @@ test('remote branch head and review base resolution use the GitHub target refs',
   }
 });
 
-test('review prompts and evidence use the pinned provider pair', async () => {
-  const { createCodexReviewPrompt } = await import('../dist/codex-reviewer.js');
-  const reversed = createCodexReviewPrompt(reviewInput({
-    implementationProvider: 'codex',
-    reviewerProvider: 'claude-code',
-    reviewerTier: 'mid',
-    round: 1,
-  }));
-  assert.match(reversed, /You are claude-code reviewing a codex implementation/);
+test('review adapter refuses providers without enforced read-only isolation and evidence keeps the provider pair', async () => {
+  const { runCodexReviewer } = await import('../dist/codex-reviewer.js');
+  await assert.rejects(() => runCodexReviewer({
+    command: process.execPath,
+    cwd: process.cwd(),
+    env: {},
+    request: reviewInput({
+      implementationProvider: 'codex',
+      reviewerProvider: 'claude-code',
+      reviewerTier: 'mid',
+      round: 1,
+    }),
+  }), /not executable as an enforced read-only reviewer/);
 
   const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
   let seen;

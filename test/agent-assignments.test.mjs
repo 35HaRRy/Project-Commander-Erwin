@@ -149,6 +149,8 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   assert.equal(initialDecisionTable.body.setup.action, 'connect-subscription-accounts');
   assert.equal(initialDecisionTable.body.assignments.length, 0);
   assert.ok(initialDecisionTable.body.catalog.some((row) => row.decisionKey === 'planner-claude-opus'));
+  assert.equal(initialDecisionTable.body.catalog.some((row) => row.decisionKey === 'implementer-codex-gpt-5-1'), false);
+  assert.equal(initialDecisionTable.body.catalog.some((row) => row.role === 'reviewer' && row.agent !== 'codex'), false);
 
   const setupBlockedRunKey = `AGTSETUP-${suffix}`;
   const setupBlockedRun = await request('/simulated-runs', {
@@ -207,8 +209,8 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   const globalPr = pullRequest(26_000 + (suffix % 1_000));
   const globalAssignments = {
     planner: assignment('claude-code', 'Opus', claudeAlias),
-    implementer: assignment('codex', 'gpt-5.1-codex', codexAlias),
-    reviewer: assignment('claude-code', 'Sonnet', claudeAlias),
+    implementer: assignment('claude-code', 'Sonnet', claudeAlias),
+    reviewer: assignment('codex', 'gpt-5.1-codex', codexAlias),
   };
   const createdGlobal = await request('/agent-assignment-changes', {
     actor,
@@ -262,13 +264,13 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   assert.equal(effectiveGlobal.body.validation.status, 'valid', JSON.stringify(effectiveGlobal.body.validation));
   assert.equal(effectiveGlobal.body.assignments.planner.source, 'global');
   assert.equal(effectiveGlobal.body.assignments.implementer.sourceVersionId, createdGlobal.body.versionId);
-  assert.equal(effectiveGlobal.body.assignments.implementer.accountAlias, codexAlias);
-  assert.equal(effectiveGlobal.body.assignments.reviewer.accountAlias, claudeAlias);
+  assert.equal(effectiveGlobal.body.assignments.implementer.accountAlias, claudeAlias);
+  assert.equal(effectiveGlobal.body.assignments.reviewer.accountAlias, codexAlias);
 
   const sameProviderReviewer = await request('/agent-assignments/preview', {
     projectKey,
     overrides: {
-      reviewer: assignment('codex', 'gpt-5.1-codex', codexAlias),
+      reviewer: assignment('claude-code', 'Sonnet', claudeAlias),
     },
   });
   assert.equal(sameProviderReviewer.status, 200, JSON.stringify(sameProviderReviewer.body));
@@ -277,6 +279,9 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   const fallbackReviewer = await request('/agent-assignments/preview', {
     projectKey,
     implementerActualProvider: 'anthropic',
+    overrides: {
+      reviewer: assignment('claude-code', 'Sonnet', claudeAlias),
+    },
   });
   assert.equal(fallbackReviewer.status, 200);
   assert.ok(issueCodes(fallbackReviewer).includes('reviewer-provider-not-independent'));
@@ -339,7 +344,7 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
     scopeType: 'global',
     assignments: {
       ...globalAssignments,
-      reviewer: assignment('codex', 'gpt-5.1-codex', codexAlias),
+      reviewer: assignment('claude-code', 'Sonnet', claudeAlias),
     },
     pullRequest: invalidPr,
     summary: 'Invalid same-provider reviewer check',
@@ -388,7 +393,7 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   assert.equal(projectEffective.body.assignments.planner.source, 'global');
   assert.equal(projectEffective.body.assignments.reviewer.source, 'project');
 
-  const firstRunKey = `AGT-${suffix}`;
+  const firstRunKey = `${projectKey}-${suffix}`;
   const firstRun = await request('/simulated-runs', {
     jiraKey: firstRunKey,
     run: 1,
@@ -418,34 +423,16 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
     projectKey,
     project: projectPolicy,
     assignments: {
-      implementer: assignment('codex', 'gpt-5.1-codex', codexAlias),
+      implementer: assignment('claude-code', 'Haiku', claudeAlias),
     },
     pullRequest: projectRoutingPr,
-    summary: 'Return review to inheritance and use Codex implementation',
+    summary: 'Return review to inheritance and use a cheaper implementation model',
   });
   assert.equal(projectRoutingChange.status, 201, JSON.stringify(projectRoutingChange.body));
   const activatedProjectRouting = await activate(projectRoutingChange.body, projectRoutingPr);
   assert.equal(activatedProjectRouting.status, 200, JSON.stringify(activatedProjectRouting.body));
   const projectRoutingEffective = await request(`/agent-assignments/effective?projectKey=${projectKey}`);
   assert.equal(projectRoutingEffective.body.assignments.reviewer.source, 'global');
-
-  const conflictingGlobalPr = pullRequest(27_500 + (suffix % 1_000));
-  const conflictingGlobalChange = await request('/agent-assignment-changes', {
-    actor,
-    scopeType: 'global',
-    assignments: {
-      planner: assignment('claude-code', 'Opus', claudeAlias),
-      implementer: assignment('claude-code', 'Sonnet', claudeAlias),
-      reviewer: assignment('codex', 'gpt-5.1-codex', codexAlias),
-    },
-    pullRequest: conflictingGlobalPr,
-    summary: 'Invalid because the active project Implementer uses the reviewer provider',
-  });
-  assert.equal(conflictingGlobalChange.status, 422, JSON.stringify(conflictingGlobalChange.body));
-  assert.ok(conflictingGlobalChange.body.validation.issues.some(
-    (issue) => issue.code === 'reviewer-provider-not-independent' && issue.detail.includes(`[${projectKey}]`),
-  ));
-
 
   const inheritPr = pullRequest(28_000 + (suffix % 1_000));
   const inheritOverride = await request('/agent-assignment-changes', {
@@ -464,7 +451,7 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   const inherited = await request(`/agent-assignments/effective?projectKey=${projectKey}`);
   assert.equal(inherited.status, 200);
   assert.equal(inherited.body.assignments.implementer.source, 'global');
-  assert.equal(inherited.body.assignments.implementer.model, 'gpt-5.1-codex');
+  assert.equal(inherited.body.assignments.implementer.model, 'Sonnet');
 
   const secondRun = await request('/simulated-runs', {
     jiraKey: firstRunKey,
@@ -486,7 +473,7 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   assert.equal(firstPinsAfter.body.assignments.implementer.source, 'project');
   const secondPins = await waitForPins(firstRunKey, 2);
   assert.equal(secondPins.status, 200, JSON.stringify(secondPins.body));
-  assert.equal(secondPins.body.assignments.implementer.model, 'gpt-5.1-codex');
+  assert.equal(secondPins.body.assignments.implementer.model, 'Sonnet');
   assert.equal(secondPins.body.assignments.implementer.source, 'global');
   assert.equal(secondPins.body.assignments.implementer.sourceVersionId, createdGlobal.body.versionId);
 

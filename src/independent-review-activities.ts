@@ -323,6 +323,11 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         await recordOutcome(pool, run, index, 'failed', detail, false);
         throw ApplicationFailure.nonRetryable(detail, 'ReviewerAssignmentInvalid');
       }
+      if (pinnedReviewer.agent !== 'codex') {
+        const detail = `Pinned reviewer ${pinnedReviewer.agent} is not executable as an enforced read-only reviewer`;
+        await recordOutcome(pool, run, index, 'failed', detail, false);
+        throw ApplicationFailure.nonRetryable(detail, 'ReviewerAssignmentInvalid');
+      }
       if (securitySensitive && pinnedReviewer.tier !== 'top') {
         const detail = `Security-sensitive independent review requires a top-tier reviewer, but the pinned reviewer is ${pinnedReviewer.tier} tier`;
         await recordOutcome(pool, run, index, 'failed', detail, false);

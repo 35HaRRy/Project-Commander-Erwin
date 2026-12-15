@@ -168,6 +168,9 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
   let sessionId = '';
   let closeSupported = false;
   const reviewerProvider = options.request.reviewerProvider ?? 'codex';
+  if (reviewerProvider !== 'codex') {
+    throw new Error(`Pinned reviewer '${reviewerProvider}' is not executable as an enforced read-only reviewer.`);
+  }
   const client = AcpClient.start({
     command: options.command,
     args: options.args ?? [],
@@ -212,18 +215,14 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
       ...(options.model && initialModelSelectionSupported
         ? { configOptions: [{ configId: modelConfigId, value: options.model }] }
         : {}),
-      ...(reviewerProvider === 'codex'
-        ? {
-            _meta: {
-              codex: {
-                sandbox: 'read-only',
-                approvalPolicy: 'never',
-                ephemeral: true,
-                config: { model_reasoning_effort: reviewerEffortForTier(options.request.reviewerTier) },
-              },
-            },
-          }
-        : {}),
+      _meta: {
+        codex: {
+          sandbox: 'read-only',
+          approvalPolicy: 'never',
+          ephemeral: true,
+          config: { model_reasoning_effort: reviewerEffortForTier(options.request.reviewerTier) },
+        },
+      },
     }, options.timeoutMs ?? 60_000);
     if (!isObject(created) || typeof created.sessionId !== 'string' || !created.sessionId) {
       throw new Error('Codex reviewer did not return an ACP session id.');

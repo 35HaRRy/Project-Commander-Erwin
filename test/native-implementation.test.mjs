@@ -320,6 +320,29 @@ test('rejected dependency approval ends implementation before commit and PR crea
 });
 
 
+
+test('staging treats planned filenames as literals rather than glob patterns', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const literalWrites = {
+    red: writes.red,
+    green: {
+      writes: [{ path: 'src/glob-*.js', content: 'export function globLiteral() { return true; }\n' }],
+      text: 'implemented a literal glob filename',
+    },
+  };
+  const input = inputFor(repo, workspaceRoot, literalWrites);
+  input.plan = planRecord(['test/feature.test.js', 'src/glob-*.js']);
+  const result = await runNativeImplementation(input, {
+    verificationRunner: verification().runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  });
+  assert.equal(result.status, 'succeeded');
+  assert.match(git(result.workspace, ['show', '--name-only', '--format=', 'HEAD']), /^src\/glob-\*\.js$/m);
+});
+
 test('implementer cannot write git metadata even when prompted to', async () => {
   const { runNativeImplementation } = await import('../dist/implementation.js');
   const repo = await repository();

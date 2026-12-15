@@ -529,9 +529,31 @@ function dependencyFingerprint(dependencies: DependencyChange[]): string | undef
   return createHash('sha256').update(stableJson(dependencies)).digest('hex');
 }
 
-async function commitImplementation(workspace: string, branch: string, baseRef: string, plan: TaskPlan, jiraKey: string): Promise<string | null> {
+async function commitImplementation(
+  workspace: string,
+  branch: string,
+  baseRef: string,
+  plan: TaskPlan,
+  jiraKey: string,
+  changedPaths: string[],
+): Promise<string | null> {
   await gitOutput(workspace, ['checkout', '-B', branch], 'Could not create the implementation branch');
-  await gitOutput(workspace, ['add', '-A', '--', ...plan.intendedFiles.map(normalizeProjectPath)], 'Could not stage the implementation');
+  if (changedPaths.length) {
+    await gitOutput(
+      workspace,
+      ['add', '-A', '--', ...changedPaths.map((path) => `:(literal)${normalizeProjectPath(path)}`)],
+      'Could not stage the implementation',
+    );
+  }
+  const stagedPathOutput = await gitOutput(workspace, ['diff', '--cached', '--name-only', '-z', '--'], 'Could not inspect the staged implementation');
+  const allowed = new Set(plan.intendedFiles.map(normalizeProjectPath));
+  const stagedOutside = stagedPathOutput.split('\0').filter(Boolean).map(normalizeProjectPath).filter((path) => !allowed.has(path));
+  if (stagedOutside.length) {
+    throw new ImplementationError(
+      `The staged implementation contains files outside the planned write scope: ${stagedOutside.join(', ')}`,
+      'ImplementationWriteOutsideScope',
+    );
+  }
   const staged = await git(workspace, ['diff', '--cached', '--quiet', '--']);
   if (staged.code !== 0) {
     const commit = await git(workspace, ['commit', '-m', `Implement ${jiraKey} pilot task`]);
@@ -789,7 +811,7 @@ export async function runNativeImplementation(
   }
 
   await assertCurrentBranchIsNotProtected(workspace, input);
-  const commitSha = await commitImplementation(workspace, branch, baseRef, input.plan.plan, input.run.jiraKey);
+  const commitSha = await commitImplementation(workspace, branch, baseRef, input.plan.plan, input.run.jiraKey, changed);
   const remote = input.github.pushRemote ?? 'origin';
   await (options.pushBranch ?? defaultPushBranch)(workspace, branch, remote, input.github.token);
   const client = options.pullRequestClient ?? githubPullRequestClient(input.github);

@@ -119,10 +119,6 @@ export async function collectIndependentReviewChangeEvidence(input: {
   };
 }
 
-export function reviewCorrectionAcpEnv(baseEnv: NodeJS.ProcessEnv | undefined, tier: Tier): NodeJS.ProcessEnv {
-  return correctionAcpEnv(baseEnv, effortForTier(tier));
-}
-
 export function createIndependentReviewActivities(pool: Pool, implementationConfig: IndependentReviewActivityConfig = {}) {
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);

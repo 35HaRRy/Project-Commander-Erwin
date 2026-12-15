@@ -47,6 +47,19 @@ test('orders ready work by Jira priority and age while serializing overlapping p
   assert.deepEqual(waiting, ['ALPHA-1', 'ALPHA-3', 'ALPHA-4']);
 });
 
+test('orders equal-priority ready work by queue age', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  let now = new Date('2026-12-15T12:00:00.000Z');
+  const store = inMemoryTaskSchedulerStore({ clock: () => now });
+  await store.configureLimit({ scope: 'project', limit: 2, actor: 'scheduler-test' });
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-2', priority: 'medium', plannedFiles: ['src/reporting/report.ts'] }));
+  now = new Date('2026-12-15T12:01:00.000Z');
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-1', priority: 'medium', plannedFiles: ['src/payments/ledger.ts'] }));
+
+  const leased = await store.leaseEligible({ now });
+  assert.deepEqual(leased.map(({ jiraKey }) => jiraKey), ['ALPHA-2', 'ALPHA-1']);
+});
+
 test('re-evaluates module eligibility when the planner file list changes', async () => {
   const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
   const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-15T12:00:00.000Z') });

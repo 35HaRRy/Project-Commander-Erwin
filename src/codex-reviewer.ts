@@ -124,9 +124,6 @@ export function createCodexReviewPrompt(request: IndependentReviewRequest): stri
     `CI evidence:\n${JSON.stringify(request.ciEvidence, null, 2)}`,
     ...(request.changeEvidence ? [`Change evidence:\n${JSON.stringify(request.changeEvidence, null, 2)}`] : []),
   ].join('\n\n');
-  if (prompt.length > 100_000) {
-    throw new Error('Codex review evidence is too large for a bounded reviewer prompt.');
-  }
   return prompt;
 }
 

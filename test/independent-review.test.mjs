@@ -561,11 +561,22 @@ test('Codex review output requires severity, location and detail for every findi
   }), /location/i);
 });
 
-test('Codex review prompts fail closed instead of truncating review evidence', async () => {
+test('Codex review prompts include the full bounded evidence for valid plans', async () => {
   const { createCodexReviewPrompt } = await import('../dist/codex-reviewer.js');
-  assert.throws(() => createCodexReviewPrompt(reviewInput({
-    specification: `## Specification\n\n${'x'.repeat(100_000)}`,
-  })), /too large|limit/i);
+  const finalCriterion = `criterion-${'z'.repeat(990)}`;
+  const prompt = createCodexReviewPrompt(reviewInput({
+    specification: `## Specification\n\n${'x'.repeat(49_000)}`,
+    acceptanceCriteria: Array.from({ length: 100 }, (_, index) => index === 99 ? finalCriterion : `criterion ${index}`),
+    changeEvidence: {
+      baseRef: 'sha-base',
+      headSha: 'sha-reviewed',
+      intendedFiles: ['src/feature.ts'],
+      diff: `diff --git a/src/feature.ts b/src/feature.ts\n${'+line\n'.repeat(7_000)}`,
+    },
+  }));
+  assert.match(prompt, /x{1000}/);
+  assert.ok(prompt.includes(finalCriterion));
+  assert.ok(prompt.includes('+line'));
 });
 
 test('Codex reviewer runs in a fresh read-only ACP session with specification, acceptance criteria and CI evidence', async (t) => {

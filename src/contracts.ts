@@ -1,4 +1,5 @@
 import type { DecisionRequest } from './human-decision';
+import type { PlanningStandardOverrides } from './readiness';
 
 export const steps = [
   'intake',
@@ -27,6 +28,7 @@ export interface RunKey {
 export interface SimulatedTaskInput {
   title?: string;
   description?: string;
+  acceptanceCriteria?: string[];
   labels?: string[];
   workType?: string;
   affectedPaths?: string[];
@@ -34,6 +36,7 @@ export interface SimulatedTaskInput {
   project?: {
     confidential?: boolean;
     permittedProviders?: string[];
+    standardsOverrides?: PlanningStandardOverrides;
   };
 }
 

@@ -1,0 +1,105 @@
+import { AcpClient, AcpRpcError } from './acp-client.js';
+import { validatePlannerOutput, type TaskPlan } from './planner';
+
+export interface ClaudeCodePlannerOptions {
+  command: string;
+  args?: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  jiraKey: string;
+  prompt: string;
+  timeoutMs?: number;
+}
+
+export interface ClaudeCodePlannerResult {
+  output: TaskPlan;
+  sessionId: string;
+  stopReason: string | null;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function textFromContent(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(textFromContent).join('');
+  if (!isObject(value)) return '';
+  if (value.type === 'text' && typeof value.text === 'string') return value.text;
+  return '';
+}
+
+function parsePlanJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start >= 0 && end > start) return JSON.parse(text.slice(start, end + 1));
+    throw new Error('Claude Code planner did not return a JSON object.');
+  }
+}
+
+export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): Promise<ClaudeCodePlannerResult> {
+  let responseText = '';
+  let sessionId = '';
+  let closeSupported = false;
+  const client = AcpClient.start({
+    command: options.command,
+    args: options.args ?? [],
+    cwd: options.cwd,
+    env: options.env,
+    onNotification: (method, params) => {
+      if (method !== 'session/update' || !isObject(params) || !isObject(params.update)) return;
+      if (params.update.sessionUpdate === 'agent_message_chunk') {
+        responseText += textFromContent(params.update.content);
+      }
+    },
+    permissionHandler: (params) => {
+      const permission = isObject(params) ? params : {};
+      const choices = Array.isArray(permission.options) ? permission.options.filter(isObject) : [];
+      const reject = choices.find((option) => option.kind === 'reject_once')
+        ?? choices.find((option) => option.kind === 'reject_always');
+      return reject && typeof reject.optionId === 'string'
+        ? { outcome: 'selected', optionId: reject.optionId }
+        : { outcome: 'cancelled' };
+    },
+  });
+  try {
+    const initialized = await client.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: {
+        fs: { readTextFile: true, writeTextFile: false },
+        terminal: false,
+      },
+      clientInfo: { name: 'pc-erwin', title: 'Project Commander Erwin', version: '0.1.0' },
+    }, options.timeoutMs ?? 60_000);
+    const capabilities = isObject(initialized) && isObject(initialized.agentCapabilities) ? initialized.agentCapabilities : {};
+    closeSupported = isObject(capabilities.sessionCapabilities) && capabilities.sessionCapabilities.close !== undefined;
+    const created = await client.request('session/new', { cwd: options.cwd, mcpServers: [] }, options.timeoutMs ?? 60_000);
+    if (!isObject(created) || typeof created.sessionId !== 'string' || !created.sessionId) {
+      throw new Error('Claude Code planner did not return an ACP session id.');
+    }
+    sessionId = created.sessionId;
+    const prompt = await client.request('session/prompt', {
+      sessionId,
+      prompt: [{ type: 'text', text: options.prompt }],
+    }, options.timeoutMs ?? 120_000);
+    const output = validatePlannerOutput(parsePlanJson(responseText));
+    return {
+      output,
+      sessionId,
+      stopReason: isObject(prompt) && typeof prompt.stopReason === 'string' ? prompt.stopReason : null,
+    };
+  } catch (error) {
+    if (error instanceof AcpRpcError) {
+      throw new Error(`Claude Code planner ACP request failed (${error.code}): provider details omitted.`);
+    }
+    throw error;
+  } finally {
+    if (sessionId && closeSupported) {
+      await client.request('session/close', { sessionId }, 5_000).catch(() => undefined);
+    }
+    await client.shutdown().catch(() => undefined);
+  }
+}

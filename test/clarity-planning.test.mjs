@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+const jiraKey = 'PILOT-11';
+const completeTask = {
+  title: 'Add a supervised planning gate',
+  description: 'Plan the approved pilot change without editing project code.',
+  acceptanceCriteria: ['The Planner emits a validated Task plan'],
+  affectedPaths: ['src/planner.ts'],
+};
+
+test('readiness proceeds directly for a complete Task and applies global standards', async () => {
+  const { assessTaskReadiness, resolvePlanningStandards } = await import('../dist/readiness.js');
+  const standards = resolvePlanningStandards();
+  const assessment = assessTaskReadiness(completeTask, standards);
+
+  assert.equal(assessment.status, 'complete');
+  assert.deepEqual(assessment.missing, []);
+  assert.equal(assessment.standards.requireAcceptanceCriteria, true);
+  assert.ok(assessment.standards.requiredSpecificationSections.includes('Goal'));
+  assert.ok(assessment.standards.requiredSpecificationSections.includes('Verification'));
+  assert.match(assessment.summary, /complete/i);
+});
+
+test('readiness questions missing information and project overrides tighten or relax requirements', async () => {
+  const { assessTaskReadiness, resolvePlanningStandards } = await import('../dist/readiness.js');
+  const tightened = resolvePlanningStandards({ requireAffectedPaths: true });
+  const missing = assessTaskReadiness({
+    title: 'Add report filters',
+    acceptanceCriteria: ['Filters are testable'],
+  }, tightened);
+
+  assert.equal(missing.status, 'missing-information');
+  assert.deepEqual(missing.missing.map(({ field }) => field), ['description', 'affectedPaths']);
+  assert.match(missing.missing[0].question, /context|scope|constraints/i);
+  assert.match(missing.missing[1].question, /files|modules/i);
+
+  const relaxed = resolvePlanningStandards({ requireAcceptanceCriteria: false });
+  const withoutCriteria = assessTaskReadiness({
+    title: 'Fix copy',
+    description: 'A small copy correction with enough context to plan.',
+  }, relaxed);
+  assert.equal(withoutCriteria.status, 'complete');
+
+  const withProjectSection = resolvePlanningStandards({ additionalSpecificationSections: ['Rollback'] });
+  assert.deepEqual(withProjectSection.requiredSpecificationSections, ['Goal', 'Scope', 'Verification', 'Rollback']);
+  assert.ok(withProjectSection.plannerInstructions.some((line) => /read-only/i.test(line)));
+});
+
+test('an omitted synthetic Task remains a complete simulation fixture', async () => {
+  const { assessTaskReadiness, resolvePlanningStandards } = await import('../dist/readiness.js');
+  const assessment = assessTaskReadiness(undefined, resolvePlanningStandards());
+  assert.equal(assessment.status, 'complete');
+  assert.deepEqual(assessment.missing, []);
+});
+
+test('planner output contains only specification, acceptance criteria, subtasks and intended files', async () => {
+  const { createTaskPlan, validatePlannerOutput } = await import('../dist/planner.js');
+  const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const standards = resolvePlanningStandards({ additionalSpecificationSections: ['Rollback'] });
+  const plan = createTaskPlan({
+    jiraKey,
+    task: completeTask,
+    standards,
+    clarity: { action: 'grill', answer: 'Use the existing PostgreSQL event log.' },
+    planFixture: { subtasks: [{ id: 'write-plan', files: ['src/planner.ts'] }] },
+  });
+
+  assert.deepEqual(Object.keys(plan).sort(), [
+    'acceptanceCriteria', 'intendedFiles', 'specification', 'subtasks',
+  ]);
+  assert.deepEqual(validatePlannerOutput(plan), plan);
+  assert.equal(plan.acceptanceCriteria[0], completeTask.acceptanceCriteria[0]);
+  assert.equal(plan.intendedFiles[0], 'src/planner.ts');
+  assert.match(plan.specification, /## Goal/);
+  assert.match(plan.specification, /## Verification/);
+  assert.match(plan.specification, /## Rollback/);
+  assert.match(plan.specification, /PostgreSQL event log/);
+
+  assert.throws(() => validatePlannerOutput({ ...plan, implementationNotes: 'not allowed' }), /unsupported field/);
+  assert.throws(() => validatePlannerOutput({ ...plan, intendedFiles: [] }), /at least one intended file/);
+  assert.throws(() => validatePlannerOutput({ ...plan, intendedFiles: ['../outside.ts'] }), /project-relative/);
+  assert.throws(() => validatePlannerOutput({
+    ...plan,
+    subtasks: [{ id: 'write-plan', files: ['src/not-declared.ts'] }],
+  }), /not declared in intendedFiles/);
+});
+
+test('planner write scope permits only the four specification artifacts under specs/<JIRA-KEY>', async () => {
+  const { assertPlannerWriteScope } = await import('../dist/planner.js');
+  const allowed = [
+    `specs/${jiraKey}/specification.md`,
+    `specs/${jiraKey}/acceptance-criteria.md`,
+    `specs/${jiraKey}/subtasks.md`,
+    `specs/${jiraKey}/intended-files.json`,
+  ];
+  assert.deepEqual(assertPlannerWriteScope(allowed, jiraKey), allowed);
+  assert.throws(() => assertPlannerWriteScope(['src/planner.ts'], jiraKey), /outside the Planner write scope/);
+  assert.throws(() => assertPlannerWriteScope([`specs/${jiraKey}/implementation.ts`], jiraKey), /outside the Planner write scope/);
+  assert.throws(() => assertPlannerWriteScope([`specs/OTHER-1/specification.md`], jiraKey), /outside the Planner write scope/);
+});
+
+test('task plan store persists one immutable validated plan per Run with applied standards', async () => {
+  const { createTaskPlan } = await import('../dist/planner.js');
+  const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const { inMemoryTaskPlanStore } = await import('../dist/planner-store.js');
+  const standards = resolvePlanningStandards();
+  const plan = createTaskPlan({ jiraKey, task: completeTask, standards });
+  const run = { jiraKey, run: 1, workflowId: `lead/${jiraKey}/1`, executionId: 'exec-plan' };
+  const store = inMemoryTaskPlanStore();
+
+  const saved = await store.savePlan(run, {
+    plan,
+    plannerAgent: 'claude-code',
+    plannerMode: 'acp',
+    appliedStandards: standards,
+    clarity: { status: 'complete', action: null, answer: null },
+  });
+  assert.equal(saved.plannerAgent, 'claude-code');
+  assert.match(saved.planSha256, /^[a-f0-9]{64}$/);
+  assert.equal(saved.appliedStandards.requireAcceptanceCriteria, true);
+
+  await store.savePlan(run, {
+    plan: { ...plan, specification: 'mutated' },
+    plannerAgent: 'claude-code',
+    plannerMode: 'acp',
+    appliedStandards: standards,
+    clarity: { status: 'complete', action: null, answer: null },
+  });
+  const read = await store.readPlan({ jiraKey, run: 1 });
+  assert.equal(read.plan.specification, plan.specification);
+  assert.equal(read.planSha256, saved.planSha256);
+});

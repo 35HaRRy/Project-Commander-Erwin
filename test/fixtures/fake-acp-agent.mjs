@@ -67,6 +67,11 @@ function handle(message) {
   }
   if (!message.method) return;
   if (message.method === 'initialize') {
+    if (profile === 'planner' && (message.params?.clientCapabilities?.fs?.writeTextFile !== false
+      || message.params?.clientCapabilities?.terminal !== false)) {
+      rpcError(message.id, -32000, 'planner client capabilities are not read-only');
+      return;
+    }
     result(message.id, {
       protocolVersion: 1,
       agentCapabilities: {
@@ -111,6 +116,14 @@ function handle(message) {
   }
   if (message.method === 'session/prompt') {
     const sessionId = message.params.sessionId;
+    if (profile === 'planner') {
+      sessionUpdate(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: process.env.FAKE_ACP_PLAN_JSON ?? '{}' },
+      });
+      result(message.id, { stopReason: 'end_turn' });
+      return;
+    }
     sessionUpdate(sessionId, {
       sessionUpdate: 'agent_message_chunk',
       content: { type: 'text', text: 'Validation response' },

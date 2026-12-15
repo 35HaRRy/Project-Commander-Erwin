@@ -10,9 +10,11 @@ import {
   type DecisionReply, type DecisionRequest, type DecisionResult,
 } from './human-decision';
 import type { createJiraActivities } from './jira-activities';
+import type { createSlackActivities } from './slack-decision';
 import type { ReadinessAssessment } from './readiness';
 import type { TriageOutcome } from './triage';
 import type { DependencyChange } from './implementation-store';
+import type { NativeImplementationResult } from './implementation';
 
 const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -33,6 +35,17 @@ const { failTaskPlan, finishTaskPlan, produceTaskPlan } = proxyActivities<Return
 const { failNativeImplementation, implementNativeChange } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 minutes',
   heartbeatTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { runSimulatedVerification, verifyNativeChange } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '2 hours',
+  heartbeatTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { notifyVerificationEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
+  startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
@@ -178,6 +191,7 @@ interface PlanningState {
   clarity?: { assessment: ReadinessAssessment; decision?: DecisionOutcome };
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
+  implementation?: { pullRequest: NativeImplementationResult['pullRequest'] };
 }
 
 type StepExecution = {
@@ -185,6 +199,7 @@ type StepExecution = {
   clarity?: PlanningState['clarity'];
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
+  implementation?: { pullRequest: NativeImplementationResult['pullRequest'] };
 };
 
 function decisionEvidenceBase(evidenceBaseUrl: string | undefined): string {
@@ -254,6 +269,7 @@ async function runBudgetedStep(
   registry: ReturnType<typeof installDecisionHandler>,
   planningEnabled: boolean,
   nativeImplementationEnabled: boolean,
+  verificationLoopEnabled: boolean,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
 ): Promise<StepExecution> {
@@ -343,7 +359,35 @@ async function runBudgetedStep(
           throw ApplicationFailure.nonRetryable(detail, 'NativeImplementationUnavailable');
         }
         await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
-        return { status: implementation.status === 'rejected' ? 'rejected' : 'continue' };
+        return { status: implementation.status === 'rejected' ? 'rejected' : 'continue', implementation: implementation.status === 'succeeded' ? { pullRequest: implementation.pullRequest } : undefined };
+      }
+    }
+
+    if (step === 'verify' && input.verification) {
+      const verification = await runSimulatedVerification(identity, index, input.verification);
+      const verified = verification.status === 'verified';
+      if (!verified && supervisor && verification.supervisorEscalation) {
+        await notifyVerificationEscalation({ run: identity, escalation: verification.supervisorEscalation, supervisor });
+      }
+      await settleStepBudget(identity, index, step, input.budget, scenario, verified ? 'succeeded' : 'failed');
+      return { status: verified ? 'continue' : 'rejected' };
+    }
+
+    if (verificationLoopEnabled && step === 'verify' && planning.implementation?.pullRequest) {
+      const verification = await verifyNativeChange(
+        identity,
+        index,
+        input.task,
+        planning.plan!,
+        planning.triageOutcome?.routing.effort ?? 'medium',
+      );
+      if (verification.status !== 'unavailable') {
+        const verified = verification.status === 'verified';
+        if (!verified && supervisor && verification.supervisorEscalation) {
+          await notifyVerificationEscalation({ run: identity, escalation: verification.supervisorEscalation, supervisor });
+        }
+        await settleStepBudget(identity, index, step, input.budget, scenario, verified ? 'succeeded' : 'failed');
+        return { status: verified ? 'continue' : 'rejected' };
       }
     }
 
@@ -381,6 +425,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const budgeted = patched('task-step-budget-reservations');
   const planningEnabled = patched('clarity-gate-and-task-planning');
   const nativeImplementationEnabled = patched('native-implementation-pilot');
+  const verificationLoopEnabled = patched('ci-verification-loop');
   const planning: PlanningState = {};
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -390,11 +435,12 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       currentStepNumber = stepNumber;
       currentStep = step;
       const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, planning, evidenceBaseUrl)
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, planning, evidenceBaseUrl)
         : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
       if (execution.plan) planning.plan = execution.plan;
+      if (execution.implementation) planning.implementation = execution.implementation;
       if (execution.status === 'rejected') return;
     }
   } catch (error) {

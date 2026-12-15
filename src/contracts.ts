@@ -16,6 +16,7 @@ export const steps = [
 
 export type Step = (typeof steps)[number];
 export const scenarios = ['success', 'fail', 'retry'] as const;
+export const verificationScenarios = ['corrected', 'persistent-failure'] as const;
 export const taskQueue = 'simulated-lead';
 export const jiraDeliverySignal = 'jiraDelivery';
 
@@ -86,8 +87,13 @@ export interface SimulationBudget {
   approvalIncreaseMicros?: number;
 }
 
+export interface SimulatedVerificationInput {
+  scenario: (typeof verificationScenarios)[number];
+}
+
 export interface Simulation extends RunKey {
   scenario?: (typeof scenarios)[number];
+  verification?: SimulatedVerificationInput;
   task?: SimulatedTaskInput;
   plan?: SimulatedPlanInput;
   decision?: DecisionRequest;

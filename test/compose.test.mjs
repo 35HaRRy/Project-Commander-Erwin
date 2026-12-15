@@ -359,3 +359,60 @@ test('PostgreSQL budget ledger reserves competitively and settles exactly once',
     'worker', '--input-type=module', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
   assert.match(output, /PostgreSQL budget ledger verified/);
 });
+
+test('CI verification returns a corrected PR to verification and blocks a persistent failure at round three', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
+  async function verification(identity) {
+    const response = await request(`/runs/${identity.jiraKey}/${identity.run}/verification`);
+    return { status: response.status, body: response.body };
+  }
+
+  const correctedKey = `VCORR-${suffix}`;
+  const correctedResponse = await request('/simulated-runs', {
+    jiraKey: correctedKey,
+    run: 1,
+    verification: { scenario: 'corrected' },
+  });
+  assert.equal(correctedResponse.status, 202, JSON.stringify(correctedResponse.body));
+  const corrected = correctedResponse.body;
+  const correctedRows = await until(() => events(corrected), (rows) =>
+    rows.some(({ step, outcome }) => step === 'independent-review' && outcome === 'succeeded'));
+  assert.ok(correctedRows.some(({ step, outcome }) => step === 'verify' && outcome === 'succeeded'));
+  const correctedVerification = await verification(corrected);
+  assert.equal(correctedVerification.status, 200);
+  assert.equal(correctedVerification.body.mode, 'simulated');
+  assert.equal(correctedVerification.body.status, 'verified');
+  assert.equal(correctedVerification.body.currentRound, 2);
+  assert.equal(correctedVerification.body.rounds.length, 2);
+  assert.equal(correctedVerification.body.rounds[0].assessment.status, 'failed');
+  assert.equal(correctedVerification.body.rounds[0].correction.status, 'corrected');
+  assert.equal(correctedVerification.body.rounds[0].effort, 'high');
+  assert.match(correctedVerification.body.rounds[0].handoff, /same branch\/PR/i);
+  assert.equal(correctedVerification.body.rounds[1].assessment.status, 'passed');
+  assert.ok(correctedVerification.body.rounds[1].assessment.staleIgnored >= 1);
+
+  const blockedKey = `VBLOCK-${suffix}`;
+  const blockedResponse = await request('/simulated-runs', {
+    jiraKey: blockedKey,
+    run: 1,
+    verification: { scenario: 'persistent-failure' },
+  });
+  assert.equal(blockedResponse.status, 202, JSON.stringify(blockedResponse.body));
+  const blocked = blockedResponse.body;
+  const blockedRows = await until(() => events(blocked), (rows) =>
+    rows.some(({ step, outcome }) => step === 'verify' && outcome === 'failed'));
+  assert.ok(!blockedRows.some(({ step }) => step === 'independent-review'));
+  const blockedVerification = await verification(blocked);
+  assert.equal(blockedVerification.status, 200);
+  assert.equal(blockedVerification.body.status, 'blocked');
+  assert.equal(blockedVerification.body.currentRound, 3);
+  assert.equal(blockedVerification.body.rounds.length, 3);
+  assert.deepEqual(blockedVerification.body.rounds.map((round) => round.correction?.status ?? 'none'), [
+    'corrected', 'corrected', 'none',
+  ]);
+  assert.equal(blockedVerification.body.supervisorEscalation.status, 'blocked');
+  assert.match(blockedVerification.body.supervisorEscalation.handoff, /three-round limit/i);
+
+  const canMutateVerification = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT has_table_privilege('event_writer', 'verification_runs', 'DELETE,TRUNCATE')").trim();
+  assert.equal(canMutateVerification, 'f');
+});

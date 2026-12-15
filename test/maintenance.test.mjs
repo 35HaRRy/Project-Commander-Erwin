@@ -143,6 +143,9 @@ test('cleanup expires closed workflow history while retaining live history and a
 
   psqlAsMaintenanceWriter(`DELETE FROM lead_events WHERE execution_id = '${liveExecution}'`);
   assert.equal(psql(`SELECT count(*) FROM lead_events WHERE execution_id = '${liveExecution}'`), '1');
+  assert.throws(() => psqlAsMaintenanceWriter(`INSERT INTO maintenance_audit_archive
+    (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
+    VALUES ('${marker}', 1, 'fabricated', '${liveExecution}', 1, 'intake', 'succeeded', clock_timestamp(), 1, true, 'fabricated')`));
 
   const started = await request('/maintenance/cleanup', { trigger: 'manual-test', eventHistoryOlderThanDays: 30 });
   assert.equal(started.status, 202, JSON.stringify(started.body));

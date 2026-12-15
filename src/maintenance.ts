@@ -557,13 +557,8 @@ async function cleanupExpiredEventHistory(pool: Pool, olderThanDays: number) {
       await client.query('COMMIT');
       return { expiredExecutions: 0, archivedRows: 0, deletedRows: 0, liveExecutionsRetained: 0, cutoff: cutoff.toISOString() };
     }
-    const archived = await client.query(
-      `INSERT INTO maintenance_audit_archive
-         (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
-       SELECT jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail
-       FROM lead_events
-       WHERE execution_id = ANY($1::uuid[])
-       ON CONFLICT DO NOTHING`,
+    const archived = await client.query<{ archived_count: number }>(
+      'SELECT public.archive_expired_lead_events($1::uuid[]) AS archived_count',
       [executionIds],
     );
     const deleted = await client.query(
@@ -578,7 +573,7 @@ async function cleanupExpiredEventHistory(pool: Pool, olderThanDays: number) {
     await client.query('COMMIT');
     return {
       expiredExecutions: executionIds.length,
-      archivedRows: archived.rowCount ?? 0,
+      archivedRows: archived.rows[0]?.archived_count ?? 0,
       deletedRows: deleted.rowCount ?? 0,
       liveExecutionsRetained: Number(live.rows[0]?.count ?? 0),
       cutoff: cutoff.toISOString(),

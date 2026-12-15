@@ -85,13 +85,39 @@ SET search_path = public
 AS $$
     SELECT EXISTS (
         SELECT 1
-        FROM lead_events
+        FROM public.lead_events
         WHERE execution_id = target_execution_id
         GROUP BY execution_id
         HAVING bool_or(step = 'close' AND outcome <> 'started')
            AND max(occurred_at) < clock_timestamp() - interval '365 days'
     )
 $$;
+
+CREATE OR REPLACE FUNCTION archive_expired_lead_events(target_execution_ids uuid[])
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    archived_count integer;
+BEGIN
+    INSERT INTO public.maintenance_audit_archive
+        (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
+    SELECT jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail
+    FROM public.lead_events
+    WHERE execution_id = ANY(target_execution_ids)
+      AND public.lead_events_retention_expired(execution_id)
+    ON CONFLICT DO NOTHING;
+    GET DIAGNOSTICS archived_count = ROW_COUNT;
+    RETURN archived_count;
+END $$;
+
+REVOKE INSERT ON maintenance_audit_archive FROM maintenance_writer;
+REVOKE EXECUTE ON FUNCTION lead_events_retention_expired(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION lead_events_retention_expired(uuid) TO maintenance_writer;
+REVOKE EXECUTE ON FUNCTION archive_expired_lead_events(uuid[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION archive_expired_lead_events(uuid[]) TO maintenance_writer;
 
 ALTER TABLE lead_events ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS maintenance_read_lead_events ON lead_events;
@@ -125,7 +151,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE erwin IN SCHEMA public GRANT SELECT ON TABLES 
 GRANT SELECT, INSERT, UPDATE ON maintenance_backup_runs TO maintenance_writer;
 GRANT SELECT, INSERT, UPDATE ON maintenance_restore_rehearsals TO maintenance_writer;
 GRANT SELECT, INSERT, UPDATE ON maintenance_cleanup_runs TO maintenance_writer;
-GRANT SELECT, INSERT ON maintenance_audit_archive TO maintenance_writer;
+GRANT SELECT ON maintenance_audit_archive TO maintenance_writer;
 GRANT SELECT, DELETE ON lead_events TO maintenance_writer;
 GRANT SELECT ON maintenance_backup_runs TO maintenance_reader;
 GRANT SELECT ON maintenance_restore_rehearsals TO maintenance_reader;

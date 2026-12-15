@@ -402,6 +402,7 @@ async function runBudgetedStep(
         input.task,
         planning.plan!,
         planning.triageOutcome?.routing.tier ?? 'mid',
+        planning.triageOutcome?.risk.isRisky === true,
       );
       if (review.status === 'unavailable') {
         const detail = 'Independent review became unavailable after implementation produced a verified PR';

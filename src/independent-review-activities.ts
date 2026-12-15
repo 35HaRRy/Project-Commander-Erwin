@@ -122,6 +122,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       task: SimulatedTaskInput | undefined,
       produced: IndependentReviewProducedTaskPlan,
       implementationTier: Tier,
+      securitySensitive: boolean,
     ): Promise<IndependentReviewLoopRecord | { status: 'unavailable' }> {
       const command = implementationConfig.command;
       const reviewerCommand = implementationConfig.reviewerCommand;
@@ -313,7 +314,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           implementationProvider: 'claude-code',
           implementationTier,
           reviewerProvider: 'codex',
-          securitySensitive: task?.labels?.includes('risk') === true,
+          securitySensitive,
           target,
           specification: context.specification,
           acceptanceCriteria: context.acceptanceCriteria,

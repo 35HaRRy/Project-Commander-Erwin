@@ -99,10 +99,10 @@ export function createSlackActivities(config: { url: string; token: string }, se
       escalation: IndependentReviewEscalation;
       supervisor: string;
     }) {
-      const findings = escalation.findings.length
+      const findings = (escalation.findings.length
         ? escalation.findings.map((finding) => `${finding.severity} at ${finding.location.path}${finding.location.line ? `:${finding.location.line}` : ''}: ${finding.detail}`).join(' | ')
-        : 'No structured findings were returned';
-      const text = `${run.jiraKey} Run ${run.run} independent review is Blocked in round ${escalation.round}: ${findings}`;
+        : 'No structured findings were returned').slice(0, 1_800);
+      const text = `${run.jiraKey} Run ${run.run} independent review is Blocked in round ${escalation.round}: ${findings}`.slice(0, 2_500);
       const response = await send(config.url, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
         headers: { 'content-type': 'application/json', authorization: `Bearer ${config.token}` },

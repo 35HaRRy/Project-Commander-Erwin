@@ -184,6 +184,25 @@ test('failure and cancellation release capacity exactly once and expose queue-ti
   assert.equal(metrics.oldestQueueTimeMs, 300000);
 });
 
+test('permanent dispatch failure finishes the lease and frees capacity exactly once', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { evaluateSchedulerTasks } = await import('../dist/task-scheduler-api.js');
+  const { SchedulerPermanentDispatchError } = await import('../dist/task-scheduler.js');
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-15T12:00:00.000Z') });
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-1', priority: 'high' }));
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-2', priority: 'low', plannedFiles: ['src/reporting/report.ts'] }));
+
+  const first = await evaluateSchedulerTasks(store, async () => {
+    throw new SchedulerPermanentDispatchError('existing Lead does not own this lease');
+  }, { batchSize: 1 });
+  assert.equal(first.dispatchErrors.length, 1);
+  assert.equal((await store.readTask({ jiraKey: 'ALPHA-1', run: 1 })).status, 'failed');
+  assert.equal((await store.events({ jiraKey: 'ALPHA-1', run: 1 })).filter(({ event }) => event === 'capacity-released').length, 1);
+
+  const second = await evaluateSchedulerTasks(store, async () => 'execution-alpha-2', { batchSize: 1 });
+  assert.deepEqual(second.started.map(({ jiraKey }) => jiraKey), ['ALPHA-2']);
+});
+
 test('a stale lease cannot release capacity owned by a newer lease', async () => {
   const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
   let now = new Date('2026-12-15T12:00:00.000Z');

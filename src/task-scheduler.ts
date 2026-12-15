@@ -9,6 +9,13 @@ export type SchedulerTaskStatus = 'queued' | 'leased' | 'running' | SchedulerTer
 export type SchedulerConfigScope = 'global' | 'project' | 'module';
 export type JiraTaskStatus = 'ready' | 'in-progress' | 'awaiting-human' | 'waiting' | 'blocked' | 'failed' | 'done' | 'cancelled';
 
+export class SchedulerPermanentDispatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SchedulerPermanentDispatchError';
+  }
+}
+
 export interface SchedulerConfigEntry {
   scope: SchedulerConfigScope;
   key: string;

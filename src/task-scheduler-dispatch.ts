@@ -4,7 +4,7 @@ import {
 import { taskQueue, workflowIdFor, type RunKey, type Simulation } from './contracts';
 import type { pgCancellationStore } from './cancellation-store';
 import type { SchedulerDispatcher, SchedulerExecutionProbe } from './task-scheduler-api';
-import type { SchedulerTask } from './task-scheduler';
+import { SchedulerPermanentDispatchError, type SchedulerTask } from './task-scheduler';
 import type { lead } from './workflows';
 
 export interface TaskSchedulerDispatcherOptions {
@@ -22,7 +22,7 @@ function object(value: unknown): value is Record<string, unknown> {
 
 function runKey(value: unknown, name: string): RunKey {
   if (!object(value) || typeof value.jiraKey !== 'string' || typeof value.run !== 'number') {
-    throw new Error(`Scheduled dispatch ${name} requires jiraKey and run`);
+    throw new SchedulerPermanentDispatchError(`Scheduled dispatch ${name} requires jiraKey and run`);
   }
   return { jiraKey: value.jiraKey, run: value.run };
 }
@@ -30,14 +30,14 @@ function runKey(value: unknown, name: string): RunKey {
 function dispatchFor(task: SchedulerTask): ScheduledDispatch {
   const dispatch = task.payload.dispatch;
   if (!object(dispatch) || dispatch.type !== 'simulated') {
-    throw new Error('Scheduled Task payload requires dispatch.type simulated');
+    throw new SchedulerPermanentDispatchError('Scheduled Task payload requires dispatch.type simulated');
   }
   const input = dispatch.input;
   const key = runKey(input, 'input');
   if (key.jiraKey !== task.jiraKey || key.run !== task.run) {
-    throw new Error('Scheduled dispatch input must match the queued Task Run');
+    throw new SchedulerPermanentDispatchError('Scheduled dispatch input must match the queued Task Run');
   }
-  if (!object(input)) throw new Error('Simulated scheduled dispatch requires an input object');
+  if (!object(input)) throw new SchedulerPermanentDispatchError('Simulated scheduled dispatch requires an input object');
   return { type: 'simulated', input };
 }
 
@@ -101,6 +101,7 @@ export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOp
         taskQueue,
         workflowId,
         workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+        memo: { schedulerLeaseToken: task.leaseToken ?? '' },
       });
       executionId = handle.firstExecutionRunId;
     } catch (error) {
@@ -109,7 +110,14 @@ export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOp
         throw error;
       }
       handle = options.temporal.workflow.getHandle(workflowId);
-      executionId = (await handle.describe()).runId;
+      const description = await handle.describe();
+      if (description.memo?.schedulerLeaseToken !== task.leaseToken) {
+        throw new SchedulerPermanentDispatchError('A Lead already exists for this Run without the current scheduler lease');
+      }
+      if (description.status.name !== 'RUNNING' && description.status.name !== 'PAUSED') {
+        throw new SchedulerPermanentDispatchError('A Lead already exists for this Run but is no longer active');
+      }
+      executionId = description.runId;
     }
     await cancellationRace(options.cancellationStore, input, executionId, () => handle.cancel());
     return { executionId };

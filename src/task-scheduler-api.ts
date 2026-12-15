@@ -1,6 +1,8 @@
 import type { FastifyInstance } from 'fastify';
 import type { TaskSchedulerStore } from './task-scheduler-store';
-import { jiraPriorities, schedulerTerminalOutcomes, type SchedulerTask } from './task-scheduler';
+import {
+  jiraPriorities, SchedulerPermanentDispatchError, schedulerTerminalOutcomes, type SchedulerTask,
+} from './task-scheduler';
 
 export type SchedulerDispatchResult = string | { executionId: string };
 export type SchedulerDispatcher = (task: SchedulerTask) => Promise<SchedulerDispatchResult>;
@@ -82,7 +84,12 @@ export async function evaluateSchedulerTasks(
       if (!marked && !completedBeforeMark) throw new Error('Scheduler lease expired before dispatch completion');
       if (task) started.push(task);
     } catch (error) {
-      await store.abortLease(lease, lease.leaseToken ?? '', error instanceof Error ? error.message : 'dispatch failed');
+      const message = error instanceof Error ? error.message : 'dispatch failed';
+      if (error instanceof SchedulerPermanentDispatchError) {
+        await store.finishLease(lease, lease.leaseToken ?? '', 'failed', message);
+      } else {
+        await store.abortLease(lease, lease.leaseToken ?? '', message);
+      }
       dispatchErrors.push({
         jiraKey: lease.jiraKey,
         run: lease.run,

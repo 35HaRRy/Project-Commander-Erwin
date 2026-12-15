@@ -1168,9 +1168,10 @@ async function finalizeEvidence(
   report: IsolatedBuildReport,
   evidenceDirectory: string,
   environment: ProjectEnvironment | null,
+  replacePath?: string,
 ): Promise<void> {
   await mkdir(evidenceDirectory, { recursive: true });
-  const path = join(evidenceDirectory, `build-evidence-${Date.now()}-${randomUUID()}.json`);
+  const path = replacePath ?? join(evidenceDirectory, `build-evidence-${Date.now()}-${randomUUID()}.json`);
   const body = {
     version: 1,
     status: report.status,
@@ -1458,6 +1459,9 @@ export async function runIsolatedBuild(
           exitCode: removed.code,
           detail: redact(removed.stderr.trim() || 'git worktree remove failed.', []),
         };
+        if (report.evidence.path) {
+          await finalizeEvidence(report, paths.evidenceDirectory, environment, report.evidence.path).catch(() => undefined);
+        }
       }
     }
     if (lockHeld) await rm(paths.lock, { recursive: true, force: true }).catch(() => undefined);

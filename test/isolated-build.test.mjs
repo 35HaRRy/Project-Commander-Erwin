@@ -31,6 +31,11 @@ if (mode === 'initialize') {
     console.log('# fail 1');
     process.exit(1);
   }
+  if (detail === 'tap-pass-then-fail') {
+    console.log('# fail 0');
+    console.log('# fail 1');
+    process.exit(1);
+  }
   if (detail === 'slow') {
     setTimeout(() => {
       writeFileSync('build-output.txt', 'slow build\\n');
@@ -622,6 +627,14 @@ test('parses a failing test count separately from an infrastructure build failur
 
 test('parses Node TAP failing test counts', async (t) => {
   const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, tap-fail');
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(report.status, 'failed');
+  assert.equal(report.evidence.summary.testsFailed, 1);
+});
+
+test('does not mask a later TAP failure after a passing suite', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, tap-pass-then-fail');
   const { runIsolatedBuild } = await builder();
   const report = await runIsolatedBuild(inputFor(fixture));
   assert.equal(report.status, 'failed');

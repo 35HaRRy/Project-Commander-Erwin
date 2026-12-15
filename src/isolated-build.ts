@@ -1302,8 +1302,10 @@ async function finalizeEvidence(
       testsFailed: (() => {
         const build = report.steps.findLast((step) => step.phase === 'build');
         const output = `${build?.stdout ?? ''}\n${build?.stderr ?? ''}`;
-        const match = /(?:^|\n)\s*(?:(?:ℹ|#)\s*)?fail\s+(\d+)\s*(?:\n|$)/.exec(output)
-          ?? /(\d+)\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/i.exec(output)
+        const tapFailures = [...output.matchAll(/(?:^|\n)\s*(?:(?:ℹ|#)\s*)?fail\s+(\d+)\s*(?=\n|$)/g)]
+          .map((match) => Number(match[1]));
+        if (tapFailures.length) return Math.max(...tapFailures);
+        const match = /(\d+)\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/i.exec(output)
           ?? /(?:failures?|failed)\s*[:=]\s*(\d+)\b/i.exec(output);
         return match ? Number(match[1]) : null;
       })(),

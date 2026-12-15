@@ -263,7 +263,7 @@ test('correction fetches and advances to a GitHub-only PR head', async () => {
       text: 'corrected the external CI failure',
     },
   };
-  const corrected = await runNativeImplementation({
+  const correctionInput = {
     ...input,
     acp: {
       ...input.acp,
@@ -281,7 +281,8 @@ test('correction fetches and advances to a GitHub-only PR head', async () => {
       modelUsage: first.modelUsage,
       pullRequest: first.pullRequest,
     },
-  }, {
+  };
+  const corrected = await runNativeImplementation(correctionInput, {
     verificationRunner: verification().runner,
     pullRequestClient: prClient().client,
     pushBranch: async () => {},
@@ -291,6 +292,24 @@ test('correction fetches and advances to a GitHub-only PR head', async () => {
   execFileSync('git', ['-C', repo, 'cat-file', '-e', `${externalHead}^{commit}`]);
   assert.equal(git(corrected.workspace, ['show', '--format=%P', '--no-patch', 'HEAD']), externalHead);
   assert.match(git(corrected.workspace, ['show', 'HEAD:src/feature.js']), /corrected/);
+
+  const retried = await runNativeImplementation({
+    ...correctionInput,
+    resume: {
+      branch: corrected.branch,
+      baseRef: corrected.baseRef,
+      checkpoints: corrected.checkpoints,
+      dependency: corrected.dependency,
+      modelUsage: corrected.modelUsage,
+      pullRequest: corrected.pullRequest,
+    },
+  }, {
+    verificationRunner: verification().runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  });
+  assert.equal(retried.status, 'succeeded');
+  assert.equal(retried.commitSha, corrected.commitSha);
 });
 
 test('a new dependency requires human approval before commit and PR creation', async () => {

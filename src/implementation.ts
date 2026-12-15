@@ -200,16 +200,26 @@ async function prepareWorkspace(
     if (head !== workspaceRef) {
       const branch = await git(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
       if (workspaceRef !== baseRef) {
-        const dirty = await git(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
-        const ancestor = await git(worktree, ['merge-base', '--is-ancestor', 'HEAD', workspaceRef]);
-        if (branch.code !== 0 || branch.stdout.trim() !== expectedBranch || dirty.code !== 0 || dirty.stdout.length > 0 || ancestor.code !== 0) {
-          throw new ImplementationError(
-            `The existing implementation workspace is at ${head}, but ${workspaceRef} is the requested correction head.`,
-            'ImplementationWorkspaceRefMismatch',
-          );
+        const corrected = await git(worktree, ['merge-base', '--is-ancestor', workspaceRef, 'HEAD']);
+        if (corrected.code === 0) {
+          if (branch.code !== 0 || branch.stdout.trim() !== expectedBranch) {
+            throw new ImplementationError(
+              `The existing implementation workspace is at ${head}, but not on ${expectedBranch}.`,
+              'ImplementationWorkspaceRefMismatch',
+            );
+          }
+        } else {
+          const dirty = await git(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+          const ancestor = await git(worktree, ['merge-base', '--is-ancestor', 'HEAD', workspaceRef]);
+          if (branch.code !== 0 || branch.stdout.trim() !== expectedBranch || dirty.code !== 0 || dirty.stdout.length > 0 || ancestor.code !== 0) {
+            throw new ImplementationError(
+              `The existing implementation workspace is at ${head}, but ${workspaceRef} is the requested correction head.`,
+              'ImplementationWorkspaceRefMismatch',
+            );
+          }
+          await gitOutput(worktree, ['checkout', '--detach', workspaceRef], 'Could not move the implementation workspace to the current PR head');
+          head = workspaceRef;
         }
-        await gitOutput(worktree, ['checkout', '--detach', workspaceRef], 'Could not move the implementation workspace to the current PR head');
-        head = workspaceRef;
       } else {
         const ahead = await git(worktree, ['rev-list', '--count', `${baseRef}..HEAD`]);
         if (branch.code !== 0 || branch.stdout.trim() !== expectedBranch || ahead.code !== 0 || Number(ahead.stdout.trim()) === 0) {
@@ -766,14 +776,14 @@ export async function runNativeImplementation(
     throw new ImplementationError('The project does not permit anthropic for Claude Code implementation', 'ImplementerProviderNotPermitted');
   }
   const now = options.now?.() ?? new Date();
+  const branch = input.resume?.branch ?? implementationBranch(input.run.jiraKey, input.run.run);
+  assertBranchPolicy(branch, input);
   const baseRef = input.resume?.baseRef
     ?? await resolveCommit(input.repositoryPath, input.ref ?? 'HEAD', 'The implementation base ref does not resolve to a commit');
   const correctionHeadSha = input.correctionHeadSha
     ? await resolveCorrectionHeadSha(input, input.correctionHeadSha)
     : null;
   const workspaceRef = correctionHeadSha ?? baseRef;
-  const branch = input.resume?.branch ?? implementationBranch(input.run.jiraKey, input.run.run);
-  assertBranchPolicy(branch, input);
   const workspace = await prepareWorkspace(input, baseRef, branch, workspaceRef);
   await options.artifactRegistrar?.({
     run: { jiraKey: input.run.jiraKey, run: input.run.run },

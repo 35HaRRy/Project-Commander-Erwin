@@ -42,12 +42,12 @@
 - Types: `AcceptanceTestWrite { path, content }`, `AcceptanceTestCatalog { files, failingTests }`, `AcceptanceTestRunRecord`.
 - Store methods: `saveRun(run, input)`, `readRun(run, planSha256?)`, `readLatestRun(run)`.
 
-- [ ] **Step 1: Write failing tests for scope validation, simulated failing-test catalog shape and in-memory store immutability**
-- [ ] **Step 2: Run `npm run build && node --test test/test-writer.test.mjs` and verify failure because the modules do not exist**
-- [ ] **Step 3: Implement the domain validation, deterministic simulated catalog, in-memory store and PostgreSQL store**
-- [ ] **Step 4: Add migration `db/018-acceptance-tests.sql` with one row per Run/plan hash, positive failing-test count and reader/writer grants**
-- [ ] **Step 5: Run focused tests and verify pass**
-- [ ] **Step 6: Commit**
+- [x] **Step 1: Write failing tests for scope validation, simulated failing-test catalog shape and in-memory store immutability**
+- [x] **Step 2: Run `npm run build && node --test test/test-writer.test.mjs` and verify failure because the modules do not exist**
+- [x] **Step 3: Implement the domain validation, deterministic simulated catalog, in-memory store and PostgreSQL store**
+- [x] **Step 4: Add migration `db/018-acceptance-tests.sql` with one row per Run/plan hash, positive failing-test count and reader/writer grants**
+- [x] **Step 5: Run focused tests and verify pass**
+- [x] **Step 6: Commit**
 
 ### Task 2: Test writer ACP adapter and activity
 
@@ -63,11 +63,11 @@
 - Produces: `runClaudeCodeTestWriter(options)` returning staged scoped writes and failing-test declarations; `createTestWriterActivities(pool, config)` exposing `writeAcceptanceTests(run, index, produced)`.
 - Activity result: stored `AcceptanceTestRunRecord`; activity retries reuse the row for the same plan hash.
 
-- [ ] **Step 1: Write failing tests proving the fixture can write an acceptance test, cannot write production code, publishes only validated test files and records isolated-build failure evidence**
-- [ ] **Step 2: Run focused tests and verify failure**
-- [ ] **Step 3: Implement host-mediated staged writes, scoped publication, optional isolated build execution, activity persistence and simulated fallback**
-- [ ] **Step 4: Run focused tests and verify pass**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing tests proving the fixture can write an acceptance test, cannot write production code, publishes only validated test files and records isolated-build failure evidence**
+- [x] **Step 2: Run focused tests and verify failure**
+- [x] **Step 3: Implement host-mediated staged writes, scoped publication, optional isolated build execution, activity persistence and simulated fallback**
+- [x] **Step 4: Run focused tests and verify pass**
+- [x] **Step 5: Commit**
 
 ### Task 3: Lead lifecycle gate and evidence endpoint
 
@@ -83,12 +83,12 @@
 - Consumes: `writeAcceptanceTests` from Task 2 and existing `plan-approval` decision binding.
 - Produces: `GET /runs/:jiraKey/:run/acceptance-tests` returning the latest stored record or 404.
 
-- [ ] **Step 1: Write failing lifecycle tests for approval, reasoned rejection, stale revision rejection, Test-writer-before-implement ordering, no Test writer for ordinary Tasks and no native Implementer for subagent-driven risky work**
-- [ ] **Step 2: Run focused tests and verify failure**
-- [ ] **Step 3: Implement the exact-plan-hash approval check, risk-only writer invocation before implementation, native-path guard and evidence endpoint**
-- [ ] **Step 4: Run focused unit tests and verify pass**
-- [ ] **Step 5: Run Compose/Slack lifecycle tests and fix integration failures**
-- [ ] **Step 6: Commit**
+- [x] **Step 1: Write failing lifecycle tests for approval, reasoned rejection, stale revision rejection, Test-writer-before-implement ordering, no Test writer for ordinary Tasks and no native Implementer for subagent-driven risky work**
+- [x] **Step 2: Run focused tests and verify failure**
+- [x] **Step 3: Implement the exact-plan-hash approval check, risk-only writer invocation before implementation, native-path guard and evidence endpoint**
+- [x] **Step 4: Run focused unit tests and verify pass**
+- [x] **Step 5: Run Compose/Slack lifecycle tests and fix integration failures**
+- [x] **Step 6: Commit**
 
 ### Task 4: Documentation, verification, review and PR
 

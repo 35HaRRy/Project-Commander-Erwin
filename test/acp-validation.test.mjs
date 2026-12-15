@@ -200,6 +200,21 @@ test('records unsupported ACP close and quota capabilities as dated unavailable 
   assert.equal(result.sample.cleanShutdown, true);
 });
 
+test('does not treat a nonzero adapter exit as a clean shutdown', async (t) => {
+  const directory = workspace(t);
+  const { validateAgentConnections } = await validator();
+  const report = await validateAgentConnections({
+    connections: [connection('codex', directory)],
+  }, {
+    env: validationEnv({ FAKE_ACP_PROFILE: 'exit-error' }),
+    heartbeatIntervalMs: 2,
+  });
+  const [result] = report.connections;
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.sample.cleanShutdown, false);
+  assert.ok(result.unavailableReasons.some(({ code }) => code === 'clean-shutdown-failed'));
+});
+
 test('redacts credential values and credential-like fields from correlated ACP errors', async (t) => {
   const directory = workspace(t);
   const { validateAgentConnections } = await validator();

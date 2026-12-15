@@ -143,4 +143,4 @@ lines.on('line', (line) => {
     console.error('invalid fixture input', error.message);
   }
 });
-process.stdin.on('end', () => process.exit(0));
+process.stdin.on('end', () => process.exit(profile === 'exit-error' ? 7 : 0));

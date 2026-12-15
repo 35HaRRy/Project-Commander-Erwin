@@ -628,7 +628,8 @@ async function validateOne(
     const shutdown = await client.shutdown();
     shutdownForced = shutdown.forced;
     processExited = shutdown.exit.code !== null || shutdown.exit.signal !== null;
-    sample.cleanShutdown = processExited && !shutdownForced && (!sessionId || !closeSupported || closeSucceeded);
+    const gracefulExit = shutdown.exit.code === 0 || shutdown.exit.signal === 'SIGTERM';
+    sample.cleanShutdown = processExited && gracefulExit && !shutdownForced && (!sessionId || !closeSupported || closeSucceeded);
     log('process-shutdown', {
       correlation: {
         exitCode: shutdown.exit.code,

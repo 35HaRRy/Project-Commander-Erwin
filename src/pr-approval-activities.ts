@@ -51,6 +51,10 @@ export type CorrectRejectedPrResult =
   | { status: 'corrected'; headSha: string; detail: string }
   | { status: 'stale' | 'not-corrected' | 'unavailable'; headSha: string | null; detail: string };
 
+export type RecordPrApprovalDecisionResult =
+  | { status: 'recorded'; record: PrApprovalRunRecord }
+  | { status: 'stale'; detail: string; record: PrApprovalRunRecord };
+
 export type ValidatePrApprovalResult = ReturnType<typeof assessPrApprovalMergeReadiness> & {
   record?: PrApprovalRunRecord;
 };
@@ -179,19 +183,44 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
     async recordNativePrApprovalDecision(
       run: RunIdentity,
       outcome: DecisionOutcome,
-    ): Promise<PrApprovalRunRecord> {
+    ): Promise<RecordPrApprovalDecisionResult> {
       const existing = await approvalStore.read(run);
       if (!existing) throw new Error('Cannot record a PR approval decision before preparing approval evidence');
-      return approvalStore.save(run, recordPrApprovalDecision(existing, outcome));
-    },
+      const matchesOutcome = (decision: DecisionOutcome | null | undefined) => decision?.actor === outcome.actor
+        && decision.action === outcome.action
+        && decision.decidedAt === outcome.decidedAt;
+      const prior = existing.rounds.find((round) => round.revision === outcome.revision
+        && (outcome.decisionRound === undefined || round.round === outcome.decisionRound))?.decision;
+      if (matchesOutcome(prior)) return { status: 'recorded', record: existing };
 
-    async recordNativeInvalidatedPrApprovalDecision(
-      run: RunIdentity,
-      outcome: DecisionOutcome,
-    ): Promise<PrApprovalRunRecord> {
-      const existing = await approvalStore.read(run);
-      if (!existing) throw new Error('Cannot record an invalidated PR approval decision before preparing approval evidence');
-      return approvalStore.save(run, recordInvalidatedPrApprovalDecision(existing, outcome));
+      const validation = await validateRevision(run, outcome.revision);
+      const current = await approvalStore.read(run);
+      if (!current) throw new Error('PR approval state disappeared while recording the decision');
+      if (validation.status !== 'current') {
+        const record = await approvalStore.save(run, recordInvalidatedPrApprovalDecision(current, outcome));
+        return {
+          status: 'stale',
+          detail: validation.detail,
+          record,
+        };
+      }
+      try {
+        const record = await approvalStore.save(run, recordPrApprovalDecision(current, outcome));
+        return { status: 'recorded', record };
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes('No awaiting PR approval round exists')) throw error;
+        const latest = await approvalStore.read(run);
+        if (!latest) throw error;
+        const latestPrior = latest.rounds.find((round) => round.revision === outcome.revision
+          && (outcome.decisionRound === undefined || round.round === outcome.decisionRound))?.decision;
+        if (matchesOutcome(latestPrior)) return { status: 'recorded', record: latest };
+        const record = await approvalStore.save(run, recordInvalidatedPrApprovalDecision(latest, outcome));
+        return {
+          status: 'stale',
+          detail: `The PR approval round for revision ${outcome.revision} was invalidated before the decision could be applied`,
+          record,
+        };
+      }
     },
 
     async finishNativePrApproval(

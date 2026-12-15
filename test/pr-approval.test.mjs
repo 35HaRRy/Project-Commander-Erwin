@@ -291,6 +291,35 @@ test('an unrelated PR push before a rejection correction is not mistaken for the
   assert.match(result.detail, /changed|fresh verification and review/i);
 });
 
+
+test('recording a decision whose head became stale keeps the reply but does not apply it', async () => {
+  const { createPrApprovalActivities } = await import('../dist/pr-approval-activities.js');
+  const pendingRound = {
+    round: 1,
+    revision: headSha,
+    requestedAt: '2026-12-15T20:00:00.000Z',
+    status: 'awaiting-decision',
+    evidence: {},
+    decision: null,
+    invalidatedAt: null,
+    invalidationReason: null,
+  };
+  const pool = prApprovalTestPool({
+    approval: approvalRow(pendingRound, { status: 'awaiting-decision', detail: 'awaiting supervisor' }),
+  });
+  const activities = createPrApprovalActivities(pool, {
+    github: { repository: 'example/project', baseBranch: 'master', token: 'token', apiUrl: 'https://github.example.test/api' },
+  });
+  const outcome = {
+    gate: 'pr-approval', revision: headSha, decisionRound: 1, actor: 'U123456', action: 'approve', decidedAt: '2026-12-15T20:06:00.000Z',
+  };
+  const result = await withGitHubHead(nextHeadSha, () => activities.recordNativePrApprovalDecision(run, outcome));
+  assert.equal(result.status, 'stale');
+  assert.equal(result.record.rounds[0].status, 'invalidated');
+  assert.equal(result.record.rounds[0].decision.actor, 'U123456');
+  assert.equal(result.record.approvedRevision, null);
+});
+
 test('a pending approval round is invalidated when the PR head changes before the supervisor replies', async () => {
   const { createPrApprovalActivities } = await import('../dist/pr-approval-activities.js');
   const pendingRound = {

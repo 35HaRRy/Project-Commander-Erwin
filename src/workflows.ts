@@ -64,8 +64,7 @@ const { reviewNativeChange } = proxyActivities<ReturnType<typeof createActivitie
 });
 
 const {
-  prepareNativePrApproval, recordNativeInvalidatedPrApprovalDecision, recordNativePrApprovalDecision,
-  finishNativePrApproval, validateNativePrApproval, validateNativePrApprovalRevision,
+  prepareNativePrApproval, recordNativePrApprovalDecision, finishNativePrApproval, validateNativePrApproval,
 } =
   proxyActivities<ReturnType<typeof createActivities>>({
     startToCloseTimeout: '60 seconds',
@@ -189,16 +188,7 @@ async function resolveNativePrApprovalDecision(
         await stopWatcher();
         await registry.recording(request);
         await condition(allHandlersFinished);
-        const validation = await validateNativePrApprovalRevision(run, request.revision);
-        if (validation.status === 'current') return { status: 'decided', outcome: existing };
-        await recordNativeInvalidatedPrApprovalDecision(run, existing);
-        registry.invalidate(request);
-        return {
-          status: 'stale',
-          detail: validation.status === 'stale'
-            ? validation.detail
-            : `The PR approval decision is no longer current: ${validation.detail}`,
-        };
+        return { status: 'decided', outcome: existing };
       }
       const now = Date.now();
       if (now >= nextReminderAt) {
@@ -466,8 +456,9 @@ async function runNativePrApprovalLoop(
     if (decisionWait.status === 'stale') continue;
     const decision = decisionWait.outcome;
     const recorded = await recordNativePrApprovalDecision(identity, decision);
+    if (recorded.status === 'stale') continue;
     if (decision.action === 'approve') {
-      return { status: 'approved', detail: recorded.detail };
+      return { status: 'approved', detail: recorded.record.detail };
     }
 
     const correction = await correctHumanRejectedNativeChange(

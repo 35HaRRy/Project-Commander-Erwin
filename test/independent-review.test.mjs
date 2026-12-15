@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
 
 function target() {
@@ -346,6 +347,78 @@ test('independent correction env selects the escalated Claude tier model', async
   });
 });
 
+
+test('review git commands trust the configured checkout ownership', async () => {
+  const { independentReviewGitArgs } = await import('../dist/independent-review-activities.js');
+  assert.deepEqual(independentReviewGitArgs('/tmp/review checkout', ['status']), [
+    '-c',
+    'safe.directory=/tmp/review checkout',
+    '-C',
+    '/tmp/review checkout',
+    'status',
+  ]);
+});
+
+test('correction checkout detection distinguishes fast-forward PR updates', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-correction-'));
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: workspace, encoding: 'utf8' });
+    git('init');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    writeFileSync(join(workspace, 'feature.ts'), 'base\n');
+    git('add', 'feature.ts');
+    git('commit', '-m', 'reviewed');
+    const reviewedHead = git('rev-parse', 'HEAD').trim();
+    writeFileSync(join(workspace, 'feature.ts'), 'updated\n');
+    git('add', 'feature.ts');
+    git('commit', '-m', 'pr update');
+    const updatedHead = git('rev-parse', 'HEAD').trim();
+    git('checkout', reviewedHead);
+
+    const { correctionStartedInCheckout } = await import('../dist/independent-review-activities.js');
+    assert.equal(await correctionStartedInCheckout({
+      workspace,
+      reviewedHeadSha: updatedHead,
+      currentHeadSha: reviewedHead,
+    }), false);
+    git('checkout', updatedHead);
+    assert.equal(await correctionStartedInCheckout({
+      workspace,
+      reviewedHeadSha: reviewedHead,
+      currentHeadSha: updatedHead,
+    }), true);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('GitHub pull request base lookup uses the current retargeted branch', async () => {
+  const requests = [];
+  const server = createServer((request, response) => {
+    requests.push({ url: request.url, authorization: request.headers.authorization });
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ base: { ref: 'release/stage-1' } }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = server.address().port;
+    const { fetchGitHubPullRequestBaseBranch } = await import('../dist/independent-review-activities.js');
+    assert.equal(await fetchGitHubPullRequestBaseBranch({
+      apiUrl: `http://127.0.0.1:${port}`,
+      repository: 'octo/project',
+      token: 'test-token',
+      pullRequestNumber: 42,
+    }), 'release/stage-1');
+    assert.deepEqual(requests, [{
+      url: '/repos/octo/project/pulls/42',
+      authorization: 'Bearer test-token',
+    }]);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('remote branch head and review base resolution use the GitHub target refs', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-remote-'));
   const remote = mkdtempSync(join(tmpdir(), 'erwin-review-bare-'));
@@ -375,12 +448,21 @@ test('remote branch head and review base resolution use the GitHub target refs',
       remote: 'origin',
       branch: 'pc-erwin/pilot-15/run-1',
     }), branchHead);
+    assert.equal(await fetchRemoteBranchHead({
+      repositoryPath: workspace,
+      remote,
+      branch: 'pc-erwin/pilot-15/run-1',
+    }), branchHead);
     assert.equal(await resolveIndependentReviewBaseRef({
       repositoryPath: workspace,
       remote: 'origin',
       baseBranch: 'master',
-      fallbackBaseRef: branchHead,
     }), baseHead);
+    await assert.rejects(() => resolveIndependentReviewBaseRef({
+      repositoryPath: workspace,
+      remote: 'origin',
+      baseBranch: 'missing-target',
+    }), /missing-target|fetch/i);
   } finally {
     rmSync(workspace, { recursive: true, force: true });
     rmSync(remote, { recursive: true, force: true });

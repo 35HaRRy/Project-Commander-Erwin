@@ -1,6 +1,7 @@
 import { Context } from '@temporalio/activity';
 import { spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { join, resolve } from 'node:path';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { recordOutcome, recordStart } from './events';
@@ -65,9 +66,13 @@ function redactSecret(value: string, secret?: string): string {
   return secret ? value.split(secret).join('[redacted]') : value;
 }
 
+export function independentReviewGitArgs(cwd: string, args: string[]): string[] {
+  return ['-c', `safe.directory=${resolve(cwd)}`, '-C', cwd, ...args];
+}
+
 function gitOutput(args: string[], cwd: string, secret?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn('git', args, { cwd, env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp' } });
+    const child = spawn('git', independentReviewGitArgs(cwd, args), { cwd, env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp' } });
     let stdout = '';
     let stderr = '';
     let outputLimitHit = false;
@@ -123,17 +128,68 @@ export async function collectIndependentReviewChangeEvidence(input: {
   };
 }
 
+function remoteTrackingRef(remote: string, branch: string): string {
+  const remoteKey = createHash('sha256').update(remote).digest('hex').slice(0, 16);
+  return `refs/pc-erwin/remote-heads/${remoteKey}/${branch}`;
+}
+
 export async function fetchRemoteBranchHead(input: {
   repositoryPath: string;
   remote: string;
   branch: string;
   secret?: string;
 }): Promise<string> {
+  const trackingRef = remoteTrackingRef(input.remote, input.branch);
   await gitOutput([
     'fetch', '--no-tags', input.remote,
-    `refs/heads/${input.branch}:refs/remotes/${input.remote}/${input.branch}`,
+    `refs/heads/${input.branch}:${trackingRef}`,
   ], input.repositoryPath, input.secret);
-  return (await gitOutput(['rev-parse', '--verify', `${input.remote}/${input.branch}^{commit}`], input.repositoryPath)).trim();
+  return (await gitOutput(['rev-parse', '--verify', `${trackingRef}^{commit}`], input.repositoryPath)).trim();
+}
+
+export async function correctionStartedInCheckout(input: {
+  workspace: string;
+  reviewedHeadSha: string;
+  currentHeadSha: string;
+}): Promise<boolean> {
+  if (input.currentHeadSha === input.reviewedHeadSha) return false;
+  try {
+    await gitOutput(['merge-base', '--is-ancestor', input.reviewedHeadSha, input.currentHeadSha], input.workspace);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function githubRepositoryParts(repository: string): { owner: string; name: string } {
+  const match = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(repository);
+  if (!match) throw new Error('github.repository must be a GitHub owner/name.');
+  return { owner: match[1], name: match[2] };
+}
+
+export async function fetchGitHubPullRequestBaseBranch(input: {
+  apiUrl?: string;
+  repository: string;
+  token: string;
+  pullRequestNumber: number;
+}): Promise<string> {
+  const apiUrl = (input.apiUrl ?? 'https://api.github.com').replace(/\/+$/, '');
+  const { owner, name } = githubRepositoryParts(input.repository);
+  const response = await fetch(`${apiUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${input.pullRequestNumber}`, {
+    headers: {
+      Authorization: `Bearer ${input.token}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+    redirect: 'error',
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw new Error(`GitHub pull request base lookup returned HTTP ${response.status}`);
+  const data = await response.json() as { base?: { ref?: unknown } };
+  if (typeof data.base?.ref !== 'string' || !data.base.ref.trim()) {
+    throw new Error('GitHub pull request base lookup did not include base.ref.');
+  }
+  return data.base.ref;
 }
 
 export async function resolveIndependentReviewBaseRef(input: {
@@ -141,18 +197,13 @@ export async function resolveIndependentReviewBaseRef(input: {
   remote: string;
   baseBranch: string;
   secret?: string;
-  fallbackBaseRef: string;
 }): Promise<string> {
-  try {
-    return await fetchRemoteBranchHead({
-      repositoryPath: input.repositoryPath,
-      remote: input.remote,
-      branch: input.baseBranch,
-      secret: input.secret,
-    });
-  } catch {
-    return input.fallbackBaseRef;
-  }
+  return fetchRemoteBranchHead({
+    repositoryPath: input.repositoryPath,
+    remote: input.remote,
+    branch: input.baseBranch,
+    secret: input.secret,
+  });
 }
 
 function tierForEffort(effort: Effort): Tier {
@@ -217,9 +268,13 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       const reviewBaseRef = await resolveIndependentReviewBaseRef({
         repositoryPath,
         remote: github.pushRemote ?? 'origin',
-        baseBranch: github.baseBranch,
+        baseBranch: await fetchGitHubPullRequestBaseBranch({
+          apiUrl: github.apiUrl,
+          repository: github.repository,
+          token: github.token,
+          pullRequestNumber: implementation.pullRequest.number,
+        }),
         secret: github.token,
-        fallbackBaseRef: implementation.baseRef,
       });
       const requiredChecks = implementationConfig.requiredVerificationChecks?.length
         ? implementationConfig.requiredVerificationChecks
@@ -274,8 +329,14 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         if (!latest?.pullRequest || !latest.branch) {
           return { status: 'not-corrected' as const, headSha: null, summary: 'native implementation state is missing its branch or PR' };
         }
-        const currentHead = await gitOutput(['rev-parse', 'HEAD'], workspace).catch(() => null);
-        const correctionStarted = Boolean(currentHead?.trim() && currentHead.trim() !== input.headSha);
+        const currentHead = (await gitOutput(['rev-parse', 'HEAD'], workspace).catch(() => null))?.trim();
+        const correctionStarted = currentHead && currentHead !== input.headSha
+          ? await correctionStartedInCheckout({
+            workspace,
+            reviewedHeadSha: input.headSha,
+            currentHeadSha: currentHead,
+          })
+          : false;
         if (correctionStarted) {
           const remoteHead = await fetchRemoteBranchHead({
             repositoryPath,

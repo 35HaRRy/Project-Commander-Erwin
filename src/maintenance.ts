@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { activityInfo } from '@temporalio/activity';
 import type { Client } from '@temporalio/client';
 import type { Pool, PoolClient } from 'pg';
 
@@ -181,7 +182,7 @@ async function insertRunning(
   await pool.query(
     `INSERT INTO ${table} (${idColumn}, workflow_id, trigger, status)
      VALUES ($1, $2, $3, 'running')
-     ON CONFLICT (workflow_id) DO NOTHING`,
+     ON CONFLICT DO NOTHING`,
     [id, workflowId ?? `manual/${id}`, trigger],
   );
 }
@@ -366,7 +367,7 @@ function jobId(prefix: string, workflowId: string | undefined): string {
 }
 
 async function runBackup(config: MaintenanceActivityConfig, input: MaintenanceJobInput) {
-  const backupId = jobId('backup', input.workflowId);
+  const backupId = `${jobId('backup', input.workflowId)}-attempt-${activityInfo().attempt}`;
   const trigger = input.trigger ?? 'manual';
   await mkdir(config.backupRoot, { recursive: true });
   await insertRunning(config.writerPool, 'maintenance_backup_runs', 'backup_id', backupId, input.workflowId, trigger);

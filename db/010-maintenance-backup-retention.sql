@@ -12,7 +12,7 @@ END $$;
 
 CREATE TABLE IF NOT EXISTS maintenance_backup_runs (
     backup_id text PRIMARY KEY,
-    workflow_id text NOT NULL UNIQUE,
+    workflow_id text NOT NULL,
     trigger text NOT NULL,
     status text NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
     started_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS maintenance_backup_runs (
     error text,
     CHECK (completed_at IS NULL OR status <> 'running')
 );
+
+ALTER TABLE maintenance_backup_runs DROP CONSTRAINT IF EXISTS maintenance_backup_runs_workflow_id_key;
 
 CREATE TABLE IF NOT EXISTS maintenance_restore_rehearsals (
     rehearsal_id text PRIMARY KEY,

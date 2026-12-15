@@ -237,6 +237,20 @@ test('project and module concurrency limits are configurable', async () => {
   assert.equal(config.find(({ scope, key }) => scope === 'module' && key === 'src/payments')?.limit, 2);
 });
 
+test('active sibling tasks count toward an occupied parent module limit', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const store = inMemoryTaskSchedulerStore();
+  await store.configureLimit({ scope: 'global', limit: 4, actor: 'scheduler-test' });
+  await store.configureLimit({ scope: 'project', key: 'ALPHA', limit: 4, actor: 'scheduler-test' });
+  await store.configureLimit({ scope: 'module', key: 'src/payments', limit: 2, actor: 'scheduler-test' });
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-1', priority: 'highest', plannedFiles: ['src/payments/root.ts'] }));
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-2', priority: 'high', plannedFiles: ['src/payments/a/one.ts'] }));
+  assert.deepEqual((await store.leaseEligible()).map(({ jiraKey }) => jiraKey), ['ALPHA-1', 'ALPHA-2']);
+
+  await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-3', priority: 'medium', plannedFiles: ['src/payments/b/two.ts'] }));
+  assert.deepEqual(await store.leaseEligible(), []);
+});
+
 test('child module limits cannot oversubscribe an overlapping parent module', async () => {
   const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
   const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-15T12:00:00.000Z') });

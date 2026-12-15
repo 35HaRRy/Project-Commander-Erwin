@@ -206,14 +206,9 @@ export function resolveSchedulerLimits(entries: SchedulerConfigEntry[]): Schedul
   return limits;
 }
 
-function tasksOverlapModules(left: SchedulerTask, right: SchedulerTask): boolean {
-  return left.modules.some((module) => right.modules.some((other) => modulesOverlap(module, other)));
-}
-
 function moduleLimitExceeded(task: SchedulerTask, active: SchedulerTask[], limits: SchedulerLimits): boolean {
   if (!task.modules.length) return false;
-  const overlapping = active.filter((candidate) => tasksOverlapModules(task, candidate));
-  const occupied = [task, ...overlapping];
+  const occupied = [task, ...active];
   const constrainedModules = new Set<string>();
   for (const candidate of occupied) {
     for (const module of candidate.modules) {

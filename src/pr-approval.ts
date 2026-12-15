@@ -262,6 +262,24 @@ export function recordPrApprovalDecision(record: PrApprovalLoopRecord, outcome: 
   return next;
 }
 
+export function recordInvalidatedPrApprovalDecision(record: PrApprovalLoopRecord, outcome: DecisionOutcome): PrApprovalLoopRecord {
+  if (outcome.gate !== prApprovalGate) throw new Error(`Expected a ${prApprovalGate} decision, received ${outcome.gate}`);
+  if (outcome.action !== 'approve' && outcome.action !== 'reject') {
+    throw new Error(`PR approval does not accept ${outcome.action}`);
+  }
+  const reason = outcome.reason?.trim();
+  if (outcome.action === 'reject' && !reason) throw new Error('A PR approval rejection reason is required.');
+  const next = structuredClone(record);
+  const round = next.rounds.find((candidate) => candidate.revision === outcome.revision
+    && (outcome.decisionRound === undefined || candidate.round === outcome.decisionRound)
+    && candidate.status === 'invalidated');
+  if (!round) throw new Error(`No invalidated PR approval round exists for revision ${outcome.revision}`);
+  if (round.decision) return next;
+  round.decision = { ...outcome, ...(outcome.action === 'reject' ? { reason } : {}) };
+  next.detail = `PR approval revision ${outcome.revision} was invalidated before ${outcome.actor}'s decision was applied`;
+  return next;
+}
+
 export function rejectionHandoff(input: {
   target: VerificationTarget;
   round: number;

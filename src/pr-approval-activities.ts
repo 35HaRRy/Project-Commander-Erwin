@@ -22,6 +22,7 @@ import {
   invalidateApprovedRevision,
   invalidatePendingPrApprovalRound,
   latestVerificationHeadSha,
+  recordInvalidatedPrApprovalDecision,
   recordPrApprovalDecision,
   rejectedPrApprovalRound,
   rejectionHandoff,
@@ -182,6 +183,15 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
       const existing = await approvalStore.read(run);
       if (!existing) throw new Error('Cannot record a PR approval decision before preparing approval evidence');
       return approvalStore.save(run, recordPrApprovalDecision(existing, outcome));
+    },
+
+    async recordNativeInvalidatedPrApprovalDecision(
+      run: RunIdentity,
+      outcome: DecisionOutcome,
+    ): Promise<PrApprovalRunRecord> {
+      const existing = await approvalStore.read(run);
+      if (!existing) throw new Error('Cannot record an invalidated PR approval decision before preparing approval evidence');
+      return approvalStore.save(run, recordInvalidatedPrApprovalDecision(existing, outcome));
     },
 
     async finishNativePrApproval(

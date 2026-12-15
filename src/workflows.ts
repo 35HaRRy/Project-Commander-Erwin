@@ -64,8 +64,8 @@ const { reviewNativeChange } = proxyActivities<ReturnType<typeof createActivitie
 });
 
 const {
-  prepareNativePrApproval, recordNativePrApprovalDecision, finishNativePrApproval, validateNativePrApproval,
-  validateNativePrApprovalRevision,
+  prepareNativePrApproval, recordNativeInvalidatedPrApprovalDecision, recordNativePrApprovalDecision,
+  finishNativePrApproval, validateNativePrApproval, validateNativePrApprovalRevision,
 } =
   proxyActivities<ReturnType<typeof createActivities>>({
     startToCloseTimeout: '60 seconds',
@@ -191,6 +191,7 @@ async function resolveNativePrApprovalDecision(
         await condition(allHandlersFinished);
         const validation = await validateNativePrApprovalRevision(run, request.revision);
         if (validation.status === 'current') return { status: 'decided', outcome: existing };
+        await recordNativeInvalidatedPrApprovalDecision(run, existing);
         registry.invalidate(request);
         return {
           status: 'stale',

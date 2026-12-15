@@ -76,6 +76,7 @@ export interface ImplementationActivityConfig {
   protectedBranches?: string[];
   github?: ImplementationGitHubConfig;
   evidenceBaseUrl?: string;
+  credentialBrokerCommand?: string;
 }
 
 export interface ProducedTaskPlan {
@@ -267,6 +268,7 @@ export function createActivities(
           protectedBranches: implementationConfig.protectedBranches,
           github,
           evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
+          credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
           dependencyApproval,
           cancellationSignal: activity?.cancellationSignal,
           resume: existing ? {

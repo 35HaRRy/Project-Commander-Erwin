@@ -108,6 +108,7 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
       pushRemote: nonempty(env.IMPLEMENTATION_GITHUB_PUSH_REMOTE),
     },
     evidenceBaseUrl: nonempty(env.PC_ERWIN_PUBLIC_API_URL),
+    credentialBrokerCommand: nonempty(env.PC_ERWIN_CREDENTIAL_BROKER_COMMAND),
   };
 }
 

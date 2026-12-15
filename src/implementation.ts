@@ -6,6 +6,7 @@ import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import type { DecisionOutcome } from './human-decision';
 import { runClaudeCodeImplementer, throwIfImplementerCancelled, type ImplementerPhaseResult, type ModelUsageUpdate } from './claude-implementer';
 import { runIsolatedBuild, type IsolatedRunArtifact } from './isolated-build';
+import { invokeCredentialBroker } from './credential-broker';
 import { stableJson, type TaskPlan } from './planner';
 import type { TaskPlanRecord } from './planner-store';
 import type {
@@ -42,6 +43,7 @@ export interface NativeImplementationInput {
   protectedBranches?: string[];
   github: ImplementationGitHubConfig;
   evidenceBaseUrl?: string;
+  credentialBrokerCommand?: string;
   dependencyApproval?: DecisionOutcome;
   cancellationSignal?: AbortSignal;
   resume?: {
@@ -424,6 +426,7 @@ async function defaultVerificationRunner(
   options: NativeImplementationOptions,
 ): Promise<VerificationEvidence> {
   void workspace;
+  const brokerCommand = input.credentialBrokerCommand;
   const report = await runIsolatedBuild({
     repositoryPath: input.repositoryPath,
     ref: input.ref ?? 'HEAD',
@@ -435,6 +438,7 @@ async function defaultVerificationRunner(
     cleanup: false,
   }, {
     artifactRegistrar: options.artifactRegistrar,
+    credentialBroker: brokerCommand ? (request) => invokeCredentialBroker(brokerCommand, request) : undefined,
   });
   return {
     status: report.status,

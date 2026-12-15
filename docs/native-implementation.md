@@ -56,6 +56,7 @@ IMPLEMENTATION_ENVIRONMENT_FILE=environment.yaml
 IMPLEMENTATION_PROTECTED_BRANCHES='["main","release"]'
 IMPLEMENTATION_GITHUB_API_URL=https://api.github.com
 IMPLEMENTATION_GITHUB_PUSH_REMOTE=origin
+PC_ERWIN_CREDENTIAL_BROKER_COMMAND=/usr/local/bin/pc-erwin-credential-broker
 ```
 
 `CLAUDE_CODE_IMPLEMENTER_ACP_ARGS` and `IMPLEMENTATION_PROTECTED_BRANCHES` are JSON string arrays. `CLAUDE_CODE_IMPLEMENTER_ACP_ENV` is a comma-separated allowlist; only those environment variables are passed to the implementer process. If implementer-specific ACP values are absent, the worker falls back to the shared `CLAUDE_CODE_ACP_COMMAND`, `CLAUDE_CODE_ACP_ARGS` and `CLAUDE_CODE_ACP_ENV` values. `IMPLEMENTATION_PROTECTED_BRANCHES` defaults to the GitHub base branch.

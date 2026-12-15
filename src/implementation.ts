@@ -457,11 +457,11 @@ async function defaultVerificationRunner(
   input: NativeImplementationInput,
   options: NativeImplementationOptions,
 ): Promise<VerificationEvidence> {
-  void workspace;
+  const workspaceRef = await gitOutput(workspace, ['rev-parse', 'HEAD'], 'The implementation workspace HEAD is not readable');
   const brokerCommand = input.credentialBrokerCommand;
   const report = await runIsolatedBuild({
     repositoryPath: input.repositoryPath,
-    ref: input.correctionHeadSha ?? input.ref ?? 'HEAD',
+    ref: workspaceRef,
     jiraKey: input.run.jiraKey,
     run: input.run.run,
     role: 'implementer',

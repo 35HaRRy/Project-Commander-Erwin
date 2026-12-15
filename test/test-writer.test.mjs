@@ -109,3 +109,165 @@ test('acceptance test evidence requires at least one failing test', async () => 
     detail: 'Invalid zero-failure evidence.',
   }), /at least one failing acceptance test/);
 });
+
+test('Claude Test writer stages only scoped acceptance tests and leaves publication to the host', async () => {
+  const { runClaudeCodeTestWriter } = await import('../dist/claude-test-writer.js');
+  const { fileURLToPath } = await import('node:url');
+  const { mkdtemp, readFile, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-test-writer-acp-'));
+  await writeFile(join(cwd, 'package.json'), '{"name":"fixture-target"}\n');
+
+  const result = await runClaudeCodeTestWriter({
+    command: process.execPath,
+    args: [fixture, 'test-writer'],
+    cwd,
+    env: {
+      ...process.env,
+      FAKE_ACP_TEST_FILE: 'test/acceptance/RISK-32/webhook.test.mjs',
+      FAKE_ACP_TEST_CONTENT: 'import test from "node:test";\ntest("rejects invalid signatures", () => { throw new Error("not implemented"); });\n',
+    },
+    jiraKey,
+    prompt: 'write the acceptance tests',
+  });
+
+  assert.equal(result.writes.length, 1);
+  assert.equal(result.writes[0].path, 'test/acceptance/RISK-32/webhook.test.mjs');
+  assert.equal(result.catalog.files[0].path, result.writes[0].path);
+  assert.equal(result.catalog.failingTests.length, 1);
+  await assert.rejects(() => readFile(join(cwd, result.writes[0].path), 'utf8'), /ENOENT/);
+});
+
+test('acceptance test publication writes validated tests without following linked directories', async () => {
+  const { validateAcceptanceTestWrites, writeAcceptanceTestFiles } = await import('../dist/test-writer.js');
+  const { mkdtemp, mkdir, readFile, symlink, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-test-writer-publish-'));
+  const writes = validateAcceptanceTestWrites(jiraKey, [{
+    path: 'test/acceptance/RISK-32/webhook.test.mjs',
+    content: 'import test from "node:test";\ntest("rejects invalid signatures", () => { throw new Error("not implemented"); });\n',
+  }]);
+
+  await writeAcceptanceTestFiles(cwd, jiraKey, writes);
+  assert.match(await readFile(join(cwd, writes[0].path), 'utf8'), /rejects invalid signatures/);
+
+  const linked = await mkdtemp(join(tmpdir(), 'erwin-test-writer-linked-'));
+  await mkdir(join(linked, 'test/acceptance', 'RISK-32'), { recursive: true });
+  await mkdir(join(linked, 'src'), { recursive: true });
+  await writeFile(join(linked, 'src', 'outside'), 'outside');
+  await symlink(join(linked, 'src'), join(linked, 'test/acceptance/RISK-32/link'), 'dir');
+  await assert.rejects(() => writeAcceptanceTestFiles(linked, jiraKey, [{
+    path: 'test/acceptance/RISK-32/link/webhook.test.mjs',
+    content: writes[0].content,
+  }]), /linked directories|outside the acceptance test write scope/);
+});
+
+test('Test writer activity stores deterministic failing evidence once per plan revision', async () => {
+  const { createTestWriterActivities } = await import('../dist/test-writer-activities.js');
+  const { inMemoryAcceptanceTestStore } = await import('../dist/test-writer-store.js');
+  const store = inMemoryAcceptanceTestStore();
+  const activities = createTestWriterActivities(null, {}, store);
+  const planSha256 = 'd'.repeat(64);
+  const produced = {
+    record: {
+      jiraKey,
+      run: 1,
+      workflowId: `lead/${jiraKey}/1`,
+      executionId: 'exec-test-writer',
+      plannerAgent: 'claude-code',
+      plannerMode: 'simulated',
+      planSha256,
+      plan,
+      appliedStandards: {},
+      clarity: { status: 'complete', action: null, answer: null },
+      writeScope: [],
+      createdAt: new Date(0).toISOString(),
+    },
+    reassessment: { mode: 'subagent-driven' },
+  };
+  const run = { jiraKey, run: 1, workflowId: `lead/${jiraKey}/1`, executionId: 'exec-test-writer' };
+
+  const first = await activities.writeAcceptanceTests(run, 5, produced);
+  assert.equal(first.writerMode, 'simulated');
+  assert.equal(first.evidence.status, 'failing');
+  assert.equal(first.evidence.testsFailed, plan.acceptanceCriteria.length);
+  const retry = await activities.writeAcceptanceTests(run, 5, produced);
+  assert.equal(retry.createdAt, first.createdAt);
+  assert.equal((await store.readRun({ jiraKey, run: 1 }, planSha256)).detail, first.detail);
+});
+
+test('Test writer activity publishes ACP tests before running the test-writer isolated build', async () => {
+  const { createTestWriterActivities } = await import('../dist/test-writer-activities.js');
+  const { inMemoryAcceptanceTestStore } = await import('../dist/test-writer-store.js');
+  const { fileURLToPath } = await import('node:url');
+  const { mkdtemp, readFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { execFileSync } = await import('node:child_process');
+  const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
+  const repository = await mkdtemp(join(tmpdir(), 'erwin-test-writer-repo-'));
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-test-writer-workspaces-'));
+  execFileSync('git', ['init', '-q'], { cwd: repository });
+  execFileSync('git', ['config', 'user.email', 'fixture@example.test'], { cwd: repository });
+  execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: repository });
+  execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'initial'], { cwd: repository });
+  const planSha256 = 'e'.repeat(64);
+  const produced = {
+    record: {
+      jiraKey,
+      run: 2,
+      workflowId: `lead/${jiraKey}/2`,
+      executionId: 'exec-test-writer-acp',
+      plannerAgent: 'claude-code',
+      plannerMode: 'simulated',
+      planSha256,
+      plan,
+      appliedStandards: {},
+      clarity: { status: 'complete', action: null, answer: null },
+      writeScope: [],
+      createdAt: new Date(0).toISOString(),
+    },
+    reassessment: { mode: 'subagent-driven' },
+  };
+  const run = { jiraKey, run: 2, workflowId: `lead/${jiraKey}/2`, executionId: 'exec-test-writer-acp' };
+  const builds = [];
+
+  const activities = createTestWriterActivities(null, {
+    command: process.execPath,
+    args: [fixture, 'test-writer'],
+    env: {
+      ...process.env,
+      FAKE_ACP_TEST_FILE: 'test/acceptance/RISK-32/webhook.test.mjs',
+      FAKE_ACP_TEST_CONTENT: 'import test from "node:test";\ntest("rejects invalid signatures", () => { throw new Error("not implemented"); });\n',
+    },
+    repositoryPath: repository,
+    workspaceRoot,
+    buildRunner: async (input) => {
+      builds.push(input);
+      return {
+        status: 'failed',
+        evidence: { path: '/evidence/test-writer.json', sha256: 'f'.repeat(64), summary: { testsPassed: 0, testsFailed: 1 } },
+        failure: { step: 'build', exitCode: 1, detail: 'one acceptance test failed' },
+      };
+    },
+  }, inMemoryAcceptanceTestStore());
+
+  const record = await activities.writeAcceptanceTests(run, 5, produced);
+  assert.equal(record.writerMode, 'acp');
+  assert.equal(record.evidence.kind, 'isolated-build');
+  assert.equal(record.evidence.testsFailed, 1);
+  assert.equal(builds.length, 1);
+  assert.equal(builds[0].role, 'test-writer');
+  const written = await readFile(join(workspaceRoot, jiraKey, '2', 'test-writer', 'worktree', 'test/acceptance/RISK-32/webhook.test.mjs'), 'utf8');
+  assert.match(written, /rejects invalid signatures/);
+});
+
+test('the shared activity registry exposes the acceptance Test writer activity', async () => {
+  const { createActivities } = await import('../dist/activities.js');
+  const pool = { query: async () => ({ rows: [] }) };
+  const activities = createActivities(pool);
+  assert.equal(typeof activities.writeAcceptanceTests, 'function');
+});

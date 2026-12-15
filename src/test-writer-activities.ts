@@ -1,0 +1,227 @@
+import { spawn } from 'node:child_process';
+import { mkdir, stat } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { ApplicationFailure } from '@temporalio/activity';
+import type { Pool } from 'pg';
+import type { RunIdentity } from './contracts';
+import { invokeCredentialBroker } from './credential-broker';
+import { runIsolatedBuild, type IsolatedBuildInput } from './isolated-build';
+import type { TaskPlanRecord } from './planner-store';
+import {
+  acceptanceTestWriteScope,
+  createSimulatedAcceptanceTestCatalog,
+  createTestWriterPrompt,
+  writeAcceptanceTestFiles,
+} from './test-writer';
+import { runClaudeCodeTestWriter } from './claude-test-writer';
+import {
+  pgAcceptanceTestStore,
+  type AcceptanceTestEvidence,
+  type AcceptanceTestStore,
+} from './test-writer-store';
+
+export interface AcceptanceTestBuildReport {
+  status: 'succeeded' | 'failed' | 'blocked';
+  evidence: {
+    path: string | null;
+    sha256: string | null;
+    summary: { testsPassed: number | null; testsFailed: number | null };
+  };
+  failure: null | { detail: string };
+}
+
+export type AcceptanceTestBuildRunner = (input: IsolatedBuildInput) => Promise<AcceptanceTestBuildReport>;
+
+export interface TestWriterActivityConfig {
+  command?: string;
+  args?: string[];
+  env?: NodeJS.ProcessEnv;
+  repositoryPath?: string;
+  workspaceRoot?: string;
+  ref?: string;
+  environmentFile?: string;
+  credentialBrokerCommand?: string;
+  buildRunner?: AcceptanceTestBuildRunner;
+}
+
+export interface TestWriterPlanInput {
+  record: TaskPlanRecord;
+}
+
+interface ProcessResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  error?: Error;
+}
+
+function runGit(cwd: string, args: string[]): Promise<ProcessResult> {
+  return new Promise((resolvePromise) => {
+    const child = spawn('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+    child.on('error', (error) => resolvePromise({ code: null, stdout, stderr, error }));
+    child.on('close', (code) => resolvePromise({ code, stdout, stderr }));
+  });
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  return stat(path).then(() => true, () => false);
+}
+
+async function gitOutput(cwd: string, args: string[]): Promise<string> {
+  const result = await runGit(cwd, args);
+  if (result.code !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr.trim() || result.stdout.trim()}`);
+  return result.stdout.trim();
+}
+
+export function testWriterWorkspacePath(workspaceRoot: string, jiraKey: string, run: number): string {
+  return join(resolve(workspaceRoot), jiraKey, String(run), 'test-writer', 'worktree');
+}
+
+export async function prepareTestWriterWorktree(
+  repositoryPath: string,
+  workspaceRoot: string,
+  jiraKey: string,
+  run: number,
+  ref = 'HEAD',
+): Promise<string> {
+  const repository = resolve(repositoryPath);
+  const worktree = testWriterWorkspacePath(workspaceRoot, jiraKey, run);
+  if (await pathExists(worktree)) {
+    const [top, common, repositoryCommon, head, expected] = await Promise.all([
+      gitOutput(worktree, ['rev-parse', '--show-toplevel']),
+      gitOutput(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+      gitOutput(repository, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+      gitOutput(worktree, ['rev-parse', 'HEAD']),
+      gitOutput(repository, ['rev-parse', `${ref}^{commit}`]),
+    ]);
+    if (resolve(top) !== resolve(worktree) || resolve(common) !== resolve(repositoryCommon) || head !== expected) {
+      throw new Error('The existing Test writer workspace is not a matching worktree at the requested revision.');
+    }
+    return worktree;
+  }
+  await mkdir(dirname(worktree), { recursive: true });
+  const added = await runGit(repository, ['worktree', 'add', '--force', '--detach', worktree, ref]);
+  if (added.code !== 0) {
+    throw new Error(`git worktree add failed: ${added.stderr.trim() || added.stdout.trim()}`);
+  }
+  return worktree;
+}
+
+function simulatedEvidence(testsFailed: number): AcceptanceTestEvidence {
+  return {
+    kind: 'simulated',
+    status: 'failing',
+    path: null,
+    sha256: null,
+    testsPassed: null,
+    testsFailed,
+    detail: 'Deterministic simulation records acceptance tests as failing before implementation.',
+  };
+}
+
+function isolatedEvidence(report: AcceptanceTestBuildReport): AcceptanceTestEvidence {
+  const testsFailed = report.evidence.summary.testsFailed ?? 0;
+  return {
+    kind: 'isolated-build',
+    status: 'failing',
+    path: report.evidence.path,
+    sha256: report.evidence.sha256,
+    testsPassed: report.evidence.summary.testsPassed,
+    testsFailed,
+    detail: report.failure?.detail || 'The isolated Test writer build recorded failing acceptance tests.',
+  };
+}
+
+function nonRetryable(error: unknown): never {
+  if (error instanceof ApplicationFailure) throw error;
+  const message = error instanceof Error ? error.message : String(error);
+  throw ApplicationFailure.nonRetryable(`Acceptance test writer failed: ${message}`, 'AcceptanceTestWriterFailed');
+}
+
+export function createTestWriterActivities(
+  pool: Pool | null,
+  config: TestWriterActivityConfig = {},
+  store?: AcceptanceTestStore,
+) {
+  const acceptanceTestStore = store ?? pgAcceptanceTestStore(pool as Pool);
+  const buildRunner: AcceptanceTestBuildRunner = config.buildRunner ?? ((input) => runIsolatedBuild(input, {
+    credentialBroker: config.credentialBrokerCommand
+      ? (request) => invokeCredentialBroker(config.credentialBrokerCommand!, request)
+      : undefined,
+  }));
+  return {
+    async writeAcceptanceTests(
+      run: RunIdentity,
+      index: number,
+      produced: TestWriterPlanInput,
+    ) {
+      const record = produced.record;
+      const existing = await acceptanceTestStore.readRun(run, record.planSha256);
+      if (existing) return existing;
+      try {
+        if (!config.command) {
+          const catalog = createSimulatedAcceptanceTestCatalog(run.jiraKey, record.plan);
+          return await acceptanceTestStore.saveRun(run, {
+            planSha256: record.planSha256,
+            writerAgent: 'claude-code',
+            writerMode: 'simulated',
+            writeScope: [acceptanceTestWriteScope(run.jiraKey)],
+            testFiles: catalog.files,
+            failingTests: catalog.failingTests,
+            evidence: simulatedEvidence(catalog.failingTests.length),
+            detail: `Acceptance tests recorded before implementation step ${index}.`,
+          });
+        }
+        if (!config.repositoryPath || !config.workspaceRoot) {
+          throw new Error('ACP acceptance test writing requires repositoryPath and workspaceRoot.');
+        }
+        const worktree = await prepareTestWriterWorktree(
+          config.repositoryPath,
+          config.workspaceRoot,
+          run.jiraKey,
+          run.run,
+          config.ref,
+        );
+        const written = await runClaudeCodeTestWriter({
+          command: config.command,
+          args: config.args,
+          cwd: worktree,
+          env: config.env ?? {},
+          jiraKey: run.jiraKey,
+          prompt: createTestWriterPrompt(run.jiraKey, record.plan),
+        });
+        await writeAcceptanceTestFiles(worktree, run.jiraKey, written.writes);
+        const report = await buildRunner({
+          repositoryPath: config.repositoryPath,
+          ref: config.ref,
+          jiraKey: run.jiraKey,
+          run: run.run,
+          role: 'test-writer',
+          workspaceRoot: config.workspaceRoot,
+          environmentFile: config.environmentFile,
+          cleanup: false,
+        });
+        const testsFailed = report.evidence.summary.testsFailed ?? 0;
+        if (report.status !== 'failed' || testsFailed < 1) {
+          throw new Error(`Acceptance tests must fail before implementation; isolated build status was ${report.status} with ${testsFailed} failing tests.`);
+        }
+        return await acceptanceTestStore.saveRun(run, {
+          planSha256: record.planSha256,
+          writerAgent: 'claude-code',
+          writerMode: 'acp',
+          writeScope: [acceptanceTestWriteScope(run.jiraKey)],
+          testFiles: written.catalog.files,
+          failingTests: written.catalog.failingTests,
+          evidence: isolatedEvidence(report),
+          detail: `Acceptance tests written by the independent Test writer failed before implementation step ${index}.`,
+        });
+      } catch (error) {
+        nonRetryable(error);
+      }
+    },
+  };
+}

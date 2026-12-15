@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import type { TaskPlan } from './planner';
 
 export interface AcceptanceTestWrite {
@@ -51,8 +53,15 @@ function normalizeProjectPath(value: unknown, field: string): string {
   return path;
 }
 
+export function validateAcceptanceTestPath(jiraKey: string, value: unknown, field = 'Acceptance test write path'): string {
+  const path = normalizeProjectPath(value, field);
+  if (!path.startsWith(acceptanceTestWriteScope(jiraKey)) || !testExtensionPattern.test(path)) {
+    throw new Error(`${path} is outside the acceptance test write scope or is not an acceptance test file.`);
+  }
+  return path;
+}
+
 export function validateAcceptanceTestWrites(jiraKey: string, writes: unknown): AcceptanceTestWrite[] {
-  const scope = acceptanceTestWriteScope(jiraKey);
   if (!Array.isArray(writes) || writes.length === 0 || writes.length > 20) {
     throw new Error('The Test writer must produce at least one and at most 20 acceptance test files.');
   }
@@ -62,10 +71,7 @@ export function validateAcceptanceTestWrites(jiraKey: string, writes: unknown): 
       throw new Error(`Acceptance test write ${index + 1} must be an object.`);
     }
     const write = candidate as Record<string, unknown>;
-    const path = normalizeProjectPath(write.path, `Acceptance test write path ${index + 1}`);
-    if (!path.startsWith(scope) || !testExtensionPattern.test(path)) {
-      throw new Error(`${path} is outside the acceptance test write scope or is not an acceptance test file.`);
-    }
+    const path = validateAcceptanceTestPath(jiraKey, write.path, `Acceptance test write path ${index + 1}`);
     if (seen.has(path)) throw new Error(`Duplicate acceptance test file ${path}.`);
     seen.add(path);
     if (typeof write.content !== 'string' || !write.content.trim() || write.content.length > 100_000) {
@@ -76,6 +82,30 @@ export function validateAcceptanceTestWrites(jiraKey: string, writes: unknown): 
     }
     return { path, content: write.content };
   });
+}
+
+function insidePath(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+export async function writeAcceptanceTestFiles(cwd: string, jiraKey: string, candidateWrites: unknown): Promise<AcceptanceTestWrite[]> {
+  const writes = validateAcceptanceTestWrites(jiraKey, candidateWrites);
+  const root = await realpath(cwd);
+  for (const write of writes) {
+    const path = resolve(cwd, write.path);
+    const parent = dirname(path);
+    await mkdir(parent, { recursive: true });
+    const realParent = await realpath(parent);
+    if (!insidePath(root, realParent)) throw new Error('The acceptance test write parent escapes the project workspace.');
+    if (realParent !== resolve(root, dirname(write.path))) throw new Error('The acceptance test write path must not use linked directories.');
+    const existing = await lstat(path).catch(() => null);
+    if (existing?.isSymbolicLink() || (existing?.nlink ?? 0) > 1) {
+      throw new Error('The acceptance test write target must not be a link.');
+    }
+    await writeFile(path, write.content, 'utf8');
+  }
+  return writes;
 }
 
 export function validateAcceptanceTestFailures(value: unknown, files: AcceptanceTestFileRecord[]): AcceptanceTestFailure[] {

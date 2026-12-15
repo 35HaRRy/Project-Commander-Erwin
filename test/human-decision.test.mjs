@@ -50,3 +50,29 @@ test('reminders at 24 hours and every seven days never cancel a delayed decision
   assert.deepEqual(outcome, { actor, action: 'reject', reason: 'Please revise',
     decidedAt: '1970-01-24T00:00:00.000Z', gate: request.gate, revision: request.revision });
 });
+
+
+test('clarity decisions require grill answers and persist the selected missing-information path', () => {
+  const { createDecisionGate } = require('../dist/human-decision');
+  const clarityRequest = {
+    gate: 'clarity-gate', revision: 'missing-description-acceptance', reason: 'Missing information requires a choice',
+    evidenceUrl: 'https://example.com/readiness', actions: ['grill', 'start-as-is'],
+  };
+  const gate = createDecisionGate(identity, clarityRequest, actor, () => 1000);
+  const clearChoice = { ...choice, gate: clarityRequest.gate, revision: clarityRequest.revision };
+
+  assert.deepEqual(gate.submit({ ...clearChoice, action: 'grill' }), { status: 'invalid', current: null });
+  assert.deepEqual(gate.submit({ ...clearChoice, action: 'grill', reason: '  ' }), { status: 'invalid', current: null });
+  const grilled = gate.submit({ ...clearChoice, action: 'grill', reason: 'Use the existing event log.' });
+  assert.equal(grilled.status, 'accepted');
+  assert.deepEqual(grilled.current, {
+    actor, action: 'grill', reason: 'Use the existing event log.', decidedAt: '1970-01-01T00:00:01.000Z',
+    gate: clarityRequest.gate, revision: clarityRequest.revision,
+  });
+
+  const second = createDecisionGate(identity, clarityRequest, actor, () => 2000);
+  const started = second.submit({ ...clearChoice, action: 'start-as-is' });
+  assert.equal(started.status, 'accepted');
+  assert.equal(started.current.action, 'start-as-is');
+  assert.equal(started.current.reason, undefined);
+});

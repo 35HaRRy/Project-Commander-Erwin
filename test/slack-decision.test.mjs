@@ -105,3 +105,31 @@ test('Slack rejection uses a reason modal and stale submissions show the current
   assert.equal(accepted.statusCode, 200);
   assert.deepEqual(accepted.json().response, { response_action: 'clear' });
 });
+
+
+test('Slack grilling uses an answer modal and submits the grill decision with its text', async (t) => {
+  const { registerSlackDecision } = require('../dist/slack-decision');
+  const app = Fastify();
+  t.after(() => app.close());
+  const calls = [];
+  const grillBinding = { ...binding, gate: 'clarity-gate', revision: 'missing-items' };
+  await app.register(registerSlackDecision, { secret, supervisor, team, now: () => now * 1000,
+    submit: async (reply) => { calls.push(reply); return { status: 'accepted', current: { ...outcome, action: 'grill', reason: reply.reason } }; } });
+
+  const opened = await inject(app, interaction('grill'));
+  assert.equal(opened.statusCode, 200);
+  const modal = opened.json().open;
+  assert.equal(modal.view.callback_id, 'erwin-decision-grill');
+  assert.match(modal.view.blocks[0].label.text, /answer/i);
+  assert.equal(calls.length, 0);
+
+  const submission = {
+    type: 'view_submission', team: { id: team }, user: { id: supervisor },
+    view: { ...modal.view, private_metadata: JSON.stringify(grillBinding),
+      state: { values: { reason: { reason: { value: 'Use PostgreSQL and keep scope small.' } } } } },
+  };
+  const response = await inject(app, submission);
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.json().response, { response_action: 'clear' });
+  assert.deepEqual(calls, [{ ...grillBinding, actor: supervisor, action: 'grill', reason: 'Use PostgreSQL and keep scope small.' }]);
+});

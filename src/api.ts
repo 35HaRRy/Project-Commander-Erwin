@@ -380,13 +380,13 @@ async function main() {
     };
 
     for (const identity of await cancellationStore.activeLeadRuns()) await cancelLead(identity);
-    const leadId = /^lead\/([A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9})\/([1-9][0-9]{0,9})$/;
+    const leadId = /^lead\/([A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9})\/([1-9][0-9]{0,9})$/;
     for await (const execution of temporal.workflow.list({ query: 'ExecutionStatus="Running"' })) {
       const match = execution.workflowId.match(leadId);
       if (match) {
         await cancelLead({ jiraKey: match[1], run: Number(match[2]), workflowId: execution.workflowId });
       } else if (execution.type === 'jiraLead') {
-        const jiraMatch = execution.workflowId.match(/^jira-lead\/([A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9})\/([1-9][0-9]{0,9})$/);
+        const jiraMatch = execution.workflowId.match(/^jira-lead\/([A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9})\/([1-9][0-9]{0,9})$/);
         if (jiraMatch) {
           await cancelLead({ jiraKey: jiraMatch[1], run: Number(jiraMatch[2]), workflowId: execution.workflowId });
         }

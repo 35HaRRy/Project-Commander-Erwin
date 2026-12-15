@@ -1,0 +1,244 @@
+import { posix } from 'node:path';
+import type { RunKey } from './contracts';
+
+export const jiraPriorities = ['highest', 'high', 'medium', 'low', 'lowest'] as const;
+export type JiraPriority = (typeof jiraPriorities)[number];
+export const schedulerTerminalOutcomes = ['completed', 'failed', 'cancelled'] as const;
+export type SchedulerTerminalOutcome = (typeof schedulerTerminalOutcomes)[number];
+export type SchedulerTaskStatus = 'queued' | 'leased' | 'running' | SchedulerTerminalOutcome;
+export type SchedulerConfigScope = 'global' | 'project' | 'module';
+export type JiraTaskStatus = 'ready' | 'in-progress' | 'awaiting-human' | 'waiting' | 'blocked' | 'failed' | 'done' | 'cancelled';
+
+export interface SchedulerConfigEntry {
+  scope: SchedulerConfigScope;
+  key: string;
+  limit: number;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface SchedulerTask extends RunKey {
+  projectKey: string;
+  priority: JiraPriority;
+  priorityRank: number;
+  readyAt: string;
+  blockedBy: string[];
+  modules: string[];
+  planRevision: string | null;
+  payload: Record<string, unknown>;
+  status: SchedulerTaskStatus;
+  enqueuedAt: string;
+  leaseToken: string | null;
+  leaseExpiresAt: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  queueTimeMs: number | null;
+  executionId: string | null;
+  terminalReason: string | null;
+}
+
+export interface SchedulerEnqueueInput extends RunKey {
+  projectKey: string;
+  priority: string;
+  readyAt: string;
+  blockedBy?: string[];
+  plannedFiles?: string[];
+  planRevision?: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface ValidatedSchedulerEnqueueInput extends RunKey {
+  projectKey: string;
+  priority: JiraPriority;
+  readyAt: string;
+  blockedBy: string[];
+  plannedFiles: string[];
+  planRevision: string | null;
+  payload: Record<string, unknown>;
+}
+
+export interface SchedulerLimits {
+  globalLimit: number;
+  defaultProjectLimit: number;
+  defaultModuleLimit: number;
+  projectLimits: Record<string, number>;
+  moduleLimits: Record<string, number>;
+}
+
+export interface SchedulerWaitingTask {
+  task: SchedulerTask;
+  reasons: string[];
+}
+
+export interface SchedulerEligibilityResult {
+  eligible: SchedulerTask[];
+  waiting: SchedulerWaitingTask[];
+}
+
+const jiraKeyPattern = /^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/;
+const projectKeyPattern = /^[A-Z][A-Z0-9_]+$/;
+const moduleKeyPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+
+export function assertRunKey(key: RunKey): RunKey {
+  if (!jiraKeyPattern.test(key.jiraKey)) throw new Error(`Invalid Jira key ${key.jiraKey}`);
+  if (!Number.isInteger(key.run) || key.run < 1 || key.run > 2_147_483_647) throw new Error('Run must be a positive integer');
+  return key;
+}
+
+export function assertProjectKey(projectKey: string): string {
+  if (!projectKeyPattern.test(projectKey)) throw new Error(`Invalid project key ${projectKey}`);
+  return projectKey;
+}
+
+export function priorityRank(priority: string): number {
+  const index = jiraPriorities.indexOf(priority.toLowerCase() as JiraPriority);
+  if (index < 0) throw new Error(`Unsupported Jira priority ${priority}`);
+  return index;
+}
+
+export function assertJiraPriority(priority: string): JiraPriority {
+  const rank = priorityRank(priority);
+  return jiraPriorities[rank];
+}
+
+function assertPlannerPath(path: string, index: number): string {
+  if (typeof path !== 'string' || !path.trim() || path.length > 500) {
+    throw new Error(`plannedFiles[${index}] must be a nonempty project-relative path.`);
+  }
+  const trimmed = path.trim().replace(/\\/g, '/');
+  const normalized = posix.normalize(trimmed);
+  if (trimmed.startsWith('/') || normalized === '.' || normalized === '..' || normalized.startsWith('../') || normalized.includes('/../')) {
+    throw new Error(`plannedFiles[${index}] must stay inside the project.`);
+  }
+  return normalized;
+}
+
+export function normalizeModuleName(module: string): string {
+  if (!moduleKeyPattern.test(module) || module.includes('..') || module.startsWith('/') || module.endsWith('/')) {
+    throw new Error(`Invalid scheduler module ${module}`);
+  }
+  return module.replace(/\\/g, '/');
+}
+
+function collapseModules(modules: Iterable<string>): string[] {
+  const collapsed: string[] = [];
+  for (const module of [...modules].sort((a, b) => a.length - b.length || a.localeCompare(b))) {
+    const parent = collapsed.find((existing) => modulesOverlap(existing, module));
+    if (parent) {
+      if (module.length < parent.length) {
+        collapsed.splice(collapsed.indexOf(parent), 1, module);
+      }
+      continue;
+    }
+    collapsed.push(module);
+  }
+  return collapsed.sort();
+}
+
+export function modulesForPlannerFiles(files: string[] = []): string[] {
+  const modules = files.map((file, index) => {
+    const normalized = assertPlannerPath(file, index);
+    const directory = posix.dirname(normalized);
+    return directory === '.' ? posix.basename(normalized) : directory;
+  });
+  return collapseModules(modules);
+}
+
+export function modulesOverlap(left: string, right: string): boolean {
+  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
+}
+
+export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSchedulerEnqueueInput {
+  assertRunKey(input);
+  assertProjectKey(input.projectKey);
+  const priority = assertJiraPriority(input.priority);
+  const readyTime = Date.parse(input.readyAt);
+  if (!Number.isFinite(readyTime)) throw new Error('readyAt must be an ISO timestamp');
+  const blockedBy = [...new Set(input.blockedBy ?? [])].map((key) => {
+    if (!jiraKeyPattern.test(key)) throw new Error(`Invalid Jira blocker key ${key}`);
+    return key;
+  });
+  if (blockedBy.includes(input.jiraKey)) throw new Error('A Task cannot block itself');
+  if (input.planRevision !== undefined && (!input.planRevision.trim() || input.planRevision.length > 200)) {
+    throw new Error('planRevision must be a nonempty string of at most 200 characters');
+  }
+  return {
+    jiraKey: input.jiraKey,
+    run: input.run,
+    projectKey: input.projectKey,
+    priority,
+    readyAt: new Date(readyTime).toISOString(),
+    blockedBy,
+    plannedFiles: [...new Set(input.plannedFiles ?? [])],
+    planRevision: input.planRevision?.trim() ?? null,
+    payload: input.payload ? structuredClone(input.payload) : {},
+  };
+}
+
+export function compareQueuedTasks(left: SchedulerTask, right: SchedulerTask): number {
+  return left.priorityRank - right.priorityRank
+    || Date.parse(left.readyAt) - Date.parse(right.readyAt)
+    || left.jiraKey.localeCompare(right.jiraKey)
+    || left.run - right.run;
+}
+
+export function defaultSchedulerLimits(): SchedulerLimits {
+  return { globalLimit: 2, defaultProjectLimit: 1, defaultModuleLimit: 1, projectLimits: {}, moduleLimits: {} };
+}
+
+export function resolveSchedulerLimits(entries: SchedulerConfigEntry[]): SchedulerLimits {
+  const limits = defaultSchedulerLimits();
+  for (const entry of entries) {
+    if (entry.scope === 'global') limits.globalLimit = entry.limit;
+    if (entry.scope === 'project' && !entry.key) limits.defaultProjectLimit = entry.limit;
+    if (entry.scope === 'project' && entry.key) limits.projectLimits[entry.key] = entry.limit;
+    if (entry.scope === 'module' && !entry.key) limits.defaultModuleLimit = entry.limit;
+    if (entry.scope === 'module' && entry.key) limits.moduleLimits[entry.key] = entry.limit;
+  }
+  return limits;
+}
+
+function overlappingActiveCount(task: SchedulerTask, active: SchedulerTask[]): number {
+  if (!task.modules.length) return 0;
+  return active.filter((candidate) => candidate.projectKey === task.projectKey
+    && candidate.modules.some((module) => task.modules.some((other) => modulesOverlap(module, other)))).length;
+}
+
+export function chooseEligibleTasks(
+  tasks: SchedulerTask[],
+  blockerStates: Record<string, JiraTaskStatus>,
+  limits: SchedulerLimits,
+  batchSize = Number.POSITIVE_INFINITY,
+): SchedulerEligibilityResult {
+  const active = tasks.filter(({ status }) => status === 'leased' || status === 'running');
+  const queued = tasks.filter(({ status }) => status === 'queued').sort(compareQueuedTasks);
+  const eligible: SchedulerTask[] = [];
+  const waiting: SchedulerWaitingTask[] = [];
+  const effectiveActive = [...active];
+
+  for (const task of queued) {
+    if (eligible.length >= batchSize) {
+      waiting.push({ task, reasons: ['batch-limit'] });
+      continue;
+    }
+    const reasons: string[] = [];
+    const blockers = task.blockedBy.filter((key) => blockerStates[key] !== 'done');
+    if (blockers.length) reasons.push(`jira-blockers:${blockers.join(',')}`);
+    const globalUsed = effectiveActive.length;
+    if (globalUsed >= limits.globalLimit) reasons.push('global-limit');
+    const projectUsed = effectiveActive.filter((candidate) => candidate.projectKey === task.projectKey).length;
+    const projectLimit = limits.projectLimits[task.projectKey] ?? limits.defaultProjectLimit;
+    if (projectUsed >= projectLimit) reasons.push('project-limit');
+    const moduleUsed = overlappingActiveCount(task, effectiveActive);
+    const moduleLimit = Math.min(...task.modules.map((module) => limits.moduleLimits[module] ?? limits.defaultModuleLimit), limits.defaultModuleLimit);
+    if (task.modules.length && moduleUsed >= moduleLimit) reasons.push('module-limit');
+
+    if (reasons.length) {
+      waiting.push({ task, reasons });
+    } else {
+      eligible.push(task);
+      effectiveActive.push(task);
+    }
+  }
+  return { eligible, waiting };
+}

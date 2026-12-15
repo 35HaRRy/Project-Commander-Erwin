@@ -34,6 +34,7 @@ function executablePinRow(overrides = {}) {
     },
     validation_sample: { sessionCreated: true, modelSelectionVerified: true },
     decision_key: 'planner-claude-opus',
+    tier: 'top',
     execution: { protocol: 'acp', modelConfigId: 'model' },
     ...overrides,
   };
@@ -63,6 +64,7 @@ test('pinned execution resolves the account adapter, model and isolated credenti
   assert.equal(execution.command, '/opt/claude-agent-acp');
   assert.deepEqual(execution.args, ['--profile', 'planner']);
   assert.equal(execution.model, 'Opus');
+  assert.equal(execution.tier, 'top');
   assert.equal(execution.modelConfigId, 'model');
   assert.equal(execution.accountAlias, 'planner@example.test');
   assert.equal(execution.env.PATH, '/usr/bin');

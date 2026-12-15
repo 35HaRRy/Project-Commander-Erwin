@@ -18,6 +18,7 @@ export interface PinnedAgentExecution {
   model: string;
   accountAlias: string;
   modelProvider: string;
+  tier: 'cheap' | 'mid' | 'top';
   modelConfigId: string;
   command: string;
   args: string[];
@@ -59,6 +60,7 @@ interface ExecutionRow {
   capabilities: unknown;
   validation_sample: unknown;
   decision_key: string | null;
+  tier: 'cheap' | 'mid' | 'top' | null;
   execution: Record<string, unknown> | null;
 }
 
@@ -88,6 +90,7 @@ export async function resolvePinnedAgentExecution(
        account.capabilities,
        account.validation_sample,
        decision.decision_key,
+       decision.tier,
        decision.execution
      FROM run_agent_assignment_pins pin
      LEFT JOIN subscription_accounts account
@@ -126,7 +129,7 @@ export async function resolvePinnedAgentExecution(
     fail('assignment-account-capability-unsupported', `The pinned ${role} account alias '${row.account_alias}' cannot select model '${row.model}'.`);
   }
   const modelConfigId = row.execution?.modelConfigId;
-  if (!row.decision_key || row.execution?.protocol !== 'acp' || typeof modelConfigId !== 'string' || !modelConfigId.trim()) {
+  if (!row.decision_key || !row.tier || row.execution?.protocol !== 'acp' || typeof modelConfigId !== 'string' || !modelConfigId.trim()) {
     fail('assignment-not-in-decision-table', `The pinned ${role} assignment is not executable from the assignment decision table.`);
   }
   const command = row.connection_config.command ?? providerProfiles[row.agent].defaultCommand;
@@ -137,6 +140,7 @@ export async function resolvePinnedAgentExecution(
     model: executableModel,
     accountAlias: row.account_alias,
     modelProvider: row.model_provider,
+    tier: row.tier,
     modelConfigId: modelConfigId.trim(),
     command,
     args,

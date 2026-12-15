@@ -323,6 +323,11 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         await recordOutcome(pool, run, index, 'failed', detail, false);
         throw ApplicationFailure.nonRetryable(detail, 'ReviewerAssignmentInvalid');
       }
+      if (securitySensitive && pinnedReviewer.tier !== 'top') {
+        const detail = `Security-sensitive independent review requires a top-tier reviewer, but the pinned reviewer is ${pinnedReviewer.tier} tier`;
+        await recordOutcome(pool, run, index, 'failed', detail, false);
+        throw ApplicationFailure.nonRetryable(detail, 'SecurityReviewerTierInvalid');
+      }
       const permittedProviders = task?.project?.permittedProviders;
       if (permittedProviders?.length
         && !permittedProviders.some((provider) => provider.trim().toLowerCase() === pinnedReviewer.modelProvider.trim().toLowerCase())) {

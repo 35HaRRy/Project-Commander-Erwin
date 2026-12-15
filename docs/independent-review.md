@@ -4,7 +4,7 @@ The `independent-review` lifecycle step is mandatory after CI verification for a
 
 ## Tiers and severity
 
-The reviewer uses at least the mid tier. Risk-labelled, security-sensitive work uses the top tier. Every finding must include:
+The reviewer uses at least the mid tier. Risk-labelled, security-sensitive work uses the top tier; if the Run's pinned reviewer decision-table row is below top tier, independent review fails closed instead of approving with an insufficient reviewer. Every finding must include:
 
 - `severity`: `critical`, `major`, `minor`, or `note`
 - `location.path` and optionally `location.line`

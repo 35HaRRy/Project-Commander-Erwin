@@ -177,6 +177,17 @@ export async function fetchRemoteBranchHead(input: {
   throw new Error(`Remote branch ${input.branch} at ${input.remote} did not converge while fetching its head`);
 }
 
+export function resumableCorrectionHeadSha(
+  record: Pick<IndependentReviewLoopRecord, 'rounds'> | null | undefined,
+): string | null {
+  for (const round of [...(record?.rounds ?? [])].reverse()) {
+    if (round.correction?.status === 'corrected' && round.correction.headSha && !round.verification) {
+      return round.correction.headSha;
+    }
+  }
+  return null;
+}
+
 export async function fetchVerifiedIndependentReviewHead(input: {
   repositoryPath: string;
   remote: string;
@@ -299,9 +310,10 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       const verifiedHeadSha = latestVerificationHead(verified);
       const previousHeadSha = previous?.mode === 'native' ? independentReviewRecordHeadSha(previous) : null;
       const previousMatchesVerifiedHead = Boolean(previousHeadSha && verifiedHeadSha && previousHeadSha === verifiedHeadSha);
-      const resumedContext = previous?.mode === 'native' && previous.status === 'in-progress' && previousMatchesVerifiedHead
-        ? previous.context
+      const resumeRecord = previous?.mode === 'native' && previous.status === 'in-progress' && previousMatchesVerifiedHead
+        ? previous
         : null;
+      const resumedContext = resumeRecord?.context ?? null;
       const initialHeadSha = resumedContext ? previousHeadSha : verifiedHeadSha;
       if (!implementation?.pullRequest || !implementation.branch || !implementation.baseRef || !verified || !initialHeadSha) {
         return { status: 'unavailable' };
@@ -508,7 +520,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           repositoryPath,
           remote: github.pushRemote ?? 'origin',
           branch: implementation.branch,
-          headSha: initialHeadSha,
+          headSha: resumableCorrectionHeadSha(resumeRecord) ?? initialHeadSha,
           secret: github.token,
         });
         const initialChangeEvidence = await collectIndependentReviewChangeEvidence({
@@ -626,7 +638,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               : { status: result.status, detail: result.detail };
           },
           persist,
-          resume: previous?.mode === 'native' && previous.status === 'in-progress' && previousMatchesVerifiedHead ? previous : null,
+          resume: resumeRecord,
           preservedRounds: previous?.mode === 'native'
             && (previous.status === 'approved' || previous.status === 'blocked')
             && !previousMatchesVerifiedHead

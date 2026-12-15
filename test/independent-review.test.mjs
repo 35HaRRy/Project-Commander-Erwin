@@ -126,6 +126,15 @@ test('a stale terminal review round is preserved when a changed head is reviewed
   assert.equal(result.rounds[1].review.sessionId, 'fresh-head-review');
 });
 
+
+test('a resumed correction expects the corrected remote head while CI catches up', async () => {
+  const { resumableCorrectionHeadSha } = await import('../dist/independent-review-activities.js');
+  const correction = { status: 'corrected', headSha: 'sha-correction-pushed', tier: 'top', summary: 'corrected' };
+  assert.equal(resumableCorrectionHeadSha({ rounds: [{ correction, verification: null }] }), 'sha-correction-pushed');
+  assert.equal(resumableCorrectionHeadSha({ rounds: [{ correction, verification: { status: 'verified', detail: 'done' } }] }), null);
+  assert.equal(resumableCorrectionHeadSha({ rounds: [{ correction: null, verification: null }] }), null);
+});
+
 test('blocking findings return to implementation and CI in the same Run at a higher tier before approval', async () => {
   const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
   const corrections = [];

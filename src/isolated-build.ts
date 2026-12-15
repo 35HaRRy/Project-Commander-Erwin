@@ -878,6 +878,10 @@ async function prepareGitMetadata(repositoryPath: string, worktree: string, head
   try {
     const init = await runProcess('git', ['init', '-q', '--bare', `--object-format=${objectFormat}`, temporary], { timeoutMs: 20_000, maxOutput: 20_000 });
     if (init.code !== 0) throw new Error(`git metadata initialization failed: ${init.stderr.trim() || init.stdout.trim()}`);
+    const config = objectFormat === 'sha256'
+      ? '[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n'
+      : '[core]\n\trepositoryformatversion = 0\n';
+    await writeFile(join(temporary, 'config'), config, { encoding: 'utf8', mode: 0o644 });
     const fetch = await runProcess('git', ['--git-dir', temporary, 'fetch', '-q', '--depth=1', '--no-tags', sourceRepository, head], { timeoutMs: 60_000, maxOutput: 50_000 });
     if (fetch.code !== 0) throw new Error(`git metadata fetch failed: ${fetch.stderr.trim() || fetch.stdout.trim()}`);
     const updateRef = await runProcess('git', ['--git-dir', temporary, 'update-ref', 'refs/heads/pc-erwin-build', 'FETCH_HEAD'], { timeoutMs: 20_000, maxOutput: 20_000 });
@@ -1124,8 +1128,6 @@ async function runSandboxedCommand(
       await rm(envFile, { force: true });
       let result: ProcessResult;
       try {
-        const gitConfigFile = join(envDirectory, 'gitconfig');
-        await writeFile(gitConfigFile, '# Repository configuration is hidden inside the isolated build.\n', { encoding: 'utf8', mode: 0o600 });
         const gitDirFile = join(envDirectory, 'gitdir');
         await writeFile(gitDirFile, `gitdir: ${gitMetadata.containerGitDir}\n`, { encoding: 'utf8', mode: 0o600 });
         const dockerArgs = [
@@ -1138,7 +1140,6 @@ async function runSandboxedCommand(
           '--mount', `type=bind,source=${worktree},target=/workspace${write ? '' : ',readonly'}`,
           '--mount', `type=bind,source=${gitDirFile},target=/workspace/.git,readonly`,
           '--mount', `type=bind,source=${gitMetadata.directory},target=/pc-erwin-git,readonly`,
-          '--mount', `type=bind,source=${gitConfigFile},target=/pc-erwin-git/config,readonly`,
           '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
           '--env-file', process.platform === 'linux' ? '/proc/self/fd/3' : '/dev/fd/3',
           '--entrypoint', command.run[0],

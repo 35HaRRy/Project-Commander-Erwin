@@ -79,6 +79,14 @@ if (mode === 'initialize') {
         process.exit(1);
       }
     });
+  } else if (detail === 'git-sha256') {
+    if (readFileSync('/pc-erwin-git/config', 'utf8').includes('objectformat = sha256')) {
+      console.log('sha256 git config mounted');
+      console.log('tests: 1 passed');
+    } else {
+      console.error('sha256 git config missing');
+      process.exit(1);
+    }
   } else if (detail === 'git-metadata') {
     if (existsSync('/pc-erwin-git/HEAD')
       && readFileSync('/workspace/.git', 'utf8').includes('/pc-erwin-git')
@@ -199,7 +207,7 @@ test('runs environment setup, maintenance and build in a reusable isolated workt
 });
 
 test('supports repositories using the sha256 object format', async (t) => {
-  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build', {}, { objectFormat: 'sha256' });
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, git-sha256', {}, { objectFormat: 'sha256' });
   const { runIsolatedBuild } = await builder();
 
   const report = await runIsolatedBuild(inputFor(fixture));

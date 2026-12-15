@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
-import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, open, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -446,7 +446,7 @@ interface ProcessResult {
 function runProcess(
   file: string,
   args: string[],
-  options: { env?: NodeJS.ProcessEnv; timeoutMs?: number; maxOutput?: number } = {},
+  options: { env?: NodeJS.ProcessEnv; timeoutMs?: number; maxOutput?: number; passThroughFd?: number } = {},
 ): Promise<ProcessResult> {
   const maxOutput = options.maxOutput ?? 512_000;
   return new Promise((resolvePromise) => {
@@ -454,10 +454,14 @@ function runProcess(
     try {
       child = spawn(file, args, {
         env: options.env ?? process.env,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: options.passThroughFd === undefined ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe', options.passThroughFd],
       });
     } catch (error) {
       resolvePromise({ code: null, stdout: '', stderr: '', timedOut: false, error: error as Error });
+      return;
+    }
+    if (!child.stdout || !child.stderr) {
+      resolvePromise({ code: null, stdout: '', stderr: '', timedOut: false, error: new Error('The child process output pipes could not be opened.') });
       return;
     }
     let stdout = '';
@@ -1094,6 +1098,8 @@ async function runSandboxedCommand(
         return `${key}=${value}`;
       }).join('\n') + '\n';
       await writeFile(envFile, envContent, { encoding: 'utf8', mode: 0o600 });
+      const envHandle = await open(envFile, 'r');
+      await rm(envFile, { force: true });
       const gitConfigFile = join(envDirectory, 'gitconfig');
       await writeFile(gitConfigFile, '# Repository configuration is hidden inside the isolated build.\n', { encoding: 'utf8', mode: 0o600 });
       const dockerArgs = [
@@ -1107,15 +1113,21 @@ async function runSandboxedCommand(
         '--mount', `type=bind,source=${gitMetadata.commonDir},target=/pc-erwin-git,readonly`,
         '--mount', `type=bind,source=${gitConfigFile},target=/pc-erwin-git/config,readonly`,
         '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
-        '--env-file', envFile,
+        '--env-file', process.platform === 'linux' ? '/proc/self/fd/3' : '/dev/fd/3',
         '--entrypoint', command.run[0],
         image,
         ...command.run.slice(1),
       ];
-      const result = await runProcess(dockerBinary, dockerArgs, {
-        timeoutMs: command.timeoutSeconds * 1000 + 10_000,
-        maxOutput: 256_000,
-      });
+      let result;
+      try {
+        result = await runProcess(dockerBinary, dockerArgs, {
+          timeoutMs: command.timeoutSeconds * 1000 + 10_000,
+          maxOutput: 256_000,
+          passThroughFd: envHandle.fd,
+        });
+      } finally {
+        await envHandle.close().catch(() => undefined);
+      }
     const stdout = redact(result.stdout, secrets).slice(-8_000);
     const stderr = redact(result.stderr, secrets).slice(-8_000);
     if (result.code === 125) {

@@ -878,10 +878,6 @@ async function prepareGitMetadata(repositoryPath: string, worktree: string, head
   try {
     const init = await runProcess('git', ['init', '-q', '--bare', `--object-format=${objectFormat}`, temporary], { timeoutMs: 20_000, maxOutput: 20_000 });
     if (init.code !== 0) throw new Error(`git metadata initialization failed: ${init.stderr.trim() || init.stdout.trim()}`);
-    const config = objectFormat === 'sha256'
-      ? '[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n'
-      : '[core]\n\trepositoryformatversion = 0\n';
-    await writeFile(join(temporary, 'config'), config, { encoding: 'utf8', mode: 0o644 });
     const fetch = await runProcess('git', ['--git-dir', temporary, 'fetch', '-q', '--depth=1', '--no-tags', sourceRepository, head], { timeoutMs: 60_000, maxOutput: 50_000 });
     if (fetch.code !== 0) throw new Error(`git metadata fetch failed: ${fetch.stderr.trim() || fetch.stdout.trim()}`);
     const updateRef = await runProcess('git', ['--git-dir', temporary, 'update-ref', 'refs/heads/pc-erwin-build', 'FETCH_HEAD'], { timeoutMs: 20_000, maxOutput: 20_000 });
@@ -893,6 +889,11 @@ async function prepareGitMetadata(repositoryPath: string, worktree: string, head
     if (readTree.code !== 0) throw new Error(`git metadata index preparation failed: ${readTree.stderr.trim() || readTree.stdout.trim()}`);
     const copiedHead = await runProcess('git', ['--git-dir', temporary, 'rev-parse', 'HEAD'], { timeoutMs: 20_000, maxOutput: 20_000 });
     if (copiedHead.code !== 0 || copiedHead.stdout.trim() !== head) throw new Error('The copied git metadata does not match the requested revision.');
+    const configPath = join(temporary, 'config');
+    const generatedConfig = await readFile(configPath, 'utf8');
+    const config = generatedConfig.replace(/^(\s*bare\s*=\s*)true\s*$/m, '$1false');
+    if (config === generatedConfig) throw new Error('The copied git metadata config is not readable.');
+    await writeFile(configPath, config, { encoding: 'utf8', mode: 0o644 });
     await rm(metadataDirectory, { recursive: true, force: true }).catch(() => undefined);
     await rename(temporary, metadataDirectory);
     return { directory: metadataDirectory, containerGitDir: '/pc-erwin-git' };

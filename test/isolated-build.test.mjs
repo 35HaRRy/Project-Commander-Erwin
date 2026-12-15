@@ -217,6 +217,24 @@ test('supports repositories using the sha256 object format', async (t) => {
   assert.equal(report.workspace.head.length, 64);
 });
 
+test('supports hosts that default new git repositories to reftable', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  process.env.GIT_CONFIG_COUNT = '1';
+  process.env.GIT_CONFIG_KEY_0 = 'init.defaultRefFormat';
+  process.env.GIT_CONFIG_VALUE_0 = 'reftable';
+  let report;
+  try {
+    report = await runIsolatedBuild(inputFor(fixture));
+  } finally {
+    delete process.env.GIT_CONFIG_COUNT;
+    delete process.env.GIT_CONFIG_KEY_0;
+    delete process.env.GIT_CONFIG_VALUE_0;
+  }
+
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+});
+
 test('accepts a repository path inside a checkout', async (t) => {
   const fixture = fixtureProject(t);
   const nested = join(fixture.repository, 'nested');

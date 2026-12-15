@@ -91,7 +91,7 @@ AS $$
         WHERE execution_id = target_execution_id
         GROUP BY execution_id
         HAVING bool_or(step = 'close' AND outcome <> 'started')
-           AND max(occurred_at) < clock_timestamp() - interval '365 days'
+           AND max(occurred_at) < now() - interval '365 days'
     )
 $$;
 
@@ -109,6 +109,7 @@ BEGIN
     SELECT jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail
     FROM public.lead_events
     WHERE execution_id = ANY(target_execution_ids)
+      AND public.lead_events_retention_expired(execution_id)
     ON CONFLICT DO NOTHING;
     GET DIAGNOSTICS archived_count = ROW_COUNT;
     RETURN archived_count;

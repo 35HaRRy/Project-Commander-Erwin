@@ -605,6 +605,7 @@ async function readHttpHead(socket: net.Socket): Promise<{ head: string; rest: B
       const end = buffer.indexOf('\r\n\r\n');
       if (end !== -1) {
         clearTimeout(timer);
+        socket.pause();
         socket.off('data', onData);
         resolvePromise({ head: buffer.subarray(0, end).toString('utf8'), rest: buffer.subarray(end + 4) });
       } else if (buffer.length > 16_384) {

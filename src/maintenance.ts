@@ -299,8 +299,7 @@ async function copyMemoryRepositories(
     requireSafeId(repository.name, 'Memory repository name');
     const files: { path: string; sha256: string; bytes: number }[] = [];
     if (!(await exists(repository.path))) {
-      backedUp.push({ name: repository.name, sourcePath: repository.path, fileCount: 0, sha256: sha256('missing'), files: [] });
-      continue;
+      throw new Error(`Configured memory repository ${repository.name} is missing at ${repository.path}.`);
     }
     for (const relative of await walkFiles(repository.path)) {
       const source = path.join(repository.path, relative);

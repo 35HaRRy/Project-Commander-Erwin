@@ -9,7 +9,7 @@ import { TriageRoutingError } from './triage';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import { createTriageRunner, pgTriageStore } from './triage-store';
 import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment } from './readiness';
-import { assertPlanUsesStandards, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, type ClarityResolution } from './planner';
+import { assertPlanUsesStandards, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { runClaudeCodePlanner, writeTaskPlanArtifacts } from './claude-planner';
 import type { ExecutionModeDecision, TriageOutcome } from './triage';
@@ -105,6 +105,14 @@ export function createActivities(
         await recordOutcome(pool, run, index, 'failed', detail);
         throw ApplicationFailure.nonRetryable(detail, 'PlannerProviderNotPermitted');
       }
+      const stored = await planStore.readPlan(run);
+      if (stored) {
+        if (stored.plannerMode === 'acp' && plannerConfig.cwd) {
+          await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, stored.plan);
+        }
+        const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: stored.plan.subtasks });
+        return { record: stored, reassessment } satisfies ProducedTaskPlan;
+      }
       const input = { jiraKey: run.jiraKey, task, standards, clarity: resolution, planFixture };
       let plan;
       let plannerMode: 'acp' | 'simulated' = 'simulated';
@@ -128,6 +136,9 @@ export function createActivities(
         await recordOutcome(pool, run, index, 'failed', `Claude Code planning failed: ${message.slice(0, 500)}`);
         throw ApplicationFailure.nonRetryable(`Claude Code planning failed: ${message}`, 'PlannerOutputInvalid');
       }
+      if (plannerMode === 'acp' && plannerConfig.cwd) {
+        await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, plan);
+      }
       const record = await planStore.savePlan(run, {
         plan,
         plannerAgent: 'claude-code',
@@ -139,7 +150,7 @@ export function createActivities(
           answer: resolution.answer,
         },
       });
-      if (plannerMode === 'acp' && plannerConfig.cwd) {
+      if (plannerMode === 'acp' && plannerConfig.cwd && record.planSha256 !== taskPlanSha256(plan)) {
         await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, record.plan);
       }
       const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: record.plan.subtasks });

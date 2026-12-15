@@ -202,6 +202,41 @@ test('workspace artifacts follow the first stored plan across planning retries',
   assert.equal(await readFile(join(cwd, `specs/${jiraKey}/specification.md`), 'utf8'), `${first.specification}\n`);
 });
 
+
+test('artifact publication failure happens before the plan is stored', async () => {
+  const { createActivities } = await import('../dist/activities.js');
+  const { createTaskPlan } = await import('../dist/planner.js');
+  const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const { fileURLToPath } = await import('node:url');
+  const { mkdtemp, mkdir, symlink, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const standards = resolvePlanningStandards();
+  const plan = createTaskPlan({ jiraKey, task: completeTask, standards });
+  const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-planner-blocked-'));
+  await writeFile(join(cwd, 'package.json'), '{"name":"planner-workspace"}\n');
+  await mkdir(join(cwd, 'src'));
+  await mkdir(join(cwd, 'specs'));
+  await symlink('../src', join(cwd, `specs/${jiraKey}`), 'dir');
+  const queries = [];
+  const pool = { query: async (text, params) => { queries.push({ text, params }); return { rows: [] }; } };
+  const activities = createActivities(pool, undefined, {
+    command: process.execPath,
+    args: [fixture, 'planner'],
+    cwd,
+    env: { ...process.env, FAKE_ACP_PLAN_JSON: JSON.stringify(plan) },
+  });
+  const run = { jiraKey, run: 4, workflowId: `lead/${jiraKey}/4`, executionId: 'exec-blocked-artifact' };
+  const clarity = { assessment: { status: 'complete', missing: [], standards, summary: 'complete' } };
+
+  await assert.rejects(
+    () => activities.produceTaskPlan(run, 3, completeTask, undefined, clarity),
+    /linked directories/,
+  );
+  assert.ok(!queries.some(({ text }) => /INSERT INTO task_plans/i.test(text)), 'the plan must not be stored before artifact publication');
+});
+
 test('the Claude planner prompt requires the four scoped artifacts without allowing other writes', async () => {
   const { createClaudePlannerPrompt } = await import('../dist/planner.js');
   const { resolvePlanningStandards } = await import('../dist/readiness.js');

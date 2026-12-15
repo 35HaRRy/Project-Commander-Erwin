@@ -232,9 +232,15 @@ export async function collectCiAssessment(input: {
         latest = null;
       }
       const observations = await input.provider.listChecks(headSha, target);
-      const assessment = assessCiChecks({ headSha, requiredChecks: input.requiredChecks, observations });
-      if (assessment.status !== 'retry') return assessment;
-      latest = assessment;
+      const confirmedHeadSha = await input.provider.getCurrentHeadSha(target);
+      if (confirmedHeadSha !== headSha) {
+        headSha = confirmedHeadSha;
+        latest = null;
+      } else {
+        const assessment = assessCiChecks({ headSha, requiredChecks: input.requiredChecks, observations });
+        if (assessment.status !== 'retry') return assessment;
+        latest = assessment;
+      }
     } catch (error) {
       if (!(error instanceof TransientVerificationError)) throw error;
       if (attempt === maxAttempts) throw error;

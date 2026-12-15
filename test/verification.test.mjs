@@ -377,7 +377,7 @@ test('CI polling follows a newer PR head instead of accepting results for the re
         listedHeads.push(headSha);
         if (headSha === 'sha-old') {
           currentHead = 'sha-new';
-          return passingChecks(headSha).map((check) => ({ ...check, status: 'in_progress', conclusion: null }));
+          return passingChecks(headSha);
         }
         return passingChecks(headSha);
       },

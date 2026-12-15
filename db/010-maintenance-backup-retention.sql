@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS maintenance_audit_archive (
     PRIMARY KEY (execution_id, step_number, outcome, occurred_at)
 );
 
+DROP VIEW IF EXISTS lead_events_with_archive;
 ALTER TABLE maintenance_audit_archive ALTER COLUMN duration_ms TYPE bigint;
 
 CREATE OR REPLACE VIEW lead_events_with_archive AS

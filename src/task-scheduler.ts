@@ -199,9 +199,25 @@ export function resolveSchedulerLimits(entries: SchedulerConfigEntry[]): Schedul
   return limits;
 }
 
-function overlappingActiveCount(task: SchedulerTask, active: SchedulerTask[]): number {
-  if (!task.modules.length) return 0;
-  return active.filter((candidate) => candidate.modules.some((module) => task.modules.some((other) => modulesOverlap(module, other)))).length;
+function tasksOverlapModules(left: SchedulerTask, right: SchedulerTask): boolean {
+  return left.modules.some((module) => right.modules.some((other) => modulesOverlap(module, other)));
+}
+
+function moduleLimitExceeded(task: SchedulerTask, active: SchedulerTask[], limits: SchedulerLimits): boolean {
+  if (!task.modules.length) return false;
+  const overlapping = active.filter((candidate) => tasksOverlapModules(task, candidate));
+  const occupied = [task, ...overlapping];
+  const constrainedModules = new Set<string>();
+  for (const candidate of occupied) {
+    for (const module of candidate.modules) {
+      if (task.modules.some((other) => modulesOverlap(module, other))) constrainedModules.add(module);
+    }
+  }
+  for (const module of constrainedModules) {
+    const users = occupied.filter((candidate) => candidate.modules.some((other) => modulesOverlap(other, module))).length;
+    if (users > configuredModuleLimit(module, limits)) return true;
+  }
+  return false;
 }
 
 function configuredModuleLimit(module: string, limits: SchedulerLimits): number {
@@ -243,11 +259,7 @@ export function chooseEligibleTasks(
     const projectUsed = effectiveActive.filter((candidate) => candidate.projectKey === task.projectKey).length;
     const projectLimit = limits.projectLimits[task.projectKey] ?? limits.defaultProjectLimit;
     if (projectUsed >= projectLimit) reasons.push('project-limit');
-    const moduleUsed = overlappingActiveCount(task, effectiveActive);
-    const moduleLimit = task.modules.length
-      ? Math.min(...task.modules.map((module) => configuredModuleLimit(module, limits)))
-      : limits.defaultModuleLimit;
-    if (task.modules.length && moduleUsed >= moduleLimit) reasons.push('module-limit');
+    if (moduleLimitExceeded(task, effectiveActive, limits)) reasons.push('module-limit');
 
     if (reasons.length) {
       waiting.push({ task, reasons });

@@ -413,6 +413,7 @@ async function runBackup(config: MaintenanceActivityConfig, input: MaintenanceJo
     );
     return details;
   } catch (error) {
+    await rm(destination, { recursive: true, force: true }).catch(() => undefined);
     await completeJob(
       config.writerPool, 'maintenance_backup_runs', 'backup_id', backupId,
       'failed', { backupId, destination }, errorMessage(error), destination,

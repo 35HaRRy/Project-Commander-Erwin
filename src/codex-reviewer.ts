@@ -107,7 +107,7 @@ export function validateCodexReviewOutput(value: unknown): CodexReviewOutput {
 }
 
 export function createCodexReviewPrompt(request: IndependentReviewRequest): string {
-  return [
+  const prompt = [
     `Review pull request #${request.target.number} in a fresh read-only independent review session.`,
     'You are Codex reviewing a Claude Code implementation. Do not modify files, run write operations, comment on the PR, or create tasks.',
     'Return exactly one JSON object and no Markdown fence or commentary. The object must contain exactly these keys: summary, findings.',
@@ -123,7 +123,11 @@ export function createCodexReviewPrompt(request: IndependentReviewRequest): stri
     `Acceptance criteria:\n${request.acceptanceCriteria.map((item, index) => `${index + 1}. ${item}`).join('\n')}`,
     `CI evidence:\n${JSON.stringify(request.ciEvidence, null, 2)}`,
     ...(request.changeEvidence ? [`Change evidence:\n${JSON.stringify(request.changeEvidence, null, 2)}`] : []),
-  ].join('\n\n').slice(0, 100_000);
+  ].join('\n\n');
+  if (prompt.length > 100_000) {
+    throw new Error('Codex review evidence is too large for a bounded reviewer prompt.');
+  }
+  return prompt;
 }
 
 function insidePath(root: string, path: string): boolean {

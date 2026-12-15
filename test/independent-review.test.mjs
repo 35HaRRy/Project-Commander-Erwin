@@ -520,6 +520,13 @@ test('Codex review output requires severity, location and detail for every findi
   }), /location/i);
 });
 
+test('Codex review prompts fail closed instead of truncating review evidence', async () => {
+  const { createCodexReviewPrompt } = await import('../dist/codex-reviewer.js');
+  assert.throws(() => createCodexReviewPrompt(reviewInput({
+    specification: `## Specification\n\n${'x'.repeat(100_000)}`,
+  })), /too large|limit/i);
+});
+
 test('Codex reviewer runs in a fresh read-only ACP session with specification, acceptance criteria and CI evidence', async (t) => {
   const { runCodexReviewer } = await import('../dist/codex-reviewer.js');
   const workspace = mkdtempSync(join(tmpdir(), 'pc-erwin-review-'));

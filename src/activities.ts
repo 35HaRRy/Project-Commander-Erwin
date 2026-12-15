@@ -11,6 +11,7 @@ import { createTriageRunner, pgTriageStore } from './triage-store';
 import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment } from './readiness';
 import { assertPlanUsesStandards, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
+import { pgCancellationStore } from './cancellation-store';
 import { runClaudeCodePlanner, writeTaskPlanArtifacts } from './claude-planner';
 import type { ExecutionModeDecision, TriageOutcome } from './triage';
 
@@ -60,7 +61,29 @@ export function createActivities(
   const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
   const budgetStore = pgBudgetStore(pool);
   const planStore = pgTaskPlanStore(pool);
+  const cancellationStore = pgCancellationStore(pool);
   return {
+    async cleanupCancelledRun(run: RunIdentity, index: number, step: Step) {
+      const { rows: openReservations } = await pool.query<{ step_number: number; step: Step }>(
+        `SELECT step_number, step FROM step_budget_reservations
+         WHERE jira_key = $1 AND run = $2 AND status = 'reserved' ORDER BY step_number`,
+        [run.jiraKey, run.run],
+      );
+      for (const reservation of openReservations) {
+        await budgetStore.settleStep({
+          run, stepNumber: reservation.step_number, step: reservation.step,
+          actualCostMicros: 0, terminalOutcome: 'failed',
+        });
+      }
+      const record = await cancellationStore.completeCancellation(run);
+      const detail = `Run cancelled by ${record.actor} during ${step}; artifact cleanup preserved evidence `
+        + `(${record.cleanup.cleanedCount ?? 0} cleaned, ${record.cleanup.markedCount ?? 0} marked).`;
+      await recordOutcome(pool, run, index, 'cancelled', detail);
+      return record;
+    },
+    async cleanupFailedRunArtifacts(run: RunIdentity) {
+      return cancellationStore.cleanupFailedRun(run);
+    },
     async evaluateClarity(run: RunIdentity, index: number, task?: SimulatedTaskInput) {
       await recordStart(pool, run, index, 'clarity-gate');
       const standards = resolvePlanningStandards(task?.project?.standardsOverrides);

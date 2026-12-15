@@ -1,6 +1,6 @@
 import {
-  allHandlersFinished, ApplicationFailure, condition, defineSignal, defineUpdate, log, patched, proxyActivities,
-  setHandler, workflowInfo,
+  allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineSignal, defineUpdate, isCancellation, log, patched,
+  proxyActivities, setHandler, workflowInfo,
 } from '@temporalio/workflow';
 import type { createActivities, ProducedTaskPlan } from './activities';
 import { jiraDeliverySignal, steps, type RunIdentity, type RunKey, type Simulation, type Step } from './contracts';
@@ -17,6 +17,11 @@ const { evaluateClarity, failClarity, finishClarity, simulateStep } = proxyActiv
   startToCloseTimeout: '60 seconds',
   heartbeatTimeout: '20 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { cleanupCancelledRun, cleanupFailedRunArtifacts } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '60 seconds',
+  retry: { initialInterval: '1 second', maximumInterval: '1 minute' },
 });
 
 const { failTaskPlan, finishTaskPlan, produceTaskPlan } = proxyActivities<ReturnType<typeof createActivities>>({
@@ -310,15 +315,32 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const budgeted = patched('task-step-budget-reservations');
   const planningEnabled = patched('clarity-gate-and-task-planning');
   const planning: PlanningState = {};
-  for (const [index, step] of steps.entries()) {
-    const stepNumber = index + 1;
-    const execution = budgeted
-      ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, planning, evidenceBaseUrl)
-      : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
-    if (execution.clarity) planning.clarity = execution.clarity;
-    if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
-    if (execution.plan) planning.plan = execution.plan;
-    if (execution.status === 'rejected') return;
+  let currentStepNumber = 1;
+  let currentStep: Step = 'intake';
+  try {
+    for (const [index, step] of steps.entries()) {
+      const stepNumber = index + 1;
+      currentStepNumber = stepNumber;
+      currentStep = step;
+      const execution = budgeted
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, planning, evidenceBaseUrl)
+        : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
+      if (execution.clarity) planning.clarity = execution.clarity;
+      if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
+      if (execution.plan) planning.plan = execution.plan;
+      if (execution.status === 'rejected') return;
+    }
+  } catch (error) {
+    if (isCancellation(error)) {
+      await CancellationScope.nonCancellable(async () => {
+        await cleanupCancelledRun(identity, currentStepNumber, currentStep);
+      });
+    } else {
+      await CancellationScope.nonCancellable(async () => {
+        await cleanupFailedRunArtifacts(identity);
+      });
+    }
+    throw error;
   }
 }
 

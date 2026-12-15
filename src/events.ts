@@ -33,7 +33,7 @@ export function recordUnstartedFailure(pool: Pool, run: RunIdentity, index: numb
 }
 
 export function recordOutcome(
-  pool: Pool, run: RunIdentity, index: number, outcome: 'succeeded' | 'failed', detail: string,
+  pool: Pool, run: RunIdentity, index: number, outcome: 'succeeded' | 'failed' | 'cancelled', detail: string,
 ) {
   return pool.query(
     `INSERT INTO lead_events

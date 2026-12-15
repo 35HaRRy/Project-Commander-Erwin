@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
 } from '@temporalio/client';
@@ -13,6 +14,7 @@ import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, s
 import { pgBudgetStore } from './budget-store';
 import { pgTriageStore } from './triage-store';
 import { pgTaskPlanStore } from './planner-store';
+import { pgCancellationStore, type RunCancellation } from './cancellation-store';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9}$' };
@@ -172,6 +174,7 @@ async function main() {
   const triageStore = pgTriageStore(pool);
   const taskPlanStore = pgTaskPlanStore(pool);
   const budgetStore = pgBudgetStore(pool);
+  const cancellationStore = pgCancellationStore(pool);
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
   if (SLACK_SIGNING_SECRET || SLACK_TEAM_ID || SLACK_SUPERVISOR_ID) {
@@ -207,12 +210,188 @@ async function main() {
       pool.query('SELECT 1 FROM triage_decisions LIMIT 0'),
       pool.query('SELECT 1 FROM task_plans LIMIT 0'),
       pool.query('SELECT 1 FROM budget_accounts LIMIT 0'),
+      pool.query('SELECT 1 FROM run_cancellations LIMIT 0'),
+      pool.query('SELECT 1 FROM run_artifacts LIMIT 0'),
+      pool.query('SELECT 1 FROM control_actions LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
       ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
       ...(SLACK_SIGNING_SECRET ? [pool.query('SELECT 1 FROM human_decisions LIMIT 0')] : []),
     ]);
     return { status: 'ok' };
+  });
+
+  const runParamsSchema = {
+    type: 'object',
+    properties: { jiraKey, run: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } },
+  };
+  const actorSchema = { type: 'string', minLength: 1, maxLength: 200, pattern: '\\S' };
+  const cancelBodySchema = {
+    type: 'object',
+    required: ['actor'],
+    additionalProperties: false,
+    properties: {
+      actor: actorSchema,
+      reason: { type: 'string', minLength: 1, maxLength: 500 },
+    },
+  };
+  const parseRunParams = (params: { jiraKey: string; run: string }) => {
+    const runNumber = Number(params.run);
+    return runNumber > run.maximum ? null : { jiraKey: params.jiraKey, run: runNumber };
+  };
+  const cancellationResponse = (status: string, record: RunCancellation) => ({ status, ...record });
+
+  app.post<{ Params: { jiraKey: string; run: string }; Body: { actor: string; reason?: string } }>(
+    '/runs/:jiraKey/:run/cancel',
+    { schema: { params: runParamsSchema, body: cancelBodySchema } },
+    async (request, reply) => {
+      const key = parseRunParams(request.params);
+      if (!key) return reply.code(400).send({ message: 'Run number is out of range' });
+      const workflowId = workflowIdFor(key);
+      const handle = temporal.workflow.getHandle(workflowId);
+      let description;
+      try {
+        description = await handle.describe();
+      } catch (error) {
+        if (!(error instanceof WorkflowNotFoundError)) throw error;
+        const existing = await cancellationStore.readCancellation(key);
+        if (existing) return reply.code(200).send(cancellationResponse('already-cancelled', existing));
+        return reply.code(404).send({ message: 'No active workflow found for this Run' });
+      }
+      if (description.status.name !== 'RUNNING') {
+        const existing = await cancellationStore.readCancellation(key);
+        if (existing) return reply.code(200).send(cancellationResponse('already-cancelled', existing));
+        return reply.code(409).send({ message: `Workflow is already ${description.status.name.toLowerCase()}` });
+      }
+      const requested = await cancellationStore.requestCancellation({
+        ...key,
+        workflowId,
+        executionId: description.runId,
+        actor: request.body.actor.trim(),
+        ...(request.body.reason?.trim() && { reason: request.body.reason.trim() }),
+        scope: 'run',
+      });
+      if (requested.duplicate) {
+        try {
+          await handle.cancel();
+        } catch (error) {
+          if (!(error instanceof WorkflowNotFoundError)) throw error;
+        }
+        return reply.code(200).send(cancellationResponse('already-cancelled', requested.record));
+      }
+      try {
+        await handle.cancel();
+      } catch (error) {
+        if (!(error instanceof WorkflowNotFoundError)) throw error;
+        await cancellationStore.deleteCancellation(key);
+        return reply.code(409).send({ message: 'Workflow completed before cancellation was accepted' });
+      }
+      return reply.code(202).send(cancellationResponse('cancellation-requested', requested.record));
+    },
+  );
+
+  app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/cancellation', {
+    schema: { params: runParamsSchema },
+  }, async (request, reply) => {
+    const key = parseRunParams(request.params);
+    if (!key) return reply.code(400).send({ message: 'Run number is out of range' });
+    const record = await cancellationStore.readCancellation(key);
+    if (!record) return reply.code(404).send({ message: 'No cancellation record found for this Run' });
+    return record;
+  });
+
+  app.post<{ Body: { actor: string; confirmation?: string; reason?: string } }>('/kill-switch', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['actor'],
+        additionalProperties: false,
+        properties: {
+          actor: actorSchema,
+          confirmation: { type: 'string', minLength: 1, maxLength: 200 },
+          reason: { type: 'string', minLength: 1, maxLength: 500 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    if (request.body.confirmation !== 'cancel-all-active-workflows') {
+      return reply.code(400).send({ message: 'Kill switch requires confirmation: cancel-all-active-workflows' });
+    }
+    const actor = request.body.actor.trim();
+    const reason = request.body.reason?.trim();
+    const cancelledWorkflows: string[] = [];
+    const seen = new Set<string>();
+    const cancelLead = async (identity: { jiraKey: string; run: number; workflowId: string }) => {
+      if (seen.has(identity.workflowId)) return;
+      seen.add(identity.workflowId);
+      const handle = temporal.workflow.getHandle(identity.workflowId);
+      let description;
+      try {
+        description = await handle.describe();
+      } catch (error) {
+        if (!(error instanceof WorkflowNotFoundError)) throw error;
+        return;
+      }
+      if (description.status.name !== 'RUNNING') return;
+      const requested = await cancellationStore.requestCancellation({
+        jiraKey: identity.jiraKey,
+        run: identity.run,
+        workflowId: identity.workflowId,
+        executionId: description.runId,
+        actor,
+        ...(reason && { reason }),
+        scope: 'kill-switch',
+      });
+      try {
+        await handle.cancel();
+        cancelledWorkflows.push(identity.workflowId);
+      } catch (error) {
+        if (!(error instanceof WorkflowNotFoundError)) throw error;
+        if (!requested.duplicate) await cancellationStore.deleteCancellation(identity);
+      }
+    };
+
+    for (const identity of await cancellationStore.activeLeadRuns()) await cancelLead(identity);
+    const leadId = /^lead\/([A-Z][A-Z0-9]{1,19}-[1-9][0-9]{0,9})\/([1-9][0-9]{0,9})$/;
+    for await (const execution of temporal.workflow.list({ query: 'ExecutionStatus="Running"' })) {
+      const match = execution.workflowId.match(leadId);
+      if (match) {
+        await cancelLead({ jiraKey: match[1], run: Number(match[2]), workflowId: execution.workflowId });
+      } else if (execution.type === 'jiraLead' && !seen.has(execution.workflowId)) {
+        seen.add(execution.workflowId);
+        try {
+          await temporal.workflow.getHandle(execution.workflowId, execution.runId).cancel();
+          cancelledWorkflows.push(execution.workflowId);
+        } catch (error) {
+          if (!(error instanceof WorkflowNotFoundError)) throw error;
+        }
+      }
+    }
+
+    await cancellationStore.recordControlAction({
+      actionId: randomUUID(),
+      actor,
+      ...(reason && { reason }),
+      detail: { cancelledWorkflows },
+    });
+    return reply.code(202).send({
+      status: 'kill-switch-requested', actor, cancelledWorkflows, cancelledCount: cancelledWorkflows.length,
+    });
+  });
+
+  app.post<{ Params: { jiraKey: string }; Body: { actor: string; reason?: string } }>('/tasks/:jiraKey/recover', {
+    schema: {
+      params: { type: 'object', properties: { jiraKey } },
+      body: cancelBodySchema,
+    },
+  }, async (request, reply) => {
+    const recoveredRuns = await cancellationStore.recoverTask(
+      request.params.jiraKey,
+      request.body.actor.trim(),
+      request.body.reason?.trim(),
+    );
+    if (!recoveredRuns) return reply.code(409).send({ message: 'No unrecovered cancellation exists for this Task' });
+    return { status: 'recovered', jiraKey: request.params.jiraKey, recoveredRuns };
   });
 
   app.post<{ Body: Simulation }>('/simulated-runs', {
@@ -229,12 +408,27 @@ async function main() {
           plan: planSchema,
           decision: decisionSchema,
           budget: budgetSchema,
+          supervisor: { type: 'string', minLength: 1, maxLength: 200 },
         },
       },
     },
   }, async (request, reply) => {
     const input = request.body;
-    if (input.decision && !SLACK_SUPERVISOR_ID) return reply.code(503).send({ message: 'Slack decisions are disabled' });
+    const supervisor = input.supervisor ?? SLACK_SUPERVISOR_ID;
+    const exactCancellation = await cancellationStore.readCancellation(input);
+    if (exactCancellation) {
+      return reply.code(202).send({
+        jiraKey: input.jiraKey, run: input.run,
+        workflowId: exactCancellation.workflowId, executionId: exactCancellation.executionId,
+      });
+    }
+    const unrecoveredKillSwitch = await cancellationStore.unrecoveredKillSwitchForTask(input.jiraKey);
+    if (unrecoveredKillSwitch) {
+      return reply.code(409).send({
+        message: 'Task has a kill-switch cancellation; deliberate per-Task recovery is required before dispatching a new Run',
+      });
+    }
+    if (input.decision && !supervisor) return reply.code(503).send({ message: 'Slack decisions are disabled' });
     if (input.decision && (!input.decision.reason.trim() || !evidenceLink(input.decision.evidenceUrl))) {
       return reply.code(400).send({ message: 'A decision requires a reason and an HTTPS evidence link' });
     }
@@ -246,7 +440,7 @@ async function main() {
     if (!executionId) {
       try {
         const handle = await temporal.workflow.start<typeof lead>('lead', {
-          args: SLACK_SUPERVISOR_ID ? [input, SLACK_SUPERVISOR_ID, decisionEvidenceBaseUrl] : [input],
+          args: supervisor ? [input, supervisor, decisionEvidenceBaseUrl] : [input],
           taskQueue,
           workflowId,
           workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,

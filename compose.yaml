@@ -14,6 +14,7 @@ services:
       - ./db/005-lead-event-duration.sql:/docker-entrypoint-initdb.d/005-lead-event-duration.sql:ro
       - ./db/006-budgets.sql:/docker-entrypoint-initdb.d/006-budgets.sql:ro
       - ./db/007-clarity-task-plans.sql:/docker-entrypoint-initdb.d/007-clarity-task-plans.sql:ro
+      - ./db/008-run-cancellation.sql:/docker-entrypoint-initdb.d/008-run-cancellation.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s
@@ -58,7 +59,7 @@ services:
       - "127.0.0.1:3000:3000"
     environment:
       TEMPORAL_ADDRESS: temporal:7233
-      DATABASE_URL: postgresql://event_reader:local-event-reader@postgres:5432/erwin
+      DATABASE_URL: postgresql://control_writer:local-control-writer@postgres:5432/erwin
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-http://127.0.0.1:3000}
     depends_on:
       temporal:

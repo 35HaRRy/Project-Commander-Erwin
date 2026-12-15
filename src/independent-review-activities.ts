@@ -1,6 +1,5 @@
 import { Context } from '@temporalio/activity';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
@@ -129,23 +128,23 @@ export async function collectIndependentReviewChangeEvidence(input: {
   };
 }
 
-function remoteTrackingRef(remote: string, branch: string): string {
-  const key = createHash('sha256').update(remote).update('\0').update(branch).digest('hex');
-  return `refs/pc-erwin/remote-heads/${key}`;
-}
-
 export async function fetchRemoteBranchHead(input: {
   repositoryPath: string;
   remote: string;
   branch: string;
   secret?: string;
 }): Promise<string> {
-  const trackingRef = remoteTrackingRef(input.remote, input.branch);
+  const listing = await gitOutput(['ls-remote', '--heads', input.remote, input.branch], input.repositoryPath, input.secret);
+  const line = listing.split('\n').find((candidate) => candidate.endsWith(`\trefs/heads/${input.branch}`));
+  const headSha = line?.split(/\s+/, 1)[0];
+  if (!headSha || !/^[0-9a-f]{40}$/i.test(headSha)) {
+    throw new Error(`Remote branch ${input.branch} was not found at ${input.remote}`);
+  }
   await gitOutput([
-    'fetch', '--no-tags', input.remote,
-    `+refs/heads/${input.branch}:${trackingRef}`,
+    'fetch', '--no-tags', '--no-write-fetch-head', input.remote,
+    `refs/heads/${input.branch}`,
   ], input.repositoryPath, input.secret);
-  return (await gitOutput(['rev-parse', '--verify', `${trackingRef}^{commit}`], input.repositoryPath)).trim();
+  return headSha;
 }
 
 export async function correctionStartedInCheckout(input: {

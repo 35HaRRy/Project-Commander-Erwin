@@ -454,6 +454,7 @@ test('remote branch head and review base resolution use the GitHub target refs',
       remote: 'origin',
       branch: 'pc-erwin/pilot-15/run-1',
     }), branchHead);
+    assert.equal(git('for-each-ref', '--format=%(refname)', 'refs/pc-erwin/remote-heads'), '');
     assert.equal(await fetchRemoteBranchHead({
       repositoryPath: workspace,
       remote,

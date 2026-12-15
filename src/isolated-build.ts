@@ -1132,7 +1132,7 @@ async function runSandboxedCommand(
       network: { mode: command.network, allowHosts: command.allowHosts },
       sandbox: { image, writeWorkspace: write },
       stdout,
-        stderr: result.error ? redact(result.error.message, secrets) : stderr,
+        stderr: result.error ? redact(`${stderr}${stderr ? '\n' : ''}${result.error.message}`, secrets) : stderr,
       };
     } finally {
       await rm(envDirectory, { recursive: true, force: true }).catch(() => undefined);
@@ -1189,7 +1189,7 @@ async function finalizeEvidence(
     summary: {
       testsPassed: (() => {
         const build = report.steps.findLast((step) => step.phase === 'build');
-        const match = /tests:\s*(\d+) passed/i.exec(build?.stdout ?? '');
+        const match = /(?:tests:\s*)?(\d+)\s+(?:tests\s+)?passed/i.exec(build?.stdout ?? '');
         return match ? Number(match[1]) : null;
       })(),
     },

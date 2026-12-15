@@ -10,7 +10,7 @@ The decision request is bound to the Run, gate `pr-approval`, and the exact 40-c
 GET /runs/:jiraKey/:run/pr-approval
 ```
 
-The response records the plan hash, specification, acceptance criteria and intended files; the PR number, branch and head; the CI rounds and verified head; and the independent review rounds, provider and reviewed head. Slack and dashboard replies use the same first-valid-reply decision gate. A rejection is invalid without a reason, duplicate replies receive the recorded decision, and replies for another Run, gate or revision are stale.
+The response records the plan hash, specification, acceptance criteria, intended files and subtasks; the PR number, branch and head; the CI rounds and verified head; and the independent review rounds, provider and reviewed head. Slack and dashboard replies use the same first-valid-reply decision gate, with a decision round distinguishing a fresh request when the same SHA later returns. A rejection is invalid without a reason, duplicate replies receive the recorded decision, and replies for another Run, gate, revision or decision round are stale.
 
 ## Rejection correction
 
@@ -18,4 +18,4 @@ A supervisor rejection records the actor, revision, reason and decision time, th
 
 ## Stale approval invalidation
 
-Migration `db/017-pr-approval.sql` creates `pr_approval_runs`, keyed by `(jira_key, run)`. It stores every approval round, the evidence snapshot, the approved revision and the approving supervisor. Immediately before merge the Lead reads the PR head again. If it differs from the approved revision, the approved round is invalidated and retained for audit, verification and independent review are refreshed for the new head, and merge readiness waits for a fresh supervisor approval. A stale approval is never used for a changed head.
+Migration `db/017-pr-approval.sql` creates `pr_approval_runs`, keyed by `(jira_key, run)`. It stores every approval round, the evidence snapshot, the approved revision and the approving supervisor. While approval is pending the Lead polls the PR head; a change invalidates the pending round, refreshes verification and independent review, and sends a fresh request. Immediately before merge the Lead reads the PR head again. If it differs from the approved revision, the approved round is invalidated and retained for audit, verification and independent review are refreshed for the new head, and merge readiness waits for a fresh supervisor approval. A stale approval is never used for a changed head.

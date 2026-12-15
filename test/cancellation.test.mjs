@@ -310,6 +310,8 @@ test('kill switch does not require recovery for a Run already ended by rejection
   const rows = await until(() => events(rejectedRun), (timeline) =>
     timeline.some(({ step, outcome }) => step === 'human-approval' && outcome === 'rejected') && timeline);
   assert.ok(!rows.some(({ step }) => step === 'merge-and-deploy'));
+  await until(() => temporalCli(['workflow', 'describe', '--workflow-id', rejectedRun.workflowId]),
+    (output) => /\bCOMPLETED\b/.test(output));
 
   const kill = await request('/kill-switch', {
     actor: 'ops@example.com',

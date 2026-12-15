@@ -248,7 +248,7 @@ test('Test writer activity publishes ACP tests before running the test-writer is
     env: {
       ...process.env,
       FAKE_ACP_TEST_FILE: 'test/acceptance/RISK-32/webhook.test.mjs',
-      FAKE_ACP_TEST_CONTENT: 'import test from "node:test";\ntest("rejects invalid signatures", () => { throw new Error("not implemented"); });\n',
+      FAKE_ACP_TEST_CONTENT: 'import test from "node:test";\ntest("acceptance fixture", () => { throw new Error("not implemented"); });\n',
     },
     repositoryPath: repository,
     workspaceRoot,
@@ -256,6 +256,11 @@ test('Test writer activity publishes ACP tests before running the test-writer is
       builds.push(input);
       return {
         status: 'failed',
+        steps: [{
+          phase: 'build',
+          stdout: 'not ok 1 - acceptance fixture\n  at TestContext.<anonymous> (file:///worktree/test/acceptance/RISK-32/webhook.test.mjs:2:1)\n',
+          stderr: '',
+        }],
         evidence: { path: '/evidence/test-writer.json', sha256: 'f'.repeat(64), summary: { testsPassed: 0, testsFailed: 1 } },
         failure: { step: 'build', exitCode: 1, detail: 'one acceptance test failed' },
       };
@@ -270,7 +275,7 @@ test('Test writer activity publishes ACP tests before running the test-writer is
   assert.equal(builds[0].role, 'test-writer');
   assert.equal(builds[0].ref, initialHead, 'the build must use the exact writer commit instead of a moving branch');
   const written = await readFile(join(workspaceRoot, jiraKey, '2', 'test-writer', 'worktree', 'test/acceptance/RISK-32/webhook.test.mjs'), 'utf8');
-  assert.match(written, /rejects invalid signatures/);
+  assert.match(written, /acceptance fixture/);
 });
 
 test('the shared activity registry exposes the acceptance Test writer activity', async () => {
@@ -545,4 +550,54 @@ test('Compose passes independent Test writer settings to the worker', async () =
   ]) {
     assert.match(compose, new RegExp(`${key}:`), `compose.acceptance-tests.yaml must pass ${key}`);
   }
+});
+
+test('unrelated isolated-build failures do not satisfy named acceptance evidence', async () => {
+  const { createTestWriterActivities } = await import('../dist/test-writer-activities.js');
+  const { inMemoryAcceptanceTestStore } = await import('../dist/test-writer-store.js');
+  const { fileURLToPath } = await import('node:url');
+  const { mkdtemp } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { execFileSync } = await import('node:child_process');
+  const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
+  const repository = await mkdtemp(join(tmpdir(), 'erwin-test-writer-unrelated-repo-'));
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-test-writer-unrelated-workspaces-'));
+  execFileSync('git', ['init', '-q'], { cwd: repository });
+  execFileSync('git', ['config', 'user.email', 'fixture@example.test'], { cwd: repository });
+  execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: repository });
+  execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'initial'], { cwd: repository });
+  const planSha256 = 'a'.repeat(64);
+  const store = inMemoryAcceptanceTestStore();
+  const activities = createTestWriterActivities(null, {
+    command: process.execPath,
+    args: [fixture, 'test-writer'],
+    env: {
+      ...process.env,
+      FAKE_ACP_TEST_FILE: 'test/acceptance/RISK-32/webhook.test.mjs',
+      FAKE_ACP_TEST_CONTENT: 'import test from "node:test";\ntest("acceptance fixture", () => { throw new Error("not implemented"); });\n',
+    },
+    repositoryPath: repository,
+    workspaceRoot,
+    buildRunner: async () => ({
+      status: 'failed',
+      steps: [{ phase: 'build', stdout: 'not ok 1 - unrelated legacy test\n', stderr: '' }],
+      evidence: { path: '/evidence/test-writer.json', sha256: 'f'.repeat(64), summary: { testsPassed: 0, testsFailed: 1 } },
+      failure: { step: 'build', exitCode: 1, detail: 'one unrelated test failed' },
+    }),
+  }, store);
+  const produced = {
+    record: {
+      jiraKey, run: 7, workflowId: `lead/${jiraKey}/7`, executionId: 'exec-unrelated-failure',
+      plannerAgent: 'claude-code', plannerMode: 'simulated', planSha256, plan,
+      appliedStandards: {}, clarity: { status: 'complete', action: null, answer: null },
+      writeScope: [], createdAt: new Date(0).toISOString(),
+    },
+    reassessment: { mode: 'subagent-driven' },
+  };
+
+  await assert.rejects(() => activities.writeAcceptanceTests({
+    jiraKey, run: 7, workflowId: `lead/${jiraKey}/7`, executionId: 'exec-unrelated-failure',
+  }, 5, produced), /did not observe.*acceptance fixture/is);
+  assert.equal(await store.readRun({ jiraKey, run: 7 }, planSha256), null);
 });

@@ -3,7 +3,8 @@ import type { Pool, PoolClient } from 'pg';
 import {
   chooseEligibleTasks,
   modulesForPlannerFiles,
-  planFilesMatchPayload,
+  normalizePlannerFiles,
+  planFilesCoverPayload,
   priorityRank,
   resolveSchedulerLimits,
   schedulerTerminalOutcomes,
@@ -159,6 +160,7 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
         priorityRank: priorityRank(valid.priority),
         readyAt: valid.readyAt,
         blockedBy: valid.blockedBy,
+        plannedFiles: valid.plannedFiles,
         modules: modulesForPlannerFiles(valid.plannedFiles),
         planRevision: valid.planRevision,
         payload: valid.payload,
@@ -186,17 +188,19 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
 
     async updatePlan(key, update) {
       const task = read(key);
-      if (schedulerTerminalOutcomes.includes(task.status as SchedulerTerminalOutcome)) {
-        throw new Error(`Cannot change the plan of terminal Task ${key.jiraKey} Run ${key.run}`);
+      if (task.status !== 'queued') {
+        throw new Error(`Cannot change the plan of Task ${key.jiraKey} Run ${key.run} after it leaves the queue`);
       }
       if (!update.planRevision?.trim() || update.planRevision.length > 200) {
         throw new Error('planRevision must be a nonempty string of at most 200 characters');
       }
-      const modules = modulesForPlannerFiles(update.plannedFiles);
+      const plannedFiles = normalizePlannerFiles(update.plannedFiles);
+      const modules = modulesForPlannerFiles(plannedFiles);
       const payload = update.payload ?? task.payload;
-      if (!planFilesMatchPayload(update.plannedFiles, payload)) {
-        throw new Error(`Plan files for Task ${key.jiraKey} Run ${key.run} do not match its dispatch plan fixture`);
+      if (!planFilesCoverPayload(plannedFiles, payload)) {
+        throw new Error(`Plan files for Task ${key.jiraKey} Run ${key.run} do not cover its dispatch plan fixture`);
       }
+      task.plannedFiles = plannedFiles;
       task.modules = modules;
       task.planRevision = update.planRevision.trim();
       if (update.payload) task.payload = clone(update.payload);
@@ -353,6 +357,7 @@ interface SchedulerTaskRow {
   priorityRank: number;
   readyAt: Date | string;
   blockedBy: string[];
+  plannedFiles: string[];
   modules: string[];
   planRevision: string | null;
   payload: Record<string, unknown>;
@@ -386,7 +391,7 @@ interface SchedulerEventRow {
 
 const schedulerTaskColumns = `
   jira_key AS "jiraKey", run, project_key AS "projectKey", priority, priority_rank AS "priorityRank",
-  ready_at AS "readyAt", blocked_by AS "blockedBy", modules, plan_revision AS "planRevision", payload,
+  ready_at AS "readyAt", blocked_by AS "blockedBy", planned_files AS "plannedFiles", modules, plan_revision AS "planRevision", payload,
   status, enqueued_at AS "enqueuedAt", lease_token AS "leaseToken", lease_expires_at AS "leaseExpiresAt",
   started_at AS "startedAt", finished_at AS "finishedAt", queue_time_ms AS "queueTimeMs",
   execution_id AS "executionId", terminal_reason AS "terminalReason"
@@ -409,6 +414,7 @@ function rowToTask(row: SchedulerTaskRow): SchedulerTask {
     priorityRank: row.priorityRank,
     readyAt: dateIso(row.readyAt),
     blockedBy: row.blockedBy ?? [],
+    plannedFiles: row.plannedFiles ?? [],
     modules: row.modules ?? [],
     planRevision: row.planRevision,
     payload: row.payload ?? {},
@@ -489,12 +495,12 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
         const modules = modulesForPlannerFiles(valid.plannedFiles);
         const inserted = await client.query<SchedulerTaskRow>(
           `INSERT INTO task_scheduler_tasks
-             (jira_key, run, project_key, priority, priority_rank, ready_at, blocked_by, modules, plan_revision, payload, status)
-           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10::jsonb,'queued')
+             (jira_key, run, project_key, priority, priority_rank, ready_at, blocked_by, planned_files, modules, plan_revision, payload, status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11::jsonb,'queued')
            ON CONFLICT (jira_key, run) DO NOTHING
            RETURNING ${schedulerTaskColumns}`,
           [valid.jiraKey, valid.run, valid.projectKey, valid.priority, priorityRank(valid.priority), valid.readyAt,
-            JSON.stringify(valid.blockedBy), JSON.stringify(modules), valid.planRevision, JSON.stringify(valid.payload)],
+            JSON.stringify(valid.blockedBy), JSON.stringify(valid.plannedFiles), JSON.stringify(modules), valid.planRevision, JSON.stringify(valid.payload)],
         );
         if (!inserted.rows[0]) {
           const existing = await readSchedulerTask(client, valid);
@@ -525,20 +531,22 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
         );
         if (!rows[0]) throw new Error(`No scheduled Task found for ${key.jiraKey} Run ${key.run}`);
         const current = rowToTask(rows[0]);
-        if (schedulerTerminalOutcomes.includes(current.status as SchedulerTerminalOutcome)) {
-          throw new Error(`Cannot change the plan of terminal Task ${key.jiraKey} Run ${key.run}`);
+        if (current.status !== 'queued') {
+          throw new Error(`Cannot change the plan of Task ${key.jiraKey} Run ${key.run} after it leaves the queue`);
         }
-        const modules = modulesForPlannerFiles(update.plannedFiles);
+        const plannedFiles = normalizePlannerFiles(update.plannedFiles);
+        const modules = modulesForPlannerFiles(plannedFiles);
         const payload = update.payload ?? current.payload;
-        if (!planFilesMatchPayload(update.plannedFiles, payload)) {
-          throw new Error(`Plan files for Task ${key.jiraKey} Run ${key.run} do not match its dispatch plan fixture`);
+        if (!planFilesCoverPayload(plannedFiles, payload)) {
+          throw new Error(`Plan files for Task ${key.jiraKey} Run ${key.run} do not cover its dispatch plan fixture`);
         }
         const updated = await client.query<SchedulerTaskRow>(
-          `UPDATE task_scheduler_tasks SET modules = $3::jsonb, plan_revision = $4, payload = COALESCE($5::jsonb, payload)
+          `UPDATE task_scheduler_tasks SET planned_files = $3::jsonb, modules = $4::jsonb, plan_revision = $5, payload = COALESCE($6::jsonb, payload)
            WHERE jira_key = $1 AND run = $2 RETURNING ${schedulerTaskColumns}`,
           [
             key.jiraKey,
             key.run,
+            JSON.stringify(plannedFiles),
             JSON.stringify(modules),
             update.planRevision.trim(),
             update.payload ? JSON.stringify(update.payload) : null,

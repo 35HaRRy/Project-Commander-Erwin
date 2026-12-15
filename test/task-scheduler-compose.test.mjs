@@ -58,6 +58,7 @@ test('postgres scheduler store persists configuration, leases atomically and rel
       }
       const persisted = await store.readTask(leased[0]);
       if (persisted.status !== 'failed' || persisted.queueTimeMs !== 300000) throw new Error('terminal task state or queue time was not persisted');
+      if (persisted.plannedFiles.join(',') !== 'src/payments/ledger.ts') throw new Error('planned files were not persisted');
       const fixturePayload = (name, file) => ({
         dispatch: {
           type: 'simulated',
@@ -74,6 +75,7 @@ test('postgres scheduler store persists configuration, leases atomically and rel
       });
       const fixtureTask = await store.readTask({ jiraKey: key('3'), run: 1 });
       if (fixtureTask.modules.join(',') !== 'src/payments') throw new Error('fixture files did not derive scheduler modules');
+      if (fixtureTask.plannedFiles.join(',') !== 'src/payments/ledger.ts') throw new Error('fixture files did not derive planned files');
       let rejected = false;
       try {
         await store.updatePlan({ jiraKey: key('3'), run: 1 }, { plannedFiles: ['src/reporting/report.ts'], planRevision: 'plan-2' });
@@ -86,6 +88,7 @@ test('postgres scheduler store persists configuration, leases atomically and rel
         planRevision: 'plan-2',
         payload: fixturePayload('3', 'src/reporting/report.ts'),
       });
+      if (updated.plannedFiles.join(',') !== 'src/reporting/report.ts') throw new Error('planned file update was not persisted');
       if (updated.payload.dispatch.input.plan.subtasks[0].files[0] !== 'src/reporting/report.ts') {
         throw new Error('replacement dispatch payload was not persisted');
       }

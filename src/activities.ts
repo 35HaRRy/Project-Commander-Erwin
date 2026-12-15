@@ -9,7 +9,7 @@ import { TriageRoutingError } from './triage';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import { createTriageRunner, pgTriageStore } from './triage-store';
 import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment } from './readiness';
-import { assertPlanUsesStandards, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
+import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
 import {
@@ -147,6 +147,7 @@ export function createActivities(
       task: SimulatedTaskInput | undefined,
       planFixture: SimulatedPlanInput | undefined,
       clarity: { assessment: ReadinessAssessment; decision?: DecisionOutcome },
+      requiredFiles?: string[],
     ) {
       await recordStart(pool, run, index, 'plan');
       const activity = currentActivityContext();
@@ -171,7 +172,7 @@ export function createActivities(
         const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: stored.plan.subtasks });
         return { record: stored, reassessment } satisfies ProducedTaskPlan;
       }
-      const input = { jiraKey: run.jiraKey, task, standards, clarity: resolution, planFixture };
+      const input = { jiraKey: run.jiraKey, task, standards, clarity: resolution, planFixture, requiredFiles };
       let plan;
       let plannerMode: 'acp' | 'simulated' = 'simulated';
       try {
@@ -195,7 +196,7 @@ export function createActivities(
         } else {
           plan = createTaskPlan(input);
         }
-        plan = assertPlanUsesStandards(plan, standards);
+        plan = assertTaskPlanUsesRequiredFiles(assertPlanUsesStandards(plan, standards), requiredFiles);
       } catch (error) {
         if (error instanceof PlannerCancelledError) throw error;
         const message = error instanceof Error ? error.message : String(error);

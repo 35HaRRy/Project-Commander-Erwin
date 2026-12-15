@@ -88,7 +88,7 @@ export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOp
       ...dispatch.input,
       jiraKey: task.jiraKey,
       run: task.run,
-      schedulerCapacity: { leaseToken: task.leaseToken ?? '' },
+      schedulerCapacity: { leaseToken: task.leaseToken ?? '', plannedFiles: [...task.plannedFiles] },
     } as Simulation;
     const supervisor = input.supervisor ?? options.supervisor;
     const workflowId = workflowIdFor(input);

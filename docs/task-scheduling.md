@@ -18,7 +18,7 @@ Changing the planner file list updates the queued Task and re-evaluates it on th
 Scheduling is a lease, then a dispatch, then a running execution:
 
 1. `POST /scheduler/evaluate` atomically leases eligible rows under a PostgreSQL transaction and advisory lock.
-2. The API dispatches the leased payload. For `simulated` dispatches the lease token is passed to the Lead workflow, which records the start inside the workflow and releases capacity in a non-cancellable terminal step.
+2. The API dispatches the leased payload. For `simulated` dispatches the lease token and authoritative `plannedFiles` are passed to the Lead workflow, which records the start inside the workflow and releases capacity in a non-cancellable terminal step.
 3. Completion, failure, and cancellation all call the idempotent scheduler finish operation. The first active-to-terminal transition emits exactly one `capacity-released` event; duplicate finish retries and repeated cancellation cleanup do not release capacity again.
 4. If dispatch fails transiently, the lease is aborted and the Task returns to the queue. Expired leases are re-queued before new eligibility is calculated. A permanently undispatchable payload or a duplicate Lead that does not own the current lease finishes as `failed` and releases capacity instead of starving later work.
 
@@ -49,29 +49,37 @@ Configure limits with `PUT /scheduler/config`:
 All routes are registered on the Fastify control plane:
 
 - `POST /scheduler/tasks` enqueues a Task; repeating the same Run is idempotent.
-- `POST /scheduler/tasks/:jiraKey/:run/plan` replaces planner files for re-evaluation. When the dispatch carries simulated planner input, scheduler files cover both the Task's affected paths and subtask fixture files; the same request must either keep them aligned or include a replacement `payload`, so execution cannot reserve one module while implementing another.
+- `POST /scheduler/tasks/:jiraKey/:run/plan` replaces a queued Task's planner files for re-evaluation. `plannedFiles` is authoritative for implementation scope; when a subtask fixture names files, they must stay within that reservation or the same request must include a compatible replacement `payload`.
 - `POST /scheduler/blockers/:jiraKey` records blocker status.
 - `POST /scheduler/evaluate` leases eligible work and starts executions.
 - `POST /scheduler/tasks/:jiraKey/:run/finish` is the operator/manual completion path after the Lead is terminal or missing; it returns 409 while that Lead is active, so cancel or wait first.
 - `GET /scheduler/tasks/:jiraKey/:run` returns the Task; `GET /scheduler/events` returns scheduler events.
 - `GET /scheduler/config` and `GET /scheduler/metrics` expose configuration and calibration state.
 
-A simulated scheduler payload names the same input shape as the existing simulated Run endpoint:
+A simulated enqueue request names the reservation and the same dispatch input shape as the existing simulated Run endpoint:
 
 ```json
 {
-  "dispatch": {
-    "type": "simulated",
-    "input": {
-      "jiraKey": "ERWIN-1",
-      "run": 1,
-      "scenario": "success"
+  "jiraKey": "ERWIN-1",
+  "run": 1,
+  "projectKey": "ERWIN",
+  "priority": "high",
+  "readyAt": "2026-12-15T10:00:00.000Z",
+  "plannedFiles": ["src/api/scheduler.ts"],
+  "payload": {
+    "dispatch": {
+      "type": "simulated",
+      "input": {
+        "jiraKey": "ERWIN-1",
+        "run": 1,
+        "scenario": "success"
+      }
     }
   }
 }
 ```
 
-The dispatch input must match the queued Run. When simulated planner input names no files, `plannedFiles` remains the opaque reservation because a configured Claude Planner can choose the real files. Production dispatch is internal to the control plane; no external Jira credential is introduced by this migration.
+The dispatch input must match the queued Run. `plannedFiles` must contain at least one project-relative file and is authoritative: the simulated Planner uses it instead of its synthetic fallback, and a Claude Planner is instructed and validated to return exactly those intended files. Production dispatch is internal to the control plane; no external Jira credential is introduced by this migration.
 
 ## Applying migration 016 to an existing Compose volume
 

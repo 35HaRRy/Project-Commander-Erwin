@@ -248,6 +248,14 @@ test('the Claude planner prompt requires the four scoped artifacts without allow
   assert.match(prompt, /specs\/PILOT-11\/intended-files\.json/);
   assert.match(prompt, /do not edit any other file/i);
   assert.doesNotMatch(prompt, /do not edit files/i);
+  const scheduledPrompt = createClaudePlannerPrompt({
+    jiraKey,
+    task: completeTask,
+    standards: resolvePlanningStandards(),
+    requiredFiles: ['src/reporting/report.ts'],
+  });
+  assert.match(scheduledPrompt, /Scheduler-authoritative intended files/);
+  assert.match(scheduledPrompt, /exactly these files, no more and no fewer/);
 });
 
 test('planner standards enforcement rejects output missing a project-required specification section', async () => {
@@ -260,4 +268,25 @@ test('planner standards enforcement rejects output missing a project-required sp
     ...plan,
     specification: plan.specification.replace('## Rollback', '## Notes'),
   }, standards), /missing required specification section Rollback/);
+});
+
+test('scheduler planned files replace the synthetic fallback as the planner file list', async () => {
+  const { assertTaskPlanUsesRequiredFiles, createTaskPlan } = await import('../dist/planner.js');
+  const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const standards = resolvePlanningStandards();
+  const plan = createTaskPlan({ jiraKey, standards, requiredFiles: ['src/reporting/report.ts'] });
+  assert.deepEqual(plan.intendedFiles, ['src/reporting/report.ts']);
+  assert.deepEqual(plan.subtasks[0].files, ['src/reporting/report.ts']);
+  const withAffectedPaths = createTaskPlan({
+    jiraKey,
+    standards,
+    task: { affectedPaths: ['src/payments/ledger.ts'] },
+    requiredFiles: ['src/reporting/report.ts'],
+  });
+  assert.deepEqual(withAffectedPaths.intendedFiles, ['src/reporting/report.ts']);
+  assert.doesNotThrow(() => assertTaskPlanUsesRequiredFiles(plan, ['src/reporting/report.ts']));
+  assert.throws(
+    () => assertTaskPlanUsesRequiredFiles(plan, ['src/payments/ledger.ts']),
+    /exactly match the scheduler plannedFiles/,
+  );
 });

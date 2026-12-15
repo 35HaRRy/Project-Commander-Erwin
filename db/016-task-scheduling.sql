@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS task_scheduler_tasks (
     priority_rank smallint NOT NULL CHECK (priority_rank BETWEEN 0 AND 4),
     ready_at timestamptz(3) NOT NULL,
     blocked_by jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(blocked_by) = 'array'),
+    planned_files jsonb NOT NULL CHECK (jsonb_typeof(planned_files) = 'array' AND jsonb_array_length(planned_files) > 0),
     modules jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(modules) = 'array'),
     plan_revision text,
     payload jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(payload) = 'object'),

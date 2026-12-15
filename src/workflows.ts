@@ -324,7 +324,9 @@ async function runBudgetedStep(
       if (!planning.clarity) {
         throw ApplicationFailure.nonRetryable('The clarity gate did not produce a planning context', 'PlanningContextMissing');
       }
-      const produced = await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity);
+      const produced = input.schedulerCapacity?.plannedFiles
+        ? await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity.plannedFiles)
+        : await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity);
       let approval: DecisionOutcome | undefined;
       if (planning.triageOutcome?.risk.requiresPlanApproval === true) {
         if (!supervisor) {

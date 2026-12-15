@@ -30,6 +30,7 @@ export interface SchedulerTask extends RunKey {
   priorityRank: number;
   readyAt: string;
   blockedBy: string[];
+  plannedFiles: string[];
   modules: string[];
   planRevision: string | null;
   payload: Record<string, unknown>;
@@ -146,6 +147,11 @@ export function normalizePlannerFile(file: string, index = 0): string {
   return assertPlannerPath(file, index);
 }
 
+export function normalizePlannerFiles(files: string[]): string[] {
+  if (!files.length) throw new Error('plannedFiles must contain at least one project-relative file');
+  return [...new Set(files.map((file, index) => normalizePlannerFile(file, index)))];
+}
+
 export function modulesForPlannerFiles(files: string[] = []): string[] {
   const modules = files.map((file, index) => {
     const normalized = normalizePlannerFile(file, index);
@@ -159,32 +165,36 @@ function objectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export function payloadPlannerFiles(payload: Record<string, unknown>): string[] {
+function payloadPlanFixtureFiles(payload: Record<string, unknown>): string[] {
   const dispatch = payload.dispatch;
   if (!objectRecord(dispatch) || !objectRecord(dispatch.input)) return [];
-  const input = dispatch.input;
+  const plan = dispatch.input.plan;
+  if (!objectRecord(plan) || !Array.isArray(plan.subtasks)) return [];
   const files: string[] = [];
-  if (objectRecord(input.task) && Array.isArray(input.task.affectedPaths)) {
-    files.push(...input.task.affectedPaths.filter((file): file is string => typeof file === 'string').map((file) => file.trim()).filter(Boolean));
-  }
-  const plan = input.plan;
-  if (objectRecord(plan) && Array.isArray(plan.subtasks)) {
-    for (const subtask of plan.subtasks) {
-      if (!objectRecord(subtask) || !Array.isArray(subtask.files)) continue;
-      files.push(...subtask.files.filter((file): file is string => typeof file === 'string'));
-    }
+  for (const subtask of plan.subtasks) {
+    if (!objectRecord(subtask) || !Array.isArray(subtask.files)) continue;
+    files.push(...subtask.files.filter((file): file is string => typeof file === 'string'));
   }
   return [...new Set(files)];
 }
 
-export function planFilesMatchPayload(plannedFiles: string[], payload: Record<string, unknown>): boolean {
-  const plannerFiles = payloadPlannerFiles(payload);
-  if (!plannerFiles.length) return true;
+export function payloadPlannerFiles(payload: Record<string, unknown>): string[] {
+  const dispatch = payload.dispatch;
+  if (!objectRecord(dispatch) || !objectRecord(dispatch.input)) return [];
+  const input = dispatch.input;
+  const files = payloadPlanFixtureFiles(payload);
+  if (objectRecord(input.task) && Array.isArray(input.task.affectedPaths)) {
+    files.push(...input.task.affectedPaths.filter((file): file is string => typeof file === 'string').map((file) => file.trim()).filter(Boolean));
+  }
+  return [...new Set(files)];
+}
+
+export function planFilesCoverPayload(plannedFiles: string[], payload: Record<string, unknown>): boolean {
+  const fixtureFiles = payloadPlanFixtureFiles(payload);
+  if (!fixtureFiles.length) return true;
   try {
-    const normalize = (files: string[]) => files.map((file, index) => normalizePlannerFile(file, index)).sort();
-    const expected = normalize(plannedFiles);
-    const actual = normalize(plannerFiles);
-    return expected.length === actual.length && expected.every((file, index) => file === actual[index]);
+    const covered = new Set(plannedFiles.map((file, index) => normalizePlannerFile(file, index)));
+    return fixtureFiles.every((file) => covered.has(normalizePlannerFile(file)));
   } catch {
     return false;
   }
@@ -209,9 +219,9 @@ export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSch
     throw new Error('planRevision must be a nonempty string of at most 200 characters');
   }
   const payload = input.payload ? structuredClone(input.payload) : {};
-  const plannedFiles = input.plannedFiles ?? payloadPlannerFiles(payload);
-  if (!planFilesMatchPayload(plannedFiles, payload)) {
-    throw new Error('plannedFiles must match the dispatch plan fixture files');
+  const plannedFiles = normalizePlannerFiles(input.plannedFiles ?? payloadPlannerFiles(payload));
+  if (!planFilesCoverPayload(plannedFiles, payload)) {
+    throw new Error('plannedFiles must cover the dispatch plan fixture files');
   }
   return {
     jiraKey: input.jiraKey,
@@ -220,7 +230,7 @@ export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSch
     priority,
     readyAt: new Date(readyTime).toISOString(),
     blockedBy,
-    plannedFiles: [...new Set(plannedFiles)],
+    plannedFiles,
     planRevision: input.planRevision?.trim() ?? null,
     payload,
   };

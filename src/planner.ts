@@ -21,6 +21,7 @@ export interface CreateTaskPlanInput {
   standards: PlanningStandards;
   clarity?: ClarityResolution;
   planFixture?: SimulatedPlanInput;
+  requiredFiles?: string[];
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -178,7 +179,8 @@ export function createTaskPlan(input: CreateTaskPlanInput): TaskPlan {
   const subtasks = cloneFixtureSubtasks(input.planFixture);
   const fixtureFiles = subtasks.flatMap((subtask) => subtask.files ?? []);
   const affected = task.affectedPaths?.map((path) => path.trim()).filter(Boolean) ?? [];
-  const intendedFiles = [...new Set([...affected, ...fixtureFiles])];
+  const requiredFiles = input.requiredFiles?.map((path) => path.trim()).filter(Boolean) ?? [];
+  const intendedFiles = requiredFiles.length ? [...new Set(requiredFiles)] : [...new Set([...affected, ...fixtureFiles])];
   if (!intendedFiles.length) intendedFiles.push(defaultIntendedFile(input.jiraKey));
   if (!subtasks.length) subtasks.push({ id: 'implement-task', files: [...intendedFiles] });
 
@@ -231,8 +233,22 @@ export function createClaudePlannerPrompt(input: CreateTaskPlanInput): string {
       affectedPaths: task.affectedPaths ?? [],
     })}`,
     `Clarity resolution: ${stableJson(input.clarity ?? { action: null, answer: null })}`,
+    input.requiredFiles?.length
+      ? `Scheduler-authoritative intended files: ${stableJson(input.requiredFiles)}. intendedFiles must contain exactly these files, no more and no fewer.`
+      : 'No scheduler-authoritative intended files were supplied.',
     input.planFixture ? `Required subtask fixture: ${stableJson(input.planFixture)}` : 'No subtask fixture was supplied.',
   ].join('\n');
+}
+
+export function assertTaskPlanUsesRequiredFiles(plan: TaskPlan, requiredFiles: string[] | undefined): TaskPlan {
+  const required = [...new Set((requiredFiles ?? []).map((file, index) => normalizeProjectPath(file, `plannedFiles[${index}]`)))];
+  if (!required.length) return plan;
+  const expected = [...required].sort();
+  const actual = [...plan.intendedFiles].sort();
+  if (expected.length !== actual.length || expected.some((file, index) => file !== actual[index])) {
+    throw new Error('Planner output intendedFiles must exactly match the scheduler plannedFiles.');
+  }
+  return plan;
 }
 
 

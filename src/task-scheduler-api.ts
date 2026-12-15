@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { TaskSchedulerStore } from './task-scheduler-store';
 import {
-  jiraPriorities, planFilesMatchPayload, SchedulerPermanentDispatchError, schedulerTerminalOutcomes, type SchedulerTask,
+  jiraPriorities, planFilesCoverPayload, SchedulerPermanentDispatchError, schedulerTerminalOutcomes, type SchedulerTask,
 } from './task-scheduler';
 
 export type SchedulerDispatchResult = string | { executionId: string };
@@ -52,7 +52,7 @@ const enqueueSchema = {
     priority: { type: 'string', enum: [...jiraPriorities, ...jiraPriorities.map((priority) => priority.toUpperCase())] },
     readyAt: { type: 'string', minLength: 1, maxLength: 100 },
     blockedBy: { type: 'array', maxItems: 100, uniqueItems: true, items: jiraKeySchema },
-    plannedFiles: { type: 'array', maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
+    plannedFiles: { type: 'array', minItems: 1, maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
     planRevision: { type: 'string', minLength: 1, maxLength: 200 },
     payload: schedulerPayloadSchema,
   },
@@ -192,7 +192,7 @@ export async function registerTaskScheduler(
           required: ['plannedFiles', 'planRevision'],
           additionalProperties: false,
           properties: {
-            plannedFiles: { type: 'array', maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
+            plannedFiles: { type: 'array', minItems: 1, maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
             planRevision: { type: 'string', minLength: 1, maxLength: 200 },
             payload: schedulerPayloadSchema,
           },
@@ -204,16 +204,19 @@ export async function registerTaskScheduler(
       if (!key) return reply.code(400).send({ message: 'Run number is out of range' });
       const existing = await store.readTask(key);
       if (!existing) return reply.code(404).send({ message: 'No scheduled Task found for this Run' });
+      if (existing.status !== 'queued') {
+        return reply.code(409).send({ message: 'Cannot change the plan after the Task leaves the queue' });
+      }
       const replacement = request.body.payload;
       if (replacement) {
         if (!dispatchMatchesRun({ ...key, payload: replacement })) {
           return reply.code(400).send({ message: 'Scheduled dispatch input must match the queued Task Run' });
         }
-        if (!planFilesMatchPayload(request.body.plannedFiles, replacement)) {
-          return reply.code(400).send({ message: 'Replacement dispatch plan files must match plannedFiles' });
+        if (!planFilesCoverPayload(request.body.plannedFiles, replacement)) {
+          return reply.code(400).send({ message: 'Replacement dispatch plan fixture files must stay within plannedFiles' });
         }
-      } else if (!planFilesMatchPayload(request.body.plannedFiles, existing.payload)) {
-        return reply.code(409).send({ message: 'This plan change requires a replacement dispatch payload because the existing plan fixture names different files' });
+      } else if (!planFilesCoverPayload(request.body.plannedFiles, existing.payload)) {
+        return reply.code(409).send({ message: 'This plan change requires a replacement dispatch payload because the existing plan fixture names files outside plannedFiles' });
       }
       return store.updatePlan(key, request.body);
     },

@@ -444,5 +444,56 @@ test('HTTP scheduler API updates plans, Jira blockers and concurrency configurat
       },
     }),
   });
-  assert.equal(partial.statusCode, 400);
+  assert.equal(partial.statusCode, 202, partial.body);
+  assert.deepEqual(partial.json().task.plannedFiles, ['src/reporting/report.ts']);
+});
+
+test('scheduler requires a nonempty reservation and carries it into the Lead input', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { createTaskSchedulerDispatcher } = await import('../dist/task-scheduler-dispatch.js');
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-15T10:00:00.000Z') });
+  await assert.rejects(
+    () => store.enqueue(enqueueInput({ plannedFiles: [] })),
+    /at least one project-relative file/,
+  );
+
+  await store.enqueue(enqueueInput({ plannedFiles: ['src/reporting/report.ts'] }));
+  await assert.rejects(
+    () => store.updatePlan({ jiraKey: 'ALPHA-1', run: 1 }, { plannedFiles: [], planRevision: 'plan-2' }),
+    /at least one project-relative file/,
+  );
+  await store.updatePlan({ jiraKey: 'ALPHA-1', run: 1 }, { plannedFiles: ['src/payments/ledger.ts'], planRevision: 'plan-2' });
+  assert.deepEqual((await store.readTask({ jiraKey: 'ALPHA-1', run: 1 })).plannedFiles, ['src/payments/ledger.ts']);
+  const [leased] = await store.leaseEligible({ now: new Date('2026-12-15T10:00:01.000Z') });
+  assert.deepEqual(leased.plannedFiles, ['src/payments/ledger.ts']);
+  let started;
+  const temporal = {
+    workflow: {
+      async start(name, options) {
+        started = { name, options };
+        return { firstExecutionRunId: 'execution-scheduled', async cancel() {} };
+      },
+      getHandle() {
+        throw new Error('not needed');
+      },
+    },
+  };
+  const cancellationStore = {
+    async readCancellation() { return null; },
+    async unrecoveredKillSwitchForTask() { return false; },
+    async registerLeadDispatch() {},
+    async attachCancellationExecution() {},
+    async deleteLeadDispatch() {},
+  };
+  const dispatcher = createTaskSchedulerDispatcher({ temporal, cancellationStore });
+  assert.deepEqual(await dispatcher(leased), { executionId: 'execution-scheduled' });
+  const input = started.options.args[0];
+  assert.equal(input.schedulerCapacity.leaseToken, leased.leaseToken);
+  assert.deepEqual(input.schedulerCapacity.plannedFiles, ['src/payments/ledger.ts']);
+  assert.equal(started.options.memo.schedulerLeaseToken, leased.leaseToken);
+
+  await assert.rejects(
+    () => store.updatePlan(leased, { plannedFiles: ['src/reporting/report.ts'], planRevision: 'plan-3' }),
+    /after it leaves the queue/,
+  );
 });

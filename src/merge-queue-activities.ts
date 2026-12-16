@@ -317,6 +317,19 @@ export function createMergeQueueActivities(
           detail: `Merge queue conflict round ${input.round} is back in implementation`,
         });
       }
+      const finishCorrection = async <T extends CorrectMergeQueueConflictResult>(result: T): Promise<T> => {
+        const latest = await mergeQueueStore.read(run);
+        if (latest) {
+          await mergeQueueStore.save(run, {
+            ...latest,
+            status: result.status === 'corrected' ? 'correcting' : 'blocked',
+            detail: result.status === 'corrected'
+              ? `Merge queue conflict round ${input.round} produced corrected head ${result.headSha}; CI, independent review and renewed approval are required`
+              : `Merge queue conflict round ${input.round} did not produce an approved correction: ${result.detail}`,
+          });
+        }
+        return result;
+      };
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('Merge queue conflict correction'), 1_000);
       heartbeats.unref();
@@ -399,12 +412,12 @@ export function createMergeQueueActivities(
           pullRequest: correction.pullRequest,
         });
         return correction.status === 'succeeded' && correction.commitSha && correction.commitSha !== input.revision
-          ? { status: 'corrected', headSha: correction.commitSha, detail: correction.detail }
-          : { status: 'not-corrected', detail: 'The merge queue conflict correction did not produce a new PR head commit' };
+          ? await finishCorrection({ status: 'corrected', headSha: correction.commitSha, detail: correction.detail })
+          : await finishCorrection({ status: 'not-corrected', detail: 'The merge queue conflict correction did not produce a new PR head commit' });
       } catch (error) {
         if (error instanceof ImplementerCancelledError) throw error;
         const message = error instanceof Error ? error.message : String(error);
-        return { status: 'not-corrected', detail: `Merge queue conflict correction failed: ${message.slice(0, 500)}` };
+        return finishCorrection({ status: 'not-corrected', detail: `Merge queue conflict correction failed: ${message.slice(0, 500)}` });
       } finally {
         clearInterval(heartbeats);
       }

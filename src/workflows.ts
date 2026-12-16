@@ -822,75 +822,75 @@ async function runBudgetedStep(
         throw ApplicationFailure.nonRetryable(detail, 'MergeQueuePlanMissing');
       }
       if (patched('native-merge-queue')) {
-      const pullRequest = planning.implementation.pullRequest;
-      if (!planning.implementation.branch) {
-        const detail = 'The native implementation branch is required before entering the merge queue';
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
-        throw ApplicationFailure.nonRetryable(detail, 'MergeQueueBranchMissing');
-      }
-      const target = {
-        ...pullRequest,
-        branch: planning.implementation.branch,
-      };
-      const mergeResult = await runNativeMergeQueueLoop({
-        target,
-        approvedRevision: readiness.approvedRevision,
-        mergeApprovedRevision: async ({ revision, conflictRound }): Promise<MergeQueueMergeResult> => {
-          const result = await mergeNativeApprovedPr(identity, index, revision, conflictRound);
-          if (result.status === 'merged') {
-            return {
-              status: 'merged',
-              detail: result.detail,
-              mergeCommitSha: result.mergeCommitSha,
-              mergedAt: result.mergedAt,
-            };
-          }
-          return { status: result.status, detail: result.detail };
-        },
-        correctConflict: async (request) => correctMergeQueueConflict(
-          identity,
-          input.task,
-          planning.plan!,
-          request,
-          planning.triageOutcome?.routing.effort ?? 'medium',
-        ),
-        verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, planning),
-        renewApproval: async ({ headSha }) => {
-          const renewed = await runNativePrApprovalLoop(
-            input,
+        const pullRequest = planning.implementation.pullRequest;
+        if (!planning.implementation.branch) {
+          const detail = 'The native implementation branch is required before entering the merge queue';
+          await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+          throw ApplicationFailure.nonRetryable(detail, 'MergeQueueBranchMissing');
+        }
+        const target = {
+          ...pullRequest,
+          branch: planning.implementation.branch,
+        };
+        const mergeResult = await runNativeMergeQueueLoop({
+          target,
+          approvedRevision: readiness.approvedRevision,
+          mergeApprovedRevision: async ({ revision, conflictRound }): Promise<MergeQueueMergeResult> => {
+            const result = await mergeNativeApprovedPr(identity, index, revision, conflictRound);
+            if (result.status === 'merged') {
+              return {
+                status: 'merged',
+                detail: result.detail,
+                mergeCommitSha: result.mergeCommitSha,
+                mergedAt: result.mergedAt,
+              };
+            }
+            return { status: result.status, detail: result.detail };
+          },
+          correctConflict: async (request) => correctMergeQueueConflict(
             identity,
-            steps.indexOf('human-approval') + 1,
-            supervisor,
-            registry,
-            planning,
-            evidenceBaseUrl,
-          );
-          if (renewed.status === 'rejected') return { status: 'rejected' as const, detail: renewed.detail };
-          if (renewed.approvedRevision !== headSha) {
+            input.task,
+            planning.plan!,
+            request,
+            planning.triageOutcome?.routing.effort ?? 'medium',
+          ),
+          verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, planning),
+          renewApproval: async ({ headSha }) => {
+            const renewed = await runNativePrApprovalLoop(
+              input,
+              identity,
+              steps.indexOf('human-approval') + 1,
+              supervisor,
+              registry,
+              planning,
+              evidenceBaseUrl,
+            );
+            if (renewed.status === 'rejected') return { status: 'rejected' as const, detail: renewed.detail };
+            if (renewed.approvedRevision !== headSha) {
+              return {
+                status: 'rejected' as const,
+                detail: `Renewed approval did not bind the corrected head ${headSha}; it approved ${renewed.approvedRevision ?? 'no revision'}`,
+              };
+            }
             return {
-              status: 'rejected' as const,
-              detail: `Renewed approval did not bind the corrected head ${headSha}; it approved ${renewed.approvedRevision ?? 'no revision'}`,
+              status: 'approved' as const,
+              approvedRevision: renewed.approvedRevision,
+              approvedBy: renewed.approvedBy ?? '',
+              detail: renewed.detail,
             };
-          }
-          return {
-            status: 'approved' as const,
-            approvedRevision: renewed.approvedRevision,
-            approvedBy: renewed.approvedBy ?? '',
-            detail: renewed.detail,
-          };
-        },
-      });
-      if (mergeResult.status === 'merged') {
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
-        return { status: 'continue' };
-      }
-      if (mergeResult.status === 'rejected') {
+          },
+        });
+        if (mergeResult.status === 'merged') {
+          await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+          return { status: 'continue' };
+        }
+        if (mergeResult.status === 'rejected') {
+          await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+          return { status: 'rejected' };
+        }
+        const detail = mergeResult.detail || mergeConflictHandoff({ target, revision: readiness.approvedRevision, detail: 'The native merge queue did not merge the approved revision', round: 1 });
         await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
-        return { status: 'rejected' };
-      }
-      const detail = mergeResult.detail || mergeConflictHandoff({ target, revision: readiness.approvedRevision, detail: 'The native merge queue did not merge the approved revision', round: 1 });
-      await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
-      throw ApplicationFailure.nonRetryable(detail, 'NativeMergeQueueNotMerged');
+        throw ApplicationFailure.nonRetryable(detail, 'NativeMergeQueueNotMerged');
       }
     }
 

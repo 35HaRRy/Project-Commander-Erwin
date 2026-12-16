@@ -177,6 +177,19 @@ export function createPostMergeActivities(
         return { status: 'unavailable', detail: 'No confirmed merged revision exists in the merge queue record' };
       }
       const confirmation = await provider.confirmMerge(mergeRecord.target);
+      if (confirmation.merged && confirmation.headSha.toLowerCase() !== mergeRecord.mergedRevision.toLowerCase()) {
+        throw ApplicationFailure.nonRetryable(
+          `Confirmed PR head ${confirmation.headSha} does not match the approved revision ${mergeRecord.mergedRevision}`,
+          'PostMergeApprovedRevisionMismatch',
+        );
+      }
+      if (confirmation.merged && mergeRecord.mergeCommitSha && confirmation.mergeCommitSha
+        && mergeRecord.mergeCommitSha.toLowerCase() !== confirmation.mergeCommitSha.toLowerCase()) {
+        throw ApplicationFailure.nonRetryable(
+          `Confirmed merge commit ${confirmation.mergeCommitSha} does not match the stored merge commit ${mergeRecord.mergeCommitSha}`,
+          'PostMergeCommitMismatch',
+        );
+      }
       const event = confirmedEvent(confirmation, mergeRecord.target);
       const existing = await postMergeStore.read(run);
       const ingestion = ingestConfirmedMerge(existing, event);
@@ -244,8 +257,8 @@ export function createPostMergeActivities(
       if (pool && recordEvents) await recordOutcome(pool, run, index, 'succeeded', detail, false);
       return { status: 'summarized', duplicate: false, detail, record: saved };
     } catch (error) {
-      if (pool && recordEvents) {
-        await recordOutcome(pool, run, index, 'failed', error instanceof Error ? error.message.slice(0, 500) : 'post-merge failed', false);
+      if (pool && recordEvents && error instanceof ApplicationFailure && error.nonRetryable) {
+        await recordOutcome(pool, run, index, 'failed', error.message.slice(0, 500), false);
       }
       throw error;
     }
@@ -305,7 +318,9 @@ export function createPostMergeActivities(
           jiraSync: { ...record.jiraSync, status: 'failed', attempts: attempt, lastError: message.slice(0, 1_000) },
           detail: `Jira close synchronization attempt ${attempt} failed; durable report ${record.reportSha256} remains stored`,
         }));
-        if (pool && recordEvents) await recordOutcome(pool, run, index, 'failed', message.slice(0, 500), false);
+        if (pool && recordEvents && error instanceof ApplicationFailure && error.nonRetryable) {
+          await recordOutcome(pool, run, index, 'failed', message.slice(0, 500), false);
+        }
         throw error;
       }
     }

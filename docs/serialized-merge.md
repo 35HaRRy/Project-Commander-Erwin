@@ -46,4 +46,4 @@ Run cancellation releases a waiting or active lane after checking GitHub. If Git
 
 ## Fixture verification
 
-Fresh Compose volumes run `db/023-serialized-merge.sql` through initdb. `npm run test:serialized-merge` uses local fixtures only. It covers protection validation, competing lanes, target updates outside PC Erwin, worker restart recovery, uncertain direct-merge reconciliation, unexpected-head rejection, conflict handoff and failing combined CI. `npm run test:merge-queue` additionally verifies that confirmed unsupported repositories select the fallback while service outages do not.
+For an existing PostgreSQL volume, apply `db/023-serialized-merge.sql` before starting the API or worker; fresh Compose volumes run it through initdb. `npm run test:serialized-merge` uses local fixtures only. It covers protection validation, competing lanes, target updates outside PC Erwin, worker restart recovery, uncertain direct-merge reconciliation, unexpected-head rejection, conflict handoff and failing combined CI. `npm run test:merge-queue` additionally verifies that confirmed unsupported repositories select the fallback while service outages do not.

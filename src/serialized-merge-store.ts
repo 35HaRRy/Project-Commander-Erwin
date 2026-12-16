@@ -14,7 +14,6 @@ export interface SerializedMergeRunRecord extends SerializedMergeLaneRecordInput
 
 export interface SerializedMergeStore {
   read(run: RunKey): Promise<SerializedMergeRunRecord | null>;
-  record(run: RunIdentity, input: SerializedMergeLaneRecordInput): Promise<SerializedMergeRunRecord>;
   enqueue(run: RunIdentity, input: SerializedMergeLaneRecordInput): Promise<SerializedMergeRunRecord>;
   refreshAdmission(run: RunIdentity): Promise<SerializedMergeRunRecord | null>;
   update(run: RunIdentity, update: (record: SerializedMergeRunRecord) => SerializedMergeLaneRecordInput | null): Promise<SerializedMergeRunRecord | null>;
@@ -98,7 +97,7 @@ async function lockLane(client: PoolClient, input: { laneKey: string; repository
      ON CONFLICT (lane_key) DO NOTHING`,
     [input.laneKey, input.repository, input.targetBranch],
   );
-  await client.query('SELECT lane_key FROM serialized_merge_lanes WHERE lane_key = $1 FOR UPDATE', [input.laneKey]);
+  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [input.laneKey]);
 }
 
 async function readWithClient(client: PoolClient, run: RunKey, forUpdate = false): Promise<SerializedMergeRunRecord | null> {
@@ -188,21 +187,6 @@ export function pgSerializedMergeStore(pool: Pool): SerializedMergeStore {
 
   return {
     read,
-    async record(run, input) {
-      return transaction(async (client) => {
-        const value = loopInput(input);
-        await lockLane(client, value);
-        const existing = await readWithClient(client, run, true);
-        if (existing && ['waiting', 'active'].includes(existing.laneStatus)) {
-          value.laneStatus = existing.laneStatus;
-          value.queuePosition = existing.queuePosition;
-        }
-        await writeWithClient(client, run, value);
-        const stored = await readWithClient(client, run);
-        if (!stored) throw new Error(`Failed to record serialized merge state for ${run.jiraKey} Run ${run.run}`);
-        return stored;
-      });
-    },
     async enqueue(run, input) {
       return transaction(async (client) => {
         const value = loopInput(input);
@@ -212,6 +196,7 @@ export function pgSerializedMergeStore(pool: Pool): SerializedMergeStore {
           value.laneStatus = existing.laneStatus;
           value.queuePosition = existing.queuePosition;
           value.attempts = existing.attempts;
+          if (!value.targetSha) value.targetSha = existing.targetSha;
           if (!value.mergeHeadSha) value.mergeHeadSha = existing.mergeHeadSha;
           await writeWithClient(client, run, value);
         } else {
@@ -315,18 +300,6 @@ export function inMemorySerializedMergeStore(): SerializedMergeStore {
       const record = records.get(keyFor(run));
       return record ? clone(record) : null;
     },
-    async record(run, input) {
-      return serialized(input.laneKey, () => {
-        const key = keyFor(run);
-        const existing = records.get(key);
-        const value = clone(input);
-        if (existing && ['waiting', 'active'].includes(existing.laneStatus)) {
-          value.laneStatus = existing.laneStatus;
-          value.queuePosition = existing.queuePosition;
-        }
-        return write(run, value, existing);
-      });
-    },
     async enqueue(run, input) {
       return serialized(input.laneKey, () => {
         const key = keyFor(run);
@@ -336,6 +309,7 @@ export function inMemorySerializedMergeStore(): SerializedMergeStore {
           value.laneStatus = existing.laneStatus;
           value.queuePosition = existing.queuePosition;
           value.attempts = existing.attempts;
+          value.targetSha ??= existing.targetSha;
           value.mergeHeadSha ??= existing.mergeHeadSha;
         } else {
           value.laneStatus = 'waiting';

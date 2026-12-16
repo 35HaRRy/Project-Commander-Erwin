@@ -104,8 +104,9 @@ function providerFixture(options = {}) {
     async readCommitParents(commitSha) {
       return state.parents.get(commitSha) ?? [approvedSha];
     },
-    async mergeTargetIntoPullRequestBranch() {
+    async mergeTargetIntoPullRequestBranch(input) {
       calls.updateBranch += 1;
+      const pullRequestNumber = input.pullRequestBranch.includes('demo-23') ? 43 : target.number;
       if (updateFailures > 0) {
         updateFailures -= 1;
         throw new Error('temporary merge-branch outage');
@@ -113,12 +114,12 @@ function providerFixture(options = {}) {
       if (options.updateConflict) {
         return { status: 'conflict', detail: 'Automatic merge failed; fix conflicts and commit the result.' };
       }
-      const head = state.heads.get(target.number) ?? approvedSha;
+      const head = state.heads.get(pullRequestNumber) ?? approvedSha;
       const headParents = state.parents.get(head) ?? [];
       if (headParents.includes(state.targetSha)) return { status: 'up-to-date' };
       const nextHead = head === approvedSha ? updatedSha : remergedSha;
       state.parents.set(nextHead, [head, state.targetSha]);
-      state.heads.set(target.number, nextHead);
+      state.heads.set(pullRequestNumber, nextHead);
       if (lostUpdateAfterMutation > 0) {
         lostUpdateAfterMutation -= 1;
         throw new Error('socket closed after GitHub accepted the branch update');
@@ -144,11 +145,13 @@ function providerFixture(options = {}) {
       if (mergeFailures > 0) {
         mergeFailures -= 1;
         state.merged.set(input.number, true);
+        state.targetSha = mergeCommitSha;
         const error = new Error('socket closed after GitHub accepted the merge');
         error.name = 'UncertainSerializedMergeError';
         throw error;
       }
       state.merged.set(input.number, true);
+      state.targetSha = mergeCommitSha;
       return { status: 'merged', mergeCommitSha };
     },
   };
@@ -305,6 +308,9 @@ test('competing approved PRs for the same target branch merge one at a time', as
   assert.equal(first.status, 'merged');
   assert.equal(second.status, 'merged');
   assert.equal(provider.calls.merge, 2);
+  assert.equal(provider.calls.updateBranch, 2);
+  assert.deepEqual(provider.calls.mergeShas, [approvedSha, updatedSha]);
+  assert.deepEqual(provider.calls.checks, [approvedSha, updatedSha]);
   assert.equal((await store.read(competingRun)).laneStatus, 'completed');
 });
 

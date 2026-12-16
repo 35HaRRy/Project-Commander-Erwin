@@ -297,6 +297,41 @@ test('the Jira adapter creates then reconciles an inactive Task through the real
   assert.match(notifications[0].taskUrl, /browse\/DEMO-200/);
 });
 
+test('a failed existing proposal is terminal and is not transitioned back', async (t) => {
+  const { createJiraAgentTaskClient } = await import('../dist/agent-task-proposals.js');
+  let transitionReads = 0;
+  const server = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    const url = new URL(req.url, 'http://jira.test');
+    if (req.method === 'GET' && url.pathname === '/rest/api/3/issue/DEMO-9') {
+      res.end(JSON.stringify({ key: 'DEMO-9', fields: { status: { name: 'Failed' }, labels: ['disengaged'] } }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/rest/api/3/issue/DEMO-9/transitions') {
+      transitionReads += 1;
+      res.writeHead(500).end(JSON.stringify({ error: 'must not read transitions' }));
+      return;
+    }
+    res.writeHead(404).end('{}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  const client = createJiraAgentTaskClient({
+    baseUrl: `http://127.0.0.1:${port}`,
+    projectKey: 'DEMO',
+    authorization: 'Basic fixture',
+    runField: 'customfield_10001',
+  });
+
+  assert.deepEqual(await client.ensureProposalState('DEMO-9'), {
+    status: 'Failed',
+    labels: ['disengaged'],
+    url: `http://127.0.0.1:${port}/browse/DEMO-9`,
+  });
+  assert.equal(transitionReads, 0);
+});
+
 test('a rate-limited Jira create stays retryable instead of becoming uncertain', async () => {
   const { createJiraAgentTaskClient, UncertainAgentTaskJiraError } = await import('../dist/agent-task-proposals.js');
   const client = createJiraAgentTaskClient({

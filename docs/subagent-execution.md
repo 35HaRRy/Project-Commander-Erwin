@@ -4,9 +4,9 @@ When execution-mode reassessment selects `subagent-driven`, the Lead no longer u
 
 ## Scheduling and parent budget
 
-The implement-step budget reservation is the parent budget. The scheduler validates that it is positive, divides it across the planned children and stores both the cap and allocation. Child allocations are positive and their sum never exceeds the parent reservation. The evidence endpoint reports the same reservation amount as the implement row in the budget ledger.
+The implement-step budget reservation is the parent budget. The scheduler validates that it is positive, divides it across the planned children and stores both the cap and allocation. Child allocations are positive and their sum never exceeds the parent reservation. The evidence endpoint reports the same reservation amount as the implement row in the budget ledger. When the implement step settles, its recorded actual cost is at least the sum of recorded child actual costs so parent evidence never contradicts child evidence.
 
-Dependencies always run in a later group than the subtasks they depend on. Independent subtasks in the same group are started in parallel. Overlapping writes are never in one group; overlap detection covers identical or nested file paths, overlapping module prefixes and files inside a declared module. A small plan whose subtasks share state still reassesses to `native` under ADR-0005, but when another trigger selects `subagent-driven` the overlapping children are serialized.
+Dependencies always run in a later group than the subtasks they depend on. Independent subtasks in the same group are started in parallel. Overlapping writes are never in one group; overlap detection covers identical or nested file paths, overlapping module prefixes and files inside a declared module. Module and file scopes are normalized to forward-slash project-relative form before comparison. A read-only subtask that needs a separate context may have an empty write scope; it still runs as a child and never overlaps writes. A small plan whose subtasks share state still reassesses to `native` under ADR-0005, but when another trigger selects `subagent-driven` the overlapping children are serialized.
 
 ## Child execution evidence
 
@@ -16,7 +16,7 @@ Migration `db/020-subagent-execution.sql` creates one parent row per Run and one
 GET /runs/:jiraKey/:run/subagent-execution
 ```
 
-The endpoint returns 404 for native Runs and Runs that have not reached child execution. Evidence writes are idempotent across Activity retries. Parent and child rows are inserted atomically; the writer role can update lifecycle state but not the recorded mode, reasons, schedule, write keys or allocations. A child retry updates only that child's row and retry count; sibling children continue independently. The simulation input may name `subagent.transientFailureSubtaskId` to inject one first-attempt transient child Activity failure in local verification.
+The endpoint returns 404 for native Runs and Runs that have not reached child execution. Evidence writes are idempotent across Activity retries. Parent and child rows are inserted atomically; the writer role can update lifecycle state but not the recorded mode, reasons, schedule, write keys or allocations. A child retry updates only that child's row and retry count; sibling children continue independently. The simulation input may name `subagent.transientFailureSubtaskId` to inject one first-attempt transient child Activity failure in local verification. If the Run is cancelled, cancellation cleanup marks a running parent execution and every incomplete child `failed` with the cancellation detail; terminal child evidence is preserved.
 
 Stage 1 child implementation evidence is deterministic simulated evidence. It proves Temporal orchestration, retry, serialization, review ordering and budget accounting before real Implementer composition is added; it does not write repository files or create per-child branches.
 

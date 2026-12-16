@@ -97,6 +97,34 @@ export function createSlackActivities(config: { url: string; token: string }, se
       });
       if (!response.ok) throw new Error(`n8n Slack verification escalation failed (HTTP ${response.status})`);
     },
+    async notifyMergeProtectionEscalation({ run, target, detail, supervisor }: {
+      run: { jiraKey: string; run: number };
+      target: { url: string; number: number };
+      detail: string;
+      supervisor: string;
+    }) {
+      const text = `${run.jiraKey} Run ${run.run} is Blocked before merge because GitHub-enforced branch protections are unavailable: ${detail}`.slice(0, 2_500);
+      const response = await send(config.url, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${config.token}` },
+        body: JSON.stringify({
+          recipient: supervisor,
+          message: {
+            text: `${text} | PR: ${target.url}`,
+            mrkdwn: false,
+            unfurl_links: false,
+            unfurl_media: false,
+            blocks: [
+              { type: 'section', text: plain(text) },
+              { type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [
+                { type: 'link', url: target.url, text: `Open PR #${target.number}` },
+              ] }] },
+            ],
+          },
+        }),
+      });
+      if (!response.ok) throw new Error(`n8n Slack merge protection escalation failed (HTTP ${response.status})`);
+    },
     async notifyIndependentReviewEscalation({ run, escalation, supervisor }: {
       run: { jiraKey: string; run: number };
       escalation: IndependentReviewEscalation;

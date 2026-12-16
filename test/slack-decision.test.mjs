@@ -208,6 +208,29 @@ test('Slack independent review escalation sends blocking findings and PR evidenc
 });
 
 
+test('Slack merge protection escalation notifies the supervisor before a blocked direct merge', async () => {
+  const { createSlackActivities } = require('../dist/slack-decision');
+  const calls = [];
+  const { notifyMergeProtectionEscalation } = createSlackActivities({ url: 'http://n8n/webhook/decision', token: 'synthetic' },
+    async (url, options) => {
+      calls.push({ url, ...options, body: JSON.parse(options.body) });
+      return new Response(null, { status: 204 });
+    });
+  await notifyMergeProtectionEscalation({
+    run: { jiraKey: 'DEMO-22', run: 1 },
+    supervisor,
+    target: { number: 42, url: 'https://github.com/example/repo/pull/42' },
+    detail: 'the target branch is not protected',
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.recipient, supervisor);
+  assert.match(calls[0].body.message.text, /DEMO-22 Run 1 is Blocked before merge/);
+  assert.match(calls[0].body.message.text, /protections are unavailable/);
+  assert.match(calls[0].body.message.text, /target branch is not protected/);
+  assert.match(JSON.stringify(calls[0].body.message.blocks), /https:\/\/github.com\/example\/repo\/pull\/42/);
+});
+
+
 test('Slack decision buttons and callbacks preserve the decision round', async (t) => {
   const { createSlackActivities, registerSlackDecision } = require('../dist/slack-decision');
   const calls = [];

@@ -40,7 +40,7 @@ Repeated conflicts are bounded and then block the run for human attention rather
 
 GitHub also removes a pull request from the queue when merge-group checks fail, time out or no longer satisfy branch requirements. When an entry disappears before merge, the worker treats the combined result as a correction case rather than queueing the unchanged approved head again.
 
-The target branch is the pull request's current `baseRefName`, not merely the configured default branch. Retargeted pull requests therefore use the protection and merge queue of the branch they will actually merge into, and conflict correction merges that same target branch.
+The target branch is the pull request's current `baseRefName`, not merely the configured default branch. Retargeted pull requests therefore use the protection and merge queue of the branch they will actually merge into, and conflict correction merges that same target branch. Because `enqueuePullRequest` cannot pin the base branch, the activity rereads the PR immediately after enqueue and while polling; a retarget makes the outcome uncertain, fails the attempt, and requires a reconciled retry that reinspects the new target before any merge can proceed.
 
 ## Cancellation
 

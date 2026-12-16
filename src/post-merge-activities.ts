@@ -169,13 +169,13 @@ export function createPostMergeActivities(
   }
 
   async function complete(run: RunIdentity, index: number, task?: SimulatedTaskInput): Promise<CompletePostMergeResult> {
-    if (pool && recordEvents) await recordStart(pool, run, index, 'post-merge', false);
     try {
       if (!provider) return { status: 'unavailable', detail: 'GitHub post-merge evidence is not configured' };
       const mergeRecord = await mergeQueueStore.read(run);
       if (!mergeRecord || mergeRecord.status !== 'merged' || !mergeRecord.mergedRevision) {
         return { status: 'unavailable', detail: 'No confirmed merged revision exists in the merge queue record' };
       }
+      if (pool && recordEvents) await recordStart(pool, run, index, 'post-merge', false);
       const confirmation = await provider.confirmMerge(mergeRecord.target);
       if (confirmation.merged && confirmation.headSha.toLowerCase() !== mergeRecord.mergedRevision.toLowerCase()) {
         throw ApplicationFailure.nonRetryable(
@@ -266,11 +266,11 @@ export function createPostMergeActivities(
 
   function activitiesWith(jira: JiraPostMergeClient | undefined) {
     async function close(run: RunIdentity, index: number): Promise<CloseMergedRunResult> {
-      if (pool && recordEvents) await recordStart(pool, run, index, 'close', false);
       const existing = await postMergeStore.read(run);
       if (!existing || !['summarized', 'closing', 'closed'].includes(existing.status)) {
         return { status: 'unavailable', detail: 'No durable post-merge Run summary exists for Jira close' };
       }
+      if (pool && recordEvents) await recordStart(pool, run, index, 'close', false);
       if (existing.status === 'closed' && existing.jiraSync.status === 'done') {
         if (pool && recordEvents) await recordOutcome(pool, run, index, 'succeeded', 'Duplicate close reused the confirmed Jira synchronization', false);
         return { status: 'closed', duplicate: true, detail: 'Duplicate close reused the confirmed Jira synchronization', record: existing };

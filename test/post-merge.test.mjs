@@ -583,3 +583,28 @@ test('post-merge Jira configuration refuses plaintext credential transport', asy
     JIRA_API_TOKEN: 'synthetic-token',
   }), /https/i);
 });
+
+test('simulated fallback does not mark post-merge or close timeline events as real work', async () => {
+  const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
+  const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
+  const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const writes = [];
+  const pool = {
+    query: async (_sql, params = []) => {
+      writes.push(params);
+      return { rows: [] };
+    },
+  };
+  const activities = createPostMergeActivities(pool, {}, {
+    postMergeStore: inMemoryPostMergeStore(),
+    mergeQueueStore: inMemoryMergeQueueStore(),
+    provider: {
+      async confirmMerge() { throw new Error('must not be called'); },
+      async listChangedFiles() { return []; },
+      async deploymentForSha() { return { state: 'none', detail: 'none', url: null }; },
+    },
+  });
+  assert.equal((await activities.completePostMerge(run, 10, { labels: [] })).status, 'unavailable');
+  assert.equal((await activities.closeMergedRun(run, 11)).status, 'unavailable');
+  assert.equal(writes.length, 0);
+});

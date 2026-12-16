@@ -138,7 +138,7 @@ export type MergeQueueMergeResult =
 
 export type MergeQueueLoopResult =
   | { status: 'merged'; detail: string; mergeCommitSha?: string | null; mergedAt?: string | null; conflictRounds: number }
-  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string; protectionBlocked?: boolean };
+  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string; protectionBlocked?: boolean; approvedRevision?: string };
 
 export async function runNativeMergeQueueLoop(input: {
   target: MergeQueueTarget;
@@ -170,7 +170,7 @@ export async function runNativeMergeQueueLoop(input: {
       return { ...merged, conflictRounds: conflictRound };
     }
     if (merged.status !== 'conflict') {
-      return { status: merged.status, detail: merged.detail, ...(merged.protectionBlocked ? { protectionBlocked: true } : {}) };
+      return { status: merged.status, detail: merged.detail, approvedRevision: revision, ...(merged.protectionBlocked ? { protectionBlocked: true } : {}) };
     }
     if (conflictRound >= maxConflictRounds) {
       return {

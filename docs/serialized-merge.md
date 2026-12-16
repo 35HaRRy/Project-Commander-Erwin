@@ -14,11 +14,11 @@ Before entering the lane, the worker requires all of the following on the target
 - required status checks are present;
 - strict required-status-check policy is enabled, so GitHub requires the pull request branch to be current before merging.
 
-If any requirement is missing, no branch or merge mutation is attempted. The serialized merge is marked blocked, the missing protection is recorded, and the supervisor is notified through the Slack/n8n escalation with a link to the pull request. The merge-and-deploy workflow then keeps the Run open and rechecks the durable lane until the restored protections allow it to resume.
+If any requirement is missing, no branch or merge mutation is attempted. The serialized merge is marked blocked, the missing protection is recorded, and the supervisor is notified through the Slack/n8n escalation with a link to the pull request. The merge-and-deploy workflow then keeps the Run open and rechecks the durable lane until the restored protections allow it to resume; when protection blocks a renewed approval after conflict correction, the retry resumes that renewed revision rather than the original conflicted one.
 
 ## Merge sequence
 
-At the front of the lane the worker rereads the pull request, target branch and head. It merges the target branch into the pull-request branch. When that produces a new mechanical merge head, required checks are evaluated against that exact head. If the target branch moves while checks run, the update and checks are repeated.
+At the front of the lane the worker rereads the pull request, target branch and head. It merges the target branch into the pull-request branch. Every new merge head returned or recovered from that update is accepted only when its parents fit the expected previous head and target head and a local Git merge-tree comparison proves that its tree is exactly the clean mechanical merge of those commits, so extra unapproved edits cannot be hidden in a merge commit. Required checks are evaluated against that exact head. If the target branch moves while checks run, the update and checks are repeated. If the pull request is retargeted before the direct merge, the lane is released for reassessment instead of merging through the old target.
 
 Only after the checks pass on the current combined result does the worker re-read branch protection and reassess the current required checks. It then calls GitHub's direct merge endpoint with `sha` pinned to the expected pull-request head. GitHub's branch rules remain the enforcement boundary for currency and passing checks. If the pull-request head moves unexpectedly, the worker does not merge it. If the target moves, the combined result is reassessed before another attempt.
 
@@ -26,7 +26,7 @@ Only after the checks pass on the current combined result does the worker re-rea
 
 Network failures, timeouts and transient HTTP results after a mutation are uncertain. The worker rereads GitHub before continuing or retrying:
 
-- a branch update that actually created the mechanical merge head is accepted only when its parents fit the expected previous head and target head and a local Git merge-tree comparison proves that its tree is exactly the clean mechanical merge of those commits, so extra unapproved edits cannot be hidden in a merge commit;
+- a branch update whose response was lost is reconciled through the same exact mechanical-merge proof before it is accepted;
 - a direct merge that actually merged the pull request is recorded as merged instead of being repeated;
 - otherwise the activity fails retryably while the lane state remains durable.
 
@@ -34,7 +34,7 @@ A restarted worker resumes from `serialized_merge_runs`; it does not enqueue a s
 
 ## Conflict recovery
 
-A textual conflict while merging the target branch, or failing CI on the combined result, is new implementation work. The lane is released and the handoff returns the same branch and pull request to implementation. The corrected head must then pass CI, independent review and fresh human approval before it can enter the serialized lane again. The same recovery loop and round bounds used by native Merge Queue apply.
+A textual conflict while merging the target branch, failing CI on the combined result, or a required check that ends as `timed_out`, `startup_failure` or `cancelled` on the current combined head is new implementation work. The lane is released and the handoff returns the same branch and pull request to implementation. The corrected head must then pass CI, independent review and fresh human approval before it can enter the serialized lane again. The same recovery loop and round bounds used by native Merge Queue apply.
 
 Run cancellation releases a waiting or active lane after checking GitHub. If GitHub already merged the pull request, that merge evidence is preserved; cancellation cannot undo the merge.
 

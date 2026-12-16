@@ -57,7 +57,7 @@ function snapshotFor(state, number = target.number) {
       mergeCommitSha: state.merged.get(number) ? mergeCommitSha : null,
       headSha: state.heads.get(number) ?? approvedSha,
       baseSha: state.targetSha,
-      baseBranch: 'main',
+      baseBranch: state.baseBranch ?? 'main',
     },
   };
 }
@@ -75,6 +75,7 @@ function providerFixture(options = {}) {
     merged: new Map([[target.number, false], [43, false]]),
     targetSha: options.movedTarget ? movedTargetSha : targetSha,
     parents: new Map([[approvedSha, [targetSha]]]),
+    baseBranch: 'main',
   };
   const calls = { updateBranch: 0, merge: 0, checks: [], reads: 0, mergeShas: [] };
   let updateFailures = options.updateFailures ?? 0;
@@ -384,6 +385,73 @@ test('a target update outside PC Erwin is merged into the PR branch and CI is re
   assert.equal(record.mergedRevision, updatedSha);
 });
 
+test('a branch update whose content is not the exact mechanical target merge is never accepted', async (t) => {
+  const provider = providerFixture({ movedTarget: true });
+  const { coordinator, store } = await coordinatorHarness(t, provider, [[run, approvalRecord()]], null, {
+    validateMechanicalMerge: async () => false,
+  });
+  const result = await coordinator.merge(run, 9, await mergeInput({ firstSnapshot: snapshotFor(provider.state) }));
+
+  assert.equal(result.status, 'stale');
+  assert.match(result.detail, /mechanical target merge|approved implementation/i);
+  assert.equal(provider.calls.updateBranch, 1);
+  assert.equal(provider.calls.merge, 0);
+  assert.equal((await store.read(run)).laneStatus, 'released');
+});
+
+test('retargeting after CI but before the direct merge is never merged through the old lane', async (t) => {
+  const provider = providerFixture();
+  const originalListChecks = provider.listChecks;
+  provider.listChecks = async (...args) => {
+    const observations = await originalListChecks(...args);
+    provider.state.baseBranch = 'release';
+    return observations;
+  };
+  const { coordinator, store } = await coordinatorHarness(t, provider);
+  const result = await coordinator.merge(run, 9, await mergeInput({ firstSnapshot: snapshotFor(provider.state) }));
+
+  assert.equal(result.status, 'stale');
+  assert.match(result.detail, /base branch changed|retargeting/i);
+  assert.equal(provider.calls.merge, 0);
+  assert.equal((await store.read(run)).laneStatus, 'released');
+});
+
+test('an active retargeted lane is reconciled and released instead of rejecting every retry', async (t) => {
+  const provider = providerFixture();
+  const originalRead = provider.readPullRequest;
+  provider.readPullRequest = async (prTarget = target) => {
+    const snapshot = await originalRead(prTarget);
+    snapshot.pullRequest.baseBranch = 'release';
+    return snapshot;
+  };
+  const { coordinator, store } = await coordinatorHarness(t, provider);
+  const { initialSerializedMergeRecord } = await import('../dist/serialized-merge.js');
+  await store.enqueue(run, {
+    ...initialSerializedMergeRecord({
+      laneKey: 'example/project#main',
+      repository: 'example/project',
+      targetBranch: 'main',
+      target,
+      approvedRevision: approvedSha,
+      approvedBy: 'U123456',
+      protection: fallbackInspection().protection,
+      conflictRound: 0,
+    }),
+    laneStatus: 'active',
+    status: 'merging',
+  });
+
+  const result = await coordinator.merge(run, 9, await mergeInput({
+    target: { ...target, baseBranch: 'release' },
+    firstSnapshot: { pullRequest: { ...snapshotFor(provider.state).pullRequest, baseBranch: 'release' } },
+  }));
+
+  assert.equal(result.status, 'stale');
+  assert.match(result.detail, /base branch changed|retargeting/i);
+  assert.equal(provider.calls.merge, 0);
+  assert.equal((await store.read(run)).laneStatus, 'released');
+});
+
 test('competing approved PRs for the same target branch merge one at a time', async (t) => {
   const provider = providerFixture();
   let releaseFirst;
@@ -584,6 +652,21 @@ test('failed CI on the updated combined result is a correction case, not a direc
 
   assert.equal(result.status, 'conflict');
   assert.match(result.detail, /CI|combined/i);
+  assert.equal(provider.calls.merge, 0);
+  assert.equal((await store.read(run)).laneStatus, 'released');
+});
+
+test('a timed-out required check on the current merge head is a correction case instead of wedging the lane', async (t) => {
+  const provider = providerFixture({ movedTarget: true });
+  provider.listChecks = async (headSha) => [{
+    name: 'test', headSha, status: 'completed', conclusion: 'timed_out', state: null,
+    detail: 'check timed out', url: null, observedAt: '2026-12-16T00:01:00.000Z',
+  }];
+  const { coordinator, store } = await coordinatorHarness(t, provider);
+  const result = await coordinator.merge(run, 9, await mergeInput({ firstSnapshot: snapshotFor(provider.state) }));
+
+  assert.equal(result.status, 'conflict');
+  assert.match(result.detail, /timed out|timed_out/i);
   assert.equal(provider.calls.merge, 0);
   assert.equal((await store.read(run)).laneStatus, 'released');
 });

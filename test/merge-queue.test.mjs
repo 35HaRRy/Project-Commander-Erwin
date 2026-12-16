@@ -271,6 +271,24 @@ test('conflict recovery goes through implementation, CI, independent review and 
   assert.match(handoff, /do not create a replacement Task or PR/i);
 });
 
+test('a protection block after conflict correction exposes the renewed revision for resume', async () => {
+  const { runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
+  const result = await runNativeMergeQueueLoop({
+    target,
+    approvedRevision: headSha,
+    mergeApprovedRevision: async ({ revision }) => (revision === headSha
+      ? { status: 'conflict', detail: 'conflict' }
+      : { status: 'blocked', detail: 'required protection is unavailable', protectionBlocked: true }),
+    correctConflict: async () => ({ status: 'corrected', headSha: correctedHeadSha, detail: 'corrected' }),
+    verifyAndReview: async () => ({ status: 'approved', detail: 'approved evidence' }),
+    renewApproval: async () => ({ status: 'approved', approvedRevision: followupHeadSha, approvedBy: 'U123456', detail: 'renewed' }),
+  });
+
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.protectionBlocked, true);
+  assert.equal(result.approvedRevision, followupHeadSha);
+});
+
 test('conflict recovery stops when renewed approval rejects the correction and bounds repeated conflicts', async () => {
   const { runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
   let mergeCalls = 0;

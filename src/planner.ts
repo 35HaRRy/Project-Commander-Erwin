@@ -52,7 +52,7 @@ function validateSubtasks(value: unknown): PlanSubtask[] {
     throw new Error('subtasks must contain at least one and at most 100 items.');
   }
   const ids = new Set<string>();
-  return value.map((item, index) => {
+  const subtasks = value.map((item, index) => {
     if (!isObject(item)) throw new Error(`subtasks[${index}] must be an object.`);
     const allowed = new Set(['id', 'files', 'module', 'dependsOn', 'needsSeparateContext']);
     for (const key of Object.keys(item)) {
@@ -80,6 +80,24 @@ function validateSubtasks(value: unknown): PlanSubtask[] {
       ...(item.needsSeparateContext !== undefined ? { needsSeparateContext: item.needsSeparateContext as boolean } : {}),
     };
   });
+  const byId = new Map(subtasks.map((subtask) => [subtask.id, subtask]));
+  for (const subtask of subtasks) {
+    for (const dependency of subtask.dependsOn ?? []) {
+      if (!byId.has(dependency)) throw new Error(`Subtask '${subtask.id}' has unknown dependency '${dependency}'.`);
+    }
+  }
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (id: string): void => {
+    if (visited.has(id)) return;
+    if (visiting.has(id)) throw new Error(`Subtask dependency cycle includes '${id}'.`);
+    visiting.add(id);
+    for (const dependency of byId.get(id)?.dependsOn ?? []) visit(dependency);
+    visiting.delete(id);
+    visited.add(id);
+  };
+  for (const subtask of subtasks) visit(subtask.id);
+  return subtasks;
 }
 
 export function validatePlannerOutput(candidate: unknown): TaskPlan {

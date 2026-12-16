@@ -118,6 +118,17 @@ test('planner output contains only specification, acceptance criteria, subtasks 
     ...plan,
     subtasks: [{ id: 'write-plan', files: ['src/not-declared.ts'] }],
   }), /not declared in intendedFiles/);
+  assert.throws(() => validatePlannerOutput({
+    ...plan,
+    subtasks: [{ id: 'write-plan', dependsOn: ['missing-research'] }],
+  }), /unknown dependency/);
+  assert.throws(() => validatePlannerOutput({
+    ...plan,
+    subtasks: [
+      { id: 'write-plan', dependsOn: ['review-plan'] },
+      { id: 'review-plan', dependsOn: ['write-plan'] },
+    ],
+  }), /dependency cycle/);
 });
 
 test('planner write scope permits only the four specification artifacts under specs/<JIRA-KEY>', async () => {

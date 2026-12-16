@@ -78,6 +78,13 @@ function sameSha(left: string, right: string): boolean {
 export function evaluateMergeQueueSnapshot(snapshot: MergeQueueSnapshot, approvedRevision: string): MergeQueueEvaluation {
   if (!validSha(approvedRevision)) throw new Error('Merge queue evaluation requires a full approved head SHA.');
   const pullRequest = snapshot.pullRequest;
+  if (!sameSha(pullRequest.headSha, approvedRevision)) {
+    return {
+      status: 'stale-head',
+      currentHeadSha: pullRequest.headSha,
+      detail: `The PR head changed from approved revision ${approvedRevision} to ${pullRequest.headSha} before merge`,
+    };
+  }
   if (pullRequest.merged || pullRequest.state === 'MERGED') {
     return {
       status: 'merged',
@@ -88,13 +95,6 @@ export function evaluateMergeQueueSnapshot(snapshot: MergeQueueSnapshot, approve
   }
   if (pullRequest.state === 'CLOSED') {
     return { status: 'closed-unmerged', detail: `PR #${pullRequest.number} was closed without merging` };
-  }
-  if (!sameSha(pullRequest.headSha, approvedRevision)) {
-    return {
-      status: 'stale-head',
-      currentHeadSha: pullRequest.headSha,
-      detail: `The PR head changed from approved revision ${approvedRevision} to ${pullRequest.headSha} before merge`,
-    };
   }
   const entry = snapshot.entry;
   if (!entry) {

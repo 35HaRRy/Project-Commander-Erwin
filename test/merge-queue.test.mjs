@@ -169,6 +169,16 @@ test('merge queue snapshots distinguish queued work, merged evidence, stale head
   assert.equal(stale.status, 'stale-head');
   assert.equal(stale.currentHeadSha, correctedHeadSha);
 
+  const mergedWithUnapprovedHead = evaluateMergeQueueSnapshot(snapshot({
+    pullRequest: {
+      ...snapshot().pullRequest,
+      headSha: correctedHeadSha,
+      state: 'MERGED', merged: true, mergedAt: '2026-12-16T00:06:00.000Z', mergeCommitSha,
+    },
+  }), headSha);
+  assert.equal(mergedWithUnapprovedHead.status, 'stale-head');
+  assert.equal(mergedWithUnapprovedHead.currentHeadSha, correctedHeadSha);
+
   const conflict = evaluateMergeQueueSnapshot(snapshot({
     pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true },
     entry: entry({ state: 'UNMERGEABLE' }),

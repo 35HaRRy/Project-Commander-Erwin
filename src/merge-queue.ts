@@ -207,10 +207,16 @@ export async function runNativeMergeQueueLoop(input: {
     if (reviewed.status !== 'approved') return { status: 'rejected', detail: reviewed.detail };
     const renewed = await input.renewApproval({ round: conflictRound, headSha: correction.headSha });
     if (renewed.status !== 'approved') return { status: 'rejected', detail: renewed.detail };
-    if (!sameSha(renewed.approvedRevision, correction.headSha)) {
+    if (!validSha(renewed.approvedRevision)) {
       return {
         status: 'blocked',
-        detail: `Renewed approval covers ${renewed.approvedRevision}, not corrected merge head ${correction.headSha}`,
+        detail: `Renewed approval did not bind a full corrected revision: ${renewed.approvedRevision ?? 'no revision'}`,
+      };
+    }
+    if (sameSha(renewed.approvedRevision, revision)) {
+      return {
+        status: 'blocked',
+        detail: `Renewed approval still covers the conflicted revision ${revision}; correction and review must produce a new head`,
       };
     }
     revision = renewed.approvedRevision;

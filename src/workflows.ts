@@ -852,7 +852,7 @@ async function runBudgetedStep(
             planning.triageOutcome?.routing.effort ?? 'medium',
           ),
           verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, planning),
-          renewApproval: async ({ headSha }) => {
+          renewApproval: async () => {
             const renewed = await runNativePrApprovalLoop(
               input,
               identity,
@@ -863,11 +863,8 @@ async function runBudgetedStep(
               evidenceBaseUrl,
             );
             if (renewed.status === 'rejected') return { status: 'rejected' as const, detail: renewed.detail };
-            if (renewed.approvedRevision !== headSha) {
-              return {
-                status: 'rejected' as const,
-                detail: `Renewed approval did not bind the corrected head ${headSha}; it approved ${renewed.approvedRevision ?? 'no revision'}`,
-              };
+            if (!renewed.approvedRevision) {
+              return { status: 'rejected' as const, detail: 'Renewed approval did not bind a corrected PR revision' };
             }
             return {
               status: 'approved' as const,

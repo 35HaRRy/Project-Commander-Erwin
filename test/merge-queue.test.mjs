@@ -4,6 +4,7 @@ import { test } from 'node:test';
 const run = { jiraKey: 'DEMO-21', run: 1, workflowId: 'lead/DEMO-21/1', executionId: '5f30e053-0127-4a4f-a7aa-b2ea7ce8f6e7' };
 const headSha = '0123456789abcdef0123456789abcdef01234567';
 const correctedHeadSha = '89abcdef0123456789abcdef0123456789abcdef';
+const followupHeadSha = 'cccccccccccccccccccccccccccccccccccccccc';
 const baseSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const mergeCommitSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const target = {
@@ -234,14 +235,14 @@ test('conflict recovery goes through implementation, CI, independent review and 
     },
     renewApproval: async () => {
       order.push('approval');
-      return { status: 'approved', approvedRevision: correctedHeadSha, approvedBy: 'U123456', detail: 'renewed' };
+      return { status: 'approved', approvedRevision: followupHeadSha, approvedBy: 'U123456', detail: 'renewed' };
     },
   });
 
   assert.equal(result.status, 'merged');
   assert.equal(result.mergeCommitSha, mergeCommitSha);
-  assert.deepEqual(order, [`merge:${headSha.slice(0, 4)}`, 'implement:1', 'ci+review', 'approval', `merge:${correctedHeadSha.slice(0, 4)}`]);
-  assert.deepEqual(mergeRevisions, [headSha, correctedHeadSha]);
+  assert.deepEqual(order, [`merge:${headSha.slice(0, 4)}`, 'implement:1', 'ci+review', 'approval', `merge:${followupHeadSha.slice(0, 4)}`]);
+  assert.deepEqual(mergeRevisions, [headSha, followupHeadSha]);
 
   const handoff = mergeConflictHandoff({
     target,

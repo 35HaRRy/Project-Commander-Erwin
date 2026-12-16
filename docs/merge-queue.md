@@ -33,8 +33,8 @@ An `UNMERGEABLE` queue entry is a new-code situation. The same Run returns to im
 
 1. CI verifies the corrected head;
 2. independent review approves it;
-3. the supervisor gives renewed human approval bound to that head;
-4. only then is the new approved head queued again.
+3. the supervisor gives renewed human approval bound to the current verified and reviewed head, including any follow-up fix produced while refreshing that evidence;
+4. only then is the newly approved head queued again.
 
 Repeated conflicts are bounded and then block the run for human attention rather than merging outside the queue.
 

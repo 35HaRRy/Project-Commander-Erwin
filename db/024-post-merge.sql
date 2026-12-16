@@ -22,5 +22,5 @@ CREATE TABLE post_merge_runs (
 CREATE UNIQUE INDEX post_merge_event_once ON post_merge_runs ((merge_event->>'eventId'));
 
 GRANT SELECT, INSERT ON post_merge_runs TO event_writer;
-GRANT UPDATE (status, merge_event, deployment, metrics, documentation_changes, retro_proposals, links, summary, report_sha256, jira_sync, detail, updated_at) ON post_merge_runs TO event_writer;
+GRANT UPDATE (status, jira_sync, detail, updated_at) ON post_merge_runs TO event_writer;
 GRANT SELECT ON post_merge_runs TO control_writer;

@@ -16,7 +16,7 @@ Stage 1 closes a merged Task through two durable activities after the native mer
 - documentation changes under `docs/` or `README*`;
 - retro proposals, including stored agent Task proposals and CI/review rework observations.
 
-The rendered report is stored before any Jira write. `GET /runs/:jiraKey/:run/post-merge` exposes the durable record and report hash.
+The rendered report is stored before any Jira write. Report evidence, merge identity, metrics and links are immutable after that first durable write; close retries may update only close status, Jira synchronization state and detail. `GET /runs/:jiraKey/:run/post-merge` exposes the durable record and report hash.
 
 ## Deployment rule
 

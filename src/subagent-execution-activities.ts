@@ -3,11 +3,9 @@ import type { Pool } from 'pg';
 import type { RunIdentity, RunKey } from './contracts';
 import { recordOutcome, recordStart } from './events';
 import type { SubagentExecutionSchedule, SubagentPlanSubtask, SubagentScheduleItem } from './subagent-execution';
-import { buildSubagentExecutionSchedule } from './subagent-execution';
+import { buildSubagentExecutionSchedule, subagentActivityMaximumAttempts } from './subagent-execution';
 import type { SubagentExecutionStore } from './subagent-execution-store';
 import { pgSubagentExecutionStore } from './subagent-execution-store';
-
-export const subagentActivityMaximumAttempts = 3;
 
 export interface SubagentProducedPlanInput {
   record: {
@@ -124,8 +122,8 @@ export function createSubagentExecutionActivityLogic(
       const child = await store.readChild(run, item.id);
       if (!child) throw ApplicationFailure.nonRetryable(`Subagent child '${item.id}' has no implementation evidence`, 'SubagentChildEvidenceMissing');
       if (!item.requiresReview) throw ApplicationFailure.nonRetryable(`Subagent child '${item.id}' does not require review`, 'SubagentReviewNotRequired');
-      if (child.reviewStatus === 'approved') {
-        return { status: 'approved' as const, detail: child.detail ?? `Subtask '${item.id}' review already approved` };
+      if (child.reviewStatus === 'approved' || child.reviewStatus === 'rejected') {
+        return { status: child.reviewStatus, detail: child.detail ?? `Subtask '${item.id}' review already ${child.reviewStatus}` };
       }
       if (child.status !== 'implemented') {
         throw ApplicationFailure.nonRetryable(`Subagent child '${item.id}' must be implemented before review`, 'SubagentReviewOrderInvalid');

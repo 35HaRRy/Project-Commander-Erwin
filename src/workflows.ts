@@ -19,7 +19,7 @@ import type { NativeImplementationResult } from './implementation';
 import { triageTaskForScheduledFiles } from './scheduler-scope';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
 import { resolvePrApprovalMergeReadiness } from './pr-approval';
-import { groupSubtasks, subagentWorkflowId, type SubagentScheduleItem } from './subagent-execution';
+import { groupSubtasks, subagentActivityMaximumAttempts, subagentWorkflowId, type SubagentScheduleItem } from './subagent-execution';
 
 const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -54,7 +54,7 @@ const {
 } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '10 minutes',
   heartbeatTimeout: '30 seconds',
-  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+  retry: { initialInterval: '1 second', maximumAttempts: subagentActivityMaximumAttempts },
 });
 
 const { runSimulatedVerification, verifyNativeChange } = proxyActivities<ReturnType<typeof createActivities>>({

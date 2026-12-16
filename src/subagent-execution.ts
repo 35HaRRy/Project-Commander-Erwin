@@ -29,6 +29,8 @@ export interface SubagentExecutionSchedule {
 
 const maximumSubtasks = 100;
 
+export const subagentActivityMaximumAttempts = 3;
+
 function normalizePath(path: string): string {
   return path.trim().replace(/^\.\/+/, '').replace(/\/+$/, '');
 }

@@ -290,6 +290,12 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
       affectedPaths: ['src/payments/webhook.ts'],
       workType: 'standard-feature',
     },
+    plan: {
+      subtasks: [
+        { id: 'risk-webhook', files: ['src/payments/webhook.ts'] },
+        { id: 'risk-audit', files: ['src/payments/audit.ts'] },
+      ],
+    },
   });
   state = await until(() => json(fake), (row) => row.deliveries.length >= 8);
   const planDelivery = state.deliveries.at(-1);
@@ -341,6 +347,15 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   assert.equal(nativeImplementation.status, 404, 'risky subagent-driven work must not enter the native Implementer path');
   const riskTriage = await json(`${api}/runs/RISK-11/1/triage`);
   assert.equal(riskTriage.decisions.at(-1).outcome.mode, 'subagent-driven');
+  const riskSubagentResponse = await fetch(`${api}/runs/RISK-11/1/subagent-execution`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(riskSubagentResponse.status, 200);
+  const riskSubagent = await riskSubagentResponse.json();
+  assert.equal(riskSubagent.status, 'succeeded');
+  assert.equal(riskSubagent.children.length, 2);
+  assert.equal(riskSubagent.children.every(({ requiresReview }) => requiresReview === true), true);
+  assert.equal(riskSubagent.children.every(({ reviewStatus }) => reviewStatus === 'approved'), true);
+  assert.equal(riskSubagent.children.every(({ status }) => status === 'succeeded'), true);
+  assert.ok(riskSubagent.reasons.some((reason) => /risk-labelled/i.test(reason)));
   const ordinaryAcceptanceTests = await fetch(`${api}/runs/CLARIFY-2/1/acceptance-tests`, { signal: AbortSignal.timeout(5_000) });
   assert.equal(ordinaryAcceptanceTests.status, 404, 'ordinary Tasks must stay on the standard path without the risk-only Test writer');
 

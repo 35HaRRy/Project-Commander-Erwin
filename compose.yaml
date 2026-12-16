@@ -27,6 +27,7 @@ services:
       - ./db/011-subscription-accounts.sql:/docker-entrypoint-initdb.d/011-subscription-accounts.sql:ro
       - ./db/012-verification-loop.sql:/docker-entrypoint-initdb.d/012-verification-loop.sql:ro
       - ./db/014-agent-assignments.sql:/docker-entrypoint-initdb.d/014-agent-assignments.sql:ro
+      - ./db/020-subagent-execution.sql:/docker-entrypoint-initdb.d/020-subagent-execution.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s

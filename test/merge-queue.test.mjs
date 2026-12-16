@@ -86,6 +86,9 @@ function githubFixture(scenario, capture = { graphql: [], rest: [] }) {
     if (path === '/graphql' || path === '/api/graphql') {
       const body = JSON.parse(init.body);
       capture.graphql.push(body);
+      if (String(body.query).includes('dequeuePullRequest')) {
+        return jsonResponse({ data: { dequeuePullRequest: { mergeQueueEntry: { id: 'MQUE_entry', state: 'QUEUED' } } } });
+      }
       if (String(body.query).includes('enqueuePullRequest')) {
         return jsonResponse({ data: { enqueuePullRequest: { mergeQueueEntry: {
           id: 'MQUE_entry', state: 'QUEUED', position: 1, enqueuedAt: '2026-12-16T00:00:00.000Z',
@@ -393,6 +396,16 @@ test('enqueuePullRequest pins the approved head and never calls a direct merge e
   assert.ok(!capture.rest.some(({ path, method }) => method !== 'GET' || path.endsWith('/merge')));
 });
 
+test('dequeuePullRequest targets the pull request node id', async () => {
+  const { githubMergeQueueProvider } = await import('../dist/github-merge-queue.js');
+  const capture = { graphql: [], rest: [] };
+  const provider = githubMergeQueueProvider(githubConfig, { fetchFn: githubFixture('native', capture) });
+  await provider.dequeuePullRequest({ pullRequestNodeId: 'PR_42', clientMutationId: 'pc-erwin-DEMO-21-1-cancel' });
+  const mutation = capture.graphql.find((call) => String(call.query).includes('dequeuePullRequest'));
+  assert.equal(mutation.variables.input.id, 'PR_42');
+  assert.equal(mutation.variables.input.clientMutationId, 'pc-erwin-DEMO-21-1-cancel');
+});
+
 test('the merge queue store persists evidence and merge identity', async () => {
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
   const store = inMemoryMergeQueueStore();
@@ -657,6 +670,101 @@ test('conflict correction merges the retargeted PR base branch', async (t) => {
   );
   assert.equal(result.status, 'corrected');
   assert.equal(inputs[0].mergeTargetBranch.branch, 'release');
+});
+
+test('Run cancellation dequeues the approved PR and reconciles uncertain dequeue responses', async (t) => {
+  const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
+  const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
+  const approvalStore = inMemoryPrApprovalStore();
+  const mergeQueueStore = inMemoryMergeQueueStore();
+  await mergeQueueStore.save(run, {
+    status: 'queued',
+    currentRound: 1,
+    target,
+    protection: nativeInspection().protection,
+    attempts: [],
+    approvedRevision: headSha,
+    approvedBy: 'U123456',
+    mergedRevision: null,
+    mergeCommitSha: null,
+    detail: 'queued',
+  });
+  const calls = { dequeue: 0, reads: 0 };
+  let queued = true;
+  const provider = {
+    async inspectTarget() { return nativeInspection(); },
+    async readPullRequest() {
+      calls.reads += 1;
+      return queued
+        ? snapshot({ pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true }, entry: entry({ state: 'AWAITING_CHECKS' }) })
+        : snapshot();
+    },
+    async enqueuePullRequest() { return entry({ state: 'QUEUED' }); },
+    async dequeuePullRequest() {
+      calls.dequeue += 1;
+      if (calls.dequeue === 1) {
+        queued = false;
+        throw Object.assign(new Error('socket closed after dequeue'), { code: 'ECONNRESET' });
+      }
+      queued = false;
+    },
+  };
+  const activities = createMergeQueueActivities(null, { github: githubConfig }, {
+    provider,
+    approvalStore,
+    mergeQueueStore,
+    sleep: async () => {},
+  });
+  t.after(() => activities.close?.());
+  const result = await activities.cancelNativeMergeQueue(run);
+  assert.equal(result.status, 'dequeued');
+  assert.equal(calls.dequeue, 1);
+  const record = await mergeQueueStore.read(run);
+  assert.equal(record.status, 'blocked');
+  assert.match(record.detail, /cancel|dequeue/i);
+});
+
+test('Run cancellation does not dequeue after GitHub already merged the PR', async (t) => {
+  const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
+  const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
+  const mergeQueueStore = inMemoryMergeQueueStore();
+  await mergeQueueStore.save(run, {
+    status: 'merging',
+    currentRound: 1,
+    target,
+    protection: nativeInspection().protection,
+    attempts: [],
+    approvedRevision: headSha,
+    approvedBy: 'U123456',
+    mergedRevision: null,
+    mergeCommitSha: null,
+    detail: 'merging',
+  });
+  const provider = {
+    async inspectTarget() { return nativeInspection(); },
+    async readPullRequest() {
+      return snapshot({
+        pullRequest: {
+          ...snapshot().pullRequest,
+          state: 'MERGED', merged: true, mergedAt: '2026-12-16T00:05:00.000Z', mergeCommitSha,
+        },
+      });
+    },
+    async enqueuePullRequest() { return entry({ state: 'QUEUED' }); },
+    async dequeuePullRequest() { throw new Error('dequeue must not be called'); },
+  };
+  const activities = createMergeQueueActivities(null, { github: githubConfig }, {
+    provider,
+    approvalStore: inMemoryPrApprovalStore(),
+    mergeQueueStore,
+    sleep: async () => {},
+  });
+  t.after(() => activities.close?.());
+  const result = await activities.cancelNativeMergeQueue(run);
+  assert.equal(result.status, 'already-merged');
+  assert.equal((await mergeQueueStore.read(run)).status, 'merged');
 });
 
 test('the merge activity reports conflicts and never enqueues a stale approved head', async (t) => {

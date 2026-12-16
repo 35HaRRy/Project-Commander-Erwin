@@ -38,10 +38,18 @@ An `UNMERGEABLE` queue entry is a new-code situation. The same Run returns to im
 
 Repeated conflicts are bounded and then block the run for human attention rather than merging outside the queue.
 
+GitHub also removes a pull request from the queue when merge-group checks fail, time out or no longer satisfy branch requirements. When an entry disappears before merge, the worker treats the combined result as a correction case rather than queueing the unchanged approved head again.
+
+The target branch is the pull request's current `baseRefName`, not merely the configured default branch. Retargeted pull requests therefore use the protection and merge queue of the branch they will actually merge into, and conflict correction merges that same target branch.
+
+## Cancellation
+
+Run cancellation reconciliation reads the current pull request before cleanup. If the approved head is still queued or merging, cleanup calls GitHub `dequeuePullRequest` and rereads the result before completing cancellation. An uncertain dequeue response is reconciled the same way as an uncertain enqueue response, so a lost response does not produce a duplicate mutation. If GitHub already merged the pull request, the merge evidence is preserved and cancellation cannot undo it.
+
 ## Fixture verification
 
 For an existing PostgreSQL volume, apply `db/021-merge-queue.sql` before starting the API; fresh Compose volumes run it through initdb.
 
-`npm run test:merge-queue` uses local GitHub API fixtures. It verifies capability/protection classification, exact-head enqueueing, combined-check waiting states, merged evidence, conflict recovery order, stale-head rejection and uncertain-enqueue reconciliation. It does not use a real merge queue or real credentials.
+`npm run test:merge-queue` uses local GitHub API fixtures. It verifies capability/protection classification, exact-head enqueueing, combined-check waiting states, merged evidence, conflict recovery order, stale-head rejection, retargeted-base handling, queue removal recovery, cancellation dequeueing and uncertain-enqueue/dequeue reconciliation. It does not use a real merge queue or real credentials.
 
 Repositories that use this pilot must run their required CI workflow on `merge_group` events as well as pull requests. This repository's CI workflow includes that trigger.

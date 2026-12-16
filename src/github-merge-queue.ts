@@ -374,6 +374,22 @@ export function githubMergeQueueProvider(
       return snapshotFrom(data, target.number);
     },
 
+    async dequeuePullRequest(input: {
+      pullRequestNodeId: string;
+      clientMutationId: string;
+    }): Promise<void> {
+      await requestGraphql(`mutation ($input: DequeuePullRequestInput!) {
+        dequeuePullRequest(input: $input) {
+          mergeQueueEntry { id state }
+        }
+      }`, {
+        input: {
+          id: input.pullRequestNodeId,
+          clientMutationId: input.clientMutationId,
+        },
+      });
+    },
+
     async enqueuePullRequest(input: {
       pullRequestNodeId: string;
       expectedHeadSha: string;

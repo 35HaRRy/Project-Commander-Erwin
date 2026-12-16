@@ -32,11 +32,18 @@ export interface MergeQueueProvider {
     expectedHeadSha: string;
     clientMutationId: string;
   }): Promise<MergeQueueEntrySnapshot>;
+  dequeuePullRequest(input: {
+    pullRequestNodeId: string;
+    clientMutationId: string;
+  }): Promise<void>;
 }
 
 export type MergeNativeApprovedPrResult =
   | { status: 'merged'; detail: string; mergeCommitSha: string | null; mergedAt: string | null; record: MergeQueueLoopRecord }
   | { status: 'conflict' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string; record?: MergeQueueLoopRecord };
+
+export type CancelNativeMergeQueueResult =
+  | { status: 'dequeued' | 'not-queued' | 'already-merged' | 'already-terminal' | 'unavailable'; detail: string };
 
 export type CorrectMergeQueueConflictResult =
   | { status: 'corrected'; headSha: string; detail: string }
@@ -98,6 +105,10 @@ function sameSha(left: string, right: string): boolean {
   return left.toLowerCase() === right.toLowerCase();
 }
 
+function entryFromEvaluation(evaluation: ReturnType<typeof evaluateMergeQueueSnapshot>): MergeQueueEntrySnapshot | null {
+  return 'entry' in evaluation ? evaluation.entry : null;
+}
+
 function clientMutationId(run: RunIdentity, revision: string): string {
   return `pc-erwin-${run.jiraKey}-${run.run}-${revision.slice(0, 12)}`.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 120);
 }
@@ -141,6 +152,80 @@ export function createMergeQueueActivities(
   }
 
   return {
+    async cancelNativeMergeQueue(run: RunIdentity): Promise<CancelNativeMergeQueueResult> {
+      const github = implementationConfig.github;
+      if (!github) return { status: 'unavailable', detail: 'GitHub merge queue is not configured' };
+      const existing = await mergeQueueStore.read(run);
+      if (!existing) return { status: 'not-queued', detail: 'No native merge queue record exists for the cancelled Run' };
+      if (!['queued', 'merging'].includes(existing.status)) {
+        return { status: 'already-terminal', detail: `Native merge queue state is already ${existing.status}` };
+      }
+      const provider = options.provider ?? githubMergeQueueProvider(github);
+      const firstSnapshot = await provider.readPullRequest(existing.target);
+      let evaluation = evaluateMergeQueueSnapshot(firstSnapshot, existing.approvedRevision);
+      const saveTerminal = async (status: 'merged' | 'blocked' | 'failed', detail: string, merged = false) => {
+        const next = {
+          ...existing,
+          status,
+          detail,
+          ...(merged ? { mergedRevision: existing.approvedRevision } : {}),
+        };
+        if (merged && evaluation.status === 'merged') next.mergeCommitSha = evaluation.mergeCommitSha;
+        await mergeQueueStore.save(run, next);
+      };
+      if (evaluation.status === 'merged') {
+        const detail = `${evaluation.detail}; Run cancellation arrived after GitHub merged the approved revision`;
+        await saveTerminal('merged', detail, true);
+        return { status: 'already-merged', detail };
+      }
+      if (evaluation.status === 'stale-head' || evaluation.status === 'closed-unmerged') {
+        const detail = `Run cancellation reconciliation stopped queue cleanup: ${evaluation.detail}`;
+        await saveTerminal('failed', detail);
+        return { status: 'already-terminal', detail };
+      }
+      if (evaluation.status === 'uncertain') {
+        throw new Error(`Run cancellation could not reconcile the native merge queue entry: ${evaluation.detail}`);
+      }
+      const activeEntry = entryFromEvaluation(evaluation);
+      const finishDequeued = async (reconciled: boolean) => {
+        const detail = `Run cancellation removed approved revision ${existing.approvedRevision} from the native GitHub merge queue${reconciled ? ' after reconciling an uncertain dequeue response' : ''}; any retry requires fresh approval`;
+        await saveTerminal('blocked', detail);
+        return { status: 'dequeued' as const, detail };
+      };
+      if (!activeEntry) {
+        const detail = 'Run cancellation reconciliation found no active native merge queue entry';
+        await saveTerminal('blocked', detail);
+        return { status: 'not-queued', detail };
+      }
+      try {
+        await provider.dequeuePullRequest({
+          pullRequestNodeId: firstSnapshot.pullRequest.nodeId,
+          clientMutationId: `${clientMutationId(run, existing.approvedRevision)}-cancel`.slice(0, 120),
+        });
+      } catch (error) {
+        const recovered = evaluateMergeQueueSnapshot(await provider.readPullRequest(existing.target), existing.approvedRevision);
+        if (recovered.status === 'merged') {
+          evaluation = recovered;
+          const detail = `${recovered.detail}; Run cancellation arrived after GitHub merged the approved revision`;
+          await saveTerminal('merged', detail, true);
+          return { status: 'already-merged', detail };
+        }
+        if (!entryFromEvaluation(recovered)) return finishDequeued(true);
+        throw error;
+      }
+      const confirmed = evaluateMergeQueueSnapshot(await provider.readPullRequest(existing.target), existing.approvedRevision);
+      if (confirmed.status === 'merged') {
+        evaluation = confirmed;
+        const detail = `${confirmed.detail}; Run cancellation arrived after GitHub merged the approved revision`;
+        await saveTerminal('merged', detail, true);
+        return { status: 'already-merged', detail };
+      }
+      if (entryFromEvaluation(confirmed)) {
+        throw new Error('GitHub dequeuePullRequest completed but the approved PR remains in the native merge queue');
+      }
+      return finishDequeued(false);
+    },
+
     async mergeNativeApprovedPr(run: RunIdentity, index: number, expectedRevision?: string, conflictRound = 0): Promise<MergeNativeApprovedPrResult> {
       if (pool && recordEvents) await recordStart(pool, run, index, 'merge-and-deploy', false);
       const github = implementationConfig.github;

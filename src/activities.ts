@@ -97,13 +97,14 @@ export function createActivities(
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
   const subagentExecutionStore = pgSubagentExecutionStore(pool);
+  const mergeQueueActivities = createMergeQueueActivities(pool, implementationConfig);
   return {
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
       artifactRegistrar: (artifact) => cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail),
     }),
     ...createVerificationActivities(pool, implementationConfig),
-    ...createMergeQueueActivities(pool, implementationConfig),
+    ...mergeQueueActivities,
     async pinRunAssignments(run: RunIdentity, task?: SimulatedTaskInput) {
       try {
         await pinRunAgentAssignments(pool, { jiraKey: run.jiraKey, run: run.run, task });
@@ -122,6 +123,7 @@ export function createActivities(
       scenario: 'success' | 'fail' | 'retry' = 'success',
     ) {
       const record = await cancellationStore.completeCancellation(run);
+      const mergeQueueCancellation = await mergeQueueActivities.cancelNativeMergeQueue(run);
       const cancelledSubagentExecution = await subagentExecutionStore.cancelRun(
         run,
         `Run cancelled by ${record.actor} during ${step}; incomplete subagent children did not finish`,
@@ -143,8 +145,12 @@ export function createActivities(
           terminalOutcome: 'failed',
         });
       }
+      const mergeQueueCleanupDetail = ['dequeued', 'already-merged'].includes(mergeQueueCancellation.status)
+        ? ` Native merge queue cleanup: ${mergeQueueCancellation.detail}`
+        : '';
       const detail = `Run cancelled by ${record.actor} during ${step}; artifact cleanup preserved evidence `
-        + `(${record.cleanup.cleanedCount ?? 0} cleaned, ${record.cleanup.markedCount ?? 0} marked).`;
+        + `(${record.cleanup.cleanedCount ?? 0} cleaned, ${record.cleanup.markedCount ?? 0} marked).`
+        + mergeQueueCleanupDetail;
       await recordCancellationOutcome(pool, run, index, step, detail);
       return record;
     },

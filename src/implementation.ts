@@ -712,7 +712,8 @@ async function commitImplementation(
     );
   }
   const staged = await git(workspace, ['diff', '--cached', '--quiet', '--']);
-  if (staged.code !== 0) {
+  const completingMerge = mergeInProgress.code === 0 && Boolean(mergeInProgress.stdout.trim());
+  if (completingMerge || staged.code !== 0) {
     const commit = await git(workspace, ['commit', '-m', `Implement ${jiraKey} pilot task`]);
     if (commit.code !== 0) {
       throw new ImplementationError(`Could not commit the implementation: ${commit.stderr.trim() || commit.stdout.trim()}`);

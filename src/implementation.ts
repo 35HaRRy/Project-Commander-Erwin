@@ -317,7 +317,7 @@ async function mergeTargetIntoWorkspace(
     );
   }
   if (!mergeInProgress) {
-    await gitOutput(workspace, ['checkout', branch], 'Could not check out the implementation branch before merging the target branch');
+    await gitOutput(workspace, ['checkout', '-B', branch], 'Could not check out the implementation branch before merging the target branch');
     const alreadyMerged = await git(workspace, ['merge-base', '--is-ancestor', targetSha, 'HEAD']);
     if (alreadyMerged.code === 0) return;
     const dirty = await git(workspace, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);

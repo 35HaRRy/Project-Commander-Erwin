@@ -24,8 +24,10 @@ export function postMergeActivityConfig(
     || (JIRA_CLOUD_ID && !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(JIRA_CLOUD_ID))) {
     throw new Error('Jira post-merge close requires JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN and a valid optional JIRA_CLOUD_ID.');
   }
+  const baseUrl = validHttpUrl(JIRA_BASE_URL, 'JIRA_BASE_URL');
+  if (!baseUrl.startsWith('https://')) throw new Error('JIRA_BASE_URL must use HTTPS so post-merge credentials are never sent in plaintext.');
   config.jira = {
-    baseUrl: validHttpUrl(JIRA_BASE_URL, 'JIRA_BASE_URL'),
+    baseUrl,
     authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'),
     ...(JIRA_CLOUD_ID ? { cloudId: JIRA_CLOUD_ID } : {}),
   };

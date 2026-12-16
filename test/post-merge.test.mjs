@@ -557,3 +557,29 @@ test('post-merge evidence rejects a confirmed PR merge that does not match the a
   assert.equal(await fixture.postMergeStore.read(run), null);
   assert.equal(fixture.calls.files, 0);
 });
+
+test('the Jira post-merge client does not retry permanent HTTP rejections', async () => {
+  const { jiraPostMergeClient } = await import('../dist/github-post-merge.js');
+  const client = jiraPostMergeClient({
+    baseUrl: 'https://jira.example.test',
+    authorization: 'Basic fixture',
+  }, async () => Response.json({ message: 'forbidden' }, { status: 403 }));
+  const error = await client.closeRun({
+    run,
+    outcome: 'merged',
+    summary: 'summary',
+    summaryUrl: 'https://erwin.example.test/summary',
+    reportSha256: 'c'.repeat(64),
+  }).catch((caught) => caught);
+  assert.equal(error.nonRetryable, true);
+  assert.equal(error.type, 'JiraRequestRejected');
+});
+
+test('post-merge Jira configuration refuses plaintext credential transport', async () => {
+  const { postMergeActivityConfig } = await import('../dist/post-merge-config.js');
+  assert.throws(() => postMergeActivityConfig({
+    JIRA_BASE_URL: 'http://jira.example.test',
+    JIRA_EMAIL: 'owner@example.test',
+    JIRA_API_TOKEN: 'synthetic-token',
+  }), /https/i);
+});

@@ -1,3 +1,4 @@
+import { ApplicationFailure } from '@temporalio/activity';
 import type { ImplementationGitHubConfig } from './implementation';
 import type { RunIdentity } from './contracts';
 
@@ -202,7 +203,17 @@ export function jiraPostMergeClient(
     } catch (error) {
       throw new Error(`Jira request failed before a response was received: ${error instanceof Error ? error.message : String(error)}`);
     }
-    if (!response.ok) throw new Error(`Jira request failed (HTTP ${response.status})`);
+    if (!response.ok) {
+      const message = `Jira request failed (HTTP ${response.status})`;
+      if ([408, 429].includes(response.status) || response.status >= 500) {
+        const seconds = Number(response.headers.get('retry-after'));
+        if (Number.isFinite(seconds) && seconds > 0) {
+          throw ApplicationFailure.create({ message, nextRetryDelay: seconds * 1000 });
+        }
+        throw new Error(message);
+      }
+      throw ApplicationFailure.nonRetryable(message, 'JiraRequestRejected');
+    }
     if (response.status === 204) return null;
     const contentType = response.headers.get('content-type') ?? '';
     return contentType.includes('json') ? response.json() : null;

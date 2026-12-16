@@ -620,9 +620,9 @@ async function runBudgetedStep(
   subagentChildWorkflowsEnabled: boolean,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
+  postMergeCloseEnabled: boolean,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
-  const postMergeCloseEnabled = patched('post-merge-close');
   const budgetReservation = await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry);
   try {
     if (prApprovalEnabled && step === 'human-approval' && planning.implementation?.pullRequest) {
@@ -987,6 +987,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const planning: PlanningState = {};
   const prApprovalEnabled = patched('pr-approval-loop');
   const subagentChildWorkflowsEnabled = patched('subagent-child-workflows');
+  const postMergeCloseEnabled = patched('post-merge-close');
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
@@ -1000,7 +1001,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       currentStepNumber = stepNumber;
       currentStep = step;
       const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl)
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl, postMergeCloseEnabled)
         : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;

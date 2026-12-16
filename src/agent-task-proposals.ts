@@ -422,7 +422,7 @@ export function createJiraAgentTaskClient(config: {
         return { status: issue.fields?.status?.name ?? '', labels };
       };
       let state = await read();
-      const activatedStatuses = new Set(['Ready', 'In Progress', 'Waiting', 'Blocked', 'Done', 'Cancelled']);
+      const activatedStatuses = new Set(['In Progress', 'Waiting', 'Blocked', 'Done', 'Cancelled']);
       if (enforceInactive && state.status !== 'Awaiting Human' && state.labels.includes('disengaged') && !activatedStatuses.has(state.status)) {
         const transitions = await request<{ transitions?: { id: string; to?: { name?: string } }[] }>(
           `/rest/api/3/issue/${encodeURIComponent(key)}/transitions`,

@@ -2,9 +2,10 @@ FROM node:24-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
-COPY tsconfig.json ./
+COPY tsconfig.json tsconfig.dashboard.json vite.config.ts ./
+COPY dashboard ./dashboard
 COPY src ./src
-RUN npm run build && npm prune --omit=dev
+RUN npm run build && npm run build:dashboard && npm prune --omit=dev
 
 FROM node:24-bookworm-slim
 WORKDIR /app
@@ -14,6 +15,7 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+COPY --from=build /app/dashboard/dist ./dashboard/dist
 COPY db ./db
 RUN mkdir -p /backups && chown node:node /backups
 USER node

@@ -42,6 +42,7 @@ Development follows a vertical-slice principle: **start with a single task, end-
 - [Clarity gate and Task planning](docs/clarity-task-planning.md) — readiness decisions, Slack grilling, constrained Claude Code plans and risk plan approval.
 - [Acceptance Test writer](docs/acceptance-test-writer.md) — exact-revision approval, scoped independent tests, immutable failing evidence and risk-only lifecycle ordering.
 - [Native implementation pilot](docs/native-implementation.md) — red/green TDD checkpoints, role permissions, dependency approval, budget settlement and traceable PR evidence.
+- [Subagent child execution](docs/subagent-execution.md) — Temporal child workflow scheduling, independent retries, write serialization, risky subtask review and parent-budget evidence.
 - [CI verification loop](docs/verification-loop.md) — stale-result filtering, transient retries, same-Run correction handoffs, effort escalation and three-round Blocked evidence.
 - [Resolve agent assignments](docs/agent-assignments.md) — executable decision-table assignments, project inheritance, verified PR approval, Run pinning and pinned agent execution.
 - [Project Brief](docs/PC%20Erwin.md) — full scope, architecture, task lifecycle, roles, routing, budget, memory, and operations.

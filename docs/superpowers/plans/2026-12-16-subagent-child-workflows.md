@@ -45,11 +45,11 @@
 - Types: `SubagentScheduleItem`, `SubagentExecutionSchedule`, `SubagentExecutionRunRecord`, `SubagentChildRunRecord`.
 - Store methods: `startRun`, `markChildStarted`, `finishChildImplementation`, `finishChildReview`, `finishRun`, `readRun`, `readLatestRun`.
 
-- [ ] **Step 1: Write failing tests for independent grouping, overlap serialization, dependency ordering, positive bounded budget allocation, and in-memory store immutability/retry evidence**
-- [ ] **Step 2: Run `npm run build && node --test test/subagent-execution.test.mjs` and verify failure because the modules do not exist**
-- [ ] **Step 3: Implement the deterministic schedule builder, in-memory store, PostgreSQL store and migration**
-- [ ] **Step 4: Run focused tests and verify pass**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing tests for independent grouping, overlap serialization, dependency ordering, positive bounded budget allocation, and in-memory store immutability/retry evidence**
+- [x] **Step 2: Run `npm run build && node --test test/subagent-execution.test.mjs` and verify failure because the modules do not exist**
+- [x] **Step 3: Implement the deterministic schedule builder, in-memory store, PostgreSQL store and migration**
+- [x] **Step 4: Run focused tests and verify pass**
+- [x] **Step 5: Commit**
 
 ### Task 2: Temporal child workflow and Lead orchestration
 
@@ -65,11 +65,11 @@
 - Produces: `subagentImplementation` child workflow; activities `prepareSubagentExecution`, `executeSubagentChild`, `reviewSubagentChild`, `finishSubagentExecution`.
 - Simulation fixture: optional `subagent.transientFailureSubtaskId` causes exactly one first-attempt transient child activity failure for local verification.
 
-- [ ] **Step 1: Write failing tests proving risky children require review and a transient child activity failure is independently retried**
-- [ ] **Step 2: Run focused tests and verify failure**
-- [ ] **Step 3: Implement activities, child workflow, parent group orchestration, failure completion, and implement-step budget use**
-- [ ] **Step 4: Run focused tests and verify pass**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing tests proving risky children require review and a transient child activity failure is independently retried**
+- [x] **Step 2: Run focused tests and verify failure**
+- [x] **Step 3: Implement activities, child workflow, parent group orchestration, failure completion, and implement-step budget use**
+- [x] **Step 4: Run focused tests and verify pass**
+- [x] **Step 5: Commit**
 
 ### Task 3: Evidence endpoint and lifecycle verification
 
@@ -84,11 +84,11 @@
 - Produces: `GET /runs/:jiraKey/:run/subagent-execution` returning run plus children or 404.
 - Existing timeline endpoints remain unchanged except implement/independent-review detail text where needed.
 
-- [ ] **Step 1: Write failing Compose assertions for three independent children, transient retry attempts, separate-context mode, serialized overlapping writes, native shared-state mode, and final-review-before-human-approval in both modes**
-- [ ] **Step 2: Run focused tests and verify failure**
-- [ ] **Step 3: Implement the endpoint, migration mount, and independent-review detail evidence**
-- [ ] **Step 4: Run unit and Compose lifecycle tests, fixing integration failures**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing Compose assertions for three independent children, transient retry attempts, separate-context mode, serialized overlapping writes, native shared-state mode, and final-review-before-human-approval in both modes**
+- [x] **Step 2: Run focused tests and verify failure**
+- [x] **Step 3: Implement the endpoint, migration mount, and independent-review detail evidence**
+- [x] **Step 4: Run unit and Compose lifecycle tests, fixing integration failures**
+- [x] **Step 5: Commit**
 
 ### Task 4: Documentation, verification, review and PR
 

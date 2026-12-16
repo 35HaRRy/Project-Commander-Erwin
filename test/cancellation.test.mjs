@@ -389,6 +389,45 @@ test('kill switch does not require recovery for a Run already ended by rejection
   assert.equal(followup.status, 202, JSON.stringify(followup.body));
 });
 
+
+test('subagent preparation committed after cancellation starts with terminal evidence', async () => {
+  const jiraKey = `PREPC-${suffix}`;
+  const workflowId = `lead/${jiraKey}/1`;
+  const executionId = randomUUID();
+  psql(`INSERT INTO run_cancellations (jira_key, run, workflow_id, execution_id, actor, reason, scope) VALUES
+    ('${jiraKey}', 1, '${workflowId}', '${executionId}', 'operator@example.com', 'cancelled during preparation', 'run')`);
+
+  const output = workerNode(`
+    import { Pool } from 'pg';
+    import { buildSubagentExecutionSchedule } from '/app/dist/subagent-execution.js';
+    import { pgSubagentExecutionStore } from '/app/dist/subagent-execution-store.js';
+    const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+    const run = { jiraKey: '${jiraKey}', run: 1, workflowId: '${workflowId}', executionId: '${executionId}' };
+    const schedule = buildSubagentExecutionSchedule([
+      { id: 'first', files: ['src/first.ts'] },
+      { id: 'second', files: ['src/second.ts'] },
+    ], 20_000, false);
+    const store = pgSubagentExecutionStore(pool);
+    const record = await store.startRun(run, {
+      mode: 'subagent-driven', reasons: ['independent subtasks'], schedule,
+    });
+    console.log(JSON.stringify({
+      status: record.status,
+      detail: record.detail,
+      childStatuses: record.children.map(({ status }) => status),
+      childDetails: record.children.map(({ detail }) => detail),
+      completed: record.completedAt !== null && record.children.every(({ completedAt }) => completedAt !== null),
+    }));
+    await pool.end();
+  `);
+  const record = JSON.parse(output);
+  assert.equal(record.status, 'failed');
+  assert.match(record.detail, /operator@example\.com/);
+  assert.deepEqual(record.childStatuses, ['failed', 'failed']);
+  assert.equal(record.childDetails.every((detail) => detail === record.detail), true);
+  assert.equal(record.completed, true);
+});
+
 test('cancellation cleanup retry does not duplicate a terminal event for the next step', async () => {
   const jiraKey = `RETRYC-${suffix}`;
   const workflowId = `lead/${jiraKey}/1`;

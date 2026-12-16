@@ -181,6 +181,11 @@ function finishReview(child: SubagentChildRunRecord, input: FinishChildReviewInp
   child.status = input.status === 'approved' ? 'succeeded' : 'failed';
 }
 
+function cancellationBeforeStartDetail(actor: string): string {
+  const detail = `Run cancelled by ${actor} before subagent execution preparation completed`;
+  return detail.length <= 2000 ? detail : `${detail.slice(0, 1950)}… [truncated]`;
+}
+
 function cancelRecord(record: SubagentExecutionRunRecord, detail: string, now: string): void {
   if (record.status !== 'running') return;
   record.status = 'failed';
@@ -310,25 +315,37 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1), $2)', [run.jiraKey, run.run]);
+        const { rows: cancellations } = await client.query<{ actor: string }>(
+          'SELECT actor FROM run_cancellations WHERE jira_key = $1 AND run = $2',
+          [run.jiraKey, run.run],
+        );
+        const cancellationDetail = cancellations[0] ? cancellationBeforeStartDetail(cancellations[0].actor) : null;
+        const initialStatus = cancellationDetail ? 'failed' : 'running';
+        const initialChildStatus = cancellationDetail ? 'failed' : 'pending';
         await client.query(
           `INSERT INTO subagent_execution_runs
             (jira_key, run, workflow_id, execution_id, mode, reasons, parent_budget_micros,
-             total_estimated_cost_micros, schedule, status, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9::jsonb,'running',clock_timestamp())
+             total_estimated_cost_micros, schedule, status, detail, created_at, completed_at)
+           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9::jsonb,$10,$11,clock_timestamp(),
+             CASE WHEN $10 = 'failed' THEN clock_timestamp() ELSE NULL END)
            ON CONFLICT (jira_key, run) DO NOTHING`,
           [run.jiraKey, run.run, run.workflowId, run.executionId, input.mode, JSON.stringify(input.reasons),
-            input.schedule.parentBudgetMicros, input.schedule.totalEstimatedCostMicros, JSON.stringify(input.schedule)],
+            input.schedule.parentBudgetMicros, input.schedule.totalEstimatedCostMicros, JSON.stringify(input.schedule),
+            initialStatus, cancellationDetail],
         );
         for (const child of record.children) {
           await client.query(
             `INSERT INTO subagent_child_runs
               (jira_key, run, subtask_id, ordinal, group_number, files, module, depends_on,
-               needs_separate_context, write_keys, estimated_cost_micros, requires_review, review_status, status)
-             VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9,$10::jsonb,$11,$12,$13,'pending')
+               needs_separate_context, write_keys, estimated_cost_micros, requires_review, review_status, status,
+               detail, completed_at)
+             VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9,$10::jsonb,$11,$12,$13,$14,$15,
+               CASE WHEN $14 = 'failed' THEN clock_timestamp() ELSE NULL END)
              ON CONFLICT (jira_key, run, subtask_id) DO NOTHING`,
             [run.jiraKey, run.run, child.subtaskId, child.ordinal, child.group, JSON.stringify(child.files), child.module,
               JSON.stringify(child.dependsOn), child.needsSeparateContext, JSON.stringify(child.writeKeys),
-              child.estimatedCostMicros, child.requiresReview, child.reviewStatus],
+              child.estimatedCostMicros, child.requiresReview, child.reviewStatus, initialChildStatus, cancellationDetail],
           );
         }
         await client.query('COMMIT');

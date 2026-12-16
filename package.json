@@ -5,12 +5,11 @@
   "type": "commonjs",
   "engines": { "node": ">=24" },
   "scripts": {
-    "pretest": "npm run test:acceptance-tests",
     "build": "tsc",
-    "typecheck": "tsc --noEmit",
-    "lint": "eslint src test",
-    "pretest": "node test/fixtures/bootstrap-test-accounts.mjs",
-    "test": "npm run test:pilot && npm run test:triage && npm run test:subagent-execution && npm run test:budget && npm run test:acp-validation && npm run test:agent-assignments && npm run test:subscriptions && node --test test/agent-assignment-migration.test.mjs && node --test test/agent-execution.test.mjs test/github-approval.test.mjs && npm run test:isolated-build && npm run test:native-implementation && npm run test:verification && node --test test/native-compose.test.mjs && node --test test/jira-intake.test.mjs test/compose.test.mjs test/human-decision.test.mjs test/slack-decision.test.mjs test/clarity-planning.test.mjs test/claude-planner.test.mjs && npm run test:cancellation && npm run test:scheduler",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.dashboard.json",
+    "lint": "eslint src test dashboard/src vite.config.ts",
+    "pretest": "npm run test:acceptance-tests && node test/fixtures/bootstrap-test-accounts.mjs",
+    "test": "npm run test:pilot && npm run test:triage && npm run test:subagent-execution && npm run test:budget && npm run test:acp-validation && npm run test:agent-assignments && npm run test:subscriptions && node --test test/agent-assignment-migration.test.mjs && node --test test/agent-execution.test.mjs test/github-approval.test.mjs && npm run test:isolated-build && npm run test:native-implementation && npm run test:verification && node --test test/native-compose.test.mjs && node --test test/jira-intake.test.mjs test/compose.test.mjs test/human-decision.test.mjs test/slack-decision.test.mjs test/clarity-planning.test.mjs test/claude-planner.test.mjs && npm run test:cancellation && npm run test:scheduler && npm run test:dashboard && npm run test:dashboard-compose && npm run test:dashboard-visual",
     "test:pilot": "npm run build && node --test test/register-pilot.test.mjs test/project-lifecycle.test.mjs",
     "test:triage": "npm run build && node --test test/triage.test.mjs",
     "test:acp-validation": "npm run build && node --test test/acp-validation.test.mjs",
@@ -27,7 +26,13 @@
     "test:scheduler": "npm run build && node --test test/task-scheduler.test.mjs test/task-scheduler-compose.test.mjs",
     "test:verification": "npm run build && node --test test/verification.test.mjs",
     "test:review-approval": "npm run build && node --test test/independent-review.test.mjs test/pr-approval.test.mjs",
-    "test:subagent-execution": "npm run build && node --test test/subagent-execution.test.mjs"
+    "test:subagent-execution": "npm run build && node --test test/subagent-execution.test.mjs",
+    "build:dashboard": "vite build",
+    "dev:dashboard": "vite",
+    "test:dashboard": "npm run build && npm run build:dashboard && node --test test/dashboard-api.test.mjs test/dashboard-ui.test.mjs test/dashboard-static.test.mjs",
+    "test:dashboard-compose": "node --test test/dashboard-compose.test.mjs",
+    "capture:dashboard": "node scripts/capture-dashboard.mjs",
+    "test:dashboard-visual": "node --test test/dashboard-visual.test.mjs"
   },
   "dependencies": {
     "@temporalio/activity": "1.28.0",
@@ -35,13 +40,19 @@
     "@temporalio/worker": "1.28.0",
     "@temporalio/workflow": "1.28.0",
     "fastify": "5.12.9",
-    "pg": "8.23.1"
+    "pg": "8.23.1",
+    "react": "19.1.0",
+    "react-dom": "19.1.0"
   },
   "devDependencies": {
     "@types/node": "24.19.5",
     "@types/pg": "8.23.1",
+    "@types/react": "19.1.3",
+    "@types/react-dom": "19.1.3",
+    "@vitejs/plugin-react": "4.4.0",
     "eslint": "9.39.5",
     "typescript": "5.9.3",
-    "typescript-eslint": "8.76.0"
+    "typescript-eslint": "8.76.0",
+    "vite": "6.4.6"
   }
 }

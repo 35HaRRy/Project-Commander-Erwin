@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { randomInt, randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'node:test';
+import { launchChromePage, untilBrowser } from './helpers/chrome-cdp.mjs';
+
+const baseUrl = process.env.SIMULATION_URL ?? 'http://127.0.0.1:3000';
+const suffix = randomInt(1, 1_000_000_000);
+const execFileAsync = promisify(execFile);
+
+function sqlLiteral(value) {
+  return `'${String(value).replaceAll("'", "''")}'`;
+}
+
+async function composeSql(sql) {
+  await execFileAsync('docker', ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-v', 'ON_ERROR_STOP=1', '-c', sql]);
+}
+
+async function dashboardDecisionToken() {
+  const response = await fetch(`${baseUrl}/api/dashboard/config`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(response.status, 200);
+  return (await response.json()).decisionToken;
+}
+
+async function request(path, body) {
+  const headers = { 'content-type': 'application/json' };
+  if (path === '/api/dashboard/decisions') headers['x-dashboard-token'] = await dashboardDecisionToken();
+  const response = await fetch(baseUrl + path, {
+    signal: AbortSignal.timeout(5_000),
+    ...(body && {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    }),
+  });
+  const text = await response.text();
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { parsed = text; }
+  return { status: response.status, body: parsed, text };
+}
+
+async function until(read, predicate, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  do {
+    const current = await read();
+    if (predicate(current)) return current;
+    await delay(200);
+  } while (Date.now() < deadline);
+  assert.fail('Timed out waiting for the dashboard state');
+}
+
+test('compose serves the dashboard shell at queue and deep Task detail routes', async () => {
+  for (const path of ['/dashboard/', '/dashboard/tasks/BETA-42/2']) {
+    const response = await fetch(baseUrl + path, { signal: AbortSignal.timeout(5_000) });
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /id="root"/);
+  }
+});
+
+test('a real pending plan decision can be rejected once and duplicate replies are reported', async () => {
+  const jiraKey = `DASH-${suffix}`;
+  const input = {
+    jiraKey,
+    run: 1,
+    supervisor: 'dashboard-supervisor',
+    task: {
+      title: 'Authorization dashboard test change',
+      description: 'Synthetic risk-labelled Task used to exercise the real dashboard decision flow.',
+      acceptanceCriteria: ['The plan decision appears in the queue and can be rejected once.'],
+      labels: ['risk'],
+      workType: 'standard-feature',
+    },
+  };
+  const started = await request('/simulated-runs', input);
+  assert.equal(started.status, 202);
+
+  const queue = await until(
+    async () => (await request('/api/dashboard/queue')).body,
+    (body) => Array.isArray(body.items) && body.items.some((item) => item.jiraKey === jiraKey && item.gate === 'plan-approval'),
+  );
+  const pending = queue.items.find((item) => item.jiraKey === jiraKey && item.gate === 'plan-approval');
+  assert.equal(pending.projectKey, 'DASH');
+  assert.equal(pending.executionId, started.body.executionId);
+  assert.ok(pending.waitingMs >= 0);
+  assert.deepEqual(pending.actions, ['approve', 'reject']);
+
+  const detail = await request(`/api/dashboard/tasks/${jiraKey}/1`);
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.status, 'Awaiting Human');
+  assert.equal(detail.body.pendingDecision.revision, pending.revision);
+  assert.equal(detail.body.plan.planSha256, pending.revision);
+  assert.ok(detail.body.plan.plan.specification.length > 0);
+
+  const reply = {
+    jiraKey,
+    run: 1,
+    executionId: started.body.executionId,
+    gate: pending.gate,
+    revision: pending.revision,
+    decisionRound: pending.decisionRound,
+    actor: 'dashboard-supervisor',
+    action: 'reject',
+    reason: 'Synthetic dashboard rejection; no implementation should start.',
+  };
+  const rejected = await request('/api/dashboard/decisions', reply);
+  assert.equal(rejected.status, 200);
+  assert.equal(rejected.body.status, 'accepted');
+  assert.equal(rejected.body.current.actor, 'dashboard-supervisor');
+
+  await until(
+    async () => (await request('/api/dashboard/queue')).body,
+    (body) => Array.isArray(body.items) && !body.items.some((item) => item.jiraKey === jiraKey),
+  );
+  const duplicate = await request('/api/dashboard/decisions', reply);
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.body.status, 'duplicate');
+  assert.equal(duplicate.body.current.actor, 'dashboard-supervisor');
+  assert.equal(duplicate.body.current.reason, reply.reason);
+});
+
+
+
+test('browser-driven detail inspection rejects a real pending plan and returns to the queue', async (t) => {
+  const jiraKey = `DASHUI-${suffix}`;
+  const started = await request('/simulated-runs', {
+    jiraKey,
+    run: 1,
+    supervisor: 'dashboard-supervisor',
+    task: {
+      title: 'Browser-driven dashboard decision test',
+      description: 'Synthetic risk-labelled Task used to exercise the rendered React decision journey.',
+      acceptanceCriteria: ['The supervisor inspects evidence, rejects with a reason and returns to the queue.'],
+      labels: ['risk'],
+      workType: 'standard-feature',
+    },
+  });
+  assert.equal(started.status, 202);
+  await until(
+    async () => (await request('/api/dashboard/queue')).body,
+    (body) => Array.isArray(body.items) && body.items.some((item) => item.jiraKey === jiraKey && item.gate === 'plan-approval'),
+  );
+
+  const page = await launchChromePage();
+  t.after(() => page.close());
+  await page.navigate(`${baseUrl}/dashboard/`);
+  await untilBrowser(page, `document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the real pending plan in the rendered queue');
+  await page.evaluate(`(() => {
+    const select = document.querySelector('.project-filter select');
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+    setter.call(select, 'DASHUI');
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await untilBrowser(page, `window.location.search.includes('project=DASHUI') && document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the project-filtered queue');
+  await page.evaluate(`document.querySelector('a[href*="/dashboard/tasks/${jiraKey}/1"]')?.click()`);
+  await untilBrowser(page, `document.body.innerText.toLowerCase().includes('task detail') && document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the rendered Task detail');
+  await untilBrowser(page, `document.body.innerText.toLowerCase().includes('plan') && document.body.innerText.toLowerCase().includes('decision required')`, 'the evidence and decision controls');
+
+  await page.evaluate(`document.querySelector('input[type="radio"][value="reject"]').click()`);
+  await untilBrowser(page, `Boolean(document.querySelector('.decision-form textarea'))`, 'the rejection reason control');
+  await page.evaluate(`(() => {
+    const input = document.querySelector('.decision-form input:not([type])');
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    inputSetter.call(input, 'dashboard-supervisor');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const reason = document.querySelector('.decision-form textarea');
+    const reasonSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    reasonSetter.call(reason, 'Browser-driven rejection; revise the evidence.');
+    reason.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await page.evaluate(`[...document.querySelectorAll('button')].find((button) => button.textContent.includes('Submit reject'))?.click()`);
+  await untilBrowser(page, `document.body.innerText.toLowerCase().includes('decision recorded')`, 'the accepted decision outcome');
+  await page.evaluate(`document.querySelector('.decision-panel .secondary-button')?.click()`);
+  await untilBrowser(page, `document.body.innerText.toLowerCase().includes('decisions waiting for the supervisor')`, 'the return to the human queue');
+  await untilBrowser(page, `!document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the decided plan to leave the queue');
+});
+
+
+test('queue and detail expose elapsed evidence for a reviewed PR awaiting decision', async (t) => {
+  const jiraKey = `DASHPR-${suffix}`;
+  const executionId = randomUUID();
+  const workflowId = `simulated-run-${jiraKey}-1`;
+  const headSha = '0123456789abcdef0123456789abcdef01234567';
+  const planSha256 = 'a5'.repeat(32);
+  const requestedAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const target = {
+    number: 42,
+    url: 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/42',
+    title: 'Reviewed dashboard PR evidence',
+    branch: 'devin/reviewed-dashboard-evidence',
+  };
+  const rounds = [{
+    round: 2,
+    revision: headSha,
+    requestedAt,
+    status: 'awaiting-decision',
+    evidence: {
+      plan: {
+        sha256: planSha256,
+        specification: '## Goal\nExercise reviewed PR evidence.\n\n## Scope\nSynthetic dashboard data.\n\n## Verification\nQueue and Task detail expose the decision.',
+        acceptanceCriteria: ['The reviewed PR appears with elapsed wait and evidence.'],
+        intendedFiles: ['dashboard/src/App.tsx'],
+        subtasks: [{ id: '1', title: 'Show reviewed PR evidence', detail: 'Display CI and review evidence.' }],
+      },
+      pullRequest: { ...target, headSha },
+      ci: {
+        status: 'verified',
+        detail: 'Required checks passed.',
+        currentRound: 1,
+        verifiedHeadSha: headSha,
+        requiredChecks: ['test'],
+        rounds: [{ round: 1, assessment: { headSha, status: 'passing', detail: 'test passed' } }],
+      },
+      independentReview: {
+        status: 'approved',
+        detail: 'Independent review approved the exact head.',
+        currentRound: 1,
+        reviewedHeadSha: headSha,
+        reviewerProvider: 'codex',
+        reviewerTier: 'strongest',
+        rounds: [{ round: 1, status: 'approved', detail: 'No findings.' }],
+      },
+    },
+    decision: null,
+    invalidatedAt: null,
+    invalidationReason: null,
+  }];
+  t.after(async () => {
+    await composeSql(`DELETE FROM pr_approval_runs WHERE jira_key = ${sqlLiteral(jiraKey)} AND run = 1;
+      DELETE FROM human_decisions WHERE execution_id = ${sqlLiteral(executionId)};
+      DELETE FROM lead_events WHERE execution_id = ${sqlLiteral(executionId)}`);
+  });
+  const insert = `INSERT INTO pr_approval_runs
+    (jira_key, run, workflow_id, execution_id, status, current_round, pull_request, rounds,
+     approved_revision, approved_by, detail)
+    VALUES (${sqlLiteral(jiraKey)}, 1, ${sqlLiteral(workflowId)}, ${sqlLiteral(executionId)},
+      'awaiting-decision', 2, ${sqlLiteral(JSON.stringify(target))}::jsonb, ${sqlLiteral(JSON.stringify(rounds))}::jsonb,
+      NULL, NULL, 'Synthetic reviewed PR projection for dashboard verification');`;
+  await composeSql(insert);
+
+  const queue = await until(
+    async () => (await request('/api/dashboard/queue')).body,
+    (body) => Array.isArray(body.items) && body.items.some((item) => item.jiraKey === jiraKey && item.gate === 'pr-approval'),
+  );
+  const pending = queue.items.find((item) => item.jiraKey === jiraKey && item.gate === 'pr-approval');
+  assert.equal(pending.kind, 'pr');
+  assert.equal(pending.projectKey, 'DASHPR');
+  assert.equal(pending.revision, headSha);
+  assert.equal(pending.decisionRound, 2);
+  assert.equal(pending.evidenceUrl, `/runs/${jiraKey}/1/pr-approval`);
+  assert.ok(pending.waitingMs >= 59 * 60 * 1000, `expected elapsed wait, got ${pending.waitingMs}`);
+  assert.match(pending.reason, /passed CI and independent review/);
+
+  const detail = await request(`/api/dashboard/tasks/${jiraKey}/1`);
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.status, 'Awaiting Human');
+  assert.equal(detail.body.currentStep, 'human-approval');
+  assert.equal(detail.body.pendingDecision.revision, headSha);
+  assert.equal(detail.body.prApproval.rounds[0].evidence.pullRequest.headSha, headSha);
+  assert.equal(detail.body.prApproval.rounds[0].evidence.ci.status, 'verified');
+  assert.equal(detail.body.prApproval.rounds[0].evidence.independentReview.status, 'approved');
+
+  await composeSql(`INSERT INTO human_decisions
+    (jira_key, run, execution_id, gate, revision, actor, action, reason, decided_at, decision_round)
+    VALUES (${sqlLiteral(jiraKey)}, 1, ${sqlLiteral(executionId)}, 'pr-approval', ${sqlLiteral(headSha)},
+      'dashboard-supervisor', 'reject', 'Already answered before the projection updated', clock_timestamp(), 2)`);
+  const decidedQueue = await request('/api/dashboard/queue');
+  assert.equal(decidedQueue.status, 200);
+  assert.equal(decidedQueue.body.items.some((item) => item.jiraKey === jiraKey), false);
+
+  await composeSql(`DELETE FROM human_decisions WHERE execution_id = ${sqlLiteral(executionId)}`);
+  const stillVisible = await request('/api/dashboard/queue');
+  assert.equal(stillVisible.body.items.some((item) => item.jiraKey === jiraKey), true);
+
+  await composeSql(`INSERT INTO lead_events
+    (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
+    VALUES (${sqlLiteral(jiraKey)}, 1, ${sqlLiteral(workflowId)}, ${sqlLiteral(executionId)},
+      8, 'human-approval', 'succeeded', (${sqlLiteral(requestedAt)})::timestamptz - interval '1 minute', 0, false,
+      'Synthetic prior approval before the reviewed head changed')`);
+  const renewedQueue = await request('/api/dashboard/queue');
+  assert.equal(renewedQueue.status, 200);
+  assert.equal(renewedQueue.body.items.some((item) => item.jiraKey === jiraKey), true);
+  await composeSql(`DELETE FROM lead_events WHERE execution_id = ${sqlLiteral(executionId)}`);
+
+  await composeSql(`INSERT INTO lead_events
+    (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
+    VALUES (${sqlLiteral(jiraKey)}, 1, ${sqlLiteral(workflowId)}, ${sqlLiteral(executionId)},
+      9, 'merge-and-deploy', 'cancelled', clock_timestamp(), 0, false, 'Synthetic cancellation while reapproval was pending')`);
+  const cancelledQueue = await until(
+    async () => (await request('/api/dashboard/queue')).body,
+    (body) => !body.items.some((item) => item.jiraKey === jiraKey),
+  );
+  assert.equal(cancelledQueue.items.some((item) => item.jiraKey === jiraKey), false);
+});

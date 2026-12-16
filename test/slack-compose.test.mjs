@@ -318,10 +318,23 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   assert.match(state.feedback.at(-1).text, /stale.*No decision/i);
   assert.ok(!(await riskEvents()).some(({ step }) => step === 'implement'),
     'a superseded plan revision must not unlock implementation');
+  const dashboardBeforeSlack = await json(`${api}/api/dashboard/queue`);
+  assert.ok(dashboardBeforeSlack.items.some((item) => item.jiraKey === 'RISK-11' && item.gate === 'plan-approval'
+    && item.revision === planBinding.revision),
+    'the pending Slack plan decision must also be visible in the dashboard queue');
 
   const approvedPlan = await click(approvePlan);
   assert.equal(approvedPlan.status, 200, await approvedPlan.text());
   await until(riskEvents, (rows) => rows.at(-1)?.step === 'close' && rows.at(-1)?.outcome === 'succeeded');
+  const dashboardConfig = await json(`${api}/api/dashboard/config`);
+  const dashboardDuplicate = await fetch(`${api}/api/dashboard/decisions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-dashboard-token': dashboardConfig.decisionToken },
+    body: JSON.stringify({ ...planBinding, actor: 'U123456', action: 'approve' }),
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(dashboardDuplicate.status, 200, await dashboardDuplicate.clone().text());
+  assert.equal((await dashboardDuplicate.json()).status, 'duplicate');
   const riskRows = await riskEvents();
   const implementIndex = riskRows.findIndex(({ step }) => step === 'implement');
   const planApprovalAudit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',

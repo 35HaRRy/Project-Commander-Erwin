@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
 } from '@temporalio/client';
@@ -7,7 +7,7 @@ import { Pool } from 'pg';
 import { jiraDeliverySignal, scenarios, steps as stepNames, taskQueue, verificationScenarios, workflowIdFor, type Simulation } from './contracts';
 import { decisionStore } from './decision-store';
 import { findRecordedExecution, readTimeline } from './events';
-import { decisionActions, decisionUpdateName, type DecisionResult } from './human-decision';
+import { decisionActions, decisionUpdateName, type DecisionReply, type DecisionResult } from './human-decision';
 import { findJiraExecution } from './jira-runs';
 import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
 import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, slackUserId } from './slack-decision';
@@ -22,6 +22,8 @@ import { pgIndependentReviewStore } from './independent-review-store';
 import { pgVerificationStore } from './verification-store';
 import { pgAcceptanceTestStore } from './test-writer-store';
 import { pgSubagentExecutionStore } from './subagent-execution-store';
+import { registerDashboardApi } from './dashboard-api';
+import { registerDashboardStatic } from './dashboard-static';
 import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-api';
 import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
@@ -248,30 +250,45 @@ async function main() {
       .finally(() => { schedulerEvaluationRunning = false; });
   }, schedulerPollMs);
   app.addHook('onClose', async () => clearInterval(schedulerTimer));
+  const { readHumanDecision } = decisionStore(pool);
+  const submitLeadDecision = async (input: DecisionReply): Promise<DecisionResult> => {
+    const recorded = await pool.query<{ workflow_id: string }>(
+      `SELECT workflow_id FROM lead_events_with_archive
+       WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND step_number = 1
+       LIMIT 1`,
+      [input.jiraKey, input.run, input.executionId],
+    );
+    const workflowId = recorded.rows[0]?.workflow_id ?? workflowIdFor(input);
+    const handle = temporal.workflow.getHandle(workflowId, input.executionId);
+    try {
+      return await connection.withDeadline(Date.now() + 2000,
+        () => handle.executeUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName, { args: [input] }));
+    } catch (error) {
+      if (!(error instanceof WorkflowNotFoundError)) throw error;
+      const current = await readHumanDecision(input);
+      if (current && current.actor !== input.actor) return { status: 'unauthorized' };
+      const exact = current?.gate === input.gate && current.revision === input.revision
+        && (current.decisionRound ?? 1) === (input.decisionRound ?? 1);
+      return { status: exact ? 'duplicate' : 'stale', current };
+    }
+  };
+  await registerDashboardApi(app, {
+    pool,
+    submitDecision: submitLeadDecision,
+    decisionToken: randomBytes(32).toString('base64url'),
+    ...(SLACK_SUPERVISOR_ID ? { supervisor: SLACK_SUPERVISOR_ID } : {}),
+  });
+  await registerDashboardStatic(app);
   if (SLACK_SIGNING_SECRET || SLACK_TEAM_ID || SLACK_SUPERVISOR_ID) {
     if (!SLACK_SIGNING_SECRET || !SLACK_TEAM_ID || !slackTeamId.test(SLACK_TEAM_ID)
       || !SLACK_SUPERVISOR_ID || !slackUserId.test(SLACK_SUPERVISOR_ID)) {
       throw new Error('Slack decisions require a signing secret, workspace ID, and supervisor user ID.');
     }
-    const { readHumanDecision } = decisionStore(pool);
     await app.register(registerSlackDecision, {
       secret: SLACK_SIGNING_SECRET,
       team: SLACK_TEAM_ID,
       supervisor: SLACK_SUPERVISOR_ID,
-      async submit(input): Promise<DecisionResult> {
-        const handle = temporal.workflow.getHandle(workflowIdFor(input), input.executionId);
-        try {
-          return await connection.withDeadline(Date.now() + 2000,
-            () => handle.executeUpdate<DecisionResult, [typeof input]>(decisionUpdateName, { args: [input] }));
-        } catch (error) {
-          if (!(error instanceof WorkflowNotFoundError)) throw error;
-          const current = await readHumanDecision(input);
-          if (current && current.actor !== input.actor) return { status: 'unauthorized' };
-          const exact = current?.gate === input.gate && current.revision === input.revision
-            && (current.decisionRound ?? 1) === (input.decisionRound ?? 1);
-          return { status: exact ? 'duplicate' : 'stale', current };
-        }
-      },
+      submit: submitLeadDecision,
     });
   }
 

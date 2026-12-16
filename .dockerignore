@@ -2,6 +2,10 @@
 !package.json
 !package-lock.json
 !tsconfig.json
+!tsconfig.dashboard.json
+!vite.config.ts
+!dashboard/
+!dashboard/**
 !src/
 !src/**
 !db/

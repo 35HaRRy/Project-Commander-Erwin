@@ -155,7 +155,9 @@ test('native implementer records red and green TDD checkpoints, model usage and 
   const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
   const verify = verification();
   const pr = prClient();
-  const result = await runNativeImplementation(inputFor(repo, workspaceRoot, writes), {
+  const input = inputFor(repo, workspaceRoot, writes);
+  input.agentTaskProposalsEnabled = true;
+  const result = await runNativeImplementation(input, {
     verificationRunner: verify.runner,
     pullRequestClient: pr.client,
     pushBranch: async () => {},

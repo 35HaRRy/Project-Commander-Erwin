@@ -57,6 +57,7 @@ export interface NativeImplementationInput {
   evidenceBaseUrl?: string;
   credentialBrokerCommand?: string;
   dependencyApproval?: DecisionOutcome;
+  agentTaskProposalsEnabled?: boolean;
   cancellationSignal?: AbortSignal;
   resume?: {
     branch?: string | null;
@@ -501,7 +502,7 @@ export function createImplementerPrompts(input: NativeImplementationInput): { re
     `Applied project standards: ${promptStandards(input.plan)}`,
     'Role permissions: read project files inside this workspace; write only exact intended files through the mediated filesystem; no terminal; do not inspect credentials; do not write to a protected branch.',
     'Dependency policy: adding any package dependency requires human approval. Do not hide dependency edits.',
-    'Follow-up Task policy: do not widen this PR. If you find unrelated work, a needed split, or a missing prerequisite, report it after the summary as PC_ERWIN_AGENT_TASK_PROPOSALS: followed by one JSON array. Use only kinds unrelated-finding, split and prerequisite, with title and summary. Output an empty array when there is none. Never report in-scope work, budget increases, or rejection handling there.',
+    ...(input.agentTaskProposalsEnabled ? ['Follow-up Task policy: do not widen this PR. If you find unrelated work, a needed split, or a missing prerequisite, report it after the summary as PC_ERWIN_AGENT_TASK_PROPOSALS: followed by one JSON array. Use only kinds unrelated-finding, split and prerequisite, with title and summary. Output an empty array when there is none. Never report in-scope work, budget increases, or rejection handling there.'] : []),
   ].join('\n');
   return {
     red: [
@@ -1006,7 +1007,9 @@ export async function runNativeImplementation(
   if (!checkpoints.red || !checkpoints.green) {
     throw new ImplementationError('Native implementation requires both red and green TDD checkpoints.', 'ImplementationCheckpointMissing');
   }
-  const agentTaskProposals = implementerPhases.flatMap((phase) => parseImplementerAgentTaskProposals(phase.responseText));
+  const agentTaskProposals = input.agentTaskProposalsEnabled
+    ? implementerPhases.flatMap((phase) => parseImplementerAgentTaskProposals(phase.responseText))
+    : [];
   const changed = await assertWriteScope(workspace, input.plan.plan, scopeComparisonRef);
   const newDependencies = await detectNewDependencies(workspace, baseRef, changed);
   const fingerprint = dependencyFingerprint(newDependencies);

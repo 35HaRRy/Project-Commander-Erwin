@@ -614,3 +614,42 @@ test('an already activated existing proposal is reused without disengaging it ag
   assert.match(result.results[0].detail, /already activated/i);
   assert.equal(notifications.length, 0);
 });
+
+test('the implementer prompt advertises proposals only when external creation is enabled', async () => {
+  const { createImplementerPrompts } = await import('../dist/implementation.js');
+  const input = {
+    run: { jiraKey: 'DEMO-1', run: 1, workflowId: 'lead/DEMO-1/1', executionId: crypto.randomUUID() },
+    task: { title: 'Implement feature', description: 'Scoped implementation', acceptanceCriteria: ['It works'] },
+    plan: {
+      planSha256: 'a'.repeat(64),
+      plan: {
+        specification: '# Plan\n\n## Goal\n\nImplement.\n\n## Scope\n\nSmall.\n\n## Verification\n\nTest.',
+        acceptanceCriteria: ['It works'],
+        intendedFiles: ['src/feature.js'],
+      },
+      appliedStandards: { requiredSpecificationSections: [], plannerInstructions: [] },
+    },
+  };
+  assert.equal(createImplementerPrompts(input).red.includes('PC_ERWIN_AGENT_TASK_PROPOSALS:'), false);
+  assert.equal(createImplementerPrompts({ ...input, agentTaskProposalsEnabled: true }).red.includes('PC_ERWIN_AGENT_TASK_PROPOSALS:'), true);
+});
+
+test('disabled proposal creation ignores creatable output while kept-in-run evidence remains local', async () => {
+  const { createActivities } = await import('../dist/activities.js');
+  const writes = [];
+  const activities = createActivities({
+    async query(text, values = []) {
+      if (text.includes('INSERT INTO agent_task_proposals')) writes.push(values);
+      return { rows: [{ workflow_id: 'w', execution_id: crypto.randomUUID(), fingerprint: values[2], kind: values[5], title: values[6], summary: values[7], status: values[8], created_task_key: values[9], detail: values[10], slack_notified_at: values[11], created_at: new Date(), updated_at: new Date() }], rowCount: 1 };
+    },
+  }, undefined, {}, {}, {}, {});
+
+  const result = await activities.processAgentTaskProposals(identity(), [
+    { kind: 'unrelated-finding', title: 'Fix cache invalidation', summary: 'Out of scope.' },
+    { kind: 'rejection', title: 'Reviewer rejected implementation', summary: 'Correct this Run.' },
+  ], 'U123456');
+
+  assert.equal(result.results.length, 1);
+  assert.equal(result.results[0].kind, 'rejection');
+  assert.equal(writes.length, 1);
+});

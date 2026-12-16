@@ -356,6 +356,7 @@ export function createActivities(
           evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
           credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
           dependencyApproval,
+          agentTaskProposalsEnabled: Boolean(agentTaskProposalConfig.jira && agentTaskProposalConfig.slack),
           cancellationSignal: activity?.cancellationSignal,
           resume: existing ? {
             branch: existing.branch,
@@ -513,7 +514,13 @@ export function createActivities(
       supervisor?: string,
     ) {
       if (!agentTaskProposals.length) return { results: [] };
-      const needsExternalTask = agentTaskProposals.some((proposal) => (creatableAgentTaskKinds as readonly string[]).includes(proposal.kind));
+      const creationConfigured = Boolean(agentTaskProposalConfig.jira && agentTaskProposalConfig.slack);
+      const creationPartiallyConfigured = Boolean(agentTaskProposalConfig.jira) !== Boolean(agentTaskProposalConfig.slack);
+      const effectiveProposals = creationConfigured || creationPartiallyConfigured
+        ? agentTaskProposals
+        : agentTaskProposals.filter((proposal) => !(creatableAgentTaskKinds as readonly string[]).includes(proposal.kind));
+      if (!effectiveProposals.length) return { results: [] };
+      const needsExternalTask = effectiveProposals.some((proposal) => (creatableAgentTaskKinds as readonly string[]).includes(proposal.kind));
       if (needsExternalTask && (!agentTaskProposalConfig.jira || !agentTaskProposalConfig.slack)) {
         throw ApplicationFailure.nonRetryable(
           'Agent Task proposals are present, but Jira proposal creation and Slack notification are not configured',
@@ -526,7 +533,7 @@ export function createActivities(
           'AgentTaskProposalSupervisorMissing',
         );
       }
-      return processAgentTaskProposalRecords(run, agentTaskProposals, {
+      return processAgentTaskProposalRecords(run, effectiveProposals, {
         store: pgAgentTaskProposalStore(pool),
         jira: agentTaskProposalConfig.jira ? createJiraAgentTaskClient(agentTaskProposalConfig.jira) : {
           async searchSimilar() { throw new Error('Jira proposals are not configured'); },

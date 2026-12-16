@@ -16,7 +16,7 @@ Proposal evidence is stored in `agent_task_proposals` and exposed at `GET /runs/
 
 ## Configuration
 
-Set `AGENT_TASK_PROPOSALS_ENABLED=true` on the worker together with:
+Set `AGENT_TASK_PROPOSALS_ENABLED=true` on the worker together with the following values. When the flag is not enabled, the implementer is not asked to emit proposal JSON and creatable proposal output is ignored; prohibited kinds are still recorded as kept in the original Run:
 
 - `JIRA_BASE_URL` — the Jira site base URL used for browse links;
 - `JIRA_PROPOSAL_PROJECT_KEY` — the project in which proposal Tasks are created;

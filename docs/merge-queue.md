@@ -44,7 +44,7 @@ The target branch is the pull request's current `baseRefName`, not merely the co
 
 ## Cancellation
 
-Run cancellation reconciliation reads the current pull request before cleanup. If the approved head is still queued or merging, cleanup calls GitHub `dequeuePullRequest` and rereads the result before completing cancellation. An uncertain dequeue response is reconciled the same way as an uncertain enqueue response, so a lost response does not produce a duplicate mutation. If GitHub already merged the pull request, the merge evidence is preserved and cancellation cannot undo it.
+Run cancellation reconciliation reads the current pull request before cleanup. If the pull request is still queued or merging, cleanup calls GitHub `dequeuePullRequest` and rereads the result before completing cancellation, even when the head moved after approval; cancellation must not leave unapproved code able to merge. An uncertain dequeue response is reconciled the same way as an uncertain enqueue response, so a lost response does not produce a duplicate mutation. If GitHub already merged the pull request, the merge evidence is preserved and cancellation cannot undo it.
 
 ## Fixture verification
 

@@ -12,6 +12,7 @@ import { jiraFieldPattern } from './jira-webhook';
 import { createSlackActivities } from './slack-decision';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import type { RequiredVerificationCheck } from './verification';
+import { postMergeActivityConfig } from './post-merge-config';
 
 function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stage1Bundle> {
   const path = env.STAGE1_BUNDLE_PATH;
@@ -217,7 +218,7 @@ async function main() {
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       activities: {
-        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env)),
+        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMergeActivityConfig(process.env, implementation)),
         ...jiraActivities(pool, process.env), recordHumanDecision,
         ...slackActivities(process.env),
       },

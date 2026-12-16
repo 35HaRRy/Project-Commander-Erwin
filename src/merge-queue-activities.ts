@@ -11,6 +11,7 @@ import { pgMergeQueueStore, type MergeQueueAttemptRecord, type MergeQueueLoopRec
 import { pgPrApprovalStore, type PrApprovalStore } from './pr-approval-store';
 import type { TaskPlanRecord } from './planner-store';
 import { githubMergeQueueProvider } from './github-merge-queue';
+import { githubSerializedMergeProvider } from './github-serialized-merge';
 import {
   evaluateMergeQueueSnapshot,
   type MergeQueueEntrySnapshot,
@@ -19,6 +20,9 @@ import {
   type MergeQueueSnapshot,
 } from './merge-queue';
 import { correctionAcpEnv, type VerificationActivityConfig } from './verification-activities';
+import { createSerializedMergeCoordinator } from './serialized-merge-activities';
+import { inMemorySerializedMergeStore, pgSerializedMergeStore, type SerializedMergeRunRecord, type SerializedMergeStore } from './serialized-merge-store';
+import type { SerializedMergeProvider } from './serialized-merge';
 import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 import type { Effort } from './triage-rules';
 
@@ -41,8 +45,14 @@ export interface MergeQueueProvider {
 }
 
 export type MergeNativeApprovedPrResult =
-  | { status: 'merged'; detail: string; mergeCommitSha: string | null; mergedAt: string | null; record: MergeQueueLoopRecord }
-  | { status: 'conflict' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string; record?: MergeQueueLoopRecord };
+  | { status: 'merged'; detail: string; mergeCommitSha: string | null; mergedAt: string | null; record: MergeQueueLoopRecord | SerializedMergeRunRecord }
+  | {
+      status: 'conflict' | 'blocked' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain';
+      detail: string;
+      record?: MergeQueueLoopRecord | SerializedMergeRunRecord;
+      handoff?: string;
+      protectionBlocked?: boolean;
+    };
 
 export type CancelNativeMergeQueueResult =
   | { status: 'dequeued' | 'not-queued' | 'already-merged' | 'already-terminal' | 'unavailable'; detail: string };
@@ -116,8 +126,10 @@ export function createMergeQueueActivities(
   implementationConfig: MergeQueueActivityConfig = {},
   options: {
     provider?: MergeQueueProvider;
+    serializedProvider?: SerializedMergeProvider;
     approvalStore?: PrApprovalStore;
     mergeQueueStore?: MergeQueueStore;
+    serializedMergeStore?: SerializedMergeStore;
     implementationStore?: ImplementationStore;
     implementationRunner?: typeof runNativeImplementation;
     resolveImplementer?: (run: RunIdentity) => Promise<PinnedAgentExecution>;
@@ -132,6 +144,7 @@ export function createMergeQueueActivities(
   const approvalStore = options.approvalStore ?? pgPrApprovalStore(pool!);
   const mergeQueueStore = options.mergeQueueStore ?? pgMergeQueueStore(pool!);
   const implementationStore = options.implementationStore ?? (pool ? pgImplementationStore(pool) : null);
+  const serializedMergeStore = options.serializedMergeStore ?? (pool ? pgSerializedMergeStore(pool) : inMemorySerializedMergeStore());
   const implementationRunner = options.implementationRunner ?? runNativeImplementation;
   const resolveImplementer = options.resolveImplementer ?? (pool
     ? (run: RunIdentity) => resolvePinnedAgentExecution(pool, run, 'implementer')
@@ -144,6 +157,15 @@ export function createMergeQueueActivities(
     await new Promise((resolve) => setTimeout(resolve, milliseconds));
   });
   const maxPolls = options.maxPolls ?? 120;
+  const serializedCoordinator = createSerializedMergeCoordinator({
+    provider: options.serializedProvider,
+    providerFactory: implementationConfig.github ? () => githubSerializedMergeProvider(implementationConfig.github!) : undefined,
+    approvalStore,
+    store: serializedMergeStore,
+    repository: implementationConfig.github?.repository ?? '',
+    sleep,
+    maxCiPolls: maxPolls,
+  });
 
   async function save(record: MergeQueueLoopRecord, run: RunIdentity) {
     return mergeQueueStore.save(run, record);
@@ -155,6 +177,8 @@ export function createMergeQueueActivities(
 
   return {
     async cancelNativeMergeQueue(run: RunIdentity): Promise<CancelNativeMergeQueueResult> {
+      const serializedCancellation = await serializedCoordinator.cancel(run);
+      if (serializedCancellation.status !== 'not-queued') return serializedCancellation;
       const github = implementationConfig.github;
       if (!github) return { status: 'unavailable', detail: 'GitHub merge queue is not configured' };
       const existing = await mergeQueueStore.read(run);
@@ -265,18 +289,33 @@ export function createMergeQueueActivities(
       const target = { ...approvedTarget, baseBranch: firstSnapshot.pullRequest.baseBranch };
       const inspection = await provider.inspectTarget(target.baseBranch);
       if (inspection.path !== 'native') {
-        const issue = inspection.issues.find((candidate) => candidate.category === 'unsupported')
-          ?? inspection.issues.find((candidate) => candidate.category === 'service')
-          ?? inspection.issues.find((candidate) => candidate.category === 'inconclusive')
-          ?? inspection.issues[0];
-        const status = issue?.category === 'unsupported'
-          ? 'unsupported'
-          : issue?.category === 'service'
-            ? 'service-error'
-            : issue?.category === 'inconclusive'
-              ? 'uncertain'
+        const serviceIssue = inspection.issues.find((candidate) => candidate.category === 'service');
+        const inconclusiveIssue = inspection.issues.find((candidate) => candidate.category === 'inconclusive');
+        const unsupportedIssue = inspection.issues.find((candidate) => candidate.category === 'unsupported');
+        if (!serviceIssue && !inconclusiveIssue && unsupportedIssue) {
+          const serialized = await serializedCoordinator.merge(run, index, {
+            target,
+            approvedRevision,
+            approvedBy: approval.approvedBy,
+            inspection,
+            firstSnapshot,
+            conflictRound,
+          });
+          if (serialized.status === 'merged') await finishEvent(run, index, 'succeeded', serialized.detail);
+          return {
+            ...serialized,
+            ...(serialized.status === 'blocked' ? { protectionBlocked: true } : {}),
+          };
+        }
+        const issue = serviceIssue ?? inconclusiveIssue ?? inspection.issues[0];
+        const status = issue?.category === 'service'
+          ? 'service-error'
+          : issue?.category === 'inconclusive'
+            ? 'uncertain'
+            : unsupportedIssue
+              ? 'unsupported'
               : 'configuration-error';
-        const detail = issue?.detail ?? 'GitHub Merge Queue is not available for the target branch';
+        const detail = issue?.detail ?? unsupportedIssue?.detail ?? 'GitHub Merge Queue is not available for the target branch';
         record ??= initialRecord({
           target,
           approvedRevision,
@@ -431,6 +470,7 @@ export function createMergeQueueActivities(
         await recordStart(pool, run, index, 'merge-and-deploy', false);
         await recordOutcome(pool, run, index, outcome, detail.slice(0, 500), false);
       }
+      await serializedCoordinator.finish(run, outcome, detail);
       const existing = await mergeQueueStore.read(run);
       if (existing && existing.status !== 'merged') {
         await mergeQueueStore.save(run, {
@@ -461,6 +501,7 @@ export function createMergeQueueActivities(
         return { status: 'unavailable', detail: 'Native implementation state is missing its branch or PR' };
       }
       const existing = await mergeQueueStore.read(run);
+      const serializedExisting = await serializedMergeStore.read(run);
       if (existing) {
         await mergeQueueStore.save(run, {
           ...existing,
@@ -468,6 +509,14 @@ export function createMergeQueueActivities(
           currentRound: Math.max(existing.currentRound, input.round + 1),
           detail: `Merge queue conflict round ${input.round} is back in implementation`,
         });
+      }
+      if (serializedExisting?.status === 'conflict') {
+        await serializedMergeStore.update(run, (current) => ({
+          ...current,
+          status: 'correcting',
+          currentRound: Math.max(current.currentRound, input.round + 1),
+          detail: `Serialized merge conflict round ${input.round} is back in implementation`,
+        }));
       }
       const finishCorrection = async <T extends CorrectMergeQueueConflictResult>(result: T): Promise<T> => {
         const latest = await mergeQueueStore.read(run);
@@ -479,6 +528,13 @@ export function createMergeQueueActivities(
               ? `Merge queue conflict round ${input.round} produced corrected head ${result.headSha}; CI, independent review and renewed approval are required`
               : `Merge queue conflict round ${input.round} did not produce an approved correction: ${result.detail}`,
           });
+        }
+        if (result.status !== 'corrected') {
+          await serializedMergeStore.update(run, (current) => ({
+            ...current,
+            status: 'blocked',
+            detail: `Serialized merge conflict round ${input.round} did not produce an approved correction: ${result.detail}`,
+          }));
         }
         return result;
       };
@@ -501,7 +557,9 @@ export function createMergeQueueActivities(
             title: `${task?.title ?? produced.record.plan.subtasks[0]?.id ?? run.jiraKey} — merge queue conflict correction ${input.round}`.slice(0, 500),
             description: [
               task?.description ?? '',
-              'You are correcting a GitHub Merge Queue conflict. Read this handoff first, resolve the conflict with the current target branch on the same branch/PR, and do not add dependencies.',
+              serializedExisting
+                ? 'You are correcting a serialized merge conflict. Read this handoff first, resolve the conflict with the current target branch on the same branch/PR, and do not add dependencies.'
+                : 'You are correcting a GitHub Merge Queue conflict. Read this handoff first, resolve the conflict with the current target branch on the same branch/PR, and do not add dependencies.',
               input.handoff,
             ].filter(Boolean).join('\n\n'),
           },
@@ -534,7 +592,7 @@ export function createMergeQueueActivities(
           } : undefined,
           cancellationSignal: activity?.cancellationSignal,
           mergeTargetBranch: {
-            branch: existing?.target.baseBranch ?? github.baseBranch,
+            branch: existing?.target.baseBranch ?? serializedExisting?.targetBranch ?? github.baseBranch,
           },
           resume: {
             branch: implementation.branch,

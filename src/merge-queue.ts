@@ -133,12 +133,12 @@ export function mergeConflictHandoff(input: {
 
 export type MergeQueueMergeResult =
   | { status: 'merged'; detail: string; mergeCommitSha?: string | null; mergedAt?: string | null }
-  | { status: 'conflict'; detail: string; entry?: MergeQueueEntrySnapshot }
-  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string };
+  | { status: 'conflict'; detail: string; entry?: MergeQueueEntrySnapshot; handoff?: string }
+  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string; protectionBlocked?: boolean };
 
 export type MergeQueueLoopResult =
   | { status: 'merged'; detail: string; mergeCommitSha?: string | null; mergedAt?: string | null; conflictRounds: number }
-  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string };
+  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string; protectionBlocked?: boolean };
 
 export async function runNativeMergeQueueLoop(input: {
   target: MergeQueueTarget;
@@ -170,7 +170,7 @@ export async function runNativeMergeQueueLoop(input: {
       return { ...merged, conflictRounds: conflictRound };
     }
     if (merged.status !== 'conflict') {
-      return { status: merged.status, detail: merged.detail };
+      return { status: merged.status, detail: merged.detail, ...(merged.protectionBlocked ? { protectionBlocked: true } : {}) };
     }
     if (conflictRound >= maxConflictRounds) {
       return {
@@ -180,7 +180,7 @@ export async function runNativeMergeQueueLoop(input: {
     }
 
     conflictRound += 1;
-    const handoff = mergeConflictHandoff({
+    const handoff = merged.handoff ?? mergeConflictHandoff({
       target: input.target,
       revision,
       detail: merged.detail,

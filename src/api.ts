@@ -14,6 +14,7 @@ import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, s
 import { pgBudgetStore } from './budget-store';
 import { pgPrApprovalStore } from './pr-approval-store';
 import { pgMergeQueueStore } from './merge-queue-store';
+import { pgSerializedMergeStore } from './serialized-merge-store';
 import { pgTriageStore } from './triage-store';
 import { pgTaskPlanStore } from './planner-store';
 import { pgCancellationStore, type RunCancellation } from './cancellation-store';
@@ -203,6 +204,7 @@ async function main() {
   const budgetStore = pgBudgetStore(pool);
   const prApprovalStore = pgPrApprovalStore(pool);
   const mergeQueueStore = pgMergeQueueStore(pool);
+  const serializedMergeStore = pgSerializedMergeStore(pool);
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
   await app.register(registerSubscriptionAccounts, { pool });
@@ -329,6 +331,7 @@ async function main() {
       pool.query('SELECT 1 FROM control_actions LIMIT 0'),
       pool.query('SELECT 1 FROM pr_approval_runs LIMIT 0'),
       pool.query('SELECT 1 FROM merge_queue_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM serialized_merge_runs LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),
       pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),
@@ -733,6 +736,16 @@ async function main() {
     if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
     const record = await mergeQueueStore.read({ jiraKey: request.params.jiraKey, run: runNumber });
     if (!record) return reply.code(404).send({ message: 'No merge queue record found for this Run' });
+    return record;
+  });
+
+  app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/serialized-merge', {
+    schema: { params: { type: 'object', properties: { jiraKey, run: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } } } },
+  }, async (request, reply) => {
+    const runNumber = Number(request.params.run);
+    if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
+    const record = await serializedMergeStore.read({ jiraKey: request.params.jiraKey, run: runNumber });
+    if (!record) return reply.code(404).send({ message: 'No serialized merge record found for this Run' });
     return record;
   });
 

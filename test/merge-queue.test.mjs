@@ -225,6 +225,7 @@ test('conflict recovery goes through implementation, CI, independent review and 
   const { mergeConflictHandoff, runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
   const order = [];
   const mergeRevisions = [];
+  const serializedHandoff = 'serialized conflict handoff requiring implementation, CI, independent review and renewed human approval';
   const result = await runNativeMergeQueueLoop({
     target,
     approvedRevision: headSha,
@@ -232,12 +233,12 @@ test('conflict recovery goes through implementation, CI, independent review and 
       mergeRevisions.push(revision);
       order.push(`merge:${revision.slice(0, 4)}`);
       return revision === headSha
-        ? { status: 'conflict', detail: 'The merge group cannot be combined with main', entry: entry({ state: 'UNMERGEABLE' }) }
+        ? { status: 'conflict', detail: 'The merge group cannot be combined with main', entry: entry({ state: 'UNMERGEABLE' }), handoff: serializedHandoff }
         : { status: 'merged', detail: 'merged', mergeCommitSha };
     },
     correctConflict: async (request) => {
       order.push(`implement:${request.round}`);
-      assert.match(request.handoff, /same branch\/PR/i);
+      assert.equal(request.handoff, serializedHandoff);
       assert.match(request.handoff, /CI/i);
       assert.match(request.handoff, /independent review/i);
       assert.match(request.handoff, /renewed human approval/i);
@@ -357,6 +358,7 @@ test('the merge activity prioritizes unsupported and service classifications ove
     async inspectTarget() {
       const inspection = nativeInspection();
       inspection.path = null;
+      inspection.protection.protected = false;
       inspection.issues = [
         { code: 'branch-unprotected', category: 'configuration', detail: 'branch is not protected' },
         { code: 'merge-queue-unsupported', category: 'unsupported', detail: 'merge queue is unavailable for this repository' },
@@ -368,9 +370,11 @@ test('the merge activity prioritizes unsupported and service classifications ove
   };
   const unsupportedHarness = await mergeActivityHarness(t, unsupportedProvider);
   const unsupported = await unsupportedHarness.activities.mergeNativeApprovedPr(run, 9);
-  assert.equal(unsupported.status, 'unsupported');
+  assert.equal(unsupported.status, 'blocked');
+  assert.match(unsupported.detail, /protections are unavailable|not protected/);
   await unsupportedHarness.activities.finishNativeMergeQueue(run, 9, 'failed', unsupported.detail);
-  assert.equal((await unsupportedHarness.mergeQueueStore.read(run)).status, 'blocked');
+  assert.equal(await unsupportedHarness.mergeQueueStore.read(run), null);
+  assert.equal((await unsupportedHarness.serializedMergeStore.read(run)).status, 'blocked');
 
   const serviceProvider = {
     ...unsupportedProvider,
@@ -390,6 +394,61 @@ test('the merge activity prioritizes unsupported and service classifications ove
     /Temporary GitHub Merge Queue outcome requires retry/,
   );
   assert.equal((await serviceHarness.mergeQueueStore.read(run)).status, 'failed');
+  assert.equal(await serviceHarness.serializedMergeStore.read(run), null);
+});
+
+test('a confirmed unsupported merge queue uses the serialized fallback instead of direct native queueing', async (t) => {
+  const unsupportedProvider = {
+    async inspectTarget() {
+      const inspection = nativeInspection();
+      inspection.path = null;
+      inspection.eligibility = 'ineligible';
+      inspection.protection.mergeQueueConfigured = false;
+      inspection.issues = [{ code: 'merge-queue-unsupported', category: 'unsupported', detail: 'merge queue is unavailable for this repository' }];
+      return inspection;
+    },
+    async readPullRequest() { return snapshot(); },
+    async enqueuePullRequest() { throw new Error('native queue must not be used for an unsupported repository'); },
+  };
+  const state = { merged: false };
+  const calls = { updateBranch: 0, merge: [], checks: [] };
+  const serializedProvider = {
+    async inspectTarget() { return unsupportedProvider.inspectTarget(); },
+    async readPullRequest() {
+      return {
+        pullRequest: {
+          number: target.number,
+          state: state.merged ? 'MERGED' : 'OPEN',
+          merged: state.merged,
+          mergedAt: state.merged ? '2026-12-16T00:05:00.000Z' : null,
+          mergeCommitSha: state.merged ? mergeCommitSha : null,
+          headSha,
+          baseSha: baseSha,
+          baseBranch: target.baseBranch ?? 'main',
+        },
+      };
+    },
+    async readTargetBranch() { return { name: 'main', sha: baseSha, protected: true }; },
+    async readCommitParents() { return []; },
+    async mergeTargetIntoPullRequestBranch() { calls.updateBranch += 1; return { status: 'up-to-date' }; },
+    async listChecks(head) {
+      calls.checks.push(head);
+      return [{ name: 'test', headSha: head, status: 'completed', conclusion: 'success', detail: 'passed' }];
+    },
+    async mergePullRequest(input) {
+      calls.merge.push(input.headSha);
+      state.merged = true;
+      return { status: 'merged', mergeCommitSha };
+    },
+  };
+  const harness = await mergeActivityHarness(t, unsupportedProvider, approvalRecord(), serializedProvider);
+  const result = await harness.activities.mergeNativeApprovedPr(run, 9);
+
+  assert.equal(result.status, 'merged');
+  assert.deepEqual(calls.merge, [headSha]);
+  assert.deepEqual(calls.checks, [headSha]);
+  assert.equal(await harness.mergeQueueStore.read(run), null);
+  assert.equal((await harness.serializedMergeStore.read(run)).status, 'merged');
 });
 
 test('enqueuePullRequest pins the approved head and never calls a direct merge endpoint', async () => {
@@ -494,24 +553,38 @@ function mergeQueueTestHarness({ snapshots, enqueueError = null } = {}) {
   return { calls, provider };
 }
 
-async function mergeActivityHarness(t, provider, approval = approvalRecord()) {
+async function mergeActivityHarness(t, provider, approval = approvalRecord(), serializedOverride = null) {
   const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
   const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
   const approvalStore = inMemoryPrApprovalStore();
   await approvalStore.save(run, approval);
   const mergeQueueStore = inMemoryMergeQueueStore();
+  const { inMemorySerializedMergeStore } = await import('../dist/serialized-merge-store.js');
+  const serializedMergeStore = inMemorySerializedMergeStore();
+  const defaultSerializedProvider = {
+    async inspectTarget() { throw new Error('serialized inspection should be reused'); },
+    async readPullRequest() { throw new Error('serialized provider was not configured for this test'); },
+    async readTargetBranch() { throw new Error('serialized provider was not configured for this test'); },
+    async readCommitParents() { return []; },
+    async mergeTargetIntoPullRequestBranch() { throw new Error('serialized provider was not configured for this test'); },
+    async listChecks() { return []; },
+    async mergePullRequest() { throw new Error('serialized provider was not configured for this test'); },
+  };
+  const serializedProvider = serializedOverride ?? defaultSerializedProvider;
   const activities = createMergeQueueActivities(null, {
     github: githubConfig,
   }, {
     provider,
+    serializedProvider,
     approvalStore,
     mergeQueueStore,
+    serializedMergeStore,
     sleep: async () => {},
     maxPolls: 8,
   });
   t.after(() => activities.close?.());
-  return { activities, mergeQueueStore };
+  return { activities, mergeQueueStore, serializedMergeStore };
 }
 
 test('the merge activity verifies and records the retargeted PR base branch', async (t) => {

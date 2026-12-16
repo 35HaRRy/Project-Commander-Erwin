@@ -119,6 +119,11 @@ const { notifyIndependentReviewEscalation } = proxyActivities<ReturnType<typeof 
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
+const { notifyMergeProtectionEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
 // Ledger and terminal timeline mutations are idempotent; retry transient infrastructure failures rather than losing them.
 const { reserveStepBudget, settleStepBudget, recordTaskBudgetDecision, recordUnstartedStepFailure } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -863,7 +868,12 @@ async function runBudgetedStep(
                 mergedAt: result.mergedAt,
               };
             }
-            return { status: result.status, detail: result.detail };
+            return {
+              status: result.status,
+              detail: result.detail,
+              ...(result.handoff ? { handoff: result.handoff } : {}),
+              ...(result.protectionBlocked ? { protectionBlocked: true } : {}),
+            };
           },
           correctConflict: async (request) => correctMergeQueueConflict(
             identity,
@@ -898,6 +908,9 @@ async function runBudgetedStep(
         if (mergeResult.status === 'merged') {
           await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
           return { status: 'continue' };
+        }
+        if (mergeResult.status === 'blocked' && mergeResult.protectionBlocked && supervisor) {
+          await notifyMergeProtectionEscalation({ run: identity, target, detail: mergeResult.detail, supervisor });
         }
         const detail = mergeResult.detail || mergeConflictHandoff({ target, revision: readiness.approvedRevision, detail: 'The native merge queue did not merge the approved revision', round: 1 });
         if (mergeResult.status === 'rejected') {

@@ -40,6 +40,8 @@ Repeated conflicts are bounded and then block the run for human attention rather
 
 ## Fixture verification
 
+For an existing PostgreSQL volume, apply `db/021-merge-queue.sql` before starting the API; fresh Compose volumes run it through initdb.
+
 `npm run test:merge-queue` uses local GitHub API fixtures. It verifies capability/protection classification, exact-head enqueueing, combined-check waiting states, merged evidence, conflict recovery order, stale-head rejection and uncertain-enqueue reconciliation. It does not use a real merge queue or real credentials.
 
 Repositories that use this pilot must run their required CI workflow on `merge_group` events as well as pull requests. This repository's CI workflow includes that trigger.

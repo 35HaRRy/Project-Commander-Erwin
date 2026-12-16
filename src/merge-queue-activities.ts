@@ -135,9 +135,9 @@ export function createMergeQueueActivities(
 
   return {
     async mergeNativeApprovedPr(run: RunIdentity, index: number, expectedRevision?: string, conflictRound = 0): Promise<MergeNativeApprovedPrResult> {
+      if (pool && recordEvents) await recordStart(pool, run, index, 'merge-and-deploy', false);
       const github = implementationConfig.github;
       if (!github) return { status: 'configuration-error', detail: 'GitHub merge queue is not configured' };
-      if (pool && recordEvents) await recordStart(pool, run, index, 'merge-and-deploy', false);
       const approval = await approvalStore.read(run);
       if (!approval?.approvedRevision || !approval.approvedBy || approval.status !== 'approved') {
         return { status: 'configuration-error', detail: 'No current supervisor-approved PR revision exists for the native merge queue' };
@@ -145,7 +145,10 @@ export function createMergeQueueActivities(
       const provider = options.provider ?? githubMergeQueueProvider(github);
       const inspection = await provider.inspectTarget();
       if (inspection.path !== 'native') {
-        const issue = inspection.issues[0];
+        const issue = inspection.issues.find((candidate) => candidate.category === 'unsupported')
+          ?? inspection.issues.find((candidate) => candidate.category === 'service')
+          ?? inspection.issues.find((candidate) => candidate.category === 'inconclusive')
+          ?? inspection.issues[0];
         const status = issue?.category === 'unsupported'
           ? 'unsupported'
           : issue?.category === 'service'
@@ -163,7 +166,6 @@ export function createMergeQueueActivities(
         record.status = status === 'unsupported' || status === 'configuration-error' ? 'blocked' : 'failed';
         record.detail = detail;
         const stored = await save(record, run);
-        await finishEvent(run, index, 'failed', detail);
         if (status === 'service-error' || status === 'uncertain') {
           throw new Error(`Temporary GitHub Merge Queue outcome requires retry: ${detail}`);
         }
@@ -189,6 +191,9 @@ export function createMergeQueueActivities(
           mergedAt: null,
           record,
         };
+      }
+      if (record.status === 'conflict' && record.approvedRevision === approvedRevision) {
+        return { status: 'conflict', detail: record.detail, record };
       }
       record.target = target;
       record.currentRound = Math.max(record.currentRound, conflictRound + 1);
@@ -246,28 +251,24 @@ export function createMergeQueueActivities(
           record.detail = evaluation.detail;
           record = appendAttempt(record, attemptFor({ record, entry, outcome: 'conflict', detail: evaluation.detail }));
           const stored = await save(record, run);
-          await finishEvent(run, index, 'failed', evaluation.detail);
           return { status: 'conflict', detail: evaluation.detail, record: stored };
         }
         if (evaluation.status === 'stale-head') {
           record.status = 'failed';
           record.detail = evaluation.detail;
           const stored = await save(record, run);
-          await finishEvent(run, index, 'failed', evaluation.detail);
           return { status: 'stale', detail: evaluation.detail, record: stored };
         }
         if (evaluation.status === 'closed-unmerged') {
           record.status = 'failed';
           record.detail = evaluation.detail;
           const stored = await save(record, run);
-          await finishEvent(run, index, 'failed', evaluation.detail);
           return { status: 'closed-unmerged', detail: evaluation.detail, record: stored };
         }
         if (evaluation.status === 'uncertain') {
           record.status = 'failed';
           record.detail = evaluation.detail;
           await save(record, run);
-          await finishEvent(run, index, 'failed', evaluation.detail);
           throw new Error(`Uncertain GitHub Merge Queue outcome requires reconciliation retry: ${evaluation.detail}`);
         }
         if (poll >= maxPolls) {
@@ -288,6 +289,27 @@ export function createMergeQueueActivities(
         await sleep(5_000);
         evaluation = evaluateMergeQueueSnapshot(await provider.readPullRequest(target), approvedRevision);
       }
+    },
+
+    async finishNativeMergeQueue(
+      run: RunIdentity,
+      index: number,
+      outcome: 'failed' | 'rejected',
+      detail: string,
+    ): Promise<{ status: 'recorded' }> {
+      if (pool && recordEvents) {
+        await recordStart(pool, run, index, 'merge-and-deploy', false);
+        await recordOutcome(pool, run, index, outcome, detail.slice(0, 500), false);
+      }
+      const existing = await mergeQueueStore.read(run);
+      if (existing && existing.status !== 'merged') {
+        await mergeQueueStore.save(run, {
+          ...existing,
+          status: outcome === 'rejected' ? 'blocked' : 'failed',
+          detail: detail.slice(0, 1_000),
+        });
+      }
+      return { status: 'recorded' };
     },
 
     async correctMergeQueueConflict(

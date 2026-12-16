@@ -314,13 +314,13 @@ async function mergeTargetIntoWorkspace(
     );
   }
   if (!mergeInProgress) {
+    await gitOutput(workspace, ['checkout', branch], 'Could not check out the implementation branch before merging the target branch');
+    const alreadyMerged = await git(workspace, ['merge-base', '--is-ancestor', targetSha, 'HEAD']);
+    if (alreadyMerged.code === 0) return;
     const dirty = await git(workspace, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
     if (dirty.code !== 0 || dirty.stdout.length) {
       throw new ImplementationError('The implementation workspace must be clean before merging the target branch.', 'ImplementationWorkspaceInvalid');
     }
-    await gitOutput(workspace, ['checkout', branch], 'Could not check out the implementation branch before merging the target branch');
-    const alreadyMerged = await git(workspace, ['merge-base', '--is-ancestor', targetSha, 'HEAD']);
-    if (alreadyMerged.code === 0) return;
     const merged = await git(workspace, ['merge', '--no-ff', '--no-edit', targetSha]);
     if (merged.code === 0) return;
     const conflicts = await git(workspace, ['diff', '--name-only', '--diff-filter=U', '-z']);

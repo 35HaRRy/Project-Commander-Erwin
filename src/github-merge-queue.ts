@@ -78,7 +78,8 @@ export function githubMergeQueueProvider(
     }
     if (allowNotFound && response.status === 404) return null;
     if (!response.ok) {
-      const temporary = response.status >= 500 || response.status === 429 || response.status === 408;
+      const temporary = response.status >= 500 || response.status === 429 || response.status === 408
+        || (response.status === 403 && (response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after')));
       throw new MergeQueueProbeError({
         code: 'github-service',
         category: temporary ? 'service' : 'inconclusive',
@@ -90,6 +91,20 @@ export function githubMergeQueueProvider(
     } catch {
       throw new MergeQueueProbeError({ code: 'github-service', category: 'inconclusive', detail: 'GitHub did not return JSON for the merge queue probe' });
     }
+  }
+
+  async function requestRestList(path: string): Promise<unknown[]> {
+    const items: unknown[] = [];
+    for (let page = 1; page <= 10; page += 1) {
+      const separator = path.includes('?') ? '&' : '?';
+      const batch = await requestRest(`${path}${separator}per_page=100&page=${page}`);
+      if (!Array.isArray(batch)) {
+        throw new MergeQueueProbeError({ code: 'github-service', category: 'inconclusive', detail: 'GitHub did not return the expected merge queue protection list' });
+      }
+      items.push(...batch);
+      if (batch.length < 100) return items;
+    }
+    throw new MergeQueueProbeError({ code: 'github-service', category: 'inconclusive', detail: 'GitHub branch rules exceeded the merge queue protection probe limit' });
   }
 
   async function requestGraphql(query: string, variables: Record<string, unknown>): Promise<unknown> {
@@ -106,7 +121,8 @@ export function githubMergeQueueProvider(
       throw new MergeQueueProbeError(serviceIssue('github-service', `GitHub merge queue GraphQL request failed: ${error instanceof Error ? error.message : String(error)}`));
     }
     if (!response.ok) {
-      const temporary = response.status >= 500 || response.status === 429 || response.status === 408;
+      const temporary = response.status >= 500 || response.status === 429 || response.status === 408
+        || (response.status === 403 && (response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after')));
       throw new MergeQueueProbeError({
         code: 'github-service',
         category: temporary ? 'service' : 'inconclusive',
@@ -292,7 +308,7 @@ export function githubMergeQueueProvider(
       try {
         const branchName = encodeURIComponent(inspection.branch);
         [rules, classic] = await Promise.all([
-          requestRest(`${repoPath}/rules/branches/${branchName}`),
+          requestRestList(`${repoPath}/rules/branches/${branchName}`),
           requestRest(`${repoPath}/branches/${branchName}/protection/required_status_checks`, true),
         ]);
       } catch (error) {

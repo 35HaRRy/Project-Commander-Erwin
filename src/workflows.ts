@@ -100,7 +100,7 @@ const { correctHumanRejectedNativeChange } = proxyActivities<ReturnType<typeof c
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
-const { mergeNativeApprovedPr } = proxyActivities<ReturnType<typeof createActivities>>({
+const { finishNativeMergeQueue, mergeNativeApprovedPr } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 minutes',
   heartbeatTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumInterval: '1 minute' },
@@ -884,11 +884,13 @@ async function runBudgetedStep(
           await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
           return { status: 'continue' };
         }
+        const detail = mergeResult.detail || mergeConflictHandoff({ target, revision: readiness.approvedRevision, detail: 'The native merge queue did not merge the approved revision', round: 1 });
         if (mergeResult.status === 'rejected') {
+          await finishNativeMergeQueue(identity, index, 'rejected', detail);
           await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
           return { status: 'rejected' };
         }
-        const detail = mergeResult.detail || mergeConflictHandoff({ target, revision: readiness.approvedRevision, detail: 'The native merge queue did not merge the approved revision', round: 1 });
+        await finishNativeMergeQueue(identity, index, 'failed', detail);
         await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
         throw ApplicationFailure.nonRetryable(detail, 'NativeMergeQueueNotMerged');
       }

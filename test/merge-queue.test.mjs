@@ -287,6 +287,45 @@ test('the GitHub provider verifies queue capability and protection with distinct
   assert.ok(outage.issues.some((issue) => issue.category === 'service'));
 });
 
+
+test('the merge activity prioritizes unsupported and service classifications over incidental configuration issues', async (t) => {
+  const unsupportedProvider = {
+    async inspectTarget() {
+      const inspection = nativeInspection();
+      inspection.path = null;
+      inspection.issues = [
+        { code: 'branch-unprotected', category: 'configuration', detail: 'branch is not protected' },
+        { code: 'merge-queue-unsupported', category: 'unsupported', detail: 'merge queue is unavailable for this repository' },
+      ];
+      return inspection;
+    },
+    async readPullRequest() { return snapshot(); },
+    async enqueuePullRequest() { return entry(); },
+  };
+  const unsupportedHarness = await mergeActivityHarness(t, unsupportedProvider);
+  const unsupported = await unsupportedHarness.activities.mergeNativeApprovedPr(run, 9);
+  assert.equal(unsupported.status, 'unsupported');
+
+  const serviceProvider = {
+    ...unsupportedProvider,
+    async inspectTarget() {
+      const inspection = nativeInspection();
+      inspection.path = null;
+      inspection.issues = [
+        { code: 'required-checks-missing', category: 'configuration', detail: 'required checks are missing' },
+        { code: 'github-service', category: 'service', detail: 'GitHub branch rules are temporarily unavailable' },
+      ];
+      return inspection;
+    },
+  };
+  const serviceHarness = await mergeActivityHarness(t, serviceProvider);
+  await assert.rejects(
+    serviceHarness.activities.mergeNativeApprovedPr(run, 9),
+    /Temporary GitHub Merge Queue outcome requires retry/,
+  );
+  assert.equal((await serviceHarness.mergeQueueStore.read(run)).status, 'failed');
+});
+
 test('enqueuePullRequest pins the approved head and never calls a direct merge endpoint', async () => {
   const { githubMergeQueueProvider } = await import('../dist/github-merge-queue.js');
   const capture = { graphql: [], rest: [] };
@@ -443,6 +482,17 @@ test('the merge activity reports conflicts and never enqueues a stale approved h
   assert.equal(conflict.status, 'conflict');
   assert.match(conflict.detail, /UNMERGEABLE|combined/i);
   assert.equal((await conflictHarness.mergeQueueStore.read(run)).status, 'conflict');
+  const readsBeforeRetry = conflictFixture.calls.reads;
+  const retry = await conflictHarness.activities.mergeNativeApprovedPr(run, 9);
+  assert.equal(retry.status, 'conflict');
+  assert.equal(conflictFixture.calls.enqueue, 1);
+  assert.equal(conflictFixture.calls.reads, readsBeforeRetry);
+
+  const finished = await conflictHarness.activities.finishNativeMergeQueue(run, 9, 'failed', 'correction approval rejected the conflicted revision');
+  assert.deepEqual(finished, { status: 'recorded' });
+  const terminal = await conflictHarness.mergeQueueStore.read(run);
+  assert.equal(terminal.status, 'failed');
+  assert.match(terminal.detail, /rejected the conflicted revision/);
 
   const staleFixture = mergeQueueTestHarness({
     snapshots: [() => snapshot({ pullRequest: { ...snapshot().pullRequest, headSha: correctedHeadSha } })],

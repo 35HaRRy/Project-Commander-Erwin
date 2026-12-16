@@ -71,6 +71,10 @@ function validSha(value: string): boolean {
   return /^[0-9a-f]{40}$/i.test(value);
 }
 
+function sameSha(left: string, right: string): boolean {
+  return left.toLowerCase() === right.toLowerCase();
+}
+
 export function evaluateMergeQueueSnapshot(snapshot: MergeQueueSnapshot, approvedRevision: string): MergeQueueEvaluation {
   if (!validSha(approvedRevision)) throw new Error('Merge queue evaluation requires a full approved head SHA.');
   const pullRequest = snapshot.pullRequest;
@@ -85,7 +89,7 @@ export function evaluateMergeQueueSnapshot(snapshot: MergeQueueSnapshot, approve
   if (pullRequest.state === 'CLOSED') {
     return { status: 'closed-unmerged', detail: `PR #${pullRequest.number} was closed without merging` };
   }
-  if (pullRequest.headSha !== approvedRevision) {
+  if (!sameSha(pullRequest.headSha, approvedRevision)) {
     return {
       status: 'stale-head',
       currentHeadSha: pullRequest.headSha,
@@ -99,7 +103,7 @@ export function evaluateMergeQueueSnapshot(snapshot: MergeQueueSnapshot, approve
     }
     return { status: 'not-queued' };
   }
-  if (entry.headSha !== approvedRevision) {
+  if (!sameSha(entry.headSha, approvedRevision)) {
     return {
       status: 'stale-head',
       currentHeadSha: entry.headSha,
@@ -202,7 +206,7 @@ export async function runNativeMergeQueueLoop(input: {
     if (reviewed.status !== 'approved') return { status: 'rejected', detail: reviewed.detail };
     const renewed = await input.renewApproval({ round: conflictRound, headSha: correction.headSha });
     if (renewed.status !== 'approved') return { status: 'rejected', detail: renewed.detail };
-    if (renewed.approvedRevision !== correction.headSha) {
+    if (!sameSha(renewed.approvedRevision, correction.headSha)) {
       return {
         status: 'blocked',
         detail: `Renewed approval covers ${renewed.approvedRevision}, not corrected merge head ${correction.headSha}`,

@@ -45,7 +45,7 @@ CREATE TABLE subagent_child_runs (
     CHECK ((requires_review AND review_status <> 'not-required') OR (NOT requires_review AND review_status = 'not-required')),
     CHECK ((status = 'succeeded' AND actual_cost_micros IS NOT NULL) OR status <> 'succeeded'),
     CHECK ((status <> 'succeeded' OR NOT requires_review OR review_status = 'approved')),
-    CHECK ((status IN ('running', 'implemented', 'succeeded', 'failed') AND started_at IS NOT NULL) OR status = 'pending'),
+    CHECK ((status IN ('running', 'implemented', 'succeeded') AND started_at IS NOT NULL) OR status IN ('pending', 'failed')),
     CHECK ((status IN ('implemented', 'succeeded', 'failed') AND completed_at IS NOT NULL)
         OR status IN ('pending', 'running')),
     CHECK (actual_cost_micros IS NULL OR actual_cost_micros <= estimated_cost_micros)

@@ -149,6 +149,39 @@ test('single Run cancellation stops active work, marks artifacts idempotently an
   assert.equal(followupRows.at(-1).outcome, 'succeeded');
 });
 
+test('cancellation finalizes an active subagent execution record', async () => {
+  const jiraKey = `CANCELS-${suffix}`;
+  const active = await startRun({
+    jiraKey,
+    run: 1,
+    task: {
+      title: 'Cancel parallel implementation',
+      description: 'Run three independent subtasks and cancel during a child retry.',
+      acceptanceCriteria: ['Subagent execution evidence reaches a terminal state'],
+      workType: 'standard-feature',
+    },
+    plan: {
+      subtasks: [
+        { id: 'retry-child', files: ['src/cancel-a.ts'] },
+        { id: 'sibling-b', files: ['src/cancel-b.ts'] },
+        { id: 'sibling-c', files: ['src/cancel-c.ts'] },
+      ],
+    },
+    subagent: { transientFailureSubtaskId: 'retry-child' },
+  });
+  await until(() => events(active), (rows) =>
+    rows.some(({ step, outcome }) => step === 'implement' && outcome === 'started'));
+
+  const cancelled = await request(`/runs/${jiraKey}/1/cancel`, { actor: 'operator@example.com' });
+  assert.equal(cancelled.status, 202, JSON.stringify(cancelled.body));
+  await until(() => cancellation(active), ({ status, body }) =>
+    status === 200 && body.cleanupCompletedAt && body);
+  const execution = await until(async () => request(`/runs/${jiraKey}/1/subagent-execution`), ({ status, body }) =>
+    status === 200 && body.status === 'failed');
+  assert.match(execution.body.detail, /cancelled by operator@example\.com/);
+  assert.equal(execution.body.children.every(({ status }) => status === 'succeeded' || status === 'failed'), true);
+});
+
 test('cancellation while waiting records the human actor', async () => {
   const jiraKey = `WAITC-${suffix}`;
   const waiting = await startRun({

@@ -170,6 +170,34 @@ test('in-memory evidence store records independent retry attempts and returns im
   assert.equal(fresh.children[0].status, 'succeeded');
 });
 
+test('cancelling a running execution finalizes incomplete parent and child evidence idempotently', async () => {
+  const { buildSubagentExecutionSchedule } = await import('../dist/subagent-execution.js');
+  const { inMemorySubagentExecutionStore } = await import('../dist/subagent-execution-store.js');
+  const store = inMemorySubagentExecutionStore();
+  const schedule = buildSubagentExecutionSchedule([
+    { id: 'active', files: ['src/a.ts'] },
+    { id: 'queued', files: ['src/b.ts'], dependsOn: ['active'] },
+  ], 20_000, false);
+  await store.startRun(run, { mode: 'subagent-driven', reasons: ['independent subtasks'], schedule });
+  await store.markChildStarted(run, 'active', childIdentity, 1);
+
+  const cancelled = await store.cancelRun(run, 'Run cancelled during implement');
+  assert.equal(cancelled.status, 'failed');
+  assert.equal(cancelled.detail, 'Run cancelled during implement');
+  assert.equal(cancelled.children.find(({ subtaskId }) => subtaskId === 'active').status, 'failed');
+  assert.equal(cancelled.children.find(({ subtaskId }) => subtaskId === 'queued').status, 'failed');
+  assert.equal(cancelled.children.every(({ detail }) => detail === 'Run cancelled during implement'), true);
+
+  const repeated = await store.cancelRun(run, 'Run cancelled during implement');
+  assert.equal(repeated.status, 'failed');
+  await assert.rejects(
+    store.finishChildImplementation(run, 'active', {
+      status: 'implemented', actualCostMicros: 1, detail: 'late completion',
+    }),
+    /already failed/,
+  );
+});
+
 test('subagent child implementation retries independently and leaves sibling children untouched', async () => {
   const { buildSubagentExecutionSchedule } = await import('../dist/subagent-execution.js');
   const { inMemorySubagentExecutionStore } = await import('../dist/subagent-execution-store.js');

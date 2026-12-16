@@ -32,6 +32,7 @@ import { createTestWriterActivities, type TestWriterActivityConfig } from './tes
 import { AgentAssignmentValidationError, pinRunAgentAssignments } from './agent-assignment-store';
 import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 import { createSubagentExecutionActivities } from './subagent-execution-activities';
+import { pgSubagentExecutionStore } from './subagent-execution-store';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -94,6 +95,7 @@ export function createActivities(
   const planStore = pgTaskPlanStore(pool);
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
+  const subagentExecutionStore = pgSubagentExecutionStore(pool);
   return {
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
@@ -130,6 +132,10 @@ export function createActivities(
         });
       }
       const record = await cancellationStore.completeCancellation(run);
+      await subagentExecutionStore.cancelRun(
+        run,
+        `Run cancelled by ${record.actor} during ${step}; incomplete subagent children did not finish`,
+      );
       const detail = `Run cancelled by ${record.actor} during ${step}; artifact cleanup preserved evidence `
         + `(${record.cleanup.cleanedCount ?? 0} cleaned, ${record.cleanup.markedCount ?? 0} marked).`;
       await recordCancellationOutcome(pool, run, index, step, detail);

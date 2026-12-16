@@ -70,6 +70,7 @@ export interface SubagentExecutionStore {
   markChildStarted(run: RunKey, subtaskId: string, child: { workflowId: string; executionId: string }, attempt: number): Promise<SubagentChildRunRecord>;
   finishChildImplementation(run: RunKey, subtaskId: string, input: FinishChildImplementationInput): Promise<SubagentChildRunRecord>;
   finishChildReview(run: RunKey, subtaskId: string, input: FinishChildReviewInput): Promise<SubagentChildRunRecord>;
+  cancelRun(run: RunKey, detail: string): Promise<SubagentExecutionRunRecord | null>;
   finishRun(run: RunKey, status: Exclude<SubagentExecutionStatus, 'running'>, detail: string): Promise<SubagentExecutionRunRecord>;
 }
 
@@ -144,6 +145,10 @@ function ensureChild(record: SubagentExecutionRunRecord, subtaskId: string): Sub
 }
 
 function finishImplementation(child: SubagentChildRunRecord, input: FinishChildImplementationInput, now: string): void {
+  if (child.status === 'failed') {
+    if (input.status === 'failed' && child.actualCostMicros === input.actualCostMicros) return;
+    throw new Error(`Subagent child '${child.subtaskId}' has already failed and cannot complete implementation.`);
+  }
   if (child.attemptCount < 1) throw new Error(`Subagent child '${child.subtaskId}' cannot finish before it starts.`);
   validatePositiveMicros(input.actualCostMicros, 'Child actual cost');
   requireDetail(input.detail, 'Child implementation detail');
@@ -174,6 +179,19 @@ function finishReview(child: SubagentChildRunRecord, input: FinishChildReviewInp
   child.detail = input.detail;
   child.completedAt = now;
   child.status = input.status === 'approved' ? 'succeeded' : 'failed';
+}
+
+function cancelRecord(record: SubagentExecutionRunRecord, detail: string, now: string): void {
+  if (record.status !== 'running') return;
+  record.status = 'failed';
+  record.detail = detail;
+  record.completedAt = record.completedAt ?? now;
+  for (const child of record.children) {
+    if (child.status !== 'pending' && child.status !== 'running' && child.status !== 'implemented') continue;
+    child.status = 'failed';
+    child.detail = detail;
+    child.completedAt = child.completedAt ?? now;
+  }
 }
 
 interface ChildRow {
@@ -367,6 +385,35 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
       if (!stored) throw new Error(`Failed to read subagent child '${subtaskId}'.`);
       return stored;
     },
+    async cancelRun(run, detail) {
+      requireDetail(detail, 'Subagent execution cancellation detail');
+      const existing = await readRun(run);
+      if (!existing) return null;
+      if (existing.status !== 'running') return existing;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(
+          `UPDATE subagent_execution_runs
+           SET status = 'failed', detail = $3, completed_at = COALESCE(completed_at, clock_timestamp())
+           WHERE jira_key = $1 AND run = $2 AND status = 'running'`,
+          [run.jiraKey, run.run, detail],
+        );
+        await client.query(
+          `UPDATE subagent_child_runs
+           SET status = 'failed', detail = $3, completed_at = COALESCE(completed_at, clock_timestamp())
+           WHERE jira_key = $1 AND run = $2 AND status IN ('pending', 'running', 'implemented')`,
+          [run.jiraKey, run.run, detail],
+        );
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+      return requireRecord(run);
+    },
     async finishRun(run, status, detail) {
       requireDetail(detail, 'Subagent execution detail');
       const record = await requireRecord(run);
@@ -433,6 +480,13 @@ export function inMemorySubagentExecutionStore(): SubagentExecutionStore {
       const child = ensureChild(record, subtaskId);
       finishReview(child, input, new Date().toISOString());
       return clone(child);
+    },
+    async cancelRun(run, detail) {
+      requireDetail(detail, 'Subagent execution cancellation detail');
+      const record = records.get(key(run));
+      if (!record) return null;
+      cancelRecord(record, detail, new Date().toISOString());
+      return clone(record);
     },
     async finishRun(run, status, detail) {
       requireDetail(detail, 'Subagent execution detail');

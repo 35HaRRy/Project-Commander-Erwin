@@ -67,17 +67,18 @@ export function createSubagentExecutionActivityLogic(
       requiresReview: boolean,
     ) {
       assertScheduleInput(produced, parentBudgetMicros);
-      await hooks.recordImplementStarted(run, index);
       const schedule = buildSubagentExecutionSchedule(
         produced.record.plan.subtasks,
         parentBudgetMicros,
         requiresReview,
       );
-      return store.startRun(run, {
+      const record = await store.startRun(run, {
         mode: 'subagent-driven',
         reasons: produced.reassessment.reasons,
         schedule,
       });
+      await hooks.recordImplementStarted(run, index);
+      return record;
     },
 
     async executeSubagentChild(

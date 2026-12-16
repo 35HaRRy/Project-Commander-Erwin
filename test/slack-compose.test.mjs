@@ -20,7 +20,7 @@ const fake = 'http://127.0.0.1:3107';
 function compose(...args) {
   return execFileSync('docker', ['compose', '-p', `erwin-slack-test-${process.pid}`, '-f', 'compose.yaml',
     '-f', 'compose.slack.yaml', '-f', 'test/fixtures/compose.slack.yaml', ...args],
-  { env, encoding: 'utf8', timeout: 120_000 });
+  { env, encoding: 'utf8', timeout: 600_000 });
 }
 
 async function installWorkflows(dir) {

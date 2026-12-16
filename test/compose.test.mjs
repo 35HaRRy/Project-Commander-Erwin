@@ -307,6 +307,8 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
   assert.equal(splitExecution.children.find(({ subtaskId }) => subtaskId === 's2').attemptCount, 2);
   assert.equal(splitExecution.children.find(({ subtaskId }) => subtaskId === 's1').attemptCount, 1);
   assert.equal(splitExecution.children.every(({ status }) => status === 'succeeded'), true);
+  assert.equal(splitExecution.children.every(({ workflowId }) => workflowId.includes('/subagent/')), true);
+  assert.equal(splitExecution.children.every(({ executionId }) => /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(executionId)), true);
   assert.equal(splitExecution.children.every(({ reviewStatus }) => reviewStatus === 'not-required'), true);
   assert.equal(splitExecution.children.reduce((sum, child) => sum + child.actualCostMicros, 0) <= splitExecution.parentBudgetMicros, true);
   const subagentPrivilege = (table, column) => compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',

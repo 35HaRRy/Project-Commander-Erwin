@@ -355,6 +355,7 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   assert.equal(riskSubagent.children.every(({ requiresReview }) => requiresReview === true), true);
   assert.equal(riskSubagent.children.every(({ reviewStatus }) => reviewStatus === 'approved'), true);
   assert.equal(riskSubagent.children.every(({ status }) => status === 'succeeded'), true);
+  assert.equal(riskSubagent.children.every(({ workflowId }) => workflowId.includes('/subagent/')), true);
   assert.ok(riskSubagent.reasons.some((reason) => /risk-labelled/i.test(reason)));
   const ordinaryAcceptanceTests = await fetch(`${api}/runs/CLARIFY-2/1/acceptance-tests`, { signal: AbortSignal.timeout(5_000) });
   assert.equal(ordinaryAcceptanceTests.status, 404, 'ordinary Tasks must stay on the standard path without the risk-only Test writer');

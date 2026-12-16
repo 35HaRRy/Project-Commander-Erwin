@@ -29,6 +29,11 @@ export interface SubagentTimelineHooks {
   recordImplementOutcome(run: RunIdentity, index: number, outcome: 'succeeded' | 'failed', detail: string): Promise<void>;
 }
 
+function boundedEvidenceDetail(detail: string): string {
+  if (detail.length <= 2000) return detail;
+  return `${detail.slice(0, 1950)}… [truncated]`;
+}
+
 function activityAttempt(): number {
   try {
     return Context.current().info.attempt;
@@ -111,7 +116,7 @@ export function createSubagentExecutionActivityLogic(
           await store.finishChildImplementation(run, item.id, {
             status: 'failed',
             actualCostMicros: item.estimatedCostMicros,
-            detail: `Subagent child '${item.id}' failed after ${attemptCount} attempts: ${error instanceof Error ? error.message : String(error)}`,
+            detail: boundedEvidenceDetail(`Subagent child '${item.id}' failed after ${attemptCount} attempts: ${error instanceof Error ? error.message : String(error)}`),
           }).catch(() => undefined);
         }
         throw error;
@@ -130,7 +135,7 @@ export function createSubagentExecutionActivityLogic(
       }
       const reviewed = await store.finishChildReview(run, item.id, {
         status: 'approved',
-        detail: `Simulated independent subtask review approved '${item.id}' for write scope [${item.writeKeys.join(', ')}]`,
+        detail: boundedEvidenceDetail(`Simulated independent subtask review approved '${item.id}' for write scope [${item.writeKeys.join(', ')}]`),
       });
       return { status: 'approved' as const, detail: reviewed.detail ?? `Subtask '${item.id}' review approved` };
     },
@@ -139,10 +144,10 @@ export function createSubagentExecutionActivityLogic(
       const record = await store.readRun(run);
       if (!record) throw ApplicationFailure.nonRetryable('Subagent execution evidence is missing', 'SubagentExecutionEvidenceMissing');
       const allSucceeded = record.children.every((child) => child.status === 'succeeded');
-      const detail = failureDetail
+      const detail = boundedEvidenceDetail(failureDetail
         ?? (allSucceeded
           ? `Subagent-driven execution completed ${record.children.length} child workflow(s); allocated ${record.totalEstimatedCostMicros} of ${record.parentBudgetMicros} reserved parent-budget micros`
-          : `Subagent-driven execution failed because not every child succeeded: ${record.children.filter((child) => child.status !== 'succeeded').map((child) => child.subtaskId).join(', ')}`);
+          : `Subagent-driven execution failed because not every child succeeded: ${record.children.filter((child) => child.status !== 'succeeded').map((child) => child.subtaskId).join(', ')}`));
       const status = !failureDetail && allSucceeded ? 'succeeded' as const : 'failed' as const;
       const finished = await store.finishRun(run, status, detail);
       await hooks.recordImplementOutcome(run, index, status === 'succeeded' ? 'succeeded' : 'failed', detail);

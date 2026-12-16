@@ -217,6 +217,30 @@ test('subagent child review retries are idempotent for approved and rejected out
   assert.equal(repeated.status, 'rejected');
 });
 
+test('risky child review evidence remains bounded for large write scopes', async () => {
+  const { buildSubagentExecutionSchedule } = await import('../dist/subagent-execution.js');
+  const { inMemorySubagentExecutionStore } = await import('../dist/subagent-execution-store.js');
+  const { createSubagentExecutionActivityLogic } = await import('../dist/subagent-execution-activities.js');
+  const store = inMemorySubagentExecutionStore();
+  const logic = createSubagentExecutionActivityLogic(store, {
+    async recordImplementStarted() {},
+    async recordImplementOutcome() {},
+  });
+  const files = Array.from({ length: 8 }, (_, index) => `src/${'long-scope'.repeat(24)}-${index}.ts`);
+  const schedule = buildSubagentExecutionSchedule([{ id: 'wide-review', files }], 20_000, true);
+  const item = schedule.items[0];
+  await store.startRun(run, { mode: 'subagent-driven', reasons: ['risk-labelled'], schedule });
+  await store.markChildStarted(run, item.id, childIdentity, 1);
+  await store.finishChildImplementation(run, item.id, {
+    status: 'implemented',
+    actualCostMicros: item.estimatedCostMicros,
+    detail: 'Simulated child implementation completed',
+  });
+  const review = await logic.reviewSubagentChild(run, item);
+  assert.equal(review.status, 'approved');
+  assert.ok(review.detail.length <= 2000);
+});
+
 test('risk-labelled subagent children require individual review before success', async () => {
   const { buildSubagentExecutionSchedule } = await import('../dist/subagent-execution.js');
   const { inMemorySubagentExecutionStore } = await import('../dist/subagent-execution-store.js');

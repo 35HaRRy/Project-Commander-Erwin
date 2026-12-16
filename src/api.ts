@@ -25,6 +25,7 @@ import { pgAcceptanceTestStore } from './test-writer-store';
 import { pgSubagentExecutionStore } from './subagent-execution-store';
 import { registerDashboardApi } from './dashboard-api';
 import { registerDashboardStatic } from './dashboard-static';
+import { pgAgentTaskProposalStore } from './agent-task-proposals';
 import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-api';
 import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
@@ -83,6 +84,26 @@ const taskSchema = {
           },
         },
       },
+    },
+  },
+};
+
+
+const agentTaskProposalSchema = {
+  type: 'array',
+  maxItems: 50,
+  items: {
+    type: 'object',
+    required: ['kind', 'title', 'summary'],
+    additionalProperties: false,
+    properties: {
+      kind: {
+        type: 'string',
+        enum: ['rejection', 'in-scope-work', 'budget-extension'],
+      },
+      title: { type: 'string', minLength: 1, maxLength: 255 },
+      summary: { type: 'string', minLength: 1, maxLength: 4_000 },
+      evidenceUrl: { type: 'string', minLength: 1, maxLength: 2_000, pattern: '^https://' },
     },
   },
 };
@@ -189,6 +210,7 @@ async function main() {
   const verificationStore = pgVerificationStore(pool);
   const acceptanceTestStore = pgAcceptanceTestStore(pool);
   const subagentExecutionStore = pgSubagentExecutionStore(pool);
+  const agentTaskProposalStore = pgAgentTaskProposalStore(pool);
   const taskSchedulerStore = pgTaskSchedulerStore(pool);
   await app.register(registerAgentAssignments, { pool });
 
@@ -314,6 +336,7 @@ async function main() {
       pool.query('SELECT 1 FROM verification_runs LIMIT 0'),
       pool.query('SELECT 1 FROM acceptance_test_runs LIMIT 0'),
       pool.query('SELECT 1 FROM subagent_execution_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM agent_task_proposals LIMIT 0'),
       pool.query('SELECT 1 FROM subagent_child_runs LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_tasks LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_config LIMIT 0'),
@@ -541,6 +564,7 @@ async function main() {
           verification: verificationSchema,
           budget: budgetSchema,
           subagent: subagentSchema,
+          agentTaskProposals: agentTaskProposalSchema,
           supervisor: { type: 'string', minLength: 1, maxLength: 200 },
         },
       },
@@ -660,6 +684,16 @@ async function main() {
     const record = await subagentExecutionStore.readRun({ jiraKey: request.params.jiraKey, run: runNumber });
     if (!record) return reply.code(404).send({ message: 'No subagent execution record found for this Run' });
     return record;
+  });
+
+  app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/agent-task-proposals', {
+    schema: { params: { type: 'object', properties: { jiraKey, run: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } } } },
+  }, async (request, reply) => {
+    const parsed = parseRunParams(request.params);
+    if (!parsed) return reply.code(400).send({ message: 'Run number is out of range' });
+    const records = await agentTaskProposalStore.list(parsed);
+    if (!records.length) return reply.code(404).send({ message: 'No agent Task proposals found for this Run' });
+    return { proposals: records };
   });
 
   app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/implementation', {

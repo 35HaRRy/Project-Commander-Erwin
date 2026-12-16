@@ -91,6 +91,14 @@ export interface SimulatedVerificationInput {
   scenario: (typeof verificationScenarios)[number];
 }
 
+
+export interface AgentTaskProposalInput {
+  kind: 'unrelated-finding' | 'split' | 'prerequisite' | 'review-follow-up' | 'rejection' | 'in-scope-work' | 'budget-extension';
+  title: string;
+  summary: string;
+  evidenceUrl?: string;
+}
+
 export interface Simulation extends RunKey {
   scenario?: (typeof scenarios)[number];
   verification?: SimulatedVerificationInput;
@@ -101,6 +109,7 @@ export interface Simulation extends RunKey {
   subagent?: { transientFailureSubtaskId?: string };
   supervisor?: string;
   schedulerCapacity?: { leaseToken: string; plannedFiles?: string[] };
+  agentTaskProposals?: AgentTaskProposalInput[];
 }
 
 export interface RunIdentity extends RunKey {

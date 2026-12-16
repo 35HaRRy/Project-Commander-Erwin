@@ -20,7 +20,7 @@ function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stag
 }
 
 function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv) {
-  if (!env.JIRA_PILOT_RECORD && !env.JIRA_RUN_FIELD) return {};
+  if (!env.JIRA_PILOT_RECORD && !env.JIRA_STEP_FIELD) return {};
   const path = env.JIRA_PILOT_RECORD;
   const { JIRA_RUN_FIELD, JIRA_STEP_FIELD, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, TEMPORAL_UI_URL } = env;
   if (!JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD) || !JIRA_STEP_FIELD
@@ -51,6 +51,25 @@ function slackActivities({ N8N_DECISION_URL, N8N_DECISION_TOKEN }: NodeJS.Proces
     throw new Error('Set an n8n delivery URL and token together to enable human decision notifications.');
   }
   return createSlackActivities({ url: url.href, token: N8N_DECISION_TOKEN });
+}
+
+
+function agentTaskProposalConfig(env: NodeJS.ProcessEnv) {
+  if (env.AGENT_TASK_PROPOSALS_ENABLED !== 'true') return {};
+  const { JIRA_BASE_URL, JIRA_PROPOSAL_PROJECT_KEY, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, JIRA_RUN_FIELD, N8N_DECISION_URL, N8N_DECISION_TOKEN } = env;
+  if (!JIRA_BASE_URL || !JIRA_PROPOSAL_PROJECT_KEY || !JIRA_EMAIL || !JIRA_API_TOKEN || !JIRA_RUN_FIELD || !N8N_DECISION_URL || !N8N_DECISION_TOKEN) {
+    throw new Error('Agent Task proposals require JIRA_BASE_URL, JIRA_PROPOSAL_PROJECT_KEY, Jira credentials, JIRA_RUN_FIELD, N8N_DECISION_URL and N8N_DECISION_TOKEN.');
+  }
+  return {
+    jira: {
+      baseUrl: JIRA_BASE_URL,
+      projectKey: JIRA_PROPOSAL_PROJECT_KEY,
+      authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'),
+      runField: JIRA_RUN_FIELD,
+      ...(JIRA_CLOUD_ID ? { cloudId: JIRA_CLOUD_ID } : {}),
+    },
+    slack: { url: N8N_DECISION_URL, token: N8N_DECISION_TOKEN },
+  };
 }
 
 function nonempty(value: string | undefined): string | undefined {
@@ -198,7 +217,7 @@ async function main() {
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       activities: {
-        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation)),
+        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env)),
         ...jiraActivities(pool, process.env), recordHumanDecision,
         ...slackActivities(process.env),
       },

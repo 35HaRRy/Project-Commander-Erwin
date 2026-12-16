@@ -19,11 +19,12 @@ import type { NativeImplementationResult } from './implementation';
 import { triageTaskForScheduledFiles } from './scheduler-scope';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
 import { resolvePrApprovalMergeReadiness } from './pr-approval';
+import { reviewFollowUpProposals } from './agent-task-proposal-review';
 import { groupSubtasks, subagentActivityMaximumAttempts, subagentWorkflowId, type SubagentScheduleItem } from './subagent-execution';
 import { mergeConflictHandoff, runNativeMergeQueueLoop, type MergeQueueMergeResult } from './merge-queue';
 import { implementationBranch } from './implementation-branch';
 
-const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
+const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
   heartbeatTimeout: '20 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -406,7 +407,12 @@ interface PlanningState {
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
   planApproval?: DecisionOutcome;
-  implementation?: { pullRequest: NativeImplementationResult['pullRequest']; branch?: string };
+  implementation?: {
+    pullRequest: NativeImplementationResult['pullRequest'];
+    branch?: string;
+    agentTaskProposals?: NativeImplementationResult['agentTaskProposals'];
+  };
+  independentReview?: Parameters<typeof reviewFollowUpProposals>[0];
 }
 
 type StepExecution = {
@@ -415,7 +421,12 @@ type StepExecution = {
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
   planApproval?: DecisionOutcome;
-  implementation?: { pullRequest: NativeImplementationResult['pullRequest']; branch?: string };
+  implementation?: {
+    pullRequest: NativeImplementationResult['pullRequest'];
+    branch?: string;
+    agentTaskProposals?: NativeImplementationResult['agentTaskProposals'];
+  };
+  independentReview?: Parameters<typeof reviewFollowUpProposals>[0];
 };
 
 function decisionEvidenceBase(evidenceBaseUrl: string | undefined): string {
@@ -708,6 +719,7 @@ async function runBudgetedStep(
       let implementation = await implementNativeChange(identity, index, input.task, planning.plan);
       if (implementation.status !== 'unavailable') {
         if (implementation.status === 'dependency-approval-required') {
+          const initialAgentTaskProposals = implementation.agentTaskProposals ?? [];
           const fingerprint = implementation.dependency.fingerprint;
           if (!fingerprint) {
             const detail = 'Native implementation requested dependency approval without a dependency fingerprint';
@@ -725,7 +737,14 @@ async function runBudgetedStep(
             supervisor,
             registry,
           );
-          implementation = await implementNativeChange(identity, index, input.task, planning.plan, approval);
+          const resumedImplementation = await implementNativeChange(identity, index, input.task, planning.plan, approval);
+          if (resumedImplementation.status !== 'unavailable' && initialAgentTaskProposals.length) {
+            resumedImplementation.agentTaskProposals = [
+              ...initialAgentTaskProposals,
+              ...(resumedImplementation.agentTaskProposals ?? []),
+            ];
+          }
+          implementation = resumedImplementation;
         }
         if (implementation.status === 'dependency-approval-required') {
           const detail = 'Native implementation still requires dependency approval after the recorded decision';
@@ -738,7 +757,9 @@ async function runBudgetedStep(
           throw ApplicationFailure.nonRetryable(detail, 'NativeImplementationUnavailable');
         }
         await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
-        return { status: implementation.status === 'rejected' ? 'rejected' : 'continue', implementation: implementation.status === 'succeeded' ? { pullRequest: implementation.pullRequest, branch: implementation.branch } : undefined };
+        return { status: implementation.status === 'rejected' ? 'rejected' : 'continue', implementation: implementation.status === 'succeeded'
+          ? { pullRequest: implementation.pullRequest, branch: implementation.branch, agentTaskProposals: implementation.agentTaskProposals }
+          : undefined };
       }
     }
 
@@ -792,7 +813,7 @@ async function runBudgetedStep(
         await notifyIndependentReviewEscalation({ run: identity, escalation: review.supervisorEscalation, supervisor });
       }
       await settleStepBudget(identity, index, step, input.budget, scenario, approved ? 'succeeded' : 'failed');
-      return { status: approved ? 'continue' : 'rejected' };
+      return { status: approved ? 'continue' : 'rejected', independentReview: review.status === 'approved' ? review : undefined };
     }
 
     if (prApprovalEnabled && step === 'merge-and-deploy' && planning.implementation?.pullRequest) {
@@ -891,6 +912,14 @@ async function runBudgetedStep(
     }
 
     const simulatedTask = triageTaskForScheduledFiles(input.task, input.schedulerCapacity?.plannedFiles);
+    const proposals = step === 'post-merge' && patched('agent-task-proposals')
+      ? [
+          ...(input.agentTaskProposals ?? []),
+          ...(planning.implementation?.agentTaskProposals ?? []),
+          ...(planning.independentReview ? reviewFollowUpProposals(planning.independentReview) : []),
+        ]
+      : undefined;
+    if (proposals?.length) await processAgentTaskProposals(identity, proposals, supervisor);
     const output = subagentChildWorkflowsEnabled
       ? await simulateStep(identity, index, step, scenario, simulatedTask, input.plan, planning.plan?.reassessment.mode)
       : await simulateStep(identity, index, step, scenario, simulatedTask, input.plan);
@@ -952,6 +981,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (execution.plan) planning.plan = execution.plan;
       if (execution.planApproval) planning.planApproval = execution.planApproval;
       if (execution.implementation) planning.implementation = execution.implementation;
+      if (execution.independentReview) planning.independentReview = execution.independentReview;
       if (execution.status === 'rejected') {
         schedulerOutcome = 'failed';
         return;

@@ -29,6 +29,7 @@ services:
       - ./db/012-verification-loop.sql:/docker-entrypoint-initdb.d/012-verification-loop.sql:ro
       - ./db/014-agent-assignments.sql:/docker-entrypoint-initdb.d/014-agent-assignments.sql:ro
       - ./db/020-subagent-execution.sql:/docker-entrypoint-initdb.d/020-subagent-execution.sql:ro
+      - ./db/022-agent-task-proposals.sql:/docker-entrypoint-initdb.d/022-agent-task-proposals.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s
@@ -85,6 +86,15 @@ services:
       IMPLEMENTATION_GITHUB_PUSH_REMOTE: ${IMPLEMENTATION_GITHUB_PUSH_REMOTE:-}
       PC_ERWIN_CREDENTIAL_BROKER_COMMAND: ${PC_ERWIN_CREDENTIAL_BROKER_COMMAND:-}
       VERIFICATION_REQUIRED_CHECKS: ${VERIFICATION_REQUIRED_CHECKS:-}
+      AGENT_TASK_PROPOSALS_ENABLED: ${AGENT_TASK_PROPOSALS_ENABLED:-}
+      JIRA_BASE_URL: ${JIRA_BASE_URL:-}
+      JIRA_PROPOSAL_PROJECT_KEY: ${JIRA_PROPOSAL_PROJECT_KEY:-}
+      JIRA_EMAIL: ${JIRA_EMAIL:-}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
+      JIRA_CLOUD_ID: ${JIRA_CLOUD_ID:-}
+      JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:-}
+      N8N_DECISION_URL: ${N8N_DECISION_URL:-}
+      N8N_DECISION_TOKEN: ${N8N_DECISION_TOKEN:-}
       GH_TOKEN: ${GH_TOKEN:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
     depends_on:

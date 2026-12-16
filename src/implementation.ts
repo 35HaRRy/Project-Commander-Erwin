@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import type { RunIdentity, SimulatedTaskInput } from './contracts';
+import type { AgentTaskProposalInput, RunIdentity, SimulatedTaskInput } from './contracts';
 import type { DecisionOutcome } from './human-decision';
 import { runClaudeCodeImplementer, throwIfImplementerCancelled, type ImplementerPhaseResult, type ModelUsageUpdate } from './claude-implementer';
 import { runIsolatedBuild, type IsolatedRunArtifact } from './isolated-build';
@@ -57,6 +57,7 @@ export interface NativeImplementationInput {
   evidenceBaseUrl?: string;
   credentialBrokerCommand?: string;
   dependencyApproval?: DecisionOutcome;
+  agentTaskProposalsEnabled?: boolean;
   cancellationSignal?: AbortSignal;
   resume?: {
     branch?: string | null;
@@ -121,6 +122,7 @@ export interface NativeImplementationResult {
   modelUsage: Record<string, unknown>;
   pullRequest: ImplementationPullRequest | null;
   workspace: string;
+  agentTaskProposals?: AgentTaskProposalInput[];
 }
 
 class ImplementationError extends Error {
@@ -439,6 +441,44 @@ async function assertWriteScope(workspace: string, plan: TaskPlan, comparisonRef
   return changed;
 }
 
+
+const implementerProposalMarker = 'PC_ERWIN_AGENT_TASK_PROPOSALS:';
+
+export function parseImplementerAgentTaskProposals(responseText: string): AgentTaskProposalInput[] {
+  const markerIndex = responseText.indexOf(implementerProposalMarker);
+  if (markerIndex < 0) return [];
+  const rest = responseText.slice(markerIndex + implementerProposalMarker.length).trim();
+  const arrayStart = rest.indexOf('[');
+  if (arrayStart < 0) return [];
+  let parsed: unknown;
+  for (let end = rest.indexOf(']', arrayStart); end >= 0; end = rest.indexOf(']', end + 1)) {
+    try {
+      parsed = JSON.parse(rest.slice(arrayStart, end + 1));
+      break;
+    } catch {
+    }
+  }
+  if (parsed === undefined) return [];
+  if (!Array.isArray(parsed)) return [];
+  const eligible = new Set(['unrelated-finding', 'split', 'prerequisite']);
+  const proposals: AgentTaskProposalInput[] = [];
+  for (const candidate of parsed.slice(0, 20)) {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+    const value = candidate as Record<string, unknown>;
+    if (typeof value.kind !== 'string' || !eligible.has(value.kind)
+      || typeof value.title !== 'string' || !value.title.trim() || value.title.length > 255
+      || typeof value.summary !== 'string' || !value.summary.trim() || value.summary.length > 4_000) continue;
+    if (value.evidenceUrl !== undefined && (typeof value.evidenceUrl !== 'string' || !value.evidenceUrl.startsWith('https://'))) continue;
+    proposals.push({
+      kind: value.kind as AgentTaskProposalInput['kind'],
+      title: value.title.trim(),
+      summary: value.summary.trim(),
+      ...(typeof value.evidenceUrl === 'string' ? { evidenceUrl: value.evidenceUrl } : {}),
+    });
+  }
+  return proposals;
+}
+
 function promptStandards(plan: TaskPlanRecord): string {
   return stableJson({
     requiredSpecificationSections: plan.appliedStandards.requiredSpecificationSections,
@@ -462,6 +502,7 @@ export function createImplementerPrompts(input: NativeImplementationInput): { re
     `Applied project standards: ${promptStandards(input.plan)}`,
     'Role permissions: read project files inside this workspace; write only exact intended files through the mediated filesystem; no terminal; do not inspect credentials; do not write to a protected branch.',
     'Dependency policy: adding any package dependency requires human approval. Do not hide dependency edits.',
+    ...(input.agentTaskProposalsEnabled ? ['Follow-up Task policy: do not widen this PR. If you find unrelated work, a needed split, or a missing prerequisite, report it after the summary as PC_ERWIN_AGENT_TASK_PROPOSALS: followed by one JSON array. Use only kinds unrelated-finding, split and prerequisite, with title and summary. Output an empty array when there is none. Never report in-scope work, budget increases, or rejection handling there.'] : []),
   ].join('\n');
   return {
     red: [
@@ -942,8 +983,9 @@ export async function runNativeImplementation(
     });
   }
 
+  let implementerPhases: ImplementerPhaseResult[] = [];
   if (pendingPrompts.length) {
-    await runClaudeCodeImplementer({
+    const implementerResult = await runClaudeCodeImplementer({
       command: input.acp.command,
       args: input.acp.args,
       cwd: workspace,
@@ -959,11 +1001,15 @@ export async function runNativeImplementation(
         await verifyAndCheckpoint(phase.phase);
       },
     });
+    implementerPhases = implementerResult.phases;
   }
 
   if (!checkpoints.red || !checkpoints.green) {
     throw new ImplementationError('Native implementation requires both red and green TDD checkpoints.', 'ImplementationCheckpointMissing');
   }
+  const agentTaskProposals = input.agentTaskProposalsEnabled
+    ? implementerPhases.flatMap((phase) => parseImplementerAgentTaskProposals(phase.responseText))
+    : [];
   const changed = await assertWriteScope(workspace, input.plan.plan, scopeComparisonRef);
   const newDependencies = await detectNewDependencies(workspace, baseRef, changed);
   const fingerprint = dependencyFingerprint(newDependencies);
@@ -987,6 +1033,7 @@ export async function runNativeImplementation(
         modelUsage: { ...usage, sessions: usage.sessions },
         pullRequest: input.resume?.pullRequest ?? null,
         workspace,
+        agentTaskProposals,
       };
     }
     if (approval.action === 'reject') {
@@ -1001,6 +1048,7 @@ export async function runNativeImplementation(
         modelUsage: { ...usage, sessions: usage.sessions },
         pullRequest: input.resume?.pullRequest ?? null,
         workspace,
+        agentTaskProposals,
       };
     }
   }
@@ -1037,5 +1085,6 @@ export async function runNativeImplementation(
     modelUsage: { ...usage, sessions: usage.sessions },
     pullRequest,
     workspace,
+    agentTaskProposals,
   };
 }

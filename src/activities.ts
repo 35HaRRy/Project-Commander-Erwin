@@ -436,10 +436,12 @@ export function createActivities(
     async settleStepBudget(
       run: RunIdentity, index: number, step: Step, budget: SimulationBudget | undefined,
       scenario: NonNullable<Simulation['scenario']>, terminalOutcome: 'succeeded' | 'failed',
+      minimumActualCostMicros?: number,
     ) {
+      const simulatedCostMicros = costForStep(budget, step, 'actual', scenario, terminalOutcome);
       return runBudgetActivity(() => budgetStore.settleStep({
         run, stepNumber: index, step, terminalOutcome,
-        actualCostMicros: costForStep(budget, step, 'actual', scenario, terminalOutcome),
+        actualCostMicros: Math.max(simulatedCostMicros, minimumActualCostMicros ?? 0),
       }));
     },
     async recordTaskBudgetDecision(

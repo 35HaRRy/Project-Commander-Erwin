@@ -679,7 +679,11 @@ async function runBudgetedStep(
         planning.triageOutcome?.risk.isRisky === true,
         budgetReservation.reservedCostMicros,
       );
-      await settleStepBudget(identity, index, step, input.budget, scenario, execution.status === 'succeeded' ? 'succeeded' : 'failed');
+      const childActualCostMicros = execution.children.reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0);
+      await settleStepBudget(
+        identity, index, step, input.budget, scenario, execution.status === 'succeeded' ? 'succeeded' : 'failed',
+        childActualCostMicros,
+      );
       return { status: execution.status === 'succeeded' ? 'continue' : 'rejected' };
     }
 

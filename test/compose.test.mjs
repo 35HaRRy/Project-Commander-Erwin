@@ -326,6 +326,10 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
     splitExecution.parentBudgetMicros,
     splitBudget.body.reservations.find(({ step }) => step === 'implement').reservedCostMicros,
   );
+  const splitImplementReservation = splitBudget.body.reservations.find(({ step }) => step === 'implement');
+  const splitChildActualCost = splitExecution.children.reduce((sum, child) => sum + child.actualCostMicros, 0);
+  assert.ok(splitImplementReservation.actualCostMicros >= splitChildActualCost,
+    `parent implement actual ${splitImplementReservation.actualCostMicros} covers child actual ${splitChildActualCost}`);
   const splitImplement = splitRows.find(({ step, outcome }) => step === 'implement' && outcome === 'succeeded');
   assert.match(splitImplement.detail, /Subagent-driven execution completed 3 child workflow/);
   const splitReviewIndex = splitRows.findIndex(({ step }) => step === 'independent-review');

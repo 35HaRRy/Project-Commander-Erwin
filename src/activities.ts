@@ -119,23 +119,28 @@ export function createActivities(
       budget: SimulationBudget | undefined = undefined,
       scenario: 'success' | 'fail' | 'retry' = 'success',
     ) {
+      const record = await cancellationStore.completeCancellation(run);
+      const cancelledSubagentExecution = await subagentExecutionStore.cancelRun(
+        run,
+        `Run cancelled by ${record.actor} during ${step}; incomplete subagent children did not finish`,
+      );
+      const childActualCostMicros = cancelledSubagentExecution?.children
+        .reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0) ?? 0;
       const { rows: openReservations } = await pool.query<{ step_number: number; step: Step }>(
         `SELECT step_number, step FROM step_budget_reservations
          WHERE jira_key = $1 AND run = $2 AND status = 'reserved' ORDER BY step_number`,
         [run.jiraKey, run.run],
       );
       for (const reservation of openReservations) {
+        const simulatedCostMicros = costForStep(budget, reservation.step, 'actual', scenario, 'failed');
         await budgetStore.settleStep({
           run, stepNumber: reservation.step_number, step: reservation.step,
-          actualCostMicros: costForStep(budget, reservation.step, 'actual', scenario, 'failed'),
+          actualCostMicros: reservation.step === 'implement'
+            ? Math.max(simulatedCostMicros, childActualCostMicros)
+            : simulatedCostMicros,
           terminalOutcome: 'failed',
         });
       }
-      const record = await cancellationStore.completeCancellation(run);
-      await subagentExecutionStore.cancelRun(
-        run,
-        `Run cancelled by ${record.actor} during ${step}; incomplete subagent children did not finish`,
-      );
       const detail = `Run cancelled by ${record.actor} during ${step}; artifact cleanup preserved evidence `
         + `(${record.cleanup.cleanedCount ?? 0} cleaned, ${record.cleanup.markedCount ?? 0} marked).`;
       await recordCancellationOutcome(pool, run, index, step, detail);

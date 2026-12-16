@@ -171,6 +171,8 @@ test('cancellation finalizes an active subagent execution record', async () => {
   });
   await until(() => events(active), (rows) =>
     rows.some(({ step, outcome }) => step === 'implement' && outcome === 'started'));
+  await until(async () => request(`/runs/${jiraKey}/1/subagent-execution`), ({ status, body }) =>
+    status === 200 && (body.children ?? []).filter(({ status: childStatus }) => childStatus === 'succeeded').length >= 2);
 
   const cancelled = await request(`/runs/${jiraKey}/1/cancel`, { actor: 'operator@example.com' });
   assert.equal(cancelled.status, 202, JSON.stringify(cancelled.body));
@@ -180,6 +182,12 @@ test('cancellation finalizes an active subagent execution record', async () => {
     status === 200 && body.status === 'failed');
   assert.match(execution.body.detail, /cancelled by operator@example\.com/);
   assert.equal(execution.body.children.every(({ status }) => status === 'succeeded' || status === 'failed'), true);
+  const childActualCost = execution.body.children.reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0);
+  assert.ok(childActualCost >= 80_000, `child actual cost ${childActualCost} includes completed siblings`);
+  const budget = await request(`/tasks/${jiraKey}/budget`);
+  const implementReservation = budget.body.reservations.find(({ step }) => step === 'implement');
+  assert.ok(implementReservation.actualCostMicros >= childActualCost,
+    `parent implement actual ${implementReservation.actualCostMicros} covers child actual ${childActualCost}`);
 });
 
 test('cancellation while waiting records the human actor', async () => {

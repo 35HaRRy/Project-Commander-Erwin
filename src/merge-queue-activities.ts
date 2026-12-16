@@ -223,6 +223,7 @@ export function createMergeQueueActivities(
       let entry: MergeQueueEntrySnapshot | null = null;
       let reconciled = false;
       let evaluation = evaluateMergeQueueSnapshot(firstSnapshot, approvedRevision);
+      let queueObserved = 'entry' in evaluation && evaluation.entry !== null;
       if (evaluation.status === 'not-queued') {
         try {
           entry = await provider.enqueuePullRequest({
@@ -231,6 +232,7 @@ export function createMergeQueueActivities(
             clientMutationId: clientMutationId(run, approvedRevision),
           });
           evaluation = { status: 'queued', entry };
+          queueObserved = true;
         } catch (error) {
           const recovered = evaluateMergeQueueSnapshot(await provider.readPullRequest(target), approvedRevision);
           if (recovered.status === 'not-queued' || recovered.status === 'uncertain' || recovered.status === 'stale-head' || recovered.status === 'closed-unmerged') {
@@ -292,7 +294,18 @@ export function createMergeQueueActivities(
           await save(record, run);
           throw new Error(detail);
         }
-        if ('entry' in evaluation) entry = evaluation.entry;
+        if ('entry' in evaluation && evaluation.entry) {
+          entry = evaluation.entry;
+          queueObserved = true;
+        }
+        if (evaluation.status === 'not-queued' && queueObserved) {
+          const detail = 'GitHub removed the approved PR from the merge queue before merge; failed merge-group checks or changed merge requirements require correction, CI, independent review and renewed approval';
+          record.status = 'conflict';
+          record.detail = detail;
+          record = appendAttempt(record, attemptFor({ record, entry, outcome: 'conflict', detail }));
+          const stored = await save(record, run);
+          return { status: 'conflict', detail, record: stored };
+        }
         record.status = evaluation.status === 'mergeable' ? 'merging' : 'queued';
         record.detail = evaluation.status === 'awaiting-checks'
           ? 'GitHub Merge Queue is waiting for required checks against the combined base'

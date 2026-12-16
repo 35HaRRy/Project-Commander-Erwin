@@ -538,6 +538,29 @@ test('the merge activity enqueues the approved head and confirms the resulting m
   assert.equal(fixture.calls.enqueue, 1);
 });
 
+test('a PR removed after failed queue checks becomes a conflict instead of requeueing unchanged code', async (t) => {
+  const fixture = mergeQueueTestHarness({
+    snapshots: [
+      () => snapshot(),
+      () => snapshot({ pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true }, entry: entry({ state: 'AWAITING_CHECKS' }) }),
+      () => snapshot(),
+    ],
+  });
+  const harness = await mergeActivityHarness(t, fixture.provider);
+  const result = await harness.activities.mergeNativeApprovedPr(run, 9);
+  assert.equal(result.status, 'conflict');
+  assert.match(result.detail, /removed|failed queue checks|no longer meets merge requirements/i);
+  assert.equal(fixture.calls.enqueue, 1);
+  const record = await harness.mergeQueueStore.read(run);
+  assert.equal(record.status, 'conflict');
+  assert.equal(record.attempts.at(-1).outcome, 'conflict');
+  const readsBeforeRetry = fixture.calls.reads;
+  const retry = await harness.activities.mergeNativeApprovedPr(run, 9);
+  assert.equal(retry.status, 'conflict');
+  assert.equal(fixture.calls.enqueue, 1);
+  assert.equal(fixture.calls.reads, readsBeforeRetry);
+});
+
 test('an uncertain enqueue response is reconciled before retrying and does not queue twice', async (t) => {
   let merged = false;
   const fixture = mergeQueueTestHarness({

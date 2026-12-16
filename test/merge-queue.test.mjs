@@ -101,7 +101,7 @@ function githubFixture(scenario, capture = { graphql: [], rest: [] }) {
         return jsonResponse({ data: { repository: { pullRequest: {
           id: 'PR_42', number: 42, state: 'OPEN', merged: false, mergedAt: null,
           mergeCommit: null, headRefOid: headSha, baseRefOid: baseSha, baseRefName: scenario === 'retargeted' ? 'release' : 'main',
-          isInMergeQueue: false, mergeQueueEntry: null, baseRefName: 'main',
+          isInMergeQueue: false, mergeQueueEntry: null,
         } } } });
       }
       const mergeQueueConfigured = scenario === 'missing-queue'

@@ -10,7 +10,7 @@ const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.me
 const plan = {
   specification: '# Plan\n\n## Goal\n\nDo the planned work.\n\n## Scope\n\nScoped.\n\n## Verification\n\nVerified.',
   acceptanceCriteria: ['A validated plan is stored'],
-  subtasks: [{ id: 'implement', files: ['src/feature.ts'], module: 'core', dependsOn: ['setup'], needsSeparateContext: true }],
+  subtasks: [{ id: 'implement', files: ['src/feature.ts'], module: 'core', needsSeparateContext: true }],
   intendedFiles: ['src/feature.ts'],
 };
 

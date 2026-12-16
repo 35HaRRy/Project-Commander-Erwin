@@ -309,6 +309,52 @@ test('an active retargeted merge waits for the old lane to release before moving
   assert.equal((await store.read(run)).laneKey, 'example/project#main');
 });
 
+test('a retargeted retry does not carry the old target head or mechanical merge head forward', async (t) => {
+  const provider = providerFixture();
+  const originalReadPullRequest = provider.readPullRequest;
+  provider.readPullRequest = async (prTarget = target) => {
+    const snapshot = await originalReadPullRequest(prTarget);
+    snapshot.pullRequest.baseBranch = 'release';
+    return snapshot;
+  };
+  provider.readTargetBranch = async (branch) => ({ name: branch, sha: provider.state.targetSha, protected: true });
+  const { coordinator, store } = await coordinatorHarness(t, provider);
+  const { initialSerializedMergeRecord } = await import('../dist/serialized-merge.js');
+  const seeded = await store.enqueue(run, {
+    ...initialSerializedMergeRecord({
+      laneKey: 'example/project#main',
+      repository: 'example/project',
+      targetBranch: 'main',
+      target: { ...target, baseBranch: 'main' },
+      approvedRevision: approvedSha,
+      approvedBy: 'U123456',
+      protection: fallbackInspection().protection,
+      conflictRound: 0,
+    }),
+    targetSha: sha('d'),
+    mergeHeadSha: updatedSha,
+  });
+  await store.finish(run, {
+    ...seeded,
+    status: 'failed',
+    laneStatus: 'released',
+    targetSha: sha('d'),
+    mergeHeadSha: updatedSha,
+    detail: 'retargeted before merge',
+  });
+  const retargetedTarget = { ...target, baseBranch: 'release' };
+  const result = await coordinator.merge(run, 9, await mergeInput({
+    target: retargetedTarget,
+    firstSnapshot: { pullRequest: { ...snapshotFor(provider.state).pullRequest, baseBranch: 'release' } },
+  }));
+
+  assert.equal(result.status, 'merged');
+  const record = await store.read(run);
+  assert.equal(record.targetBranch, 'release');
+  assert.notEqual(record.targetSha, sha('d'));
+  assert.notEqual(record.mergeHeadSha, updatedSha);
+});
+
 test('a clean approved head merges directly after required checks pass on the expected head', async (t) => {
   const provider = providerFixture();
   const { coordinator, store } = await coordinatorHarness(t, provider);

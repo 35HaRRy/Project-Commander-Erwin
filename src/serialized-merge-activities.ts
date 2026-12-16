@@ -547,11 +547,12 @@ export function createSerializedMergeCoordinator(options: {
         conflictRound: input.conflictRound,
       });
       if (existing) {
+        const sameLane = existing.laneKey === laneKey && existing.targetBranch === targetBranch;
         base = {
           ...base,
           attempts: existing.attempts,
-          targetSha: existing.targetSha,
-          mergeHeadSha: sameMergeSha(existing.approvedRevision, input.approvedRevision) ? existing.mergeHeadSha : null,
+          targetSha: sameLane ? existing.targetSha : null,
+          mergeHeadSha: sameLane && sameMergeSha(existing.approvedRevision, input.approvedRevision) ? existing.mergeHeadSha : null,
           queuePosition: existing.queuePosition,
         };
       }

@@ -589,6 +589,38 @@ test('the merge activity enqueues the approved head and confirms the resulting m
   assert.equal(fixture.calls.enqueue, 1);
 });
 
+test('retargeting after inspection requires reconciliation before queueing continues', async (t) => {
+  let reads = 0;
+  const provider = {
+    async inspectTarget() { return { ...nativeInspection(), branch: 'release' }; },
+    async readPullRequest() {
+      reads += 1;
+      const baseBranch = reads === 1 ? 'release' : 'main';
+      if (reads < 3) {
+        return snapshot({
+          pullRequest: { ...snapshot().pullRequest, baseBranch, isInMergeQueue: reads > 1 },
+          entry: reads > 1 ? entry({ state: 'QUEUED' }) : null,
+        });
+      }
+      return snapshot({
+        pullRequest: {
+          ...snapshot().pullRequest,
+          baseBranch,
+          state: 'MERGED', merged: true, mergedAt: '2026-12-16T00:05:00.000Z', mergeCommitSha,
+        },
+      });
+    },
+    async enqueuePullRequest() { return entry({ state: 'QUEUED' }); },
+    async dequeuePullRequest() {},
+  };
+  const harness = await mergeActivityHarness(t, provider);
+  await assert.rejects(
+    harness.activities.mergeNativeApprovedPr(run, 9),
+    /base branch changed|requires revalidation/i,
+  );
+  assert.equal((await harness.mergeQueueStore.read(run)).status, 'failed');
+});
+
 test('a PR removed after failed queue checks becomes a conflict instead of requeueing unchanged code', async (t) => {
   const fixture = mergeQueueTestHarness({
     snapshots: [

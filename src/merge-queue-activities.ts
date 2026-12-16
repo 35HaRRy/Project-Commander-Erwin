@@ -14,6 +14,7 @@ import { githubMergeQueueProvider } from './github-merge-queue';
 import {
   evaluateMergeQueueSnapshot,
   type MergeQueueEntrySnapshot,
+  type MergeQueueEvaluation,
   type MergeQueueInspection,
   type MergeQueueSnapshot,
 } from './merge-queue';
@@ -310,7 +311,17 @@ export function createMergeQueueActivities(
       const context = currentActivityContext();
       let entry: MergeQueueEntrySnapshot | null = null;
       let reconciled = false;
-      let evaluation = evaluateMergeQueueSnapshot(firstSnapshot, approvedRevision);
+      const evaluateForTarget = (candidate: MergeQueueSnapshot): MergeQueueEvaluation => {
+        const evaluated = evaluateMergeQueueSnapshot(candidate, approvedRevision);
+        if (candidate.pullRequest.baseBranch !== target.baseBranch) {
+          return {
+            status: 'uncertain',
+            detail: `The PR base branch changed from inspected branch ${target.baseBranch} to ${candidate.pullRequest.baseBranch}; the new target requires revalidation before queueing continues`,
+          };
+        }
+        return evaluated;
+      };
+      let evaluation = evaluateForTarget(firstSnapshot);
       let queueObserved = 'entry' in evaluation && evaluation.entry !== null;
       if (evaluation.status === 'not-queued') {
         try {
@@ -319,10 +330,11 @@ export function createMergeQueueActivities(
             expectedHeadSha: approvedRevision,
             clientMutationId: clientMutationId(run, approvedRevision),
           });
-          evaluation = { status: 'queued', entry };
+          const confirmed = evaluateForTarget(await provider.readPullRequest(target));
+          evaluation = confirmed.status === 'not-queued' ? { status: 'queued', entry } : confirmed;
           queueObserved = true;
         } catch (error) {
-          const recovered = evaluateMergeQueueSnapshot(await provider.readPullRequest(target), approvedRevision);
+          const recovered = evaluateForTarget(await provider.readPullRequest(target));
           if (recovered.status === 'not-queued' || recovered.status === 'uncertain' || recovered.status === 'stale-head' || recovered.status === 'closed-unmerged') {
             throw error;
           }
@@ -402,7 +414,7 @@ export function createMergeQueueActivities(
             : 'The approved revision is waiting in the native GitHub merge queue';
         await save(record, run);
         await sleep(5_000);
-        evaluation = evaluateMergeQueueSnapshot(await provider.readPullRequest(target), approvedRevision);
+        evaluation = evaluateForTarget(await provider.readPullRequest(target));
       }
     },
 

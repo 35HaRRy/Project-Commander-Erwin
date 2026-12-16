@@ -251,6 +251,7 @@ export function githubMergeQueueProvider(
         mergeCommitSha: text(mergeCommit.oid),
         headSha,
         baseSha: text(pull.baseRefOid),
+        baseBranch: text(pull.baseRefName) ?? config.baseBranch,
         isInMergeQueue: pull.isInMergeQueue === true,
       },
       entry: entryFrom(pull.mergeQueueEntry),
@@ -258,15 +259,15 @@ export function githubMergeQueueProvider(
   }
 
   return {
-    async inspectTarget(): Promise<MergeQueueInspection> {
-      const inspection = emptyInspection(config.baseBranch);
+    async inspectTarget(branch?: string): Promise<MergeQueueInspection> {
+      const inspection = emptyInspection(branch?.trim() || config.baseBranch);
       let repository: Record<string, unknown> | null = null;
       try {
         const data = await requestRest(repoPath);
         if (!isObject(data)) throw new Error('invalid repository response');
         repository = data;
         const defaultBranch = text(data.default_branch);
-        if (defaultBranch) inspection.branch = config.baseBranch || defaultBranch;
+        if (defaultBranch) inspection.branch = branch?.trim() || config.baseBranch || defaultBranch;
       } catch (error) {
         inspection.issues.push(issueFrom(error, 'github-access'));
       }
@@ -354,7 +355,7 @@ export function githubMergeQueueProvider(
       const data = await requestGraphql(`query ($owner: String!, $name: String!, $number: Int!) {
         repository(owner: $owner, name: $name) {
           pullRequest(number: $number) {
-            id number state merged mergedAt headRefOid baseRefOid isInMergeQueue
+            id number state merged mergedAt headRefOid baseRefOid baseRefName isInMergeQueue
             mergeCommit { oid }
             mergeQueueEntry {
               id state position enqueuedAt

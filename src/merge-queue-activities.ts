@@ -6,7 +6,7 @@ import type { ImplementationGitHubConfig } from './implementation';
 import { runNativeImplementation } from './implementation';
 import { ImplementerCancelledError } from './claude-implementer';
 import { pgCancellationStore } from './cancellation-store';
-import { pgImplementationStore } from './implementation-store';
+import { pgImplementationStore, type ImplementationStore } from './implementation-store';
 import { pgMergeQueueStore, type MergeQueueAttemptRecord, type MergeQueueLoopRecord, type MergeQueueStore } from './merge-queue-store';
 import { pgPrApprovalStore, type PrApprovalStore } from './pr-approval-store';
 import type { TaskPlanRecord } from './planner-store';
@@ -25,7 +25,7 @@ export interface MergeQueueActivityConfig extends VerificationActivityConfig {
 }
 
 export interface MergeQueueProvider {
-  inspectTarget(): Promise<MergeQueueInspection>;
+  inspectTarget(branch?: string): Promise<MergeQueueInspection>;
   readPullRequest(target: MergeQueueLoopRecord['target']): Promise<MergeQueueSnapshot>;
   enqueuePullRequest(input: {
     pullRequestNodeId: string;
@@ -109,6 +109,8 @@ export function createMergeQueueActivities(
     provider?: MergeQueueProvider;
     approvalStore?: PrApprovalStore;
     mergeQueueStore?: MergeQueueStore;
+    implementationStore?: ImplementationStore;
+    implementationRunner?: typeof runNativeImplementation;
     sleep?: (milliseconds: number) => Promise<void>;
     maxPolls?: number;
     recordEvents?: boolean;
@@ -119,7 +121,8 @@ export function createMergeQueueActivities(
   }
   const approvalStore = options.approvalStore ?? pgPrApprovalStore(pool!);
   const mergeQueueStore = options.mergeQueueStore ?? pgMergeQueueStore(pool!);
-  const implementationStore = pool ? pgImplementationStore(pool) : null;
+  const implementationStore = options.implementationStore ?? (pool ? pgImplementationStore(pool) : null);
+  const implementationRunner = options.implementationRunner ?? runNativeImplementation;
   const cancellationStore = pool ? pgCancellationStore(pool) : null;
   const recordEvents = options.recordEvents ?? pool !== null;
   const sleep = options.sleep ?? (async (milliseconds: number) => {
@@ -146,7 +149,7 @@ export function createMergeQueueActivities(
       if (!approval?.approvedRevision || !approval.approvedBy || approval.status !== 'approved') {
         return { status: 'configuration-error', detail: 'No current supervisor-approved PR revision exists for the native merge queue' };
       }
-      const target = approval.target;
+      const approvedTarget = approval.target;
       const approvedRevision = approval.approvedRevision;
       if (expectedRevision && !sameSha(expectedRevision, approvedRevision)) {
         return { status: 'stale', detail: `The approved revision changed from ${expectedRevision} to ${approvedRevision} before merge` };
@@ -166,7 +169,9 @@ export function createMergeQueueActivities(
       }
 
       const provider = options.provider ?? githubMergeQueueProvider(github);
-      const inspection = await provider.inspectTarget();
+      const firstSnapshot = await provider.readPullRequest(approvedTarget);
+      const target = { ...approvedTarget, baseBranch: firstSnapshot.pullRequest.baseBranch };
+      const inspection = await provider.inspectTarget(target.baseBranch);
       if (inspection.path !== 'native') {
         const issue = inspection.issues.find((candidate) => candidate.category === 'unsupported')
           ?? inspection.issues.find((candidate) => candidate.category === 'service')
@@ -217,7 +222,6 @@ export function createMergeQueueActivities(
       const context = currentActivityContext();
       let entry: MergeQueueEntrySnapshot | null = null;
       let reconciled = false;
-      const firstSnapshot = await provider.readPullRequest(target);
       let evaluation = evaluateMergeQueueSnapshot(firstSnapshot, approvedRevision);
       if (evaluation.status === 'not-queued') {
         try {
@@ -366,7 +370,7 @@ export function createMergeQueueActivities(
       const heartbeats = setInterval(() => activity?.heartbeat('Merge queue conflict correction'), 1_000);
       heartbeats.unref();
       try {
-        const correction = await runNativeImplementation({
+        const correction = await implementationRunner({
           run,
           task: {
             ...task,
@@ -402,7 +406,7 @@ export function createMergeQueueActivities(
           } : undefined,
           cancellationSignal: activity?.cancellationSignal,
           mergeTargetBranch: {
-            branch: github.baseBranch,
+            branch: existing?.target.baseBranch ?? github.baseBranch,
           },
           resume: {
             branch: implementation.branch,

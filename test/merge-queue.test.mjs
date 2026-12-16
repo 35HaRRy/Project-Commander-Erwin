@@ -36,6 +36,7 @@ function snapshot(overrides = {}) {
       mergeCommitSha: null,
       headSha,
       baseSha,
+      baseBranch: 'main',
       isInMergeQueue: false,
     },
     entry: null,
@@ -94,11 +95,16 @@ function githubFixture(scenario, capture = { graphql: [], rest: [] }) {
       if (String(body.query).includes('pullRequest(number:')) {
         return jsonResponse({ data: { repository: { pullRequest: {
           id: 'PR_42', number: 42, state: 'OPEN', merged: false, mergedAt: null,
-          mergeCommit: null, headRefOid: headSha, baseRefOid: baseSha,
-          isInMergeQueue: false, mergeQueueEntry: null,
+          mergeCommit: null, headRefOid: headSha, baseRefOid: baseSha, baseRefName: scenario === 'retargeted' ? 'release' : 'main',
+          isInMergeQueue: false, mergeQueueEntry: null, baseRefName: 'main',
         } } } });
       }
-      return jsonResponse({ data: { repository: { mergeQueue: scenario === 'missing-queue' ? null : { id: 'MQ_1' } } } });
+      const mergeQueueConfigured = scenario === 'missing-queue'
+        ? false
+        : scenario === 'retargeted'
+          ? body.variables?.branch === 'release'
+          : true;
+      return jsonResponse({ data: { repository: { mergeQueue: mergeQueueConfigured ? { id: 'MQ_1' } : null } } });
     }
     capture.rest.push({ path, method: init.method ?? 'GET' });
     if (path === repo) {
@@ -112,13 +118,21 @@ function githubFixture(scenario, capture = { graphql: [], rest: [] }) {
     if (path === '/orgs/example') {
       return jsonResponse({ plan: { name: scenario === 'private-enterprise' ? 'enterprise' : 'free' } });
     }
-    if (path === `${repo}/branches/main`) {
+    const branchMatch = path.match(new RegExp(`^${repo}/branches/([^/]+)$`));
+    if (branchMatch) {
       return jsonResponse({ protected: scenario !== 'unprotected', commit: { sha: baseSha } });
     }
-    if (path === `${repo}/rules/branches/main`) {
+    const rulesMatch = path.match(new RegExp(`^${repo}/rules/branches/([^/]+)$`));
+    if (rulesMatch) {
       if (scenario === 'service-error') return new Response('outage', { status: 503 });
+      const branchName = decodeURIComponent(rulesMatch[1]);
+      const queueConfigured = scenario === 'missing-queue'
+        ? false
+        : scenario === 'retargeted'
+          ? branchName === 'release'
+          : true;
       return jsonResponse([
-        ...(scenario === 'missing-queue' ? [] : [{ type: 'merge_queue' }]),
+        ...(queueConfigured ? [{ type: 'merge_queue' }] : []),
         {
           type: 'required_status_checks',
           parameters: {
@@ -128,7 +142,8 @@ function githubFixture(scenario, capture = { graphql: [], rest: [] }) {
         },
       ]);
     }
-    if (path === `${repo}/branches/main/protection/required_status_checks`) {
+    const classicMatch = path.match(new RegExp(`^${repo}/branches/([^/]+)/protection/required_status_checks$`));
+    if (classicMatch) {
       return new Response('not found', { status: 404 });
     }
     throw new Error(`Unexpected fixture request ${path}`);
@@ -298,6 +313,18 @@ test('the GitHub provider verifies queue capability and protection with distinct
 });
 
 
+test('the GitHub provider inspects a retargeted PR base rather than the configured default', async () => {
+  const { githubMergeQueueProvider } = await import('../dist/github-merge-queue.js');
+  const capture = { graphql: [], rest: [] };
+  const provider = githubMergeQueueProvider(githubConfig, { fetchFn: githubFixture('retargeted', capture) });
+  const inspection = await provider.inspectTarget('release');
+  assert.equal(inspection.branch, 'release');
+  assert.equal(inspection.path, 'native');
+  assert.ok(capture.rest.some(({ path }) => path === '/repos/example/project/rules/branches/release'));
+  assert.ok(!capture.rest.some(({ path }) => path === '/repos/example/project/rules/branches/main'));
+});
+
+
 test('the merge activity prioritizes unsupported and service classifications over incidental configuration issues', async (t) => {
   const unsupportedProvider = {
     async inspectTarget() {
@@ -427,6 +454,49 @@ async function mergeActivityHarness(t, provider, approval = approvalRecord()) {
   return { activities, mergeQueueStore };
 }
 
+test('the merge activity verifies and records the retargeted PR base branch', async (t) => {
+  const branches = [];
+  const retargetedSnapshot = () => snapshot({
+    pullRequest: { ...snapshot().pullRequest, baseBranch: 'release' },
+  });
+  const provider = {
+    async inspectTarget(branch) {
+      branches.push(branch);
+      const inspection = nativeInspection();
+      inspection.branch = branch ?? 'main';
+      if (branch !== 'release') {
+        inspection.path = null;
+        inspection.issues = [{ code: 'merge-queue-not-configured', category: 'configuration', detail: 'the configured branch has no queue' }];
+      }
+      return inspection;
+    },
+    async readPullRequest() {
+      return retargetedSnapshot();
+    },
+    async enqueuePullRequest() { return entry({ state: 'QUEUED' }); },
+  };
+  let reads = 0;
+  provider.readPullRequest = async () => {
+    reads += 1;
+    if (reads === 1) return retargetedSnapshot();
+    if (reads === 2) return snapshot({
+      pullRequest: { ...retargetedSnapshot().pullRequest, isInMergeQueue: true },
+      entry: entry({ state: 'QUEUED' }),
+    });
+    return snapshot({
+      pullRequest: {
+        ...retargetedSnapshot().pullRequest,
+        state: 'MERGED', merged: true, mergedAt: '2026-12-16T00:05:00.000Z', mergeCommitSha,
+      },
+    });
+  };
+  const harness = await mergeActivityHarness(t, provider);
+  const result = await harness.activities.mergeNativeApprovedPr(run, 9);
+  assert.equal(result.status, 'merged');
+  assert.equal(branches[0], 'release');
+  assert.equal((await harness.mergeQueueStore.read(run)).target.baseBranch, 'release');
+});
+
 test('the merge activity enqueues the approved head and confirms the resulting merge', async (t) => {
   const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
   assert.equal(typeof createMergeQueueActivities, 'function');
@@ -485,6 +555,76 @@ test('an uncertain enqueue response is reconciled before retrying and does not q
   const record = await mergeQueueStore.read(run);
   assert.equal(record.attempts.length, 1);
   assert.match(record.detail, /reconcil|native queue/i);
+});
+
+test('conflict correction merges the retargeted PR base branch', async (t) => {
+  const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
+  const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
+  const { inMemoryImplementationStore } = await import('../dist/implementation-store.js');
+  const approvalStore = inMemoryPrApprovalStore();
+  const mergeQueueStore = inMemoryMergeQueueStore();
+  const implementationStore = inMemoryImplementationStore();
+  await implementationStore.save(run, {
+    status: 'succeeded',
+    planSha256: 'plan-sha',
+    baseRef: baseSha,
+    branch: target.branch,
+    detail: 'implemented',
+    checkpoints: {},
+    dependency: {},
+    modelUsage: {},
+    pullRequest: { number: target.number, url: target.url, title: target.title },
+  });
+  await mergeQueueStore.save(run, {
+    status: 'conflict',
+    currentRound: 1,
+    target: { ...target, baseBranch: 'release' },
+    protection: nativeInspection().protection,
+    attempts: [],
+    approvedRevision: headSha,
+    approvedBy: 'U123456',
+    mergedRevision: null,
+    mergeCommitSha: null,
+    detail: 'conflict',
+  });
+  const inputs = [];
+  const activities = createMergeQueueActivities(null, {
+    command: 'implementer',
+    repositoryPath: '/tmp/repository',
+    workspaceRoot: '/tmp/workspaces',
+    github: githubConfig,
+  }, {
+    provider: mergeQueueTestHarness({ snapshots: [() => snapshot()] }).provider,
+    approvalStore,
+    mergeQueueStore,
+    implementationStore,
+    implementationRunner: async (input) => {
+      inputs.push(input);
+      return {
+        status: 'succeeded',
+        detail: 'corrected',
+        commitSha: correctedHeadSha,
+        baseRef: baseSha,
+        branch: target.branch,
+        checkpoints: {},
+        dependency: {},
+        modelUsage: {},
+        pullRequest: { number: target.number, url: target.url, title: target.title },
+      };
+    },
+    sleep: async () => {},
+  });
+  t.after(() => activities.close?.());
+  const result = await activities.correctMergeQueueConflict(
+    run,
+    undefined,
+    { record: { planSha256: 'plan-sha', plan: { subtasks: [{ id: 'DEMO-21-1' }] } } },
+    { round: 1, revision: headSha, detail: 'conflict', handoff: 'correct the conflict' },
+    'medium',
+  );
+  assert.equal(result.status, 'corrected');
+  assert.equal(inputs[0].mergeTargetBranch.branch, 'release');
 });
 
 test('the merge activity reports conflicts and never enqueues a stale approved head', async (t) => {

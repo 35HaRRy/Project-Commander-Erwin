@@ -1,6 +1,6 @@
 import type { VerificationTarget } from './verification';
 
-export type MergeQueueTarget = VerificationTarget;
+export type MergeQueueTarget = VerificationTarget & { baseBranch?: string };
 
 export type MergeQueueEntryState = 'QUEUED' | 'AWAITING_CHECKS' | 'MERGEABLE' | 'UNMERGEABLE' | 'LOCKED';
 
@@ -23,6 +23,7 @@ export interface MergeQueueSnapshot {
     mergeCommitSha: string | null;
     headSha: string;
     baseSha: string | null;
+    baseBranch: string;
     isInMergeQueue: boolean;
   };
   entry: MergeQueueEntrySnapshot | null;

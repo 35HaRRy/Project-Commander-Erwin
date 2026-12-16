@@ -207,7 +207,7 @@ function timelineFixture() {
   ];
 }
 
-async function activityFixture({ labels = [], deploymentStates = [], nows = [] } = {}) {
+async function activityFixture({ labels = [], deploymentStates = [], nows = [], maxDeploymentPolls = 2_880, pool = null, confirmedHeadSha = headSha, confirmedMergeCommitSha = mergeCommitSha } = {}) {
   const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
   const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
@@ -222,8 +222,8 @@ async function activityFixture({ labels = [], deploymentStates = [], nows = [] }
       return {
         merged: true,
         mergedAt: '2026-01-01T12:00:00.000Z',
-        mergeCommitSha,
-        headSha,
+        mergeCommitSha: confirmedMergeCommitSha,
+        headSha: confirmedHeadSha,
         url: target.url,
         title: target.title,
         branch: target.branch,
@@ -236,7 +236,7 @@ async function activityFixture({ labels = [], deploymentStates = [], nows = [] }
     },
     async deploymentForSha(sha) {
       calls.deployments += 1;
-      assert.equal(sha, mergeCommitSha);
+      assert.equal(sha, confirmedMergeCommitSha);
       return deploymentStates.shift() ?? { state: 'success', detail: 'Production deployment succeeded', url: 'https://deploy.example.test/1' };
     },
   };
@@ -247,7 +247,7 @@ async function activityFixture({ labels = [], deploymentStates = [], nows = [] }
     },
   };
   const sleeps = [];
-  const activities = createPostMergeActivities(null, { evidenceBaseUrl: 'https://erwin.example.test' }, {
+  const activities = createPostMergeActivities(pool, { evidenceBaseUrl: 'https://erwin.example.test' }, {
     postMergeStore,
     mergeQueueStore,
     provider,
@@ -261,6 +261,7 @@ async function activityFixture({ labels = [], deploymentStates = [], nows = [] }
     sleep: async (ms) => { sleeps.push(ms); },
     now: () => new Date(nows.shift() ?? '2026-01-01T12:00:05.000Z'),
     deploymentPollMs: 25,
+    maxDeploymentPolls,
   });
   return { activities, postMergeStore, calls, sleeps, labels };
 }
@@ -516,4 +517,43 @@ test('the workflow and activity registry expose the real post-merge and close pa
   const workflowSource = await readFile(new URL('../src/workflows.ts', import.meta.url), 'utf8');
   assert.match(workflowSource, /step === 'post-merge'[\s\S]{0,800}completePostMerge\(identity, index, input\.task\)/);
   assert.match(workflowSource, /step === 'close'[\s\S]{0,800}closeMergedRun\(identity, index\)/);
+});
+
+test('transient deployment and Jira failures do not consume the retryable step outcome', async () => {
+  const writes = [];
+  const pool = {
+    query: async (_sql, params = []) => {
+      writes.push(params);
+      return { rows: [] };
+    },
+  };
+  const waiting = await activityFixture({
+    pool,
+    maxDeploymentPolls: 1,
+    deploymentStates: [{ state: 'pending', detail: 'still deploying', url: null }],
+  });
+  await assert.rejects(waiting.activities.completePostMerge(run, 10, { labels: ['deploy'] }), /did not reach a terminal result/);
+  assert.equal(writes.some((params) => params[4] === 'failed'), false);
+
+  writes.length = 0;
+  const closing = await activityFixture({ pool });
+  const completed = await closing.activities.completePostMerge(run, 10, { labels: [] });
+  assert.equal(completed.status, 'summarized');
+  writes.length = 0;
+  const failing = closing.activities.withJira({
+    async closeRun() { throw new Error('temporary Jira outage'); },
+  });
+  await assert.rejects(failing.closeMergedRun(run, 11), /temporary Jira outage/);
+  assert.equal(writes.some((params) => params[4] === 'failed'), false);
+});
+
+test('post-merge evidence rejects a confirmed PR merge that does not match the approved revision', async () => {
+  const otherSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const fixture = await activityFixture({ confirmedHeadSha: otherSha });
+  await assert.rejects(
+    fixture.activities.completePostMerge(run, 10, { labels: [] }),
+    /approved revision|does not match/i,
+  );
+  assert.equal(await fixture.postMergeStore.read(run), null);
+  assert.equal(fixture.calls.files, 0);
 });

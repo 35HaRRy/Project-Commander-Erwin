@@ -534,18 +534,25 @@ export function createActivities(
           'AgentTaskProposalSupervisorMissing',
         );
       }
-      return processAgentTaskProposalRecords(run, effectiveProposals, {
-        store: pgAgentTaskProposalStore(pool),
-        jira: agentTaskProposalConfig.jira ? createJiraAgentTaskClient(agentTaskProposalConfig.jira) : {
-          async searchSimilar() { throw new Error('Jira proposals are not configured'); },
-          async createProposal() { throw new Error('Jira proposals are not configured'); },
-          async ensureProposalState() { throw new Error('Jira proposals are not configured'); },
-        },
-        notifier: agentTaskProposalConfig.slack ? createAgentTaskProposalNotifier(agentTaskProposalConfig.slack) : {
-          async notify() { throw new Error('Slack proposal notifications are not configured'); },
-        },
-        supervisor: supervisor ?? '',
-      });
+      const activity = currentActivityContext();
+      const heartbeat = activity ? setInterval(() => activity.heartbeat(), 5000) : null;
+      heartbeat?.unref();
+      try {
+        return await processAgentTaskProposalRecords(run, effectiveProposals, {
+          store: pgAgentTaskProposalStore(pool),
+          jira: agentTaskProposalConfig.jira ? createJiraAgentTaskClient(agentTaskProposalConfig.jira) : {
+            async searchSimilar() { throw new Error('Jira proposals are not configured'); },
+            async createProposal() { throw new Error('Jira proposals are not configured'); },
+            async ensureProposalState() { throw new Error('Jira proposals are not configured'); },
+          },
+          notifier: agentTaskProposalConfig.slack ? createAgentTaskProposalNotifier(agentTaskProposalConfig.slack) : {
+            async notify() { throw new Error('Slack proposal notifications are not configured'); },
+          },
+          supervisor: supervisor ?? '',
+        });
+      } finally {
+        if (heartbeat) clearInterval(heartbeat);
+      }
     },
     async simulateStep(
       run: RunIdentity,

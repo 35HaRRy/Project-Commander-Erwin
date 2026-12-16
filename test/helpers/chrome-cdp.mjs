@@ -38,14 +38,17 @@ export async function launchChromePage() {
     '--headless=new',
     '--no-sandbox',
     '--disable-gpu',
+    '--disable-dev-shm-usage',
     '--remote-debugging-port=0',
     '--remote-allow-origins=*',
     `--user-data-dir=${profile}`,
     'about:blank',
-  ], { stdio: 'ignore' });
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-4000); });
 
   let port = null;
-  for (let attempt = 0; attempt < 100 && !port; attempt += 1) {
+  for (let attempt = 0; attempt < 400 && !port; attempt += 1) {
     port = await readFile(join(profile, 'DevToolsActivePort'), 'utf8')
       .then((content) => content.split('\n')[0].trim())
       .catch(() => null);
@@ -54,7 +57,7 @@ export async function launchChromePage() {
   if (!port) {
     child.kill('SIGTERM');
     await rm(profile, { recursive: true, force: true });
-    throw new Error('Chrome did not expose a DevTools port');
+    throw new Error(`Chrome did not expose a DevTools port${stderr ? `: ${stderr.trim()}` : ''}`);
   }
 
   const targets = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5_000) }).then((response) => response.json());

@@ -157,6 +157,11 @@ test('agent Task proposals stay in the original Run and expose durable evidence'
     run: 1,
     agentTaskProposals: [{ kind: 'not-a-kind', title: 'Invalid', summary: 'Invalid' }],
   })).status, 400);
+  assert.equal((await request('/simulated-runs', {
+    jiraKey: `PROPBAD-${suffix}`,
+    run: 2,
+    agentTaskProposals: [{ kind: 'unrelated-finding', title: 'External write', summary: 'Must not be accepted through simulation input.' }],
+  })).status, 400);
 
   const input = {
     jiraKey: `PROPOSE-${suffix}`,

@@ -99,10 +99,7 @@ const agentTaskProposalSchema = {
     properties: {
       kind: {
         type: 'string',
-        enum: [
-          'unrelated-finding', 'split', 'prerequisite', 'review-follow-up',
-          'rejection', 'in-scope-work', 'budget-extension',
-        ],
+        enum: ['rejection', 'in-scope-work', 'budget-extension'],
       },
       title: { type: 'string', minLength: 1, maxLength: 255 },
       summary: { type: 'string', minLength: 1, maxLength: 4_000 },

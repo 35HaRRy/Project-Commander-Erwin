@@ -146,6 +146,25 @@ export function createMergeQueueActivities(
       if (!approval?.approvedRevision || !approval.approvedBy || approval.status !== 'approved') {
         return { status: 'configuration-error', detail: 'No current supervisor-approved PR revision exists for the native merge queue' };
       }
+      const target = approval.target;
+      const approvedRevision = approval.approvedRevision;
+      if (expectedRevision && !sameSha(expectedRevision, approvedRevision)) {
+        return { status: 'stale', detail: `The approved revision changed from ${expectedRevision} to ${approvedRevision} before merge` };
+      }
+      let record: MergeQueueLoopRecord | null = await mergeQueueStore.read(run);
+      if (record?.status === 'merged' && record.mergedRevision && sameSha(record.mergedRevision, approvedRevision)) {
+        return {
+          status: 'merged',
+          detail: record.detail,
+          mergeCommitSha: record.mergeCommitSha,
+          mergedAt: null,
+          record,
+        };
+      }
+      if (record?.status === 'conflict' && sameSha(record.approvedRevision, approvedRevision)) {
+        return { status: 'conflict', detail: record.detail, record };
+      }
+
       const provider = options.provider ?? githubMergeQueueProvider(github);
       const inspection = await provider.inspectTarget();
       if (inspection.path !== 'native') {
@@ -161,12 +180,16 @@ export function createMergeQueueActivities(
               ? 'uncertain'
               : 'configuration-error';
         const detail = issue?.detail ?? 'GitHub Merge Queue is not available for the target branch';
-        const record = initialRecord({
-          target: approval.target,
-          approvedRevision: approval.approvedRevision,
+        record ??= initialRecord({
+          target,
+          approvedRevision,
           approvedBy: approval.approvedBy,
           protection: inspection.protection,
         });
+        record.target = target;
+        record.protection = inspection.protection;
+        record.approvedRevision = approvedRevision;
+        record.approvedBy = approval.approvedBy;
         record.status = status === 'unsupported' || status === 'configuration-error' ? 'blocked' : 'failed';
         record.detail = detail;
         const stored = await save(record, run);
@@ -176,29 +199,12 @@ export function createMergeQueueActivities(
         return { status, detail, record: stored };
       }
 
-      const target = approval.target;
-      const approvedRevision = approval.approvedRevision;
-      if (expectedRevision && !sameSha(expectedRevision, approvedRevision)) {
-        return { status: 'stale', detail: `The approved revision changed from ${expectedRevision} to ${approvedRevision} before merge` };
-      }
-      let record = await mergeQueueStore.read(run) ?? initialRecord({
+      record ??= initialRecord({
         target,
         approvedRevision,
         approvedBy: approval.approvedBy,
         protection: inspection.protection,
       });
-      if (record.status === 'merged' && record.mergedRevision === approvedRevision) {
-        return {
-          status: 'merged',
-          detail: record.detail,
-          mergeCommitSha: record.mergeCommitSha,
-          mergedAt: null,
-          record,
-        };
-      }
-      if (record.status === 'conflict' && record.approvedRevision === approvedRevision) {
-        return { status: 'conflict', detail: record.detail, record };
-      }
       record.target = target;
       record.currentRound = Math.max(record.currentRound, conflictRound + 1);
       record.protection = inspection.protection;

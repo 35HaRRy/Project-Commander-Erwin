@@ -442,6 +442,11 @@ test('the merge activity enqueues the approved head and confirms the resulting m
   assert.equal(record.mergeCommitSha, mergeCommitSha);
   assert.equal(record.protection.requiredChecks[0].context, 'test');
   assert.match(record.detail, /native queue/i);
+
+  fixture.provider.inspectTarget = async () => { throw new Error('GitHub unavailable after the merge'); };
+  const repeated = await activities.mergeNativeApprovedPr(run, 9);
+  assert.equal(repeated.status, 'merged');
+  assert.equal(fixture.calls.enqueue, 1);
 });
 
 test('an uncertain enqueue response is reconciled before retrying and does not queue twice', async (t) => {
@@ -485,6 +490,7 @@ test('the merge activity reports conflicts and never enqueues a stale approved h
   assert.match(conflict.detail, /UNMERGEABLE|combined/i);
   assert.equal((await conflictHarness.mergeQueueStore.read(run)).status, 'conflict');
   const readsBeforeRetry = conflictFixture.calls.reads;
+  conflictFixture.provider.inspectTarget = async () => { throw new Error('GitHub unavailable while the conflict is recorded'); };
   const retry = await conflictHarness.activities.mergeNativeApprovedPr(run, 9);
   assert.equal(retry.status, 'conflict');
   assert.equal(conflictFixture.calls.enqueue, 1);

@@ -144,6 +144,7 @@ function githubFixture(scenario, capture = { graphql: [], rest: [] }) {
     }
     const classicMatch = path.match(new RegExp(`^${repo}/branches/([^/]+)/protection/required_status_checks$`));
     if (classicMatch) {
+      if (scenario === 'classic-forbidden') return new Response('forbidden', { status: 403 });
       return new Response('not found', { status: 404 });
     }
     throw new Error(`Unexpected fixture request ${path}`);
@@ -324,6 +325,14 @@ test('the GitHub provider inspects a retargeted PR base rather than the configur
   assert.ok(!capture.rest.some(({ path }) => path === '/repos/example/project/rules/branches/main'));
 });
 
+
+test('valid branch rulesets survive a forbidden classic protection probe', async () => {
+  const { githubMergeQueueProvider } = await import('../dist/github-merge-queue.js');
+  const inspection = await githubMergeQueueProvider(githubConfig, { fetchFn: githubFixture('classic-forbidden') }).inspectTarget();
+  assert.equal(inspection.path, 'native');
+  assert.equal(inspection.protection.mergeQueueConfigured, true);
+  assert.deepEqual(inspection.protection.requiredChecks, [{ context: 'test', appId: 1 }]);
+});
 
 test('the merge activity prioritizes unsupported and service classifications over incidental configuration issues', async (t) => {
   const unsupportedProvider = {

@@ -306,14 +306,20 @@ export function githubMergeQueueProvider(
       } catch (error) {
         inspection.issues.push(issueFrom(error, 'branch-protection'));
       }
+      const branchName = encodeURIComponent(inspection.branch);
       try {
-        const branchName = encodeURIComponent(inspection.branch);
-        [rules, classic] = await Promise.all([
-          requestRestList(`${repoPath}/rules/branches/${branchName}`),
-          requestRest(`${repoPath}/branches/${branchName}/protection/required_status_checks`, true),
-        ]);
+        rules = await requestRestList(`${repoPath}/rules/branches/${branchName}`);
       } catch (error) {
         inspection.issues.push(issueFrom(error, 'branch-protection'));
+      }
+      try {
+        classic = await requestRest(`${repoPath}/branches/${branchName}/protection/required_status_checks`, true);
+      } catch (error) {
+        // The ruleset endpoint is authoritative when available; classic branch protection often needs
+        // Administration read permission that merge automation tokens do not have.
+        if (!(error instanceof MergeQueueProbeError && error.status === 403)) {
+          inspection.issues.push(issueFrom(error, 'branch-protection'));
+        }
       }
 
       const requirements = parseRequirements(rules, classic);

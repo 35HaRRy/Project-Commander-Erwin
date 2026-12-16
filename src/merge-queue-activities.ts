@@ -178,7 +178,7 @@ export function createMergeQueueActivities(
   return {
     async cancelNativeMergeQueue(run: RunIdentity): Promise<CancelNativeMergeQueueResult> {
       const serializedCancellation = await serializedCoordinator.cancel(run);
-      if (serializedCancellation.status !== 'not-queued') return serializedCancellation;
+      if (!['not-queued', 'already-terminal'].includes(serializedCancellation.status)) return serializedCancellation;
       const github = implementationConfig.github;
       if (!github) return { status: 'unavailable', detail: 'GitHub merge queue is not configured' };
       const existing = await mergeQueueStore.read(run);
@@ -501,7 +501,8 @@ export function createMergeQueueActivities(
         return { status: 'unavailable', detail: 'Native implementation state is missing its branch or PR' };
       }
       const existing = await mergeQueueStore.read(run);
-      const serializedExisting = await serializedMergeStore.read(run);
+      const serializedRecord = await serializedMergeStore.read(run);
+      const serializedExisting = serializedRecord && ['conflict', 'correcting'].includes(serializedRecord.status) ? serializedRecord : null;
       if (existing) {
         await mergeQueueStore.save(run, {
           ...existing,
@@ -529,13 +530,16 @@ export function createMergeQueueActivities(
               : `Merge queue conflict round ${input.round} did not produce an approved correction: ${result.detail}`,
           });
         }
-        await serializedMergeStore.update(run, (current) => ({
-          ...current,
-          status: result.status === 'corrected' ? 'correcting' : 'blocked',
-          detail: result.status === 'corrected'
-            ? `Serialized merge conflict round ${input.round} produced corrected head ${result.headSha}; CI, independent review and renewed approval are required`
-            : `Serialized merge conflict round ${input.round} did not produce an approved correction: ${result.detail}`,
-        }));
+        await serializedMergeStore.update(run, (current) => {
+          if (!['conflict', 'correcting'].includes(current.status)) return null;
+          return {
+            ...current,
+            status: result.status === 'corrected' ? 'correcting' : 'blocked',
+            detail: result.status === 'corrected'
+              ? `Serialized merge conflict round ${input.round} produced corrected head ${result.headSha}; CI, independent review and renewed approval are required`
+              : `Serialized merge conflict round ${input.round} did not produce an approved correction: ${result.detail}`,
+          };
+        });
         return result;
       };
       let pinnedImplementer: PinnedAgentExecution;

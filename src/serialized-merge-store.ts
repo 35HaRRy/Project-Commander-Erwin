@@ -238,11 +238,16 @@ export function pgSerializedMergeStore(pool: Pool): SerializedMergeStore {
     },
     async update(run, update) {
       return transaction(async (client) => {
+        const preliminary = await readWithClient(client, run);
+        if (!preliminary) return null;
+        await lockLane(client, preliminary);
         const current = await readWithClient(client, run, true);
         if (!current) return null;
         const replacement = update(structuredClone(current));
         if (!replacement) return current;
-        await lockLane(client, replacement);
+        if (replacement.laneKey !== current.laneKey) {
+          throw new Error('Serialized merge lane identity cannot change during a state update');
+        }
         await writeWithClient(client, run, replacement);
         return readWithClient(client, run);
       });

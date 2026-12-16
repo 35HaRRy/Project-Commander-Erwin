@@ -482,7 +482,7 @@ export function createSerializedMergeCoordinator(options: {
           ...base,
           attempts: existing.attempts,
           targetSha: existing.targetSha,
-          mergeHeadSha: existing.mergeHeadSha,
+          mergeHeadSha: sameMergeSha(existing.approvedRevision, input.approvedRevision) ? existing.mergeHeadSha : null,
           queuePosition: existing.queuePosition,
         };
       }

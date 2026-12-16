@@ -719,6 +719,7 @@ async function runBudgetedStep(
       let implementation = await implementNativeChange(identity, index, input.task, planning.plan);
       if (implementation.status !== 'unavailable') {
         if (implementation.status === 'dependency-approval-required') {
+          const initialAgentTaskProposals = implementation.agentTaskProposals ?? [];
           const fingerprint = implementation.dependency.fingerprint;
           if (!fingerprint) {
             const detail = 'Native implementation requested dependency approval without a dependency fingerprint';
@@ -736,7 +737,14 @@ async function runBudgetedStep(
             supervisor,
             registry,
           );
-          implementation = await implementNativeChange(identity, index, input.task, planning.plan, approval);
+          const resumedImplementation = await implementNativeChange(identity, index, input.task, planning.plan, approval);
+          if (resumedImplementation.status !== 'unavailable' && initialAgentTaskProposals.length) {
+            resumedImplementation.agentTaskProposals = [
+              ...initialAgentTaskProposals,
+              ...(resumedImplementation.agentTaskProposals ?? []),
+            ];
+          }
+          implementation = resumedImplementation;
         }
         if (implementation.status === 'dependency-approval-required') {
           const detail = 'Native implementation still requires dependency approval after the recorded decision';

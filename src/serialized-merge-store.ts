@@ -26,6 +26,7 @@ interface SerializedMergeRow {
   lane_key: string;
   repository: string;
   target_branch: string;
+  target_sha: string | null;
   workflow_id: string;
   execution_id: string;
   queue_position: number | string;
@@ -63,6 +64,7 @@ function rowToRecord(row: SerializedMergeRow, run: RunKey): SerializedMergeRunRe
     laneKey: row.lane_key,
     repository: row.repository,
     targetBranch: row.target_branch,
+    targetSha: row.target_sha,
     queuePosition: numberValue(row.queue_position),
     laneStatus: row.lane_status,
     status: row.status,
@@ -87,7 +89,7 @@ function loopInput(input: SerializedMergeLaneRecordInput): SerializedMergeLaneRe
 
 const selectColumns = `id, lane_key, repository, target_branch, workflow_id, execution_id, queue_position,
   lane_status, status, current_round, pull_request, protection, attempts, approved_revision, approved_by,
-  merge_head_sha, merged_revision, merge_commit_sha, detail, created_at, updated_at`;
+  target_sha, merge_head_sha, merged_revision, merge_commit_sha, detail, created_at, updated_at`;
 
 async function lockLane(client: PoolClient, input: { laneKey: string; repository: string; targetBranch: string }) {
   await client.query(
@@ -112,8 +114,8 @@ async function writeWithClient(client: PoolClient, run: RunIdentity, input: Seri
     `INSERT INTO serialized_merge_runs
       (lane_key, repository, target_branch, jira_key, run, workflow_id, execution_id, queue_position,
        lane_status, status, current_round, pull_request, protection, attempts, approved_revision, approved_by,
-       merge_head_sha, merged_revision, merge_commit_sha, detail)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,nextval('serialized_merge_queue_seq'),$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14,$15,$16,$17,$18,$19)
+       target_sha, merge_head_sha, merged_revision, merge_commit_sha, detail)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,nextval('serialized_merge_queue_seq'),$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14,$15,$16,$17,$18,$19,$20)
      ON CONFLICT (jira_key, run) DO UPDATE SET
        queue_position = CASE
          WHEN serialized_merge_runs.lane_status IN ('completed', 'released') AND EXCLUDED.lane_status = 'waiting'
@@ -128,6 +130,7 @@ async function writeWithClient(client: PoolClient, run: RunIdentity, input: Seri
        attempts = EXCLUDED.attempts,
        approved_revision = EXCLUDED.approved_revision,
        approved_by = EXCLUDED.approved_by,
+       target_sha = EXCLUDED.target_sha,
        merge_head_sha = EXCLUDED.merge_head_sha,
        merged_revision = EXCLUDED.merged_revision,
        merge_commit_sha = EXCLUDED.merge_commit_sha,
@@ -135,7 +138,7 @@ async function writeWithClient(client: PoolClient, run: RunIdentity, input: Seri
        updated_at = clock_timestamp()`,
     [input.laneKey, input.repository, input.targetBranch, run.jiraKey, run.run, run.workflowId, run.executionId,
       input.laneStatus, input.status, input.currentRound, JSON.stringify(input.target), JSON.stringify(input.protection),
-      JSON.stringify(input.attempts), input.approvedRevision, input.approvedBy, input.mergeHeadSha,
+      JSON.stringify(input.attempts), input.approvedRevision, input.approvedBy, input.targetSha, input.mergeHeadSha,
       input.mergedRevision, input.mergeCommitSha, input.detail],
   );
 }

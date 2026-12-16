@@ -44,6 +44,7 @@ export interface SerializedMergeLoopRecord {
   attempts: SerializedMergeAttemptRecord[];
   approvedRevision: string;
   approvedBy: string;
+  targetSha: string | null;
   mergeHeadSha: string | null;
   mergedRevision: string | null;
   mergeCommitSha: string | null;
@@ -166,6 +167,7 @@ export function initialSerializedMergeRecord(input: {
     attempts: [],
     approvedRevision: input.approvedRevision,
     approvedBy: input.approvedBy,
+    targetSha: null,
     mergeHeadSha: null,
     mergedRevision: null,
     mergeCommitSha: null,

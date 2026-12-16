@@ -12,6 +12,7 @@ CREATE TABLE serialized_merge_runs (
     lane_key text NOT NULL REFERENCES serialized_merge_lanes (lane_key) ON UPDATE CASCADE,
     repository text NOT NULL,
     target_branch text NOT NULL,
+    target_sha text CHECK (target_sha IS NULL OR target_sha ~ '^[0-9a-fA-F]{40}$'),
     jira_key text NOT NULL,
     run integer NOT NULL CHECK (run > 0),
     workflow_id text NOT NULL,
@@ -46,6 +47,6 @@ GRANT SELECT, INSERT ON serialized_merge_lanes TO event_writer;
 GRANT UPDATE (repository, target_branch) ON serialized_merge_lanes TO event_writer;
 GRANT SELECT ON serialized_merge_lanes TO event_reader;
 GRANT SELECT, INSERT ON serialized_merge_runs TO event_writer;
-GRANT UPDATE (lane_status, status, current_round, pull_request, protection, attempts, approved_revision, approved_by, merge_head_sha, merged_revision, merge_commit_sha, detail, queue_position, updated_at) ON serialized_merge_runs TO event_writer;
+GRANT UPDATE (lane_status, status, current_round, pull_request, protection, attempts, approved_revision, approved_by, target_sha, merge_head_sha, merged_revision, merge_commit_sha, detail, queue_position, updated_at) ON serialized_merge_runs TO event_writer;
 GRANT SELECT ON serialized_merge_runs TO event_reader;
 GRANT USAGE, SELECT ON SEQUENCE serialized_merge_queue_seq TO event_writer;

@@ -529,13 +529,13 @@ export function createMergeQueueActivities(
               : `Merge queue conflict round ${input.round} did not produce an approved correction: ${result.detail}`,
           });
         }
-        if (result.status !== 'corrected') {
-          await serializedMergeStore.update(run, (current) => ({
-            ...current,
-            status: 'blocked',
-            detail: `Serialized merge conflict round ${input.round} did not produce an approved correction: ${result.detail}`,
-          }));
-        }
+        await serializedMergeStore.update(run, (current) => ({
+          ...current,
+          status: result.status === 'corrected' ? 'correcting' : 'blocked',
+          detail: result.status === 'corrected'
+            ? `Serialized merge conflict round ${input.round} produced corrected head ${result.headSha}; CI, independent review and renewed approval are required`
+            : `Serialized merge conflict round ${input.round} did not produce an approved correction: ${result.detail}`,
+        }));
         return result;
       };
       let pinnedImplementer: PinnedAgentExecution;
@@ -576,7 +576,7 @@ export function createMergeQueueActivities(
           repositoryPath,
           workspaceRoot,
           ref: implementationConfig.ref,
-          correctionHeadSha: input.revision,
+          correctionHeadSha: serializedExisting?.mergeHeadSha ?? input.revision,
           environmentFile: implementationConfig.environmentFile,
           protectedBranches: implementationConfig.protectedBranches,
           github,

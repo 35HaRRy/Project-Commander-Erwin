@@ -4,7 +4,7 @@ Repositories that cannot use GitHub Merge Queue use the serialized fallback in t
 
 ## Durable lane admission
 
-PC Erwin creates one durable lane per repository and target branch in `serialized_merge_lanes` and records each Run in `serialized_merge_runs`. PostgreSQL lane locking and the partial unique index on active rows admit at most one pull request for that repository and target branch at a time. Different target branches progress independently. Queue position, attempts, branch-protection evidence, the approved head and merge results survive activity retries and worker restarts.
+PC Erwin creates one durable lane per repository and target branch in `serialized_merge_lanes` and records each Run in `serialized_merge_runs`. PostgreSQL lane locking and the partial unique index on active rows admit at most one pull request for that repository and target branch at a time. Different target branches progress independently. Queue position, attempts, branch-protection evidence, the approved head, the observed target-branch head and merge results survive activity retries and worker restarts.
 
 The serialized merge evidence is exposed at:
 
@@ -32,7 +32,7 @@ Only after the checks pass on the current combined result does the worker call G
 
 Network failures, timeouts and transient HTTP results after a mutation are uncertain. The worker rereads GitHub before continuing or retrying:
 
-- a branch update that actually created the mechanical merge head is accepted only when the new commit's parents include both the previous pull-request head and the target branch head;
+- a branch update that actually created the mechanical merge head is accepted only when the new commit's parents include both the previous pull-request head and a recorded or current target-branch head;
 - a direct merge that actually merged the pull request is recorded as merged instead of being repeated;
 - otherwise the activity fails retryably while the lane state remains durable.
 

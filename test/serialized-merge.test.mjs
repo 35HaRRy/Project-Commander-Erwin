@@ -5,6 +5,7 @@ const sha = (letter) => letter.repeat(40);
 const approvedSha = sha('1');
 const updatedSha = sha('2');
 const externalSha = sha('3');
+const remergedSha = sha('4');
 const targetSha = sha('a');
 const movedTargetSha = sha('b');
 const mergeCommitSha = sha('c');
@@ -73,17 +74,24 @@ function providerFixture(options = {}) {
     heads: new Map([[target.number, approvedSha], [43, approvedSha]]),
     merged: new Map([[target.number, false], [43, false]]),
     targetSha: options.movedTarget ? movedTargetSha : targetSha,
+    parents: new Map([[approvedSha, [targetSha]]]),
   };
   const calls = { updateBranch: 0, merge: 0, checks: [], reads: 0, mergeShas: [] };
   let updateFailures = options.updateFailures ?? 0;
   let targetReadFailures = options.targetReadFailures ?? 0;
   let mergeFailures = options.uncertainMergeFailures ?? 0;
+  let lostUpdateAfterMutation = options.lostUpdateAfterMutation ? 1 : 0;
+  let reconciliationReadFailures = options.reconciliationReadFailures ?? 0;
   const provider = {
     state,
     calls,
     async inspectTarget() { return options.inspection ?? fallbackInspection(); },
     async readPullRequest(prTarget = target) {
       calls.reads += 1;
+      if (reconciliationReadFailures > 0 && (state.heads.get(prTarget.number) ?? approvedSha) !== approvedSha) {
+        reconciliationReadFailures -= 1;
+        throw new Error('temporary PR reconciliation outage');
+      }
       return snapshotFor(state, prTarget.number);
     },
     async readTargetBranch() {
@@ -94,8 +102,7 @@ function providerFixture(options = {}) {
       return { name: 'main', sha: state.targetSha, protected: true };
     },
     async readCommitParents(commitSha) {
-      if (commitSha === updatedSha) return [approvedSha, state.targetSha];
-      return [approvedSha];
+      return state.parents.get(commitSha) ?? [approvedSha];
     },
     async mergeTargetIntoPullRequestBranch() {
       calls.updateBranch += 1;
@@ -106,11 +113,17 @@ function providerFixture(options = {}) {
       if (options.updateConflict) {
         return { status: 'conflict', detail: 'Automatic merge failed; fix conflicts and commit the result.' };
       }
-      if (options.movedTarget && state.heads.get(target.number) === approvedSha) {
-        state.heads.set(target.number, updatedSha);
-        return { status: 'merged', sha: updatedSha };
+      const head = state.heads.get(target.number) ?? approvedSha;
+      const headParents = state.parents.get(head) ?? [];
+      if (headParents.includes(state.targetSha)) return { status: 'up-to-date' };
+      const nextHead = head === approvedSha ? updatedSha : remergedSha;
+      state.parents.set(nextHead, [head, state.targetSha]);
+      state.heads.set(target.number, nextHead);
+      if (lostUpdateAfterMutation > 0) {
+        lostUpdateAfterMutation -= 1;
+        throw new Error('socket closed after GitHub accepted the branch update');
       }
-      return { status: 'up-to-date' };
+      return { status: 'merged', sha: nextHead };
     },
     async listChecks(headSha) {
       calls.checks.push(headSha);
@@ -204,6 +217,7 @@ test('the serialized merge store admits one competitor per repository and target
     attempts: [],
     approvedRevision: approvedSha,
     approvedBy: 'U123456',
+    targetSha: null,
     mergeHeadSha: null,
     mergedRevision: null,
     mergeCommitSha: null,
@@ -306,6 +320,29 @@ test('worker restart resumes the durable lane without duplicating branch updates
   assert.equal(provider.calls.updateBranch, 1);
   assert.equal(provider.calls.merge, 1);
   assert.equal((await store.read(run)).status, 'merged');
+});
+
+test('worker restart reconciles an uncertain branch update and refreshes a moved target before merging', async (t) => {
+  const provider = providerFixture({ lostUpdateAfterMutation: true, reconciliationReadFailures: 1 });
+  provider.state.parents.delete(approvedSha);
+  const { coordinator, store } = await coordinatorHarness(t, provider);
+  await assert.rejects(
+    coordinator.merge(run, 9, await mergeInput({ firstSnapshot: snapshotFor(provider.state) })),
+    /temporary PR reconciliation outage/,
+  );
+  assert.equal((await store.read(run)).laneStatus, 'active');
+  assert.equal(provider.calls.updateBranch, 1);
+
+  provider.state.targetSha = movedTargetSha;
+  const { coordinator: restarted } = await coordinatorHarness(t, provider, [[run, approvalRecord()]], store);
+  const result = await restarted.merge(run, 9, await mergeInput({ firstSnapshot: snapshotFor(provider.state) }));
+
+  assert.equal(result.status, 'merged');
+  assert.equal(provider.calls.updateBranch, 2);
+  assert.deepEqual(provider.calls.mergeShas, [remergedSha]);
+  const record = await store.read(run);
+  assert.equal(record.targetSha, movedTargetSha);
+  assert.equal(record.mergeHeadSha, remergedSha);
 });
 
 test('an uncertain direct-merge response is reconciled with GitHub before the queue advances', async (t) => {
@@ -486,7 +523,7 @@ test('cancellation releases a waiting serialized lane only after confirming GitH
   const base = {
     laneKey: 'example/project#main', repository: 'example/project', targetBranch: 'main', laneStatus: 'waiting', queuePosition: 1,
     status: 'queued', currentRound: 1, target: input.target, protection: input.inspection.protection, attempts: [],
-    approvedRevision: approvedSha, approvedBy: 'U123456', mergeHeadSha: null, mergedRevision: null, mergeCommitSha: null, detail: 'waiting',
+    approvedRevision: approvedSha, approvedBy: 'U123456', targetSha: null, mergeHeadSha: null, mergedRevision: null, mergeCommitSha: null, detail: 'waiting',
   };
   await store.enqueue(run, base);
 

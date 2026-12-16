@@ -63,6 +63,7 @@ function laneInput(record: SerializedMergeRunRecord | SerializedMergeLaneRecordI
     attempts: record.attempts,
     approvedRevision: record.approvedRevision,
     approvedBy: record.approvedBy,
+    targetSha: record.targetSha,
     mergeHeadSha: record.mergeHeadSha,
     mergedRevision: record.mergedRevision,
     mergeCommitSha: record.mergeCommitSha,
@@ -236,12 +237,13 @@ export function createSerializedMergeCoordinator(options: {
           const branchForRecovery = await github.readTargetBranch(record.targetBranch);
           const previousHead = record.mergeHeadSha ?? record.approvedRevision;
           const parents = await github.readCommitParents(currentHead).catch(() => [] as string[]);
-          if (!mechanicalMergeHeadAccepted({
+          const recoveryTargetShas = [record.targetSha, branchForRecovery.sha].filter((value): value is string => Boolean(value));
+          if (!recoveryTargetShas.some((targetSha) => mechanicalMergeHeadAccepted({
             currentHeadSha: currentHead,
             previousHeadSha: previousHead,
-            targetSha: branchForRecovery.sha,
+            targetSha,
             parents,
-          })) {
+          }))) {
             return staleResult(
               run,
               record,
@@ -254,6 +256,10 @@ export function createSerializedMergeCoordinator(options: {
       }
 
       const targetBeforeUpdate = await github.readTargetBranch(record.targetBranch);
+      if (!sameMergeSha(record.targetSha ?? '', targetBeforeUpdate.sha)) {
+        record = { ...record, targetSha: targetBeforeUpdate.sha };
+        record = await saveProgress(run, record);
+      }
       const previousHead = currentHead;
       let update: UpdateBranchResult;
       try {
@@ -267,12 +273,12 @@ export function createSerializedMergeCoordinator(options: {
         if (!sameMergeSha(reconciled.pullRequest.headSha, previousHead)) {
           const branchAfterError = await github.readTargetBranch(record.targetBranch).catch(() => targetBeforeUpdate);
           const parents = await github.readCommitParents(reconciled.pullRequest.headSha).catch(() => [] as string[]);
-          if (mechanicalMergeHeadAccepted({
+          if ([record.targetSha, targetBeforeUpdate.sha, branchAfterError.sha].filter((value): value is string => Boolean(value)).some((targetSha) => mechanicalMergeHeadAccepted({
             currentHeadSha: reconciled.pullRequest.headSha,
             previousHeadSha: previousHead,
-            targetSha: branchAfterError.sha,
+            targetSha,
             parents,
-          })) {
+          }))) {
             update = { status: 'merged', sha: reconciled.pullRequest.headSha };
           } else {
             throw error;
@@ -475,6 +481,7 @@ export function createSerializedMergeCoordinator(options: {
         base = {
           ...base,
           attempts: existing.attempts,
+          targetSha: existing.targetSha,
           mergeHeadSha: existing.mergeHeadSha,
           queuePosition: existing.queuePosition,
         };

@@ -8,6 +8,7 @@ const followupHeadSha = 'cccccccccccccccccccccccccccccccccccccccc';
 const baseSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const mergeCommitSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const mergeGroupSha = 'dddddddddddddddddddddddddddddddddddddddd';
+const combinedSerializedHeadSha = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 const target = {
   number: 42,
   url: 'https://github.example.test/example/project/pull/42',
@@ -750,8 +751,10 @@ test('conflict correction merges the retargeted PR base branch', async (t) => {
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
   const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
   const { inMemoryImplementationStore } = await import('../dist/implementation-store.js');
+  const { inMemorySerializedMergeStore } = await import('../dist/serialized-merge-store.js');
   const approvalStore = inMemoryPrApprovalStore();
   const mergeQueueStore = inMemoryMergeQueueStore();
+  const serializedMergeStore = inMemorySerializedMergeStore();
   const implementationStore = inMemoryImplementationStore();
   await implementationStore.save(run, {
     status: 'succeeded',
@@ -786,6 +789,7 @@ test('conflict correction merges the retargeted PR base branch', async (t) => {
     provider: mergeQueueTestHarness({ snapshots: [() => snapshot()] }).provider,
     approvalStore,
     mergeQueueStore,
+    serializedMergeStore,
     implementationStore,
     resolveImplementer: async () => ({
       role: 'implementer',
@@ -831,6 +835,35 @@ test('conflict correction merges the retargeted PR base branch', async (t) => {
   assert.equal(inputs[0].acp.model, 'claude-sonnet-test');
   assert.equal(inputs[0].acp.modelConfigId, 'model-config-1');
   assert.equal(inputs[0].acp.modelProvider, 'anthropic');
+
+  await serializedMergeStore.enqueue(run, {
+    laneKey: 'example/project#release',
+    repository: 'example/project',
+    targetBranch: 'release',
+    laneStatus: 'released',
+    queuePosition: 1,
+    status: 'conflict',
+    currentRound: 1,
+    target: { ...target, baseBranch: 'release' },
+    protection: nativeInspection().protection,
+    attempts: [],
+    approvedRevision: headSha,
+    approvedBy: 'U123456',
+    targetSha: null,
+    mergeHeadSha: combinedSerializedHeadSha,
+    mergedRevision: null,
+    mergeCommitSha: null,
+    detail: 'combined CI failed',
+  });
+  const serializedCorrection = await activities.correctMergeQueueConflict(
+    run,
+    undefined,
+    { record: { planSha256: 'plan-sha', plan: { subtasks: [{ id: 'DEMO-21-1' }] } } },
+    { round: 1, revision: headSha, detail: 'combined CI failed', handoff: 'correct the combined result' },
+    'medium',
+  );
+  assert.equal(serializedCorrection.status, 'corrected');
+  assert.equal(inputs[1].correctionHeadSha, combinedSerializedHeadSha);
 });
 
 test('Run cancellation dequeues the approved PR and reconciles uncertain dequeue responses', async (t) => {

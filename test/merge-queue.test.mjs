@@ -857,6 +857,47 @@ test('Run cancellation dequeues a queued entry even when the PR head moved', asy
   assert.equal(dequeues, 1);
 });
 
+test('Run cancellation reconciles failed queue records instead of skipping live entries', async (t) => {
+  const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
+  const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
+  const mergeQueueStore = inMemoryMergeQueueStore();
+  await mergeQueueStore.save(run, {
+    status: 'failed',
+    currentRound: 1,
+    target,
+    protection: nativeInspection().protection,
+    attempts: [],
+    approvedRevision: headSha,
+    approvedBy: 'U123456',
+    mergedRevision: null,
+    mergeCommitSha: null,
+    detail: 'poll timeout while the GitHub entry remained active',
+  });
+  let queued = true;
+  let dequeues = 0;
+  const provider = {
+    async inspectTarget() { return nativeInspection(); },
+    async readPullRequest() {
+      return queued
+        ? snapshot({ pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true }, entry: entry({ state: 'QUEUED' }) })
+        : snapshot();
+    },
+    async enqueuePullRequest() { return entry({ state: 'QUEUED' }); },
+    async dequeuePullRequest() { dequeues += 1; queued = false; },
+  };
+  const activities = createMergeQueueActivities(null, { github: githubConfig }, {
+    provider,
+    approvalStore: inMemoryPrApprovalStore(),
+    mergeQueueStore,
+    sleep: async () => {},
+  });
+  t.after(() => activities.close?.());
+  const result = await activities.cancelNativeMergeQueue(run);
+  assert.equal(result.status, 'dequeued');
+  assert.equal(dequeues, 1);
+});
+
 test('Run cancellation does not dequeue after GitHub already merged the PR', async (t) => {
   const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');

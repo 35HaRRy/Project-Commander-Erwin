@@ -159,9 +159,6 @@ export function createMergeQueueActivities(
       if (!github) return { status: 'unavailable', detail: 'GitHub merge queue is not configured' };
       const existing = await mergeQueueStore.read(run);
       if (!existing) return { status: 'not-queued', detail: 'No native merge queue record exists for the cancelled Run' };
-      if (!['queued', 'merging'].includes(existing.status)) {
-        return { status: 'already-terminal', detail: `Native merge queue state is already ${existing.status}` };
-      }
       const provider = options.provider ?? githubMergeQueueProvider(github);
       const firstSnapshot = await provider.readPullRequest(existing.target);
       const saveTerminal = async (

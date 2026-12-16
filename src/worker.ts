@@ -20,7 +20,7 @@ function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stag
 }
 
 function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv) {
-  if (!env.JIRA_PILOT_RECORD && !env.JIRA_RUN_FIELD) return {};
+  if (!env.JIRA_PILOT_RECORD && !env.JIRA_STEP_FIELD) return {};
   const path = env.JIRA_PILOT_RECORD;
   const { JIRA_RUN_FIELD, JIRA_STEP_FIELD, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, TEMPORAL_UI_URL } = env;
   if (!JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD) || !JIRA_STEP_FIELD

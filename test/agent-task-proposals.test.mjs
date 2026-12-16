@@ -541,6 +541,7 @@ test('the post-merge activity stores durable proposal evidence through the workf
       baseUrl: `http://127.0.0.1:${jiraServer.address().port}`,
       projectKey: 'DEMO',
       authorization: 'Basic fixture',
+      runField: 'customfield_10001',
     },
     slack: {
       url: `http://127.0.0.1:${slackServer.address().port}`,

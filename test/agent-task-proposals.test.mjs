@@ -106,6 +106,7 @@ test('similar existing work is reused instead of creating a duplicate proposal',
   } = await import('../dist/agent-task-proposals.js');
   const searches = [];
   const notifications = [];
+  const enforcement = [];
   let creates = 0;
   const result = await processAgentTaskProposals(identity(), [{
     kind: 'prerequisite',
@@ -128,7 +129,8 @@ test('similar existing work is reused instead of creating a duplicate proposal',
         creates += 1;
         return { key: 'DEMO-200' };
       },
-      async ensureProposalState() {
+      async ensureProposalState(key, enforceInactive) {
+        enforcement.push(enforceInactive);
         return { status: 'Awaiting Human', labels: ['disengaged'], url: 'https://jira.example.test/browse/DEMO-199' };
       },
     },
@@ -140,6 +142,7 @@ test('similar existing work is reused instead of creating a duplicate proposal',
 
   assert.equal(searches.length, 1);
   assert.equal(creates, 0);
+  assert.deepEqual(enforcement, [true]);
   assert.equal(result.results[0].status, 'existing');
   assert.equal(result.results[0].createdTaskKey, 'DEMO-199');
   assert.equal(notifications.length, 1);
@@ -609,7 +612,7 @@ test('an already activated existing proposal is reused without disengaging it ag
       },
       async createProposal() { throw new Error('must not create'); },
       async ensureProposalState(key, enforceInactive) {
-        assert.equal(enforceInactive, false);
+        assert.equal(enforceInactive, true);
         return { status: issue.status, labels: issue.labels, url: issue.url };
       },
     },

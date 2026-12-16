@@ -266,8 +266,7 @@ export async function processAgentTaskProposals(
         }
       }
     }
-    const enforceInactive = status === 'created';
-    const state = await dependencies.jira.ensureProposalState(targetKey, enforceInactive);
+    const state = await dependencies.jira.ensureProposalState(targetKey, true);
     const inactive = state.status === 'Awaiting Human' && state.labels.includes('disengaged');
     if (!inactive) {
       const activated = await dependencies.store.save({

@@ -34,6 +34,13 @@ import { AgentAssignmentValidationError, pinRunAgentAssignments } from './agent-
 import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 import { createSubagentExecutionActivities } from './subagent-execution-activities';
 import { pgSubagentExecutionStore } from './subagent-execution-store';
+import {
+  createAgentTaskProposalNotifier,
+  createJiraAgentTaskClient,
+  creatableAgentTaskKinds,
+  pgAgentTaskProposalStore,
+  processAgentTaskProposals as processAgentTaskProposalRecords,
+} from './agent-task-proposals';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -79,6 +86,19 @@ export interface PlannerActivityConfig {
 
 export type ImplementationActivityConfig = VerificationActivityConfig & IndependentReviewActivityConfig;
 
+export interface AgentTaskProposalActivityConfig {
+  jira?: {
+    baseUrl: string;
+    projectKey: string;
+    authorization: string;
+    cloudId?: string;
+  };
+  slack?: {
+    url: string;
+    token: string;
+  };
+}
+
 export interface ProducedTaskPlan {
   record: TaskPlanRecord;
   reassessment: ExecutionModeDecision;
@@ -90,6 +110,7 @@ export function createActivities(
   plannerConfig: PlannerActivityConfig = {},
   implementationConfig: ImplementationActivityConfig = {},
   testWriterConfig: TestWriterActivityConfig = {},
+  agentTaskProposalConfig: AgentTaskProposalActivityConfig = {},
 ) {
   const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
   const budgetStore = pgBudgetStore(pool);
@@ -486,6 +507,38 @@ export function createActivities(
     async finishSimulatedDecision(run: RunIdentity, index: number, outcome: DecisionOutcome) {
       await recordOutcome(pool, run, index, outcome.action === 'reject' ? 'rejected' : 'succeeded', `Simulated decision: ${outcome.action}`);
     },
+    async processAgentTaskProposals(
+      run: RunIdentity,
+      agentTaskProposals: NonNullable<Simulation['agentTaskProposals']>,
+      supervisor?: string,
+    ) {
+      if (!agentTaskProposals.length) return { results: [] };
+      const needsExternalTask = agentTaskProposals.some((proposal) => (creatableAgentTaskKinds as readonly string[]).includes(proposal.kind));
+      if (needsExternalTask && (!agentTaskProposalConfig.jira || !agentTaskProposalConfig.slack)) {
+        throw ApplicationFailure.nonRetryable(
+          'Agent Task proposals are present, but Jira proposal creation and Slack notification are not configured',
+          'AgentTaskProposalConfigurationMissing',
+        );
+      }
+      if (needsExternalTask && !supervisor) {
+        throw ApplicationFailure.nonRetryable(
+          'Agent Task proposals are present, but no supervisor is configured for Slack activation',
+          'AgentTaskProposalSupervisorMissing',
+        );
+      }
+      return processAgentTaskProposalRecords(run, agentTaskProposals, {
+        store: pgAgentTaskProposalStore(pool),
+        jira: agentTaskProposalConfig.jira ? createJiraAgentTaskClient(agentTaskProposalConfig.jira) : {
+          async searchSimilar() { throw new Error('Jira proposals are not configured'); },
+          async createProposal() { throw new Error('Jira proposals are not configured'); },
+          async ensureProposalState() { throw new Error('Jira proposals are not configured'); },
+        },
+        notifier: agentTaskProposalConfig.slack ? createAgentTaskProposalNotifier(agentTaskProposalConfig.slack) : {
+          async notify() { throw new Error('Slack proposal notifications are not configured'); },
+        },
+        supervisor: supervisor ?? '',
+      });
+    },
     async simulateStep(
       run: RunIdentity,
       index: number,
@@ -533,8 +586,8 @@ export function createActivities(
       }
       await recordOutcome(pool, run, index, fail ? 'failed' : 'succeeded', detail);
       if (fail) throw ApplicationFailure.nonRetryable(detail, 'SimulationFailure');
-      const context = Context.current();
-      if (step === 'implement' && scenario === 'retry' && context.info.attempt === 1) {
+      const context = currentActivityContext();
+      if (step === 'implement' && scenario === 'retry' && context?.info.attempt === 1) {
         context.heartbeat();
         await context.sleep('30 seconds');
       }

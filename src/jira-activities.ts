@@ -1,6 +1,7 @@
 import { ApplicationFailure } from '@temporalio/activity';
 import type { RunIdentity } from './contracts';
 import type { JiraRunStore } from './jira-runs';
+import { agentTaskIntakeEligible } from './agent-task-proposals';
 
 interface JiraConfig {
   runField: string;
@@ -161,7 +162,11 @@ export function createJiraActivities(
       if (!pilot || run.jiraKey.split('-')[0] !== pilot.projectKey) return null;
       try {
         const issue = await readIssue(issueApi(pilot, run.jiraKey));
-        if (!belongsToRun(issue, pilot, run, config.runField) || issue?.fields?.status?.name !== 'Ready') {
+        const labels = Array.isArray(issue?.fields?.labels)
+          ? issue.fields.labels.filter((label): label is string => typeof label === 'string')
+          : [];
+        if (!belongsToRun(issue, pilot, run, config.runField)
+          || !agentTaskIntakeEligible({ status: issue?.fields?.status?.name ?? '', labels })) {
           return null;
         }
         return await store.claim(run) ? pilot : null;

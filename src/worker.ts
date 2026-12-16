@@ -53,6 +53,24 @@ function slackActivities({ N8N_DECISION_URL, N8N_DECISION_TOKEN }: NodeJS.Proces
   return createSlackActivities({ url: url.href, token: N8N_DECISION_TOKEN });
 }
 
+
+function agentTaskProposalConfig(env: NodeJS.ProcessEnv) {
+  if (env.AGENT_TASK_PROPOSALS_ENABLED !== 'true') return {};
+  const { JIRA_BASE_URL, JIRA_PROPOSAL_PROJECT_KEY, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, N8N_DECISION_URL, N8N_DECISION_TOKEN } = env;
+  if (!JIRA_BASE_URL || !JIRA_PROPOSAL_PROJECT_KEY || !JIRA_EMAIL || !JIRA_API_TOKEN || !N8N_DECISION_URL || !N8N_DECISION_TOKEN) {
+    throw new Error('Agent Task proposals require JIRA_BASE_URL, JIRA_PROPOSAL_PROJECT_KEY, Jira credentials, N8N_DECISION_URL and N8N_DECISION_TOKEN.');
+  }
+  return {
+    jira: {
+      baseUrl: JIRA_BASE_URL,
+      projectKey: JIRA_PROPOSAL_PROJECT_KEY,
+      authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'),
+      ...(JIRA_CLOUD_ID ? { cloudId: JIRA_CLOUD_ID } : {}),
+    },
+    slack: { url: N8N_DECISION_URL, token: N8N_DECISION_TOKEN },
+  };
+}
+
 function nonempty(value: string | undefined): string | undefined {
   return value?.trim() ? value : undefined;
 }
@@ -198,7 +216,7 @@ async function main() {
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       activities: {
-        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation)),
+        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env)),
         ...jiraActivities(pool, process.env), recordHumanDecision,
         ...slackActivities(process.env),
       },

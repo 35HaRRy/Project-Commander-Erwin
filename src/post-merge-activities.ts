@@ -123,13 +123,14 @@ export function createPostMergeActivities(
     const record = await config.readPilot(run) as {
       version?: number;
       project?: { jira?: { baseUrl?: unknown; projectKey?: unknown; cloudId?: unknown } };
-      readiness?: { canAcceptWork?: boolean };
+      readiness?: { canAcceptWork?: boolean; jiraCloudId?: unknown };
     } | null;
     const pilot = record?.project?.jira;
     const projectKey = run.jiraKey.split('-')[0];
     if (record?.version !== 1 || record.readiness?.canAcceptWork !== true
       || typeof pilot?.baseUrl !== 'string' || pilot.projectKey !== projectKey) return null;
-    const cloudId = pilot.cloudId === null ? undefined : pilot.cloudId ?? config.jira.cloudId;
+    const pilotCloudId = pilot.cloudId ?? record.readiness?.jiraCloudId;
+    const cloudId = pilotCloudId === null ? undefined : pilotCloudId ?? config.jira.cloudId;
     if (cloudId !== undefined && (typeof cloudId !== 'string'
       || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(cloudId))) {
       throw ApplicationFailure.nonRetryable('The admitted project has an invalid Jira cloud ID', 'JiraProjectConfigurationInvalid');

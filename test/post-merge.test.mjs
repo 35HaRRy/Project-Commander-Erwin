@@ -738,8 +738,8 @@ test('post-merge Jira close resolves the admitted project site when no static JI
   const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
   const pilot = {
     version: 1,
-    project: { jira: { baseUrl: 'https://project-site.atlassian.net', projectKey: 'DEMO', cloudId: null } },
-    readiness: { canAcceptWork: true },
+    project: { jira: { baseUrl: 'https://project-site.atlassian.net', projectKey: 'DEMO' } },
+    readiness: { canAcceptWork: true, jiraCloudId: '123e4567-e89b-42d3-a456-426614174000' },
   };
   const config = postMergeActivityConfig({
     JIRA_EMAIL: 'ops@example.test',
@@ -792,7 +792,7 @@ test('post-merge Jira close resolves the admitted project site when no static JI
   });
   const closed = await activities.closeMergedRun(run, 11);
   assert.equal(closed.status, 'closed');
-  assert.deepEqual([...new Set(origins)], ['https://project-site.atlassian.net']);
+  assert.deepEqual([...new Set(origins)], ['https://api.atlassian.com']);
   assert.equal((await store.read(run)).summary, saved.summary);
 });
 

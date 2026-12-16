@@ -21,6 +21,7 @@ import type { SchedulerTerminalOutcome } from './task-scheduler';
 import { resolvePrApprovalMergeReadiness } from './pr-approval';
 import { groupSubtasks, subagentActivityMaximumAttempts, subagentWorkflowId, type SubagentScheduleItem } from './subagent-execution';
 import { mergeConflictHandoff, runNativeMergeQueueLoop, type MergeQueueMergeResult } from './merge-queue';
+import { implementationBranch } from './implementation-branch';
 
 const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -823,14 +824,10 @@ async function runBudgetedStep(
       }
       if (patched('native-merge-queue')) {
         const pullRequest = planning.implementation.pullRequest;
-        if (!planning.implementation.branch) {
-          const detail = 'The native implementation branch is required before entering the merge queue';
-          await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
-          throw ApplicationFailure.nonRetryable(detail, 'MergeQueueBranchMissing');
-        }
         const target = {
           ...pullRequest,
-          branch: planning.implementation.branch,
+          // Histories written before the branch field can derive the deterministic implementation branch.
+          branch: planning.implementation.branch ?? implementationBranch(identity.jiraKey, identity.run),
         };
         const mergeResult = await runNativeMergeQueueLoop({
           target,

@@ -9,6 +9,7 @@ import { runIsolatedBuild, type IsolatedRunArtifact } from './isolated-build';
 import { invokeCredentialBroker } from './credential-broker';
 import { stableJson, type TaskPlan } from './planner';
 import type { TaskPlanRecord } from './planner-store';
+import { implementationBranch } from './implementation-branch';
 import type {
   DependencyChange,
   ImplementationCheckpoint,
@@ -16,6 +17,8 @@ import type {
   ImplementationDependencyState,
   ImplementationPullRequest,
 } from './implementation-store';
+
+export { implementationBranch };
 
 export interface ImplementationAcpConfig {
   command: string;
@@ -349,10 +352,6 @@ function normalizeBranchName(value: string): string {
 
 function protectedBranchSet(input: NativeImplementationInput): Set<string> {
   return new Set((input.protectedBranches?.length ? input.protectedBranches : [input.github.baseBranch]).map(normalizeBranchName));
-}
-
-export function implementationBranch(jiraKey: string, run: number): string {
-  return `pc-erwin/${jiraKey.toLowerCase().replace(/[^a-z0-9]+/g, '-')}/run-${run}`;
 }
 
 function assertBranchPolicy(branch: string, input: NativeImplementationInput): void {

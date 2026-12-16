@@ -216,13 +216,16 @@ export function createMergeQueueActivities(
       } catch (error) {
         const recovered = await provider.readPullRequest(existing.target);
         if (merged(recovered)) return mergedResult(recovered);
-        if (!recovered.entry) return finishDequeued(true);
+        if (!recovered.entry) {
+          if (!recovered.pullRequest.isInMergeQueue) return finishDequeued(true);
+          throw new Error('Run cancellation could not reconcile the dequeue response: GitHub still reports merge queue membership without entry details');
+        }
         throw error;
       }
       const confirmed = await provider.readPullRequest(existing.target);
       if (merged(confirmed)) return mergedResult(confirmed);
-      if (confirmed.entry) {
-        throw new Error('GitHub dequeuePullRequest completed but the approved PR remains in the native merge queue');
+      if (confirmed.entry || confirmed.pullRequest.isInMergeQueue) {
+        throw new Error('GitHub dequeuePullRequest completed but GitHub still reports merge queue membership for the approved PR');
       }
       return finishDequeued(false);
     },

@@ -898,6 +898,53 @@ test('Run cancellation reconciles failed queue records instead of skipping live 
   assert.equal(dequeues, 1);
 });
 
+test('Run cancellation does not accept missing entry details while GitHub reports membership', async (t) => {
+  const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
+  const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
+  for (const phase of ['before-dequeue', 'after-dequeue']) {
+    const mergeQueueStore = inMemoryMergeQueueStore();
+    await mergeQueueStore.save(run, {
+      status: 'queued',
+      currentRound: 1,
+      target,
+      protection: nativeInspection().protection,
+      attempts: [],
+      approvedRevision: headSha,
+      approvedBy: 'U123456',
+      mergedRevision: null,
+      mergeCommitSha: null,
+      detail: 'queued',
+    });
+    let reads = 0;
+    const provider = {
+      async inspectTarget() { return nativeInspection(); },
+      async readPullRequest() {
+        reads += 1;
+        if (phase === 'before-dequeue' || reads > 1) {
+          return snapshot({ pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true }, entry: null });
+        }
+        return snapshot({ pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true }, entry: entry({ state: 'QUEUED' }) });
+      },
+      async enqueuePullRequest() { return entry({ state: 'QUEUED' }); },
+      async dequeuePullRequest() {},
+    };
+    const activities = createMergeQueueActivities(null, { github: githubConfig }, {
+      provider,
+      approvalStore: inMemoryPrApprovalStore(),
+      mergeQueueStore,
+      sleep: async () => {},
+    });
+    t.after(() => activities.close?.());
+    await assert.rejects(
+      activities.cancelNativeMergeQueue(run),
+      new RegExp(`membership|uncertain|reconcile`, 'i'),
+      `${phase} must not be treated as dequeued`,
+    );
+    assert.notEqual((await mergeQueueStore.read(run)).status, 'blocked', `${phase} must not record successful cleanup`);
+  }
+});
+
 test('Run cancellation does not dequeue after GitHub already merged the PR', async (t) => {
   const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');

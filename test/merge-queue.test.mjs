@@ -644,6 +644,18 @@ test('conflict correction merges the retargeted PR base branch', async (t) => {
     approvalStore,
     mergeQueueStore,
     implementationStore,
+    resolveImplementer: async () => ({
+      role: 'implementer',
+      agent: 'claude-code',
+      model: 'claude-sonnet-test',
+      accountAlias: 'pinned-account',
+      modelProvider: 'anthropic',
+      tier: 'mid',
+      modelConfigId: 'model-config-1',
+      command: 'pinned-implementer',
+      args: ['--pinned'],
+      env: { PINNED_ACCOUNT_TOKEN: 'fixture-secret' },
+    }),
     implementationRunner: async (input) => {
       inputs.push(input);
       return {
@@ -670,6 +682,12 @@ test('conflict correction merges the retargeted PR base branch', async (t) => {
   );
   assert.equal(result.status, 'corrected');
   assert.equal(inputs[0].mergeTargetBranch.branch, 'release');
+  assert.equal(inputs[0].acp.command, 'pinned-implementer');
+  assert.deepEqual(inputs[0].acp.args, ['--pinned']);
+  assert.equal(inputs[0].acp.env.PINNED_ACCOUNT_TOKEN, 'fixture-secret');
+  assert.equal(inputs[0].acp.model, 'claude-sonnet-test');
+  assert.equal(inputs[0].acp.modelConfigId, 'model-config-1');
+  assert.equal(inputs[0].acp.modelProvider, 'anthropic');
 });
 
 test('Run cancellation dequeues the approved PR and reconciles uncertain dequeue responses', async (t) => {

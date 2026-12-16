@@ -18,6 +18,7 @@ import {
   type MergeQueueSnapshot,
 } from './merge-queue';
 import { correctionAcpEnv, type VerificationActivityConfig } from './verification-activities';
+import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 import type { Effort } from './triage-rules';
 
 export interface MergeQueueActivityConfig extends VerificationActivityConfig {
@@ -118,6 +119,7 @@ export function createMergeQueueActivities(
     mergeQueueStore?: MergeQueueStore;
     implementationStore?: ImplementationStore;
     implementationRunner?: typeof runNativeImplementation;
+    resolveImplementer?: (run: RunIdentity) => Promise<PinnedAgentExecution>;
     sleep?: (milliseconds: number) => Promise<void>;
     maxPolls?: number;
     recordEvents?: boolean;
@@ -130,6 +132,9 @@ export function createMergeQueueActivities(
   const mergeQueueStore = options.mergeQueueStore ?? pgMergeQueueStore(pool!);
   const implementationStore = options.implementationStore ?? (pool ? pgImplementationStore(pool) : null);
   const implementationRunner = options.implementationRunner ?? runNativeImplementation;
+  const resolveImplementer = options.resolveImplementer ?? (pool
+    ? (run: RunIdentity) => resolvePinnedAgentExecution(pool, run, 'implementer')
+    : null);
   const cancellationStore = pool ? pgCancellationStore(pool) : null;
   const recordEvents = options.recordEvents ?? pool !== null;
   const sleep = options.sleep ?? (async (milliseconds: number) => {
@@ -462,6 +467,14 @@ export function createMergeQueueActivities(
         }
         return result;
       };
+      let pinnedImplementer: PinnedAgentExecution;
+      try {
+        if (!resolveImplementer) throw new Error('No pinned implementer resolver is configured');
+        pinnedImplementer = await resolveImplementer(run);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return { status: 'unavailable', detail: `Merge queue conflict correction could not resolve the pinned implementer: ${detail}` };
+      }
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('Merge queue conflict correction'), 1_000);
       heartbeats.unref();
@@ -479,9 +492,13 @@ export function createMergeQueueActivities(
           },
           plan: produced.record,
           acp: {
-            command,
-            args: implementationConfig.args,
-            env: correctionAcpEnv(implementationConfig.env, effort),
+            command: pinnedImplementer.command,
+            args: pinnedImplementer.args,
+            env: correctionAcpEnv(pinnedImplementer.env, effort),
+            model: pinnedImplementer.model,
+            modelConfigId: pinnedImplementer.modelConfigId,
+            modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
+            modelProvider: pinnedImplementer.modelProvider,
           },
           repositoryPath,
           workspaceRoot,

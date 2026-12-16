@@ -29,7 +29,7 @@ GitHub can accept an enqueue request while the response is lost or incomplete. T
 
 ## Conflict recovery
 
-An `UNMERGEABLE` queue entry is a new-code situation. The same Run returns to implementation on the same branch and pull request. The worker first fetches and merges the current target branch into that branch; conflicts outside the planned write scope stop for human attention instead of widening the Implementer's authority. The correction handoff then requires resolution of any remaining conflict and semantic compatibility with the combined result. Upstream-only files introduced by that merge are not treated as Implementer writes. After implementation produces a new head:
+An `UNMERGEABLE` queue entry is a new-code situation. The same Run returns to implementation on the same branch and pull request with the Run's pinned implementer account and model. The worker first fetches and merges the current target branch into that branch; conflicts outside the planned write scope stop for human attention instead of widening the Implementer's authority. The correction handoff then requires resolution of any remaining conflict and semantic compatibility with the combined result. Upstream-only files introduced by that merge are not treated as Implementer writes. After implementation produces a new head:
 
 1. CI verifies the corrected head;
 2. independent review approves it;

@@ -1,0 +1,455 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+const run = { jiraKey: 'DEMO-21', run: 1, workflowId: 'lead/DEMO-21/1', executionId: '5f30e053-0127-4a4f-a7aa-b2ea7ce8f6e7' };
+const headSha = '0123456789abcdef0123456789abcdef01234567';
+const correctedHeadSha = '89abcdef0123456789abcdef0123456789abcdef';
+const baseSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const mergeCommitSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const target = {
+  number: 42,
+  url: 'https://github.example.test/example/project/pull/42',
+  title: 'Implement the queued change',
+  branch: 'pc-erwin/demo-21/run-1',
+};
+
+function entry(overrides = {}) {
+  return {
+    id: 'MQUE_entry',
+    state: 'AWAITING_CHECKS',
+    position: 1,
+    enqueuedAt: '2026-12-16T00:00:00.000Z',
+    headSha,
+    baseSha,
+    ...overrides,
+  };
+}
+
+function snapshot(overrides = {}) {
+  return {
+    pullRequest: {
+      nodeId: 'PR_42',
+      number: target.number,
+      state: 'OPEN',
+      merged: false,
+      mergedAt: null,
+      mergeCommitSha: null,
+      headSha,
+      baseSha,
+      isInMergeQueue: false,
+    },
+    entry: null,
+    ...overrides,
+  };
+}
+
+function nativeInspection() {
+  return {
+    eligibility: 'eligible',
+    path: 'native',
+    branch: 'main',
+    protection: {
+      protected: true,
+      mergeQueueConfigured: true,
+      strictRequiredChecks: true,
+      requiredChecks: [{ context: 'test', appId: 1 }],
+    },
+    issues: [],
+  };
+}
+
+function approvalRecord() {
+  return {
+    status: 'approved',
+    currentRound: 1,
+    target,
+    rounds: [],
+    approvedRevision: headSha,
+    approvedBy: 'U123456',
+    detail: 'approved',
+  };
+}
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function githubFixture(scenario, capture = { graphql: [], rest: [] }) {
+  return async (url, init = {}) => {
+    const parsed = new URL(url);
+    const path = parsed.pathname;
+    const repo = '/repos/example/project';
+    if (path === '/graphql' || path === '/api/graphql') {
+      const body = JSON.parse(init.body);
+      capture.graphql.push(body);
+      if (String(body.query).includes('enqueuePullRequest')) {
+        return jsonResponse({ data: { enqueuePullRequest: { mergeQueueEntry: {
+          id: 'MQUE_entry', state: 'QUEUED', position: 1, enqueuedAt: '2026-12-16T00:00:00.000Z',
+          headCommit: { oid: headSha }, baseCommit: { oid: baseSha },
+        } } } });
+      }
+      if (String(body.query).includes('pullRequest(number:')) {
+        return jsonResponse({ data: { repository: { pullRequest: {
+          id: 'PR_42', number: 42, state: 'OPEN', merged: false, mergedAt: null,
+          mergeCommit: null, headRefOid: headSha, baseRefOid: baseSha,
+          isInMergeQueue: false, mergeQueueEntry: null,
+        } } } });
+      }
+      return jsonResponse({ data: { repository: { mergeQueue: scenario === 'missing-queue' ? null : { id: 'MQ_1' } } } });
+    }
+    capture.rest.push({ path, method: init.method ?? 'GET' });
+    if (path === repo) {
+      return jsonResponse({
+        default_branch: 'main',
+        visibility: scenario === 'private-enterprise' ? 'private' : 'public',
+        owner: { type: scenario === 'user-owned' ? 'User' : 'Organization', login: 'example' },
+        permissions: { push: true },
+      });
+    }
+    if (path === '/orgs/example') {
+      return jsonResponse({ plan: { name: scenario === 'private-enterprise' ? 'enterprise' : 'free' } });
+    }
+    if (path === `${repo}/branches/main`) {
+      return jsonResponse({ protected: scenario !== 'unprotected', commit: { sha: baseSha } });
+    }
+    if (path === `${repo}/rules/branches/main`) {
+      if (scenario === 'service-error') return new Response('outage', { status: 503 });
+      return jsonResponse([
+        ...(scenario === 'missing-queue' ? [] : [{ type: 'merge_queue' }]),
+        {
+          type: 'required_status_checks',
+          parameters: {
+            strict_required_status_checks_policy: true,
+            required_status_checks: scenario === 'missing-checks' ? [] : [{ context: 'test', integration_id: 1 }],
+          },
+        },
+      ]);
+    }
+    if (path === `${repo}/branches/main/protection/required_status_checks`) {
+      return new Response('not found', { status: 404 });
+    }
+    throw new Error(`Unexpected fixture request ${path}`);
+  };
+}
+
+const githubConfig = {
+  repository: 'example/project',
+  baseBranch: 'main',
+  token: 'fixture-token',
+  apiUrl: 'https://github.example.test',
+};
+
+test('merge queue snapshots distinguish queued work, merged evidence, stale heads and conflicts', async () => {
+  const { evaluateMergeQueueSnapshot } = await import('../dist/merge-queue.js');
+
+  assert.deepEqual(evaluateMergeQueueSnapshot(snapshot(), headSha), { status: 'not-queued' });
+
+  const awaiting = evaluateMergeQueueSnapshot(snapshot({
+    pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true },
+    entry: entry(),
+  }), headSha);
+  assert.equal(awaiting.status, 'awaiting-checks');
+  assert.equal(awaiting.entry.baseSha, baseSha);
+
+  const merged = evaluateMergeQueueSnapshot(snapshot({
+    pullRequest: {
+      ...snapshot().pullRequest,
+      state: 'MERGED', merged: true, mergedAt: '2026-12-16T00:05:00.000Z', mergeCommitSha,
+    },
+  }), headSha);
+  assert.equal(merged.status, 'merged');
+  assert.equal(merged.mergeCommitSha, mergeCommitSha);
+
+  const stale = evaluateMergeQueueSnapshot(snapshot({
+    pullRequest: { ...snapshot().pullRequest, headSha: correctedHeadSha },
+  }), headSha);
+  assert.equal(stale.status, 'stale-head');
+  assert.equal(stale.currentHeadSha, correctedHeadSha);
+
+  const conflict = evaluateMergeQueueSnapshot(snapshot({
+    pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true },
+    entry: entry({ state: 'UNMERGEABLE' }),
+  }), headSha);
+  assert.equal(conflict.status, 'conflict');
+  assert.match(conflict.detail, /UNMERGEABLE|combined/i);
+});
+
+test('conflict recovery goes through implementation, CI, independent review and renewed approval before requeueing', async () => {
+  const { mergeConflictHandoff, runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
+  const order = [];
+  const mergeRevisions = [];
+  const result = await runNativeMergeQueueLoop({
+    target,
+    approvedRevision: headSha,
+    mergeApprovedRevision: async ({ revision }) => {
+      mergeRevisions.push(revision);
+      order.push(`merge:${revision.slice(0, 4)}`);
+      return revision === headSha
+        ? { status: 'conflict', detail: 'The merge group cannot be combined with main', entry: entry({ state: 'UNMERGEABLE' }) }
+        : { status: 'merged', detail: 'merged', mergeCommitSha };
+    },
+    correctConflict: async (request) => {
+      order.push(`implement:${request.round}`);
+      assert.match(request.handoff, /same branch\/PR/i);
+      assert.match(request.handoff, /CI/i);
+      assert.match(request.handoff, /independent review/i);
+      assert.match(request.handoff, /renewed human approval/i);
+      return { status: 'corrected', headSha: correctedHeadSha, detail: 'corrected' };
+    },
+    verifyAndReview: async () => {
+      order.push('ci+review');
+      return { status: 'approved', detail: 'CI and independent review approved the correction' };
+    },
+    renewApproval: async () => {
+      order.push('approval');
+      return { status: 'approved', approvedRevision: correctedHeadSha, approvedBy: 'U123456', detail: 'renewed' };
+    },
+  });
+
+  assert.equal(result.status, 'merged');
+  assert.equal(result.mergeCommitSha, mergeCommitSha);
+  assert.deepEqual(order, [`merge:${headSha.slice(0, 4)}`, 'implement:1', 'ci+review', 'approval', `merge:${correctedHeadSha.slice(0, 4)}`]);
+  assert.deepEqual(mergeRevisions, [headSha, correctedHeadSha]);
+
+  const handoff = mergeConflictHandoff({
+    target,
+    revision: headSha,
+    detail: 'merge conflict in src/feature.ts',
+    round: 2,
+  });
+  assert.match(handoff, /src\/feature\.ts/);
+  assert.match(handoff, /round 2/);
+  assert.match(handoff, /do not create a replacement Task or PR/i);
+});
+
+test('conflict recovery stops when renewed approval rejects the correction and bounds repeated conflicts', async () => {
+  const { runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
+  let mergeCalls = 0;
+  const rejected = await runNativeMergeQueueLoop({
+    target,
+    approvedRevision: headSha,
+    mergeApprovedRevision: async () => {
+      mergeCalls += 1;
+      return { status: 'conflict', detail: 'conflict' };
+    },
+    correctConflict: async () => ({ status: 'corrected', headSha: correctedHeadSha, detail: 'corrected' }),
+    verifyAndReview: async () => ({ status: 'approved', detail: 'approved evidence' }),
+    renewApproval: async () => ({ status: 'rejected', detail: 'supervisor rejected the correction' }),
+  });
+  assert.deepEqual(rejected, { status: 'rejected', detail: 'supervisor rejected the correction' });
+  assert.equal(mergeCalls, 1);
+
+  let corrections = 0;
+  const blocked = await runNativeMergeQueueLoop({
+    target,
+    approvedRevision: headSha,
+    mergeApprovedRevision: async () => ({ status: 'conflict', detail: 'still conflicting' }),
+    correctConflict: async () => {
+      corrections += 1;
+      return { status: 'corrected', headSha: correctedHeadSha, detail: 'corrected' };
+    },
+    verifyAndReview: async () => ({ status: 'approved', detail: 'approved evidence' }),
+    renewApproval: async () => ({ status: 'approved', approvedRevision: correctedHeadSha, approvedBy: 'U123456', detail: 'renewed' }),
+    maxConflictRounds: 2,
+  });
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(corrections, 2);
+});
+
+test('the GitHub provider verifies queue capability and protection with distinct unsupported, configuration and service outcomes', async () => {
+  const { githubMergeQueueProvider } = await import('../dist/github-merge-queue.js');
+
+  const eligible = githubMergeQueueProvider(githubConfig, { fetchFn: githubFixture('native') });
+  const inspection = await eligible.inspectTarget();
+  assert.equal(inspection.eligibility, 'eligible');
+  assert.equal(inspection.path, 'native');
+  assert.equal(inspection.protection.mergeQueueConfigured, true);
+  assert.deepEqual(inspection.protection.requiredChecks, [{ context: 'test', appId: 1 }]);
+  assert.deepEqual(inspection.issues, []);
+
+  const unsupported = await githubMergeQueueProvider(githubConfig, { fetchFn: githubFixture('user-owned') }).inspectTarget();
+  assert.equal(unsupported.eligibility, 'ineligible');
+  assert.equal(unsupported.path, null);
+  assert.ok(unsupported.issues.some((issue) => issue.code === 'merge-queue-unsupported' && issue.category === 'unsupported'));
+
+  const missingQueue = await githubMergeQueueProvider(githubConfig, { fetchFn: githubFixture('missing-queue') }).inspectTarget();
+  assert.equal(missingQueue.path, null);
+  assert.ok(missingQueue.issues.some((issue) => issue.code === 'merge-queue-not-configured' && issue.category === 'configuration'));
+
+  const missingChecks = await githubMergeQueueProvider(githubConfig, { fetchFn: githubFixture('missing-checks') }).inspectTarget();
+  assert.ok(missingChecks.issues.some((issue) => issue.code === 'required-checks-missing' && issue.category === 'configuration'));
+
+  const outage = await githubMergeQueueProvider(githubConfig, { fetchFn: githubFixture('service-error') }).inspectTarget();
+  assert.equal(outage.path, null);
+  assert.ok(outage.issues.some((issue) => issue.category === 'service'));
+});
+
+test('enqueuePullRequest pins the approved head and never calls a direct merge endpoint', async () => {
+  const { githubMergeQueueProvider } = await import('../dist/github-merge-queue.js');
+  const capture = { graphql: [], rest: [] };
+  const provider = githubMergeQueueProvider(githubConfig, { fetchFn: githubFixture('native', capture) });
+  const current = await provider.readPullRequest(target);
+  assert.equal(current.pullRequest.nodeId, 'PR_42');
+  const enqueued = await provider.enqueuePullRequest({
+    pullRequestNodeId: current.pullRequest.nodeId,
+    expectedHeadSha: headSha,
+    clientMutationId: 'pc-erwin-DEMO-21-1',
+  });
+  assert.equal(enqueued.state, 'QUEUED');
+  const mutation = capture.graphql.find((call) => String(call.query).includes('enqueuePullRequest'));
+  assert.equal(mutation.variables.input.expectedHeadOid, headSha);
+  assert.equal(mutation.variables.input.pullRequestId, 'PR_42');
+  assert.equal(mutation.variables.input.clientMutationId, 'pc-erwin-DEMO-21-1');
+  assert.ok(!capture.rest.some(({ path, method }) => method !== 'GET' || path.endsWith('/merge')));
+});
+
+test('the merge queue store persists evidence and merge identity', async () => {
+  const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const store = inMemoryMergeQueueStore();
+  const input = {
+    status: 'merged',
+    currentRound: 1,
+    target,
+    approvedRevision: headSha,
+    approvedBy: 'U123456',
+    protection: nativeInspection().protection,
+    attempts: [{
+      round: 1,
+      approvedRevision: headSha,
+      entry: entry(),
+      outcome: 'merged',
+      detail: 'merged through the native queue',
+      observedAt: '2026-12-16T00:06:00.000Z',
+    }],
+    mergedRevision: headSha,
+    mergeCommitSha,
+    detail: 'merged through the native queue',
+  };
+  const created = await store.save(run, input);
+  const stored = await store.read(run);
+  assert.equal(stored.status, 'merged');
+  assert.equal(stored.approvedRevision, headSha);
+  assert.equal(stored.mergeCommitSha, mergeCommitSha);
+  assert.equal(stored.protection.requiredChecks[0].context, 'test');
+  assert.equal(stored.attempts[0].entry.state, 'AWAITING_CHECKS');
+  assert.equal(stored.createdAt, created.createdAt);
+  assert.equal(await store.read({ jiraKey: run.jiraKey, run: 2 }), null);
+});
+
+function mergeQueueTestHarness({ snapshots, enqueueError = null } = {}) {
+  const calls = { enqueue: 0, reads: 0 };
+  const provider = {
+    async inspectTarget() { return nativeInspection(); },
+    async readPullRequest() {
+      calls.reads += 1;
+      return snapshots[Math.min(calls.reads - 1, snapshots.length - 1)]();
+    },
+    async enqueuePullRequest() {
+      calls.enqueue += 1;
+      if (enqueueError) throw enqueueError;
+      return entry({ state: 'QUEUED' });
+    },
+  };
+  return { calls, provider };
+}
+
+async function mergeActivityHarness(t, provider, approval = approvalRecord()) {
+  const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
+  const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
+  const approvalStore = inMemoryPrApprovalStore();
+  await approvalStore.save(run, approval);
+  const mergeQueueStore = inMemoryMergeQueueStore();
+  const activities = createMergeQueueActivities(null, {
+    github: githubConfig,
+  }, {
+    provider,
+    approvalStore,
+    mergeQueueStore,
+    sleep: async () => {},
+    maxPolls: 8,
+  });
+  t.after(() => activities.close?.());
+  return { activities, mergeQueueStore };
+}
+
+test('the merge activity enqueues the approved head and confirms the resulting merge', async (t) => {
+  const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
+  assert.equal(typeof createMergeQueueActivities, 'function');
+  const fixture = mergeQueueTestHarness({
+    snapshots: [
+      () => snapshot(),
+      () => snapshot({ pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true }, entry: entry({ state: 'QUEUED' }) }),
+      () => snapshot({
+        pullRequest: {
+          ...snapshot().pullRequest,
+          state: 'MERGED', merged: true, mergedAt: '2026-12-16T00:05:00.000Z', mergeCommitSha,
+        },
+      }),
+    ],
+  });
+  const { activities, mergeQueueStore } = await mergeActivityHarness(t, fixture.provider);
+  const result = await activities.mergeNativeApprovedPr(run, 9);
+  assert.equal(result.status, 'merged');
+  assert.equal(fixture.calls.enqueue, 1);
+  const record = await mergeQueueStore.read(run);
+  assert.equal(record.status, 'merged');
+  assert.equal(record.approvedRevision, headSha);
+  assert.equal(record.mergeCommitSha, mergeCommitSha);
+  assert.equal(record.protection.requiredChecks[0].context, 'test');
+  assert.match(record.detail, /native queue/i);
+});
+
+test('an uncertain enqueue response is reconciled before retrying and does not queue twice', async (t) => {
+  let merged = false;
+  const fixture = mergeQueueTestHarness({
+    enqueueError: Object.assign(new Error('socket closed after enqueue'), { code: 'ECONNRESET' }),
+    snapshots: [
+      () => snapshot(),
+      () => snapshot({ pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true }, entry: entry({ state: 'AWAITING_CHECKS' }) }),
+      () => {
+        merged = true;
+        return snapshot({
+          pullRequest: {
+            ...snapshot().pullRequest,
+            state: 'MERGED', merged: true, mergedAt: '2026-12-16T00:05:00.000Z', mergeCommitSha,
+          },
+        });
+      },
+    ],
+  });
+  const { activities, mergeQueueStore } = await mergeActivityHarness(t, fixture.provider);
+  const result = await activities.mergeNativeApprovedPr(run, 9);
+  assert.equal(result.status, 'merged');
+  assert.equal(fixture.calls.enqueue, 1);
+  assert.equal(merged, true);
+  const record = await mergeQueueStore.read(run);
+  assert.equal(record.attempts.length, 1);
+  assert.match(record.detail, /reconcil|native queue/i);
+});
+
+test('the merge activity reports conflicts and never enqueues a stale approved head', async (t) => {
+  const conflictFixture = mergeQueueTestHarness({
+    snapshots: [
+      () => snapshot(),
+      () => snapshot({ pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true }, entry: entry({ state: 'UNMERGEABLE' }) }),
+    ],
+  });
+  const conflictHarness = await mergeActivityHarness(t, conflictFixture.provider);
+  const conflict = await conflictHarness.activities.mergeNativeApprovedPr(run, 9);
+  assert.equal(conflict.status, 'conflict');
+  assert.match(conflict.detail, /UNMERGEABLE|combined/i);
+  assert.equal((await conflictHarness.mergeQueueStore.read(run)).status, 'conflict');
+
+  const staleFixture = mergeQueueTestHarness({
+    snapshots: [() => snapshot({ pullRequest: { ...snapshot().pullRequest, headSha: correctedHeadSha } })],
+  });
+  const staleHarness = await mergeActivityHarness(t, staleFixture.provider);
+  const stale = await staleHarness.activities.mergeNativeApprovedPr(run, 9);
+  assert.equal(stale.status, 'stale');
+  assert.equal(staleFixture.calls.enqueue, 0);
+  assert.match(stale.detail, /changed|stale/i);
+});

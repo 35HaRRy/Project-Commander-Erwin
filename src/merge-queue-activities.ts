@@ -94,6 +94,10 @@ function appendAttempt(record: MergeQueueLoopRecord, attempt: MergeQueueAttemptR
   return next;
 }
 
+function sameSha(left: string, right: string): boolean {
+  return left.toLowerCase() === right.toLowerCase();
+}
+
 function clientMutationId(run: RunIdentity, revision: string): string {
   return `pc-erwin-${run.jiraKey}-${run.run}-${revision.slice(0, 12)}`.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 120);
 }
@@ -174,7 +178,7 @@ export function createMergeQueueActivities(
 
       const target = approval.target;
       const approvedRevision = approval.approvedRevision;
-      if (expectedRevision && expectedRevision !== approvedRevision) {
+      if (expectedRevision && !sameSha(expectedRevision, approvedRevision)) {
         return { status: 'stale', detail: `The approved revision changed from ${expectedRevision} to ${approvedRevision} before merge` };
       }
       let record = await mergeQueueStore.read(run) ?? initialRecord({
@@ -305,7 +309,7 @@ export function createMergeQueueActivities(
       if (existing && existing.status !== 'merged') {
         await mergeQueueStore.save(run, {
           ...existing,
-          status: outcome === 'rejected' ? 'blocked' : 'failed',
+          status: existing.status === 'blocked' || outcome === 'rejected' ? 'blocked' : 'failed',
           detail: detail.slice(0, 1_000),
         });
       }

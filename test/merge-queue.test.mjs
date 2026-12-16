@@ -305,6 +305,8 @@ test('the merge activity prioritizes unsupported and service classifications ove
   const unsupportedHarness = await mergeActivityHarness(t, unsupportedProvider);
   const unsupported = await unsupportedHarness.activities.mergeNativeApprovedPr(run, 9);
   assert.equal(unsupported.status, 'unsupported');
+  await unsupportedHarness.activities.finishNativeMergeQueue(run, 9, 'failed', unsupported.detail);
+  assert.equal((await unsupportedHarness.mergeQueueStore.read(run)).status, 'blocked');
 
   const serviceProvider = {
     ...unsupportedProvider,

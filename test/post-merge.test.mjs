@@ -441,3 +441,79 @@ test('the GitHub post-merge provider reads the confirmed PR, changed files and d
     state: 'success', detail: 'Deployed', url: 'https://deploy.example.test/1',
   });
 });
+
+test('the post-merge API returns durable Run summary evidence or a precise 404', async () => {
+  const { registerPostMergeApi } = await import('../dist/post-merge-api.js');
+  const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
+  const { default: Fastify } = await import('fastify');
+  const store = inMemoryPostMergeStore();
+  const completed = await store.save(run, {
+    status: 'closed',
+    mergeEvent: mergeEvent(),
+    deployment: { required: false, status: 'skipped', detail: 'No deploy label', url: null },
+    metrics: {
+      leadTimeMs: 43_200_000,
+      humanWaitMs: 2_700_000,
+      ciRounds: 2,
+      ciFailures: 1,
+      reviewRounds: 2,
+      changedFiles: ['docs/feature.md'],
+      spendMicros: 375_000,
+      outcome: 'merged',
+    },
+    documentationChanges: [{ path: 'docs/feature.md', url: `${target.url}/files` }],
+    retroProposals: [],
+    links: { summaryUrl: 'https://erwin.example.test/runs/DEMO-23/1/post-merge' },
+    summary: 'stored report',
+    reportSha256: 'b'.repeat(64),
+    jiraSync: { status: 'done', attempts: 1, commentId: '901', transitionedAt: '2026-01-01T12:02:00.000Z', lastError: null },
+    detail: 'closed',
+  });
+  const app = Fastify();
+  await app.register(registerPostMergeApi, { store });
+
+  const found = await app.inject({ method: 'GET', url: '/runs/DEMO-23/1/post-merge' });
+  assert.equal(found.statusCode, 200);
+  assert.equal(found.json().reportSha256, completed.reportSha256);
+  assert.equal(found.json().metrics.outcome, 'merged');
+  assert.equal(found.json().jiraSync.commentId, '901');
+
+  const missing = await app.inject({ method: 'GET', url: '/runs/DEMO-23/2/post-merge' });
+  assert.equal(missing.statusCode, 404);
+  assert.match(missing.json().message, /No post-merge record/);
+  await app.close();
+});
+
+test('worker configuration validates post-merge Jira settings without requiring credentials for simulations', async () => {
+  const { postMergeActivityConfig } = await import('../dist/post-merge-config.js');
+  assert.deepEqual(postMergeActivityConfig({}, { evidenceBaseUrl: 'https://erwin.example.test' }), {
+    evidenceBaseUrl: 'https://erwin.example.test',
+  });
+  assert.throws(() => postMergeActivityConfig({ JIRA_BASE_URL: 'https://pilot.atlassian.net' }, {}), /Jira post-merge close requires/);
+  const configured = postMergeActivityConfig({
+    JIRA_BASE_URL: 'https://pilot.atlassian.net',
+    JIRA_EMAIL: 'erwin@example.test',
+    JIRA_API_TOKEN: 'synthetic-token',
+    JIRA_CLOUD_ID: '12345678-1234-1234-1234-123456789abc',
+  }, {
+    github: { repository: 'example/project', baseBranch: 'main', token: 'synthetic-github-token' },
+    evidenceBaseUrl: 'https://erwin.example.test',
+  });
+  assert.equal(configured.github.repository, 'example/project');
+  assert.equal(configured.evidenceBaseUrl, 'https://erwin.example.test');
+  assert.equal(configured.jira.baseUrl, 'https://pilot.atlassian.net');
+  assert.equal(configured.jira.cloudId, '12345678-1234-1234-1234-123456789abc');
+  assert.match(configured.jira.authorization, /^Basic /);
+});
+
+test('the workflow and activity registry expose the real post-merge and close path', async () => {
+  const { createActivities } = await import('../dist/activities.js');
+  const { readFile } = await import('node:fs/promises');
+  const pool = { query: async () => ({ rows: [] }) };
+  const activities = createActivities(pool);
+  assert.equal(typeof activities.completePostMerge, 'function');
+  assert.equal(typeof activities.closeMergedRun, 'function');
+  const workflowSource = await readFile(new URL('../src/workflows.ts', import.meta.url), 'utf8');
+  assert.match(workflowSource, /step === 'post-merge'[\s\S]{0,800}completePostMerge\(identity, index, input\.task\)/);
+  assert.match(workflowSource, /step === 'close'[\s\S]{0,800}closeMergedRun\(identity, index\)/);
+});

@@ -32,6 +32,8 @@ import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import { registerAgentAssignments } from './agent-assignment-api';
 import { validateRunAgentAssignments } from './agent-assignment-store';
+import { pgPostMergeStore } from './post-merge-store';
+import { registerPostMergeApi } from './post-merge-api';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -218,6 +220,7 @@ async function main() {
   const agentTaskProposalStore = pgAgentTaskProposalStore(pool);
   const taskSchedulerStore = pgTaskSchedulerStore(pool);
   await app.register(registerAgentAssignments, { pool });
+  await app.register(registerPostMergeApi, { store: pgPostMergeStore(pool) });
 
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {

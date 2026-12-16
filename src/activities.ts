@@ -41,6 +41,7 @@ import {
   pgAgentTaskProposalStore,
   processAgentTaskProposals as processAgentTaskProposalRecords,
 } from './agent-task-proposals';
+import { createPostMergeActivities, type PostMergeActivityConfig } from './post-merge-activities';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -112,6 +113,7 @@ export function createActivities(
   implementationConfig: ImplementationActivityConfig = {},
   testWriterConfig: TestWriterActivityConfig = {},
   agentTaskProposalConfig: AgentTaskProposalActivityConfig = {},
+  postMergeConfig: PostMergeActivityConfig = {},
 ) {
   const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
   const budgetStore = pgBudgetStore(pool);
@@ -614,5 +616,10 @@ export function createActivities(
     ...createPrApprovalActivities(pool, implementationConfig),
     ...createIndependentReviewActivities(pool, implementationConfig),
     ...createSubagentExecutionActivities(pool),
+    ...createPostMergeActivities(pool, {
+      github: implementationConfig.github,
+      evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
+      ...postMergeConfig,
+    }),
   };
 }

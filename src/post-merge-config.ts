@@ -1,0 +1,33 @@
+import type { ImplementationActivityConfig } from './activities';
+import type { PostMergeActivityConfig } from './post-merge-activities';
+
+function validHttpUrl(value: string, name: string): string {
+  const url = URL.parse(value);
+  if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error(`${name} must be an HTTP(S) URL without credentials, query or fragment.`);
+  }
+  return url.href.replace(/\/+$/, '');
+}
+
+export function postMergeActivityConfig(
+  env: NodeJS.ProcessEnv,
+  implementation: Pick<ImplementationActivityConfig, 'github' | 'evidenceBaseUrl'> = {},
+): PostMergeActivityConfig {
+  const config: PostMergeActivityConfig = {
+    ...(implementation.github ? { github: implementation.github } : {}),
+    ...(implementation.evidenceBaseUrl ? { evidenceBaseUrl: implementation.evidenceBaseUrl } : {}),
+  };
+  const configured = ['JIRA_BASE_URL', 'JIRA_EMAIL', 'JIRA_API_TOKEN'].some((key) => env[key]?.trim());
+  if (!configured) return config;
+  const { JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID } = env;
+  if (!JIRA_BASE_URL || !JIRA_EMAIL || !JIRA_API_TOKEN
+    || (JIRA_CLOUD_ID && !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(JIRA_CLOUD_ID))) {
+    throw new Error('Jira post-merge close requires JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN and a valid optional JIRA_CLOUD_ID.');
+  }
+  config.jira = {
+    baseUrl: validHttpUrl(JIRA_BASE_URL, 'JIRA_BASE_URL'),
+    authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'),
+    ...(JIRA_CLOUD_ID ? { cloudId: JIRA_CLOUD_ID } : {}),
+  };
+  return config;
+}

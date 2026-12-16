@@ -114,6 +114,17 @@ const { correctMergeQueueConflict } = proxyActivities<ReturnType<typeof createAc
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
+const { completePostMerge } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '1 day',
+  heartbeatTimeout: '30 seconds',
+  retry: { initialInterval: '5 seconds', maximumInterval: '5 minutes' },
+});
+
+const { closeMergedRun } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '90 seconds',
+  retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes' },
+});
+
 const { notifyIndependentReviewEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -616,6 +627,7 @@ async function runBudgetedStep(
   evidenceBaseUrl: string | undefined,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
+  const postMergeCloseEnabled = patched('post-merge-close');
   const budgetReservation = await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry);
   try {
     if (prApprovalEnabled && step === 'human-approval' && planning.implementation?.pullRequest) {
@@ -947,6 +959,20 @@ async function runBudgetedStep(
         ]
       : undefined;
     if (proposals?.length) await processAgentTaskProposals(identity, proposals, supervisor);
+    if (postMergeCloseEnabled && step === 'post-merge' && planning.implementation?.pullRequest) {
+      const postMerge = await completePostMerge(identity, index, input.task);
+      if (postMerge.status === 'summarized') {
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        return { status: 'continue' };
+      }
+    }
+    if (postMergeCloseEnabled && step === 'close') {
+      const close = await closeMergedRun(identity, index);
+      if (close.status === 'closed') {
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        return { status: 'continue' };
+      }
+    }
     const output = subagentChildWorkflowsEnabled
       ? await simulateStep(identity, index, step, scenario, simulatedTask, input.plan, planning.plan?.reassessment.mode)
       : await simulateStep(identity, index, step, scenario, simulatedTask, input.plan);

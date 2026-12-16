@@ -4,10 +4,12 @@ import type { PostMergeRecord } from './post-merge';
 
 export type PostMergeRecordInput = Omit<PostMergeRecord, 'jiraKey' | 'run' | 'workflowId' | 'executionId' | 'createdAt' | 'updatedAt'>;
 
+export type PostMergeRecordUpdate = Pick<PostMergeRecordInput, 'status' | 'jiraSync' | 'detail'>;
+
 export interface PostMergeStore {
   read(run: RunKey): Promise<PostMergeRecord | null>;
   save(identity: RunIdentity, input: PostMergeRecordInput): Promise<PostMergeRecord>;
-  update(run: RunKey, update: (record: PostMergeRecord) => PostMergeRecordInput): Promise<PostMergeRecord>;
+  update(run: RunKey, update: (record: PostMergeRecord) => PostMergeRecordUpdate): Promise<PostMergeRecord>;
 }
 
 interface PostMergeRow {
@@ -112,16 +114,8 @@ export function pgPostMergeStore(pool: Pool): PostMergeStore {
       const result = await pool.query<PostMergeRow>(
         `UPDATE post_merge_runs SET
           status = $3,
-          merge_event = $4::jsonb,
-          deployment = $5::jsonb,
-          metrics = $6::jsonb,
-          documentation_changes = $7::jsonb,
-          retro_proposals = $8::jsonb,
-          links = $9::jsonb,
-          summary = $10,
-          report_sha256 = $11,
-          jira_sync = $12::jsonb,
-          detail = $13,
+          jira_sync = $4::jsonb,
+          detail = $5,
           updated_at = now()
          WHERE jira_key = $1 AND run = $2
          RETURNING *`,
@@ -129,14 +123,6 @@ export function pgPostMergeStore(pool: Pool): PostMergeStore {
           run.jiraKey,
           run.run,
           next.status,
-          JSON.stringify(next.mergeEvent),
-          JSON.stringify(next.deployment),
-          JSON.stringify(next.metrics),
-          JSON.stringify(next.documentationChanges),
-          JSON.stringify(next.retroProposals),
-          JSON.stringify(next.links),
-          next.summary,
-          next.reportSha256,
           JSON.stringify(next.jiraSync),
           next.detail,
         ],
@@ -185,7 +171,9 @@ export function inMemoryPostMergeStore(): PostMergeStore & { records: Map<string
       const next = structuredClone(update(copy(existing)));
       const record: PostMergeRecord = {
         ...existing,
-        ...next,
+        status: next.status,
+        jiraSync: structuredClone(next.jiraSync),
+        detail: next.detail,
         updatedAt: now(),
       };
       records.set(recordKey, record);

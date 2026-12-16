@@ -172,10 +172,13 @@ test('the post-merge store persists evidence and update transitions without losi
   const updated = await store.update(run, (record) => ({
     ...record,
     status: 'closed',
+    summary: 'replacement must not persist',
+    reportSha256: 'f'.repeat(64),
     jiraSync: { ...record.jiraSync, status: 'done', attempts: 1, commentId: '101', transitionedAt: '2026-01-01T12:02:00.000Z' },
   }));
   assert.equal(updated.status, 'closed');
   assert.equal(updated.summary, 'stored report');
+  assert.equal(updated.reportSha256, 'a'.repeat(64));
   assert.equal(updated.jiraSync.commentId, '101');
   assert.equal(await store.read({ jiraKey: run.jiraKey, run: 2 }), null);
 });

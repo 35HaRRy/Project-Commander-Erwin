@@ -821,6 +821,7 @@ async function runBudgetedStep(
         await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
         throw ApplicationFailure.nonRetryable(detail, 'MergeQueuePlanMissing');
       }
+      if (patched('native-merge-queue')) {
       const pullRequest = planning.implementation.pullRequest;
       if (!planning.implementation.branch) {
         const detail = 'The native implementation branch is required before entering the merge queue';
@@ -834,8 +835,8 @@ async function runBudgetedStep(
       const mergeResult = await runNativeMergeQueueLoop({
         target,
         approvedRevision: readiness.approvedRevision,
-        mergeApprovedRevision: async ({ revision }): Promise<MergeQueueMergeResult> => {
-          const result = await mergeNativeApprovedPr(identity, index, revision);
+        mergeApprovedRevision: async ({ revision, conflictRound }): Promise<MergeQueueMergeResult> => {
+          const result = await mergeNativeApprovedPr(identity, index, revision, conflictRound);
           if (result.status === 'merged') {
             return {
               status: 'merged',
@@ -890,6 +891,7 @@ async function runBudgetedStep(
       const detail = mergeResult.detail || mergeConflictHandoff({ target, revision: readiness.approvedRevision, detail: 'The native merge queue did not merge the approved revision', round: 1 });
       await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
       throw ApplicationFailure.nonRetryable(detail, 'NativeMergeQueueNotMerged');
+      }
     }
 
     const simulatedTask = triageTaskForScheduledFiles(input.task, input.schedulerCapacity?.plannedFiles);

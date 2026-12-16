@@ -565,3 +565,50 @@ test('implementer write scope and protected branches are enforced', async () => 
     pushBranch: async () => {},
   }), /must not be a protected branch/);
 });
+
+test('merge queue correction merges the target branch without treating upstream files as implementation writes', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', repo]);
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const input = inputFor(repo, workspaceRoot, writes);
+  const first = await runNativeImplementation(input, {
+    verificationRunner: verification().runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  });
+  assert.equal(first.status, 'succeeded');
+
+  execFileSync('git', ['-C', repo, 'checkout', '-q', 'master']);
+  await writeFile(join(repo, 'src/feature.js'), 'export function feature() { return "upstream"; }\n');
+  await mkdir(join(repo, 'docs'), { recursive: true });
+  await writeFile(join(repo, 'docs/upstream.md'), 'upstream-only change outside the implementation scope\n');
+  execFileSync('git', ['-C', repo, 'add', 'src/feature.js', 'docs/upstream.md']);
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'upstream conflicting change']);
+  const targetSha = git(repo, ['rev-parse', 'master']);
+
+  const correction = await runNativeImplementation({
+    ...input,
+    correctionHeadSha: first.commitSha,
+    mergeTargetBranch: { branch: 'master', remote: 'origin' },
+    resume: {
+      branch: first.branch,
+      baseRef: first.baseRef,
+      checkpoints: {},
+      dependency: first.dependency,
+      modelUsage: first.modelUsage,
+      pullRequest: first.pullRequest,
+    },
+  }, {
+    verificationRunner: verification().runner,
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  });
+
+  assert.equal(correction.status, 'succeeded');
+  assert.equal(correction.baseRef, targetSha);
+  assert.notEqual(correction.commitSha, first.commitSha);
+  execFileSync('git', ['-C', correction.workspace, 'merge-base', '--is-ancestor', targetSha, 'HEAD']);
+  assert.equal(await readFile(join(correction.workspace, 'docs/upstream.md'), 'utf8'), 'upstream-only change outside the implementation scope\n');
+  assert.equal(await readFile(join(correction.workspace, 'src/feature.js'), 'utf8'), 'export function feature() { return true; }\n');
+});

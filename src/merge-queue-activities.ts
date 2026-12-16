@@ -134,7 +134,7 @@ export function createMergeQueueActivities(
   }
 
   return {
-    async mergeNativeApprovedPr(run: RunIdentity, index: number, expectedRevision?: string): Promise<MergeNativeApprovedPrResult> {
+    async mergeNativeApprovedPr(run: RunIdentity, index: number, expectedRevision?: string, conflictRound = 0): Promise<MergeNativeApprovedPrResult> {
       const github = implementationConfig.github;
       if (!github) return { status: 'configuration-error', detail: 'GitHub merge queue is not configured' };
       if (pool && recordEvents) await recordStart(pool, run, index, 'merge-and-deploy', false);
@@ -191,6 +191,7 @@ export function createMergeQueueActivities(
         };
       }
       record.target = target;
+      record.currentRound = Math.max(record.currentRound, conflictRound + 1);
       record.protection = inspection.protection;
       record.approvedRevision = approvedRevision;
       record.approvedBy = approval.approvedBy;
@@ -312,6 +313,7 @@ export function createMergeQueueActivities(
         await mergeQueueStore.save(run, {
           ...existing,
           status: 'correcting',
+          currentRound: Math.max(existing.currentRound, input.round + 1),
           detail: `Merge queue conflict round ${input.round} is back in implementation`,
         });
       }
@@ -345,7 +347,19 @@ export function createMergeQueueActivities(
           github,
           evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
           credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+          dependencyApproval: implementation.dependency.approval ? {
+            gate: 'dependency-approval',
+            revision: implementation.dependency.approval.revision,
+            actor: implementation.dependency.approval.actor,
+            action: implementation.dependency.approval.action,
+            reason: implementation.dependency.approval.reason ?? undefined,
+            decidedAt: implementation.dependency.approval.decidedAt,
+          } : undefined,
           cancellationSignal: activity?.cancellationSignal,
+          mergeTargetBranch: {
+            branch: github.baseBranch,
+            remote: github.pushRemote,
+          },
           resume: {
             branch: implementation.branch,
             baseRef: implementation.baseRef,

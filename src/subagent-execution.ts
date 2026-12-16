@@ -59,8 +59,8 @@ export function subtasksOverlap(left: SubagentPlanSubtask, right: SubagentPlanSu
   const leftFiles = (left.files ?? []).map(normalizePath).filter(Boolean);
   const rightFiles = (right.files ?? []).map(normalizePath).filter(Boolean);
   if (leftFiles.some((file) => rightFiles.some((other) => pathsOverlap(file, other)))) return true;
-  const leftModule = normalizeText(left.module);
-  const rightModule = normalizeText(right.module);
+  const leftModule = normalizePath(normalizeText(left.module));
+  const rightModule = normalizePath(normalizeText(right.module));
   if (leftModule && rightModule && modulesOverlap(leftModule, rightModule)) return true;
   if (leftModule && rightFiles.some((file) => fileOverlapsModule(file, leftModule))) return true;
   if (rightModule && leftFiles.some((file) => fileOverlapsModule(file, rightModule))) return true;
@@ -74,7 +74,7 @@ function validateSubtasks(subtasks: SubagentPlanSubtask[]): SubagentPlanSubtask[
     const id = normalizeText(subtask?.id);
     if (!id || id.length > 100) throw new Error(`Subtask ${index + 1} must have a nonempty id of at most 100 characters.`);
     const files = (subtask.files ?? []).map(normalizePath).filter(Boolean);
-    const module = normalizeText(subtask.module) || undefined;
+    const module = normalizePath(normalizeText(subtask.module)) || undefined;
     if (!files.length && !module) throw new Error(`Subtask '${id}' must declare files or a module for its write scope.`);
     return {
       id,

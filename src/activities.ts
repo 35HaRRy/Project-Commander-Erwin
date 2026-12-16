@@ -472,7 +472,7 @@ export function createActivities(
       scenario: NonNullable<Simulation['scenario']>,
       task?: SimulatedTaskInput,
       plan?: SimulatedPlanInput,
-      executionMode?: string,
+      executionMode?: ExecutionModeDecision['mode'],
     ) {
       await recordStart(pool, run, index, step);
       const fail = step === 'implement' && scenario === 'fail';

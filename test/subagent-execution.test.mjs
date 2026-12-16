@@ -38,6 +38,11 @@ test('dependency and overlapping writes are serialized into later groups', async
   assert.equal(subtasksOverlap(sharedModule, containedFile), true);
   assert.equal(subtasksOverlap({ id: 'left', module: 'src/payments' }, { id: 'right', module: 'src/payments/webhooks' }), true);
   assert.equal(subtasksOverlap({ id: 'left', files: ['src/a.ts'] }, { id: 'right', files: ['src/b.ts'] }), false);
+  assert.equal(subtasksOverlap({ id: 'dot-module', module: './src/shared' }, { id: 'module-file', files: ['src/shared/nested.ts'] }), true);
+
+  assert.equal(buildSubagentExecutionSchedule([
+    { id: 'dot-module', module: './src/shared' },
+  ], 10_000, false).items[0].writeKeys[0], 'module:src/shared');
 
   const schedule = buildSubagentExecutionSchedule([
     { id: 'base', files: ['src/shared/state.ts'] },

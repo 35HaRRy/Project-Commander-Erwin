@@ -221,7 +221,7 @@ test('the Jira adapter creates then reconciles an inactive Task through the real
     requests.push({ method: req.method, url: req.url, body });
     res.setHeader('content-type', 'application/json');
     const url = new URL(req.url, 'http://jira.test');
-    if (req.method === 'GET' && url.pathname === '/rest/api/3/search') {
+    if (req.method === 'GET' && url.pathname === '/rest/api/3/search/jql') {
       const jql = url.searchParams.get('jql') ?? '';
       const label = /labels\s*=\s*([a-zA-Z0-9-]+)/.exec(jql)?.[1];
       const found = [...issues.values()].filter((issue) => label && issue.fields.labels.includes(label));
@@ -230,7 +230,7 @@ test('the Jira adapter creates then reconciles an inactive Task through the real
     }
     if (req.method === 'POST' && url.pathname === '/rest/api/3/issue') {
       const key = `DEMO-${200 + issues.size}`;
-      const issue = { key, fields: { ...body.fields, status: { name: 'To Do' } } };
+      const issue = { key, fields: { ...body.fields, status: { name: 'Ready' } } };
       issues.set(key, issue);
       res.writeHead(201).end(JSON.stringify({ key }));
       return;
@@ -269,6 +269,7 @@ test('the Jira adapter creates then reconciles an inactive Task through the real
       baseUrl: `http://127.0.0.1:${port}`,
       projectKey: 'DEMO',
       authorization: 'Basic fixture',
+      runField: 'customfield_10001',
     }),
     notifier: { async notify(input) { notifications.push(input); } },
     supervisor: 'U123456',
@@ -280,6 +281,7 @@ test('the Jira adapter creates then reconciles an inactive Task through the real
   assert.equal(issue.fields.status.name, 'Awaiting Human');
   assert.ok(issue.fields.labels.includes('disengaged'));
   assert.equal(issue.fields.issuetype.name, 'Task');
+  assert.equal(issue.fields.customfield_10001, 1);
   const createRequest = requests.find(({ method, url }) => method === 'POST' && url === '/rest/api/3/issue');
   assert.match(createRequest.body.fields.description.content[0].content[0].text, /pc-erwin-proposal-fingerprint/);
   assert.equal(notifications.length, 1);
@@ -490,7 +492,7 @@ test('the post-merge activity stores durable proposal evidence through the workf
       const body = raw ? JSON.parse(raw) : null;
       const url = new URL(req.url, 'http://jira.test');
       res.setHeader('content-type', 'application/json');
-      if (req.method === 'GET' && url.pathname === '/rest/api/3/search') {
+      if (req.method === 'GET' && url.pathname === '/rest/api/3/search/jql') {
         res.end(JSON.stringify({ issues: [] }));
         return;
       }

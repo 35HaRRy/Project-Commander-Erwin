@@ -22,6 +22,7 @@ Set `AGENT_TASK_PROPOSALS_ENABLED=true` on the worker together with the followin
 - `JIRA_PROPOSAL_PROJECT_KEY` — the project in which proposal Tasks are created;
 - `JIRA_EMAIL` and `JIRA_API_TOKEN` — the existing Jira integration credentials;
 - `JIRA_CLOUD_ID` — optional cloud ID for the Atlassian API gateway;
+- `JIRA_RUN_FIELD` — the Run number field also used by Jira intake; new proposals start at Run 1;
 - `N8N_DECISION_URL` and `N8N_DECISION_TOKEN` — the existing Slack delivery webhook.
 
 Proposal processing fails closed when creatable proposals exist without this configuration. Runs that only record prohibited proposal kinds do not call Jira or Slack.

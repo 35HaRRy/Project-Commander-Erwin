@@ -91,6 +91,7 @@ export interface AgentTaskProposalActivityConfig {
     baseUrl: string;
     projectKey: string;
     authorization: string;
+    runField: string;
     cloudId?: string;
   };
   slack?: {

@@ -56,15 +56,16 @@ function slackActivities({ N8N_DECISION_URL, N8N_DECISION_TOKEN }: NodeJS.Proces
 
 function agentTaskProposalConfig(env: NodeJS.ProcessEnv) {
   if (env.AGENT_TASK_PROPOSALS_ENABLED !== 'true') return {};
-  const { JIRA_BASE_URL, JIRA_PROPOSAL_PROJECT_KEY, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, N8N_DECISION_URL, N8N_DECISION_TOKEN } = env;
-  if (!JIRA_BASE_URL || !JIRA_PROPOSAL_PROJECT_KEY || !JIRA_EMAIL || !JIRA_API_TOKEN || !N8N_DECISION_URL || !N8N_DECISION_TOKEN) {
-    throw new Error('Agent Task proposals require JIRA_BASE_URL, JIRA_PROPOSAL_PROJECT_KEY, Jira credentials, N8N_DECISION_URL and N8N_DECISION_TOKEN.');
+  const { JIRA_BASE_URL, JIRA_PROPOSAL_PROJECT_KEY, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, JIRA_RUN_FIELD, N8N_DECISION_URL, N8N_DECISION_TOKEN } = env;
+  if (!JIRA_BASE_URL || !JIRA_PROPOSAL_PROJECT_KEY || !JIRA_EMAIL || !JIRA_API_TOKEN || !JIRA_RUN_FIELD || !N8N_DECISION_URL || !N8N_DECISION_TOKEN) {
+    throw new Error('Agent Task proposals require JIRA_BASE_URL, JIRA_PROPOSAL_PROJECT_KEY, Jira credentials, JIRA_RUN_FIELD, N8N_DECISION_URL and N8N_DECISION_TOKEN.');
   }
   return {
     jira: {
       baseUrl: JIRA_BASE_URL,
       projectKey: JIRA_PROPOSAL_PROJECT_KEY,
       authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'),
+      runField: JIRA_RUN_FIELD,
       ...(JIRA_CLOUD_ID ? { cloudId: JIRA_CLOUD_ID } : {}),
     },
     slack: { url: N8N_DECISION_URL, token: N8N_DECISION_TOKEN },

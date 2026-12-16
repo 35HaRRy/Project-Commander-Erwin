@@ -123,11 +123,16 @@ export function createPostMergeActivities(
     return rows.map((row) => ({ actualCostMicros: row.actual_cost_micros === null ? null : Number(row.actual_cost_micros) }));
   }
 
-  function confirmedEvent(confirmation: Awaited<ReturnType<PostMergeGitHubProvider['confirmMerge']>>, target: { number: number }): ConfirmedMergeEvent {
+  function confirmedEvent(
+    confirmation: Awaited<ReturnType<PostMergeGitHubProvider['confirmMerge']>>,
+    target: { number: number },
+    storedMergeCommitSha: string | null,
+  ): ConfirmedMergeEvent {
     if (!confirmation.merged || !confirmation.mergedAt) {
       throw new Error(`GitHub has not confirmed the merge of PR #${target.number}; retrying post-merge reconciliation`);
     }
-    const mergeSha = confirmation.mergeCommitSha ?? confirmation.headSha;
+    const mergeCommitSha = confirmation.mergeCommitSha ?? storedMergeCommitSha;
+    const mergeSha = mergeCommitSha ?? confirmation.headSha;
     return {
       eventId: `github:${config.github?.repository ?? 'fixture/repository'}:${target.number}:${mergeSha}`,
       repository: config.github?.repository ?? 'fixture/repository',
@@ -139,7 +144,7 @@ export function createPostMergeActivities(
         headSha: confirmation.headSha,
       },
       mergedRevision: confirmation.headSha,
-      mergeCommitSha: confirmation.mergeCommitSha,
+      mergeCommitSha,
       mergedAt: confirmation.mergedAt,
       observedAt: now().toISOString(),
     };
@@ -190,7 +195,7 @@ export function createPostMergeActivities(
           'PostMergeCommitMismatch',
         );
       }
-      const event = confirmedEvent(confirmation, mergeRecord.target);
+      const event = confirmedEvent(confirmation, mergeRecord.target, mergeRecord.mergeCommitSha);
       const existing = await postMergeStore.read(run);
       const ingestion = ingestConfirmedMerge(existing, event);
       if (ingestion.status === 'duplicate' && existing && ['summarized', 'closing', 'closed'].includes(existing.status)) {

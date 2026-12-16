@@ -290,6 +290,13 @@ test('the post-merge activity records the confirmed merge once and reuses it for
   assert.equal(fixture.calls.deployments, 0);
 });
 
+test('post-merge evidence uses the confirmed merge commit when GitHub omits it later', async () => {
+  const fixture = await activityFixture({ confirmedMergeCommitSha: null });
+  const result = await fixture.activities.completePostMerge(run, 10, { labels: [] });
+  assert.equal(result.status, 'summarized');
+  assert.equal(result.record.mergeEvent.mergeCommitSha, mergeCommitSha);
+});
+
 test('a deploy-labelled Task waits for the terminal deployment result before the summary', async () => {
   const fixture = await activityFixture({
     deploymentStates: [
@@ -520,6 +527,7 @@ test('the workflow and activity registry expose the real post-merge and close pa
   const workflowSource = await readFile(new URL('../src/workflows.ts', import.meta.url), 'utf8');
   assert.match(workflowSource, /step === 'post-merge'[\s\S]{0,800}completePostMerge\(identity, index, input\.task\)/);
   assert.match(workflowSource, /step === 'close'[\s\S]{0,800}closeMergedRun\(identity, index\)/);
+  assert.match(workflowSource, /completePostMerge[\s\S]{0,200}heartbeatTimeout: '2 minutes'/);
 });
 
 test('transient deployment and Jira failures do not consume the retryable step outcome', async () => {

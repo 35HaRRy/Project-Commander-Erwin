@@ -94,6 +94,7 @@ export interface AgentTaskProposalDependencies {
   notifier: AgentTaskProposalNotifier;
   supervisor: string;
   now?: () => Date;
+  sleep?: (delayMs: number) => Promise<void>;
 }
 
 export function agentTaskIntakeEligible(task: { status: string; labels: readonly string[] }): boolean {
@@ -123,6 +124,12 @@ function proposalFingerprint(input: AgentTaskProposalInput): string {
 
 function fingerprintLabel(fingerprint: string): string {
   return `pce-proposal-${fingerprint}`;
+}
+
+function defaultSleep(delayMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, delayMs).unref();
+  });
 }
 
 function copy<T>(value: T): T {
@@ -206,8 +213,17 @@ export async function processAgentTaskProposals(
     let targetUrl: string | undefined;
     let status: 'existing' | 'created' = prior?.status === 'existing' ? 'existing' : 'created';
     if (!targetKey) {
-      const similar = await dependencies.jira.searchSimilar({ fingerprint, title: proposal.title });
+      let similar: SimilarAgentTask[] = [];
+      for (let attempt = 0;; attempt += 1) {
+        similar = await dependencies.jira.searchSimilar({ fingerprint, title: proposal.title });
+        const indexed = similar.some((task) => task.labels.includes(fingerprintLabel(fingerprint)));
+        if (prior?.status !== 'create-uncertain' || indexed || attempt === 3) break;
+        await (dependencies.sleep ?? defaultSleep)(500 * 2 ** attempt);
+      }
       const fingerprintMatch = similar.find((task) => task.labels.includes(fingerprintLabel(fingerprint)));
+      if (prior?.status === 'create-uncertain' && !fingerprintMatch) {
+        throw new Error(`Jira has not indexed the uncertain proposal create for ${proposal.title}; retrying later avoids a duplicate Task`);
+      }
       const titleMatch = similar.find((task) => similarTitle(task.title, proposal.title));
       if (!fingerprintMatch && titleMatch) {
         const record = await dependencies.store.save({

@@ -156,6 +156,7 @@ test('retry after an uncertain Jira create response recovers the same Task witho
   const issues = new Map();
   const notifications = [];
   let createAttempts = 0;
+  let laggedSearches = 0;
   const proposal = {
     kind: 'split',
     title: 'Split catalog migration into a separate Task',
@@ -163,6 +164,10 @@ test('retry after an uncertain Jira create response recovers the same Task witho
   };
   const jira = {
     async searchSimilar({ fingerprint }) {
+      if (issues.size && laggedSearches < 2) {
+        laggedSearches += 1;
+        return [];
+      }
       return [...issues.values()].filter((issue) => issue.labels.includes(`pce-proposal-${fingerprint}`));
     },
     async createProposal(input) {
@@ -187,6 +192,7 @@ test('retry after an uncertain Jira create response recovers the same Task witho
     jira,
     notifier: { async notify(input) { notifications.push(input); } },
     supervisor: 'U123456',
+    sleep: async () => {},
   };
 
   await assert.rejects(

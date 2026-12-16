@@ -60,6 +60,18 @@ test('dependency and overlapping writes are serialized into later groups', async
   assert.ok(schedule.serializationReasons.some((reason) => /dependent|depends/i.test(reason)));
 });
 
+test('read-only separate-context research can run without write keys', async () => {
+  const { buildSubagentExecutionSchedule, validateSubagentSchedule } = await import('../dist/subagent-execution.js');
+  const schedule = buildSubagentExecutionSchedule([
+    { id: 'research', needsSeparateContext: true },
+    { id: 'implement', files: ['src/feature.ts'], dependsOn: ['research'] },
+  ], 20_000, false);
+  assert.deepEqual(schedule.items.find(({ id }) => id === 'research').writeKeys, []);
+  assert.equal(schedule.items.find(({ id }) => id === 'research').group, 0);
+  assert.equal(schedule.items.find(({ id }) => id === 'implement').group, 1);
+  assert.doesNotThrow(() => validateSubagentSchedule(schedule));
+});
+
 test('invalid plans, dependency cycles and unusable parent budgets are rejected', async () => {
   const { buildSubagentExecutionSchedule } = await import('../dist/subagent-execution.js');
   assert.throws(() => buildSubagentExecutionSchedule([], 10, false), /at least one/i);

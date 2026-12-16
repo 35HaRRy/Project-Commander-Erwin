@@ -75,7 +75,6 @@ function validateSubtasks(subtasks: SubagentPlanSubtask[]): SubagentPlanSubtask[
     if (!id || id.length > 100) throw new Error(`Subtask ${index + 1} must have a nonempty id of at most 100 characters.`);
     const files = (subtask.files ?? []).map(normalizePath).filter(Boolean);
     const module = normalizePath(normalizeText(subtask.module)) || undefined;
-    if (!files.length && !module) throw new Error(`Subtask '${id}' must declare files or a module for its write scope.`);
     return {
       id,
       files,
@@ -216,7 +215,7 @@ export function validateSubagentSchedule(schedule: SubagentExecutionSchedule): v
     if (!Number.isSafeInteger(item.estimatedCostMicros) || item.estimatedCostMicros < 1) {
       throw new Error('Subagent child allocations must be positive.');
     }
-    if (!Array.isArray(item.writeKeys) || !item.writeKeys.length) throw new Error('Subagent schedule write keys are required.');
+    if (!Array.isArray(item.writeKeys)) throw new Error('Subagent schedule write keys must be an array.');
     if (!Array.isArray(item.dependsOn)) throw new Error('Subagent schedule dependencies must be arrays.');
   }
   const total = schedule.items.reduce((sum, item) => sum + item.estimatedCostMicros, 0);

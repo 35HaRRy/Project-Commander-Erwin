@@ -30,7 +30,7 @@ CREATE TABLE subagent_child_runs (
     module text,
     depends_on jsonb NOT NULL CHECK (jsonb_typeof(depends_on) = 'array'),
     needs_separate_context boolean NOT NULL,
-    write_keys jsonb NOT NULL CHECK (jsonb_typeof(write_keys) = 'array' AND jsonb_array_length(write_keys) > 0),
+    write_keys jsonb NOT NULL CHECK (jsonb_typeof(write_keys) = 'array'),
     estimated_cost_micros bigint NOT NULL CHECK (estimated_cost_micros > 0),
     actual_cost_micros bigint CHECK (actual_cost_micros IS NULL OR actual_cost_micros > 0),
     requires_review boolean NOT NULL,

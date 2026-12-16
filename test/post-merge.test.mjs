@@ -593,6 +593,12 @@ test('post-merge Jira configuration refuses plaintext credential transport', asy
     JIRA_EMAIL: 'owner@example.test',
     JIRA_API_TOKEN: 'synthetic-token',
   }), /https/i);
+  const local = postMergeActivityConfig({
+    JIRA_BASE_URL: 'http://127.0.0.1:3900',
+    JIRA_EMAIL: 'owner@example.test',
+    JIRA_API_TOKEN: 'synthetic-token',
+  });
+  assert.equal(local.jira.baseUrl, 'http://127.0.0.1:3900');
 });
 
 test('simulated fallback does not mark post-merge or close timeline events as real work', async () => {

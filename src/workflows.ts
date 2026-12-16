@@ -116,7 +116,7 @@ const { correctMergeQueueConflict } = proxyActivities<ReturnType<typeof createAc
 
 const { completePostMerge } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '1 day',
-  heartbeatTimeout: '30 seconds',
+  heartbeatTimeout: '2 minutes',
   retry: { initialInterval: '5 seconds', maximumInterval: '5 minutes' },
 });
 

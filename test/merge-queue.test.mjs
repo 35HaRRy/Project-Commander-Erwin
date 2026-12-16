@@ -945,6 +945,45 @@ test('Run cancellation does not accept missing entry details while GitHub report
   }
 });
 
+test('Run cancellation retries preserve the dequeued revision evidence', async (t) => {
+  const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
+  const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
+  const mergeQueueStore = inMemoryMergeQueueStore();
+  const dequeuedDetail = `Run cancellation removed revision ${correctedHeadSha} from the native GitHub merge queue; any retry requires fresh approval`;
+  await mergeQueueStore.save(run, {
+    status: 'blocked',
+    currentRound: 1,
+    target,
+    protection: nativeInspection().protection,
+    attempts: [],
+    approvedRevision: headSha,
+    approvedBy: 'U123456',
+    mergedRevision: null,
+    mergeCommitSha: null,
+    detail: dequeuedDetail,
+  });
+  const provider = {
+    async inspectTarget() { return nativeInspection(); },
+    async readPullRequest() {
+      return snapshot({ pullRequest: { ...snapshot().pullRequest, headSha: correctedHeadSha } });
+    },
+    async enqueuePullRequest() { return entry({ state: 'QUEUED' }); },
+    async dequeuePullRequest() { throw new Error('dequeue must not repeat after confirmation'); },
+  };
+  const activities = createMergeQueueActivities(null, { github: githubConfig }, {
+    provider,
+    approvalStore: inMemoryPrApprovalStore(),
+    mergeQueueStore,
+    sleep: async () => {},
+  });
+  t.after(() => activities.close?.());
+  const result = await activities.cancelNativeMergeQueue(run);
+  assert.equal(result.status, 'dequeued');
+  assert.equal(result.detail, dequeuedDetail);
+  assert.equal((await mergeQueueStore.read(run)).detail, dequeuedDetail);
+});
+
 test('Run cancellation does not dequeue after GitHub already merged the PR', async (t) => {
   const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');

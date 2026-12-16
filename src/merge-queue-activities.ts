@@ -198,6 +198,9 @@ export function createMergeQueueActivities(
         if (firstSnapshot.pullRequest.isInMergeQueue) {
           throw new Error('Run cancellation could not reconcile the native merge queue entry: GitHub reports the PR is queued without entry details');
         }
+        if (existing.status === 'blocked' && /^Run cancellation removed revision [0-9a-f]{40}\b/i.test(existing.detail)) {
+          return { status: 'dequeued', detail: existing.detail };
+        }
         const evaluation = evaluateMergeQueueSnapshot(firstSnapshot, existing.approvedRevision);
         if (evaluation.status === 'stale-head') {
           const detail = `Run cancellation reconciliation found no active queue entry; ${evaluation.detail}`;

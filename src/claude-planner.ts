@@ -2,7 +2,7 @@ import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
 import { ensureAcpModelSelection } from './acp-model-selection.js';
-import { plannerWriteScope, taskPlanArtifactContents, validatePlannerOutput, type TaskPlan } from './planner';
+import { assertExecutableSubtaskGraph, plannerWriteScope, taskPlanArtifactContents, validatePlannerOutput, type TaskPlan } from './planner';
 
 export class PlannerCancelledError extends Error {
   constructor() {
@@ -215,6 +215,7 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
     }, options.timeoutMs ?? 120_000);
     throwIfPlannerCancelled(options.cancellationSignal);
     const output = validatePlannerOutput(parsePlanJson(responseText));
+    assertExecutableSubtaskGraph(output.subtasks);
     throwIfPlannerCancelled(options.cancellationSignal);
     return {
       output,

@@ -89,7 +89,7 @@ test('an omitted synthetic Task remains a complete simulation fixture', async ()
 });
 
 test('planner output contains only specification, acceptance criteria, subtasks and intended files', async () => {
-  const { createTaskPlan, validatePlannerOutput } = await import('../dist/planner.js');
+  const { assertExecutableSubtaskGraph, createTaskPlan, validatePlannerOutput } = await import('../dist/planner.js');
   const { resolvePlanningStandards } = await import('../dist/readiness.js');
   const standards = resolvePlanningStandards({ additionalSpecificationSections: ['Rollback'] });
   const plan = createTaskPlan({
@@ -118,17 +118,15 @@ test('planner output contains only specification, acceptance criteria, subtasks 
     ...plan,
     subtasks: [{ id: 'write-plan', files: ['src/not-declared.ts'] }],
   }), /not declared in intendedFiles/);
-  assert.throws(() => validatePlannerOutput({
+  const legacyDanglingPlan = validatePlannerOutput({
     ...plan,
     subtasks: [{ id: 'write-plan', dependsOn: ['missing-research'] }],
-  }), /unknown dependency/);
-  assert.throws(() => validatePlannerOutput({
-    ...plan,
-    subtasks: [
-      { id: 'write-plan', dependsOn: ['review-plan'] },
-      { id: 'review-plan', dependsOn: ['write-plan'] },
-    ],
-  }), /dependency cycle/);
+  });
+  assert.throws(() => assertExecutableSubtaskGraph(legacyDanglingPlan.subtasks), /unknown dependency/);
+  assert.throws(() => assertExecutableSubtaskGraph([
+    { id: 'write-plan', dependsOn: ['review-plan'] },
+    { id: 'review-plan', dependsOn: ['write-plan'] },
+  ]), /dependency cycle/);
 });
 
 test('planner write scope permits only the four specification artifacts under specs/<JIRA-KEY>', async () => {

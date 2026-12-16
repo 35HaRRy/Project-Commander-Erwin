@@ -2,6 +2,7 @@ import type { Pool } from 'pg';
 import type { AgentProvider } from './acp-validation.js';
 import type { RunIdentity, RunKey } from './contracts';
 import {
+  assertExecutableSubtaskGraph,
   assertPlanUsesStandards,
   assertPlannerWriteScope,
   plannerWriteScope,
@@ -43,6 +44,7 @@ export interface TaskPlanStore {
 
 function normalizeInput(run: RunIdentity, input: SaveTaskPlanInput): TaskPlanRecord {
   const plan = assertPlanUsesStandards(validatePlannerOutput(input.plan), input.appliedStandards);
+  assertExecutableSubtaskGraph(plan.subtasks);
   return {
     ...input,
     plan,

@@ -80,6 +80,10 @@ function validateSubtasks(value: unknown): PlanSubtask[] {
       ...(item.needsSeparateContext !== undefined ? { needsSeparateContext: item.needsSeparateContext as boolean } : {}),
     };
   });
+  return subtasks;
+}
+
+export function assertExecutableSubtaskGraph(subtasks: readonly PlanSubtask[]): void {
   const byId = new Map(subtasks.map((subtask) => [subtask.id, subtask]));
   for (const subtask of subtasks) {
     for (const dependency of subtask.dependsOn ?? []) {
@@ -97,7 +101,6 @@ function validateSubtasks(value: unknown): PlanSubtask[] {
     visited.add(id);
   };
   for (const subtask of subtasks) visit(subtask.id);
-  return subtasks;
 }
 
 export function validatePlannerOutput(candidate: unknown): TaskPlan {
@@ -239,7 +242,9 @@ export function createTaskPlan(input: CreateTaskPlanInput): TaskPlan {
     intendedFiles.map((file) => `- ${file}`).join('\n'),
   ].join('\n\n');
 
-  return validatePlannerOutput({ specification, acceptanceCriteria, subtasks, intendedFiles });
+  const plan = validatePlannerOutput({ specification, acceptanceCriteria, subtasks, intendedFiles });
+  assertExecutableSubtaskGraph(plan.subtasks);
+  return plan;
 }
 
 export function createClaudePlannerPrompt(input: CreateTaskPlanInput): string {

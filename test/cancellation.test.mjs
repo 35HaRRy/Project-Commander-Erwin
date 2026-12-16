@@ -149,6 +149,47 @@ test('single Run cancellation stops active work, marks artifacts idempotently an
   assert.equal(followupRows.at(-1).outcome, 'succeeded');
 });
 
+test('cancellation finalizes an active subagent execution record', async () => {
+  const jiraKey = `CANCELS-${suffix}`;
+  const active = await startRun({
+    jiraKey,
+    run: 1,
+    task: {
+      title: 'Cancel parallel implementation',
+      description: 'Run three independent subtasks and cancel during a child retry.',
+      acceptanceCriteria: ['Subagent execution evidence reaches a terminal state'],
+      workType: 'standard-feature',
+    },
+    plan: {
+      subtasks: [
+        { id: 'retry-child', files: ['src/cancel-a.ts'] },
+        { id: 'sibling-b', files: ['src/cancel-b.ts'] },
+        { id: 'sibling-c', files: ['src/cancel-c.ts'] },
+      ],
+    },
+    subagent: { transientFailureSubtaskId: 'retry-child' },
+  });
+  await until(() => events(active), (rows) =>
+    rows.some(({ step, outcome }) => step === 'implement' && outcome === 'started'));
+  await until(async () => request(`/runs/${jiraKey}/1/subagent-execution`), ({ status, body }) =>
+    status === 200 && (body.children ?? []).filter(({ status: childStatus }) => childStatus === 'succeeded').length >= 2);
+
+  const cancelled = await request(`/runs/${jiraKey}/1/cancel`, { actor: 'operator@example.com' });
+  assert.equal(cancelled.status, 202, JSON.stringify(cancelled.body));
+  await until(() => cancellation(active), ({ status, body }) =>
+    status === 200 && body.cleanupCompletedAt && body);
+  const execution = await until(async () => request(`/runs/${jiraKey}/1/subagent-execution`), ({ status, body }) =>
+    status === 200 && body.status === 'failed');
+  assert.match(execution.body.detail, /cancelled by operator@example\.com/);
+  assert.equal(execution.body.children.every(({ status }) => status === 'succeeded' || status === 'failed'), true);
+  const childActualCost = execution.body.children.reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0);
+  assert.ok(childActualCost >= 80_000, `child actual cost ${childActualCost} includes completed siblings`);
+  const budget = await request(`/tasks/${jiraKey}/budget`);
+  const implementReservation = budget.body.reservations.find(({ step }) => step === 'implement');
+  assert.ok(implementReservation.actualCostMicros >= childActualCost,
+    `parent implement actual ${implementReservation.actualCostMicros} covers child actual ${childActualCost}`);
+});
+
 test('cancellation while waiting records the human actor', async () => {
   const jiraKey = `WAITC-${suffix}`;
   const waiting = await startRun({
@@ -346,6 +387,45 @@ test('kill switch does not require recovery for a Run already ended by rejection
   assert.equal((await cancellation({ jiraKey, run: 1 })).status, 404);
   const followup = await request('/simulated-runs', { jiraKey, run: 2 });
   assert.equal(followup.status, 202, JSON.stringify(followup.body));
+});
+
+
+test('subagent preparation committed after cancellation starts with terminal evidence', async () => {
+  const jiraKey = `PREPC-${suffix}`;
+  const workflowId = `lead/${jiraKey}/1`;
+  const executionId = randomUUID();
+  psql(`INSERT INTO run_cancellations (jira_key, run, workflow_id, execution_id, actor, reason, scope) VALUES
+    ('${jiraKey}', 1, '${workflowId}', '${executionId}', 'operator@example.com', 'cancelled during preparation', 'run')`);
+
+  const output = workerNode(`
+    import { Pool } from 'pg';
+    import { buildSubagentExecutionSchedule } from '/app/dist/subagent-execution.js';
+    import { pgSubagentExecutionStore } from '/app/dist/subagent-execution-store.js';
+    const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+    const run = { jiraKey: '${jiraKey}', run: 1, workflowId: '${workflowId}', executionId: '${executionId}' };
+    const schedule = buildSubagentExecutionSchedule([
+      { id: 'first', files: ['src/first.ts'] },
+      { id: 'second', files: ['src/second.ts'] },
+    ], 20_000, false);
+    const store = pgSubagentExecutionStore(pool);
+    const record = await store.startRun(run, {
+      mode: 'subagent-driven', reasons: ['independent subtasks'], schedule,
+    });
+    console.log(JSON.stringify({
+      status: record.status,
+      detail: record.detail,
+      childStatuses: record.children.map(({ status }) => status),
+      childDetails: record.children.map(({ detail }) => detail),
+      completed: record.completedAt !== null && record.children.every(({ completedAt }) => completedAt !== null),
+    }));
+    await pool.end();
+  `);
+  const record = JSON.parse(output);
+  assert.equal(record.status, 'failed');
+  assert.match(record.detail, /operator@example\.com/);
+  assert.deepEqual(record.childStatuses, ['failed', 'failed']);
+  assert.equal(record.childDetails.every((detail) => detail === record.detail), true);
+  assert.equal(record.completed, true);
 });
 
 test('cancellation cleanup retry does not duplicate a terminal event for the next step', async () => {

@@ -98,6 +98,7 @@ export interface Simulation extends RunKey {
   plan?: SimulatedPlanInput;
   decision?: DecisionRequest;
   budget?: SimulationBudget;
+  subagent?: { transientFailureSubtaskId?: string };
   supervisor?: string;
   schedulerCapacity?: { leaseToken: string; plannedFiles?: string[] };
 }

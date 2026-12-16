@@ -21,6 +21,7 @@ import { registerSubscriptionAccounts } from './subscription-accounts';
 import { pgIndependentReviewStore } from './independent-review-store';
 import { pgVerificationStore } from './verification-store';
 import { pgAcceptanceTestStore } from './test-writer-store';
+import { pgSubagentExecutionStore } from './subagent-execution-store';
 import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-api';
 import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
@@ -125,6 +126,14 @@ const budgetSchema = {
   },
 };
 
+const subagentSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    transientFailureSubtaskId: { type: 'string', minLength: 1, maxLength: 100 },
+  },
+};
+
 const verificationSchema = {
   type: 'object',
   required: ['scenario'],
@@ -175,6 +184,7 @@ async function main() {
   const independentReviewStore = pgIndependentReviewStore(pool);
   const verificationStore = pgVerificationStore(pool);
   const acceptanceTestStore = pgAcceptanceTestStore(pool);
+  const subagentExecutionStore = pgSubagentExecutionStore(pool);
   const taskSchedulerStore = pgTaskSchedulerStore(pool);
   await app.register(registerAgentAssignments, { pool });
 
@@ -283,6 +293,8 @@ async function main() {
       pool.query('SELECT 1 FROM independent_review_runs LIMIT 0'),
       pool.query('SELECT 1 FROM verification_runs LIMIT 0'),
       pool.query('SELECT 1 FROM acceptance_test_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM subagent_execution_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM subagent_child_runs LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_tasks LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_config LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_jira_blockers LIMIT 0'),
@@ -508,6 +520,7 @@ async function main() {
           decision: decisionSchema,
           verification: verificationSchema,
           budget: budgetSchema,
+          subagent: subagentSchema,
           supervisor: { type: 'string', minLength: 1, maxLength: 200 },
         },
       },
@@ -616,6 +629,16 @@ async function main() {
       ? await acceptanceTestStore.readRun({ jiraKey: request.params.jiraKey, run: runNumber }, plan.planSha256)
       : null;
     if (!record) return reply.code(404).send({ message: 'No acceptance test record found for the current plan revision' });
+    return record;
+  });
+
+  app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/subagent-execution', {
+    schema: { params: { type: 'object', properties: { jiraKey, run: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } } } },
+  }, async (request, reply) => {
+    const runNumber = Number(request.params.run);
+    if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
+    const record = await subagentExecutionStore.readRun({ jiraKey: request.params.jiraKey, run: runNumber });
+    if (!record) return reply.code(404).send({ message: 'No subagent execution record found for this Run' });
     return record;
   });
 

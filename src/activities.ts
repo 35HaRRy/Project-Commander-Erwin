@@ -31,6 +31,8 @@ import type { SchedulerTerminalOutcome } from './task-scheduler';
 import { createTestWriterActivities, type TestWriterActivityConfig } from './test-writer-activities';
 import { AgentAssignmentValidationError, pinRunAgentAssignments } from './agent-assignment-store';
 import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
+import { createSubagentExecutionActivities } from './subagent-execution-activities';
+import { pgSubagentExecutionStore } from './subagent-execution-store';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -93,6 +95,7 @@ export function createActivities(
   const planStore = pgTaskPlanStore(pool);
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
+  const subagentExecutionStore = pgSubagentExecutionStore(pool);
   return {
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
@@ -116,19 +119,28 @@ export function createActivities(
       budget: SimulationBudget | undefined = undefined,
       scenario: 'success' | 'fail' | 'retry' = 'success',
     ) {
+      const record = await cancellationStore.completeCancellation(run);
+      const cancelledSubagentExecution = await subagentExecutionStore.cancelRun(
+        run,
+        `Run cancelled by ${record.actor} during ${step}; incomplete subagent children did not finish`,
+      );
+      const childActualCostMicros = cancelledSubagentExecution?.children
+        .reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0) ?? 0;
       const { rows: openReservations } = await pool.query<{ step_number: number; step: Step }>(
         `SELECT step_number, step FROM step_budget_reservations
          WHERE jira_key = $1 AND run = $2 AND status = 'reserved' ORDER BY step_number`,
         [run.jiraKey, run.run],
       );
       for (const reservation of openReservations) {
+        const simulatedCostMicros = costForStep(budget, reservation.step, 'actual', scenario, 'failed');
         await budgetStore.settleStep({
           run, stepNumber: reservation.step_number, step: reservation.step,
-          actualCostMicros: costForStep(budget, reservation.step, 'actual', scenario, 'failed'),
+          actualCostMicros: reservation.step === 'implement'
+            ? Math.max(simulatedCostMicros, childActualCostMicros)
+            : simulatedCostMicros,
           terminalOutcome: 'failed',
         });
       }
-      const record = await cancellationStore.completeCancellation(run);
       const detail = `Run cancelled by ${record.actor} during ${step}; artifact cleanup preserved evidence `
         + `(${record.cleanup.cleanedCount ?? 0} cleaned, ${record.cleanup.markedCount ?? 0} marked).`;
       await recordCancellationOutcome(pool, run, index, step, detail);
@@ -429,10 +441,12 @@ export function createActivities(
     async settleStepBudget(
       run: RunIdentity, index: number, step: Step, budget: SimulationBudget | undefined,
       scenario: NonNullable<Simulation['scenario']>, terminalOutcome: 'succeeded' | 'failed',
+      minimumActualCostMicros?: number,
     ) {
+      const simulatedCostMicros = costForStep(budget, step, 'actual', scenario, terminalOutcome);
       return runBudgetActivity(() => budgetStore.settleStep({
         run, stepNumber: index, step, terminalOutcome,
-        actualCostMicros: costForStep(budget, step, 'actual', scenario, terminalOutcome),
+        actualCostMicros: Math.max(simulatedCostMicros, minimumActualCostMicros ?? 0),
       }));
     },
     async recordTaskBudgetDecision(
@@ -471,10 +485,14 @@ export function createActivities(
       scenario: NonNullable<Simulation['scenario']>,
       task?: SimulatedTaskInput,
       plan?: SimulatedPlanInput,
+      executionMode?: ExecutionModeDecision['mode'],
     ) {
       await recordStart(pool, run, index, step);
       const fail = step === 'implement' && scenario === 'fail';
       let detail = fail ? 'Simulated implementation failure' : simulatedOutcomes[step];
+      if (!fail && step === 'independent-review' && executionMode) {
+        detail = `${detail}; final independent review in ${executionMode} execution is mandatory before any PR decision`;
+      }
       let triageOutcome: TriageOutcome | undefined;
       if (!fail && step === 'triage') {
         try {
@@ -516,5 +534,6 @@ export function createActivities(
     },
     ...createPrApprovalActivities(pool, implementationConfig),
     ...createIndependentReviewActivities(pool, implementationConfig),
+    ...createSubagentExecutionActivities(pool),
   };
 }

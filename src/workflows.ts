@@ -1,5 +1,5 @@
 import {
-  allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineSignal, defineUpdate, isCancellation, log, patched,
+  allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineSignal, defineUpdate, executeChild, isCancellation, log, patched,
   proxyActivities, setHandler, workflowInfo,
 } from '@temporalio/workflow';
 import type { createActivities, ProducedTaskPlan } from './activities';
@@ -19,6 +19,7 @@ import type { NativeImplementationResult } from './implementation';
 import { triageTaskForScheduledFiles } from './scheduler-scope';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
 import { resolvePrApprovalMergeReadiness } from './pr-approval';
+import { groupSubtasks, subagentActivityMaximumAttempts, subagentWorkflowId, type SubagentScheduleItem } from './subagent-execution';
 
 const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -46,6 +47,14 @@ const { failNativeImplementation, implementNativeChange } = proxyActivities<Retu
   startToCloseTimeout: '30 minutes',
   heartbeatTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const {
+  executeSubagentChild, finishSubagentExecution, prepareSubagentExecution, reviewSubagentChild,
+} = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '10 minutes',
+  heartbeatTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: subagentActivityMaximumAttempts },
 });
 
 const { runSimulatedVerification, verifyNativeChange } = proxyActivities<ReturnType<typeof createActivities>>({
@@ -253,7 +262,7 @@ async function reserveWithBudgetApproval(
   step: Step,
   supervisor: string | undefined,
   registry: ReturnType<typeof installDecisionHandler>,
-): Promise<void> {
+): Promise<{ reservedCostMicros: number }> {
   for (;;) {
     const reservation = await reserveStepBudget(identity, index, step, input.budget);
     if (reservation.status === 'cancelled') {
@@ -268,7 +277,7 @@ async function reserveWithBudgetApproval(
           })),
         });
       }
-      return;
+      return { reservedCostMicros: reservation.reservation.reservedCostMicros };
     }
     if (reservation.status === 'blocked') {
       return await failUnstartedStep(
@@ -306,6 +315,76 @@ async function reserveWithBudgetApproval(
       );
     }
   }
+}
+
+interface SubagentImplementationInput {
+  parent: RunIdentity;
+  item: SubagentScheduleItem;
+  transientFailureOnce: boolean;
+}
+
+export async function subagentImplementation(input: SubagentImplementationInput): Promise<{
+  subtaskId: string;
+  implementationStatus: 'implemented';
+  reviewStatus: 'not-required' | 'approved' | 'rejected';
+}> {
+  const { workflowId, runId } = workflowInfo();
+  const implementation = await executeSubagentChild(
+    input.parent,
+    input.item,
+    { workflowId, executionId: runId },
+    input.transientFailureOnce,
+  );
+  let reviewStatus: 'not-required' | 'approved' | 'rejected' = 'not-required';
+  if (input.item.requiresReview) {
+    const review = await reviewSubagentChild(input.parent, input.item);
+    reviewStatus = review.status;
+  }
+  return { subtaskId: input.item.id, implementationStatus: implementation.status, reviewStatus };
+}
+
+async function runOneSubagentChild(
+  input: Simulation,
+  identity: RunIdentity,
+  item: SubagentScheduleItem,
+): Promise<{ status: 'succeeded' | 'failed'; detail: string }> {
+  try {
+    const result = await executeChild(subagentImplementation, {
+      workflowId: subagentWorkflowId(identity.workflowId, item),
+      args: [{
+        parent: identity,
+        item,
+        transientFailureOnce: input.subagent?.transientFailureSubtaskId === item.id,
+      }],
+    });
+    if (result.reviewStatus === 'rejected') {
+      return { status: 'failed', detail: `Subagent child '${item.id}' was rejected by its subtask review` };
+    }
+    return { status: 'succeeded', detail: `Subagent child '${item.id}' succeeded` };
+  } catch (error) {
+    if (isCancellation(error)) throw error;
+    return {
+      status: 'failed',
+      detail: `Subagent child '${item.id}' failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+async function runSubagentExecution(
+  input: Simulation,
+  identity: RunIdentity,
+  index: number,
+  produced: ProducedTaskPlan,
+  requiresReview: boolean,
+  parentBudgetMicros: number,
+) {
+  const prepared = await prepareSubagentExecution(identity, index, produced, parentBudgetMicros, requiresReview);
+  for (const group of groupSubtasks(prepared.schedule)) {
+    const outcomes = await Promise.all(group.map((item) => runOneSubagentChild(input, identity, item)));
+    const failure = outcomes.find((outcome) => outcome.status === 'failed');
+    if (failure) return finishSubagentExecution(identity, index, failure.detail);
+  }
+  return finishSubagentExecution(identity, index);
 }
 
 interface PlanningState {
@@ -502,11 +581,12 @@ async function runBudgetedStep(
   nativeImplementationEnabled: boolean,
   verificationLoopEnabled: boolean,
   prApprovalEnabled: boolean,
+  subagentChildWorkflowsEnabled: boolean,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
-  await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry);
+  const budgetReservation = await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry);
   try {
     if (prApprovalEnabled && step === 'human-approval' && planning.implementation?.pullRequest) {
       const approval = await runNativePrApprovalLoop(
@@ -587,6 +667,24 @@ async function runBudgetedStep(
         }
         await writeAcceptanceTests(identity, index, producedPlan, input.task);
       }
+    }
+
+    if (scenario === 'success' && planningEnabled && subagentChildWorkflowsEnabled && step === 'implement'
+      && planning.plan?.reassessment.mode === 'subagent-driven') {
+      const execution = await runSubagentExecution(
+        input,
+        identity,
+        index,
+        planning.plan,
+        planning.triageOutcome?.risk.isRisky === true,
+        budgetReservation.reservedCostMicros,
+      );
+      const childActualCostMicros = execution.children.reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0);
+      await settleStepBudget(
+        identity, index, step, input.budget, scenario, execution.status === 'succeeded' ? 'succeeded' : 'failed',
+        childActualCostMicros,
+      );
+      return { status: execution.status === 'succeeded' ? 'continue' : 'rejected' };
     }
 
     if (scenario === 'success' && planningEnabled && nativeImplementationEnabled && step === 'implement' && planning.plan
@@ -707,7 +805,10 @@ async function runBudgetedStep(
       }
     }
 
-    const output = await simulateStep(identity, index, step, scenario, triageTaskForScheduledFiles(input.task, input.schedulerCapacity?.plannedFiles), input.plan);
+    const simulatedTask = triageTaskForScheduledFiles(input.task, input.schedulerCapacity?.plannedFiles);
+    const output = subagentChildWorkflowsEnabled
+      ? await simulateStep(identity, index, step, scenario, simulatedTask, input.plan, planning.plan?.reassessment.mode)
+      : await simulateStep(identity, index, step, scenario, simulatedTask, input.plan);
     await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
     return { status: 'continue', triageOutcome: output?.triageOutcome };
   } catch (error) {
@@ -745,6 +846,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
   const planning: PlanningState = {};
   const prApprovalEnabled = patched('pr-approval-loop');
+  const subagentChildWorkflowsEnabled = patched('subagent-child-workflows');
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
@@ -758,7 +860,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       currentStepNumber = stepNumber;
       currentStep = step;
       const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, planning, evidenceBaseUrl)
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl)
         : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;

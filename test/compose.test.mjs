@@ -278,6 +278,7 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
         { id: 's3', files: ['src/panel-c.ts'] },
       ],
     },
+    subagent: { transientFailureSubtaskId: 's2' },
   });
   assert.equal(splitRun.status, 202);
   await until(() => events(splitRun.body), (timeline) => timeline.length >= 22);
@@ -293,6 +294,106 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
   assert.ok(splitPlan.body.appliedStandards.requiredSpecificationSections.includes('Rollback'));
   assert.match(splitPlan.body.plan.specification, /## Rollback/);
   assert.equal(splitPlan.body.clarity.status, 'complete');
+
+  const splitRows = await events(splitRun.body);
+  const splitExecutionResponse = await request(`/runs/${splitRun.body.jiraKey}/${splitRun.body.run}/subagent-execution`);
+  assert.equal(splitExecutionResponse.status, 200);
+  const splitExecution = splitExecutionResponse.body;
+  assert.equal(splitExecution.status, 'succeeded');
+  assert.equal(splitExecution.mode, 'subagent-driven');
+  assert.ok(splitExecution.reasons.some((reason) => /independent subtasks/i.test(reason)));
+  assert.equal(splitExecution.children.length, 3);
+  assert.deepEqual(splitExecution.children.map(({ group }) => group), [0, 0, 0]);
+  assert.equal(splitExecution.children.find(({ subtaskId }) => subtaskId === 's2').attemptCount, 2);
+  assert.equal(splitExecution.children.find(({ subtaskId }) => subtaskId === 's1').attemptCount, 1);
+  assert.equal(splitExecution.children.every(({ status }) => status === 'succeeded'), true);
+  assert.equal(splitExecution.children.every(({ workflowId }) => workflowId.includes('/subagent/')), true);
+  assert.equal(splitExecution.children.every(({ executionId }) => /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(executionId)), true);
+  assert.equal(splitExecution.children.every(({ reviewStatus }) => reviewStatus === 'not-required'), true);
+  assert.equal(splitExecution.children.reduce((sum, child) => sum + child.actualCostMicros, 0) <= splitExecution.parentBudgetMicros, true);
+  const subagentPrivilege = (table, column) => compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    `SELECT has_column_privilege('event_writer', '${table}', '${column}', 'UPDATE')`).trim();
+  assert.equal(subagentPrivilege('subagent_execution_runs', 'mode'), 'f');
+  assert.equal(subagentPrivilege('subagent_execution_runs', 'schedule'), 'f');
+  assert.equal(subagentPrivilege('subagent_execution_runs', 'status'), 't');
+  assert.equal(subagentPrivilege('subagent_child_runs', 'write_keys'), 'f');
+  assert.equal(subagentPrivilege('subagent_child_runs', 'estimated_cost_micros'), 'f');
+  assert.equal(subagentPrivilege('subagent_child_runs', 'attempt_count'), 't');
+
+  const splitBudget = await request(`/tasks/${splitRun.body.jiraKey}/budget`);
+  assert.equal(splitBudget.status, 200);
+  assert.equal(
+    splitExecution.parentBudgetMicros,
+    splitBudget.body.reservations.find(({ step }) => step === 'implement').reservedCostMicros,
+  );
+  const splitImplementReservation = splitBudget.body.reservations.find(({ step }) => step === 'implement');
+  const splitChildActualCost = splitExecution.children.reduce((sum, child) => sum + child.actualCostMicros, 0);
+  assert.ok(splitImplementReservation.actualCostMicros >= splitChildActualCost,
+    `parent implement actual ${splitImplementReservation.actualCostMicros} covers child actual ${splitChildActualCost}`);
+  const splitImplement = splitRows.find(({ step, outcome }) => step === 'implement' && outcome === 'succeeded');
+  assert.match(splitImplement.detail, /Subagent-driven execution completed 3 child workflow/);
+  const splitReviewIndex = splitRows.findIndex(({ step }) => step === 'independent-review');
+  const splitApprovalIndex = splitRows.findIndex(({ step }) => step === 'human-approval');
+  assert.ok(splitReviewIndex >= 0 && splitReviewIndex < splitApprovalIndex);
+  assert.match(splitRows[splitReviewIndex + 1].detail, /subagent-driven.*mandatory before any PR decision/i);
+
+  const contextRun = await request('/simulated-runs', {
+    jiraKey: `TRIAGE-${suffix}`,
+    run: 3,
+    task: {
+      title: 'Inspect a separate context while editing shared state',
+      description: 'Plan one separate-context research child beside serialized shared-state writes.',
+      acceptanceCriteria: ['Overlapping writes are serialized while separate context selects subagent-driven mode'],
+      workType: 'standard-feature',
+    },
+    plan: {
+      subtasks: [
+        { id: 'shared-a', files: ['src/shared/state.ts'], needsSeparateContext: true },
+        { id: 'shared-b', files: ['src/shared/state.ts'] },
+        { id: 'parallel-c', files: ['src/parallel.ts'] },
+      ],
+    },
+  });
+  assert.equal(contextRun.status, 202);
+  const contextRows = await until(() => events(contextRun.body), (timeline) => timeline.length >= 22);
+  const contextExecutionResponse = await request(`/runs/${contextRun.body.jiraKey}/${contextRun.body.run}/subagent-execution`);
+  assert.equal(contextExecutionResponse.status, 200);
+  const contextExecution = contextExecutionResponse.body;
+  assert.equal(contextExecution.status, 'succeeded');
+  assert.ok(contextExecution.reasons.some((reason) => /separate context/i.test(reason)));
+  assert.equal(contextExecution.children.find(({ subtaskId }) => subtaskId === 'shared-a').group, 0);
+  assert.equal(contextExecution.children.find(({ subtaskId }) => subtaskId === 'parallel-c').group, 0);
+  assert.equal(contextExecution.children.find(({ subtaskId }) => subtaskId === 'shared-b').group, 1);
+  assert.ok(contextExecution.schedule.serializationReasons.some((reason) => /Write-overlap serialization/.test(reason)));
+  assert.match(contextRows.find(({ step, outcome }) => step === 'implement' && outcome === 'succeeded').detail,
+    /Subagent-driven execution completed 3 child workflow/);
+
+  const sharedRun = await request('/simulated-runs', {
+    jiraKey: `TRIAGE-${suffix}`,
+    run: 4,
+    task: {
+      title: 'Make a small shared-state update',
+      description: 'Plan two small subtasks that deliberately share state.',
+      acceptanceCriteria: ['Small shared-state work remains native'],
+      workType: 'standard-feature',
+    },
+    plan: {
+      subtasks: [
+        { id: 'shared-a', files: ['src/shared/state.ts'] },
+        { id: 'shared-b', files: ['src/shared/state.ts'] },
+      ],
+    },
+  });
+  assert.equal(sharedRun.status, 202);
+  const sharedRows = await until(() => events(sharedRun.body), (timeline) => timeline.length >= 22);
+  const sharedTriage = await request(`/runs/${sharedRun.body.jiraKey}/${sharedRun.body.run}/triage`);
+  assert.equal(sharedTriage.body.decisions[1].outcome.mode, 'native');
+  const sharedExecutionResponse = await request(`/runs/${sharedRun.body.jiraKey}/${sharedRun.body.run}/subagent-execution`);
+  assert.equal(sharedExecutionResponse.status, 404);
+  const sharedReviewIndex = sharedRows.findIndex(({ step }) => step === 'independent-review');
+  const sharedApprovalIndex = sharedRows.findIndex(({ step }) => step === 'human-approval');
+  assert.ok(sharedReviewIndex >= 0 && sharedReviewIndex < sharedApprovalIndex);
+  assert.match(sharedRows[sharedReviewIndex + 1].detail, /native.*mandatory before any PR decision/i);
 
   const canMutateTriage = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT has_table_privilege('event_writer', 'run_pinned_versions', 'UPDATE,DELETE,TRUNCATE') OR has_table_privilege('event_writer', 'triage_decisions', 'UPDATE,DELETE,TRUNCATE')").trim();

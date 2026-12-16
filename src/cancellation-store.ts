@@ -305,6 +305,7 @@ export function pgCancellationStore(pool: Pool) {
 
     async completeCancellation(run: RunIdentity): Promise<RunCancellation> {
       return transact(pool, async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1), $2)', [run.jiraKey, run.run]);
         const existing = await client.query<CancellationRow>(
           'SELECT * FROM run_cancellations WHERE jira_key = $1 AND run = $2 FOR UPDATE',
           [run.jiraKey, run.run],

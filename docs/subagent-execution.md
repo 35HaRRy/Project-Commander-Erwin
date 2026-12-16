@@ -16,7 +16,7 @@ Migration `db/020-subagent-execution.sql` creates one parent row per Run and one
 GET /runs/:jiraKey/:run/subagent-execution
 ```
 
-The endpoint returns 404 for native Runs and Runs that have not reached child execution. Evidence writes are idempotent across Activity retries. A child retry updates only that child's row and retry count; sibling children continue independently. The simulation input may name `subagent.transientFailureSubtaskId` to inject one first-attempt transient child Activity failure in local verification.
+The endpoint returns 404 for native Runs and Runs that have not reached child execution. Evidence writes are idempotent across Activity retries. Parent and child rows are inserted atomically; the writer role can update lifecycle state but not the recorded mode, reasons, schedule, write keys or allocations. A child retry updates only that child's row and retry count; sibling children continue independently. The simulation input may name `subagent.transientFailureSubtaskId` to inject one first-attempt transient child Activity failure in local verification.
 
 Stage 1 child implementation evidence is deterministic simulated evidence. It proves Temporal orchestration, retry, serialization, review ordering and budget accounting before real Implementer composition is added; it does not write repository files or create per-child branches.
 

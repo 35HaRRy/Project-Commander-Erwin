@@ -72,6 +72,32 @@ test('invalid plans, dependency cycles and unusable parent budgets are rejected'
   assert.throws(() => buildSubagentExecutionSchedule([{ id: 'a', files: ['src/a.ts'] }], 0, false), /positive/i);
 });
 
+test('evidence stores reject schedules whose totals or item identities are inconsistent', async () => {
+  const { buildSubagentExecutionSchedule } = await import('../dist/subagent-execution.js');
+  const { inMemorySubagentExecutionStore } = await import('../dist/subagent-execution-store.js');
+  const store = inMemorySubagentExecutionStore();
+  const schedule = buildSubagentExecutionSchedule([
+    { id: 'a', files: ['src/a.ts'] },
+    { id: 'b', files: ['src/b.ts'] },
+  ], 60_000, false);
+  const tamperedTotal = { ...schedule, totalEstimatedCostMicros: schedule.totalEstimatedCostMicros - 1 };
+  await assert.rejects(() => store.startRun(run, {
+    mode: 'subagent-driven',
+    reasons: ['Plan has 2 independent subtasks'],
+    schedule: tamperedTotal,
+  }), /does not match/i);
+
+  const tamperedOrdinals = {
+    ...schedule,
+    items: schedule.items.map((item) => ({ ...item, ordinal: 1 })),
+  };
+  await assert.rejects(() => store.startRun(run, {
+    mode: 'subagent-driven',
+    reasons: ['Plan has 2 independent subtasks'],
+    schedule: tamperedOrdinals,
+  }), /ordinal/i);
+});
+
 test('in-memory evidence store records independent retry attempts and returns immutable copies', async () => {
   const { buildSubagentExecutionSchedule } = await import('../dist/subagent-execution.js');
   const { inMemorySubagentExecutionStore } = await import('../dist/subagent-execution-store.js');

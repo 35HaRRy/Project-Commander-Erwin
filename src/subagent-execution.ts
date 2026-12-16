@@ -197,7 +197,28 @@ export function validateSubagentSchedule(schedule: SubagentExecutionSchedule): v
   if (!Number.isSafeInteger(schedule.parentBudgetMicros) || schedule.parentBudgetMicros < 1) {
     throw new Error('Subagent schedule parent budget must be positive.');
   }
+  if (!Number.isSafeInteger(schedule.totalEstimatedCostMicros) || schedule.totalEstimatedCostMicros < 1) {
+    throw new Error('Subagent schedule total allocation must be positive.');
+  }
+  const ids = new Set<string>();
+  const ordinals = new Set<number>();
+  for (const item of schedule.items) {
+    if (!item?.id) throw new Error('Subagent schedule item ids are required.');
+    if (ids.has(item.id)) throw new Error('Subagent schedule item ids must be unique.');
+    ids.add(item.id);
+    if (!Number.isSafeInteger(item.ordinal) || item.ordinal < 1 || ordinals.has(item.ordinal)) {
+      throw new Error('Subagent schedule item ordinals must be unique positive integers.');
+    }
+    ordinals.add(item.ordinal);
+    if (!Number.isSafeInteger(item.group) || item.group < 0) throw new Error('Subagent schedule groups must be nonnegative integers.');
+    if (!Number.isSafeInteger(item.estimatedCostMicros) || item.estimatedCostMicros < 1) {
+      throw new Error('Subagent child allocations must be positive.');
+    }
+    if (!Array.isArray(item.writeKeys) || !item.writeKeys.length) throw new Error('Subagent schedule write keys are required.');
+    if (!Array.isArray(item.dependsOn)) throw new Error('Subagent schedule dependencies must be arrays.');
+  }
   const total = schedule.items.reduce((sum, item) => sum + item.estimatedCostMicros, 0);
+  if (total !== schedule.totalEstimatedCostMicros) throw new Error('Subagent schedule total allocation does not match child allocations.');
   if (total > schedule.parentBudgetMicros) throw new Error('Subagent child allocations exceed the parent budget.');
   for (const item of schedule.items) {
     for (const dependency of item.dependsOn) {

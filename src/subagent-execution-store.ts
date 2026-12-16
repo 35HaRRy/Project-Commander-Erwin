@@ -289,26 +289,36 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
     async startRun(run, input) {
       validateStartInput(input);
       const record = parentRecord(run, input, new Date().toISOString());
-      await pool.query(
-        `INSERT INTO subagent_execution_runs
-          (jira_key, run, workflow_id, execution_id, mode, reasons, parent_budget_micros,
-           total_estimated_cost_micros, schedule, status, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9::jsonb,'running',clock_timestamp())
-         ON CONFLICT (jira_key, run) DO NOTHING`,
-        [run.jiraKey, run.run, run.workflowId, run.executionId, input.mode, JSON.stringify(input.reasons),
-          input.schedule.parentBudgetMicros, input.schedule.totalEstimatedCostMicros, JSON.stringify(input.schedule)],
-      );
-      for (const child of record.children) {
-        await pool.query(
-          `INSERT INTO subagent_child_runs
-            (jira_key, run, subtask_id, ordinal, group_number, files, module, depends_on,
-             needs_separate_context, write_keys, estimated_cost_micros, requires_review, review_status, status)
-           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9,$10::jsonb,$11,$12,$13,'pending')
-           ON CONFLICT (jira_key, run, subtask_id) DO NOTHING`,
-          [run.jiraKey, run.run, child.subtaskId, child.ordinal, child.group, JSON.stringify(child.files), child.module,
-            JSON.stringify(child.dependsOn), child.needsSeparateContext, JSON.stringify(child.writeKeys),
-            child.estimatedCostMicros, child.requiresReview, child.reviewStatus],
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(
+          `INSERT INTO subagent_execution_runs
+            (jira_key, run, workflow_id, execution_id, mode, reasons, parent_budget_micros,
+             total_estimated_cost_micros, schedule, status, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9::jsonb,'running',clock_timestamp())
+           ON CONFLICT (jira_key, run) DO NOTHING`,
+          [run.jiraKey, run.run, run.workflowId, run.executionId, input.mode, JSON.stringify(input.reasons),
+            input.schedule.parentBudgetMicros, input.schedule.totalEstimatedCostMicros, JSON.stringify(input.schedule)],
         );
+        for (const child of record.children) {
+          await client.query(
+            `INSERT INTO subagent_child_runs
+              (jira_key, run, subtask_id, ordinal, group_number, files, module, depends_on,
+               needs_separate_context, write_keys, estimated_cost_micros, requires_review, review_status, status)
+             VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9,$10::jsonb,$11,$12,$13,'pending')
+             ON CONFLICT (jira_key, run, subtask_id) DO NOTHING`,
+            [run.jiraKey, run.run, child.subtaskId, child.ordinal, child.group, JSON.stringify(child.files), child.module,
+              JSON.stringify(child.dependsOn), child.needsSeparateContext, JSON.stringify(child.writeKeys),
+              child.estimatedCostMicros, child.requiresReview, child.reviewStatus],
+          );
+        }
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
       }
       return requireRecord(run);
     },

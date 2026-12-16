@@ -43,7 +43,7 @@
 **Interfaces:**
 - Produces: `buildSubagentExecutionSchedule(subtasks, parentBudgetMicros, requiresReview)`, `groupSubtasks(schedule)`, `subagentWorkflowId(parentWorkflowId, item)`.
 - Types: `SubagentScheduleItem`, `SubagentExecutionSchedule`, `SubagentExecutionRunRecord`, `SubagentChildRunRecord`.
-- Store methods: `startRun`, `markChildStarted`, `finishChildImplementation`, `finishChildReview`, `finishRun`, `readRun`, `readLatestRun`.
+- Store methods: `startRun`, `markChildStarted`, `finishChildImplementation`, `finishChildReview`, `finishRun`, `readRun`.
 
 - [x] **Step 1: Write failing tests for independent grouping, overlap serialization, dependency ordering, positive bounded budget allocation, and in-memory store immutability/retry evidence**
 - [x] **Step 2: Run `npm run build && node --test test/subagent-execution.test.mjs` and verify failure because the modules do not exist**

@@ -56,5 +56,8 @@ CREATE INDEX subagent_child_runs_parent_order
 
 GRANT SELECT ON subagent_execution_runs TO event_reader;
 GRANT SELECT ON subagent_child_runs TO event_reader;
-GRANT SELECT, INSERT, UPDATE ON subagent_execution_runs TO event_writer;
-GRANT SELECT, INSERT, UPDATE ON subagent_child_runs TO event_writer;
+GRANT SELECT, INSERT ON subagent_execution_runs TO event_writer;
+GRANT SELECT, INSERT ON subagent_child_runs TO event_writer;
+GRANT UPDATE (status, detail, completed_at) ON subagent_execution_runs TO event_writer;
+GRANT UPDATE (child_workflow_id, child_execution_id, actual_cost_micros, review_status, status,
+    attempt_count, detail, started_at, completed_at) ON subagent_child_runs TO event_writer;

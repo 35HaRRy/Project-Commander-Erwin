@@ -309,6 +309,15 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
   assert.equal(splitExecution.children.every(({ status }) => status === 'succeeded'), true);
   assert.equal(splitExecution.children.every(({ reviewStatus }) => reviewStatus === 'not-required'), true);
   assert.equal(splitExecution.children.reduce((sum, child) => sum + child.actualCostMicros, 0) <= splitExecution.parentBudgetMicros, true);
+  const subagentPrivilege = (table, column) => compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    `SELECT has_column_privilege('event_writer', '${table}', '${column}', 'UPDATE')`).trim();
+  assert.equal(subagentPrivilege('subagent_execution_runs', 'mode'), 'f');
+  assert.equal(subagentPrivilege('subagent_execution_runs', 'schedule'), 'f');
+  assert.equal(subagentPrivilege('subagent_execution_runs', 'status'), 't');
+  assert.equal(subagentPrivilege('subagent_child_runs', 'write_keys'), 'f');
+  assert.equal(subagentPrivilege('subagent_child_runs', 'estimated_cost_micros'), 'f');
+  assert.equal(subagentPrivilege('subagent_child_runs', 'attempt_count'), 't');
+
   const splitBudget = await request(`/tasks/${splitRun.body.jiraKey}/budget`);
   assert.equal(splitBudget.status, 200);
   assert.equal(

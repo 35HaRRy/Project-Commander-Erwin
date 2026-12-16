@@ -9,6 +9,7 @@ import { runIsolatedBuild, type IsolatedRunArtifact } from './isolated-build';
 import { invokeCredentialBroker } from './credential-broker';
 import { stableJson, type TaskPlan } from './planner';
 import type { TaskPlanRecord } from './planner-store';
+import { implementationBranch } from './implementation-branch';
 import type {
   DependencyChange,
   ImplementationCheckpoint,
@@ -16,6 +17,8 @@ import type {
   ImplementationDependencyState,
   ImplementationPullRequest,
 } from './implementation-store';
+
+export { implementationBranch };
 
 export interface ImplementationAcpConfig {
   command: string;
@@ -44,6 +47,10 @@ export interface NativeImplementationInput {
   workspaceRoot: string;
   ref?: string;
   correctionHeadSha?: string;
+  mergeTargetBranch?: {
+    branch: string;
+    remote?: string;
+  };
   environmentFile?: string;
   protectedBranches?: string[];
   github: ImplementationGitHubConfig;
@@ -190,6 +197,7 @@ async function prepareWorkspace(
   baseRef: string,
   expectedBranch: string,
   workspaceRef = baseRef,
+  mergeTargetSha?: string,
 ): Promise<string> {
   const { base, worktree } = workspacePaths(input);
   await mkdir(base, { recursive: true });
@@ -234,7 +242,12 @@ async function prepareWorkspace(
         }
       }
     }
-    const committed = await git(worktree, ['diff', '--name-only', '-z', `${baseRef}..HEAD`, '--']);
+    let committedComparisonRef = baseRef;
+    if (mergeTargetSha) {
+      const targetMerged = await git(worktree, ['merge-base', '--is-ancestor', mergeTargetSha, 'HEAD']);
+      if (targetMerged.code === 0) committedComparisonRef = mergeTargetSha;
+    }
+    const committed = await git(worktree, ['diff', '--name-only', '-z', `${committedComparisonRef}..HEAD`, '--']);
     if (committed.code !== 0) {
       throw new ImplementationError('The existing implementation commit range cannot be inspected.', 'ImplementationWorkspaceInvalid');
     }
@@ -256,16 +269,89 @@ async function prepareWorkspace(
   return worktree;
 }
 
+function validGitBranchRef(branch: string): boolean {
+  return Boolean(branch.trim())
+    && branch === branch.trim()
+    && !/[\s~^:?*[\]\\]/.test(branch)
+    && !branch.includes('..')
+    && !branch.startsWith('/')
+    && !branch.endsWith('/')
+    && !branch.endsWith('.lock');
+}
+
+function mergeTargetRef(input: NativeImplementationInput): string {
+  const jira = input.run.jiraKey.replace(/[^A-Za-z0-9_-]/g, '-');
+  return `refs/pc-erwin/merge-target/${jira}/${input.run.run}`;
+}
+
+async function fetchMergeTargetHead(input: NativeImplementationInput): Promise<string> {
+  const mergeTarget = input.mergeTargetBranch;
+  if (!mergeTarget) throw new ImplementationError('A merge target branch is required.', 'ImplementationConfigInvalid');
+  if (!validGitBranchRef(mergeTarget.branch)) {
+    throw new ImplementationError(`The merge target branch ${mergeTarget.branch} is not a safe git branch name.`, 'ImplementationConfigInvalid');
+  }
+  const remote = mergeTarget.remote ?? 'origin';
+  const ref = mergeTargetRef(input);
+  const fetched = await git(resolve(input.repositoryPath), [
+    'fetch', '--no-tags', remote, `+refs/heads/${mergeTarget.branch}:${ref}`,
+  ]);
+  if (fetched.code !== 0) {
+    const detail = redactSecret(fetched.stderr.trim() || fetched.stdout.trim() || 'git fetch failed', input.github.token);
+    throw new ImplementationError(`Could not fetch merge target branch ${mergeTarget.branch}: ${detail}`, 'ImplementationRefFetchFailed');
+  }
+  return gitOutput(resolve(input.repositoryPath), ['rev-parse', ref], `The merge target branch ${mergeTarget.branch} does not resolve to a commit`);
+}
+
+async function mergeTargetIntoWorkspace(
+  input: NativeImplementationInput,
+  workspace: string,
+  branch: string,
+  targetSha: string,
+): Promise<void> {
+  const mergeHead = await git(workspace, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
+  const mergeInProgress = mergeHead.code === 0 && Boolean(mergeHead.stdout.trim());
+  if (mergeInProgress && mergeHead.stdout.trim() !== targetSha) {
+    throw new ImplementationError(
+      `The implementation workspace already has an in-progress merge of ${mergeHead.stdout.trim()}, not merge target ${targetSha}.`,
+      'ImplementationWorkspaceRefMismatch',
+    );
+  }
+  if (!mergeInProgress) {
+    await gitOutput(workspace, ['checkout', '-B', branch], 'Could not check out the implementation branch before merging the target branch');
+    const alreadyMerged = await git(workspace, ['merge-base', '--is-ancestor', targetSha, 'HEAD']);
+    if (alreadyMerged.code === 0) return;
+    const dirty = await git(workspace, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    if (dirty.code !== 0 || dirty.stdout.length) {
+      throw new ImplementationError('The implementation workspace must be clean before merging the target branch.', 'ImplementationWorkspaceInvalid');
+    }
+    const merged = await git(workspace, ['merge', '--no-ff', '--no-edit', targetSha]);
+    if (merged.code === 0) return;
+    const conflicts = await git(workspace, ['diff', '--name-only', '--diff-filter=U', '-z']);
+    if (conflicts.code !== 0 || !conflicts.stdout.length) {
+      throw new ImplementationError(
+        `Could not merge target branch ${input.mergeTargetBranch?.branch}: ${merged.stderr.trim() || merged.stdout.trim() || 'git merge failed'}`,
+        'ImplementationMergeTargetFailed',
+      );
+    }
+  }
+  const conflicts = await gitOutput(workspace, ['diff', '--name-only', '--diff-filter=U', '-z'], 'Could not inspect merge conflicts');
+  const conflictedPaths = conflicts.split('\0').filter(Boolean).map(normalizeProjectPath);
+  const allowed = new Set(input.plan.plan.intendedFiles.map(normalizeProjectPath));
+  const outside = conflictedPaths.filter((path) => !allowed.has(path));
+  if (outside.length) {
+    throw new ImplementationError(
+      `The target branch merge conflicts outside the planned write scope: ${outside.join(', ')}`,
+      'ImplementationMergeConflictOutsideScope',
+    );
+  }
+}
+
 function normalizeBranchName(value: string): string {
   return value.replace(/^refs\/heads\//, '');
 }
 
 function protectedBranchSet(input: NativeImplementationInput): Set<string> {
   return new Set((input.protectedBranches?.length ? input.protectedBranches : [input.github.baseBranch]).map(normalizeBranchName));
-}
-
-export function implementationBranch(jiraKey: string, run: number): string {
-  return `pc-erwin/${jiraKey.toLowerCase().replace(/[^a-z0-9]+/g, '-')}/run-${run}`;
 }
 
 function assertBranchPolicy(branch: string, input: NativeImplementationInput): void {
@@ -317,17 +403,32 @@ function normalizeProjectPath(path: string): string {
   return normalized;
 }
 
-async function changedProjectPaths(workspace: string): Promise<string[]> {
-  const result = await git(workspace, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
-  if (result.code !== 0) {
-    throw new ImplementationError(`Could not inspect implementation workspace changes: ${result.stderr.trim()}`);
+async function changedProjectPaths(workspace: string, comparisonRef?: string): Promise<string[]> {
+  if (!comparisonRef) {
+    const result = await git(workspace, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    if (result.code !== 0) {
+      throw new ImplementationError(`Could not inspect implementation workspace changes: ${result.stderr.trim()}`);
+    }
+    return [...new Set(parsePorcelainZ(result.stdout).map(normalizeProjectPath))].sort();
   }
-  return [...new Set(parsePorcelainZ(result.stdout).map(normalizeProjectPath))].sort();
+  const tracked = await git(workspace, ['diff', '--name-only', '-z', comparisonRef, '--']);
+  if (tracked.code !== 0) {
+    throw new ImplementationError(`Could not compare the implementation workspace with merge target ${comparisonRef}: ${tracked.stderr.trim()}`);
+  }
+  const untracked = await git(workspace, ['ls-files', '--others', '--exclude-standard', '-z']);
+  if (untracked.code !== 0) {
+    throw new ImplementationError(`Could not inspect untracked implementation workspace changes: ${untracked.stderr.trim()}`);
+  }
+  const paths = [
+    ...tracked.stdout.split('\0').filter(Boolean),
+    ...untracked.stdout.split('\0').filter(Boolean),
+  ];
+  return [...new Set(paths.map(normalizeProjectPath))].sort();
 }
 
-async function assertWriteScope(workspace: string, plan: TaskPlan): Promise<string[]> {
+async function assertWriteScope(workspace: string, plan: TaskPlan, comparisonRef?: string): Promise<string[]> {
   const allowed = new Set(plan.intendedFiles.map(normalizeProjectPath));
-  const changed = await changedProjectPaths(workspace);
+  const changed = await changedProjectPaths(workspace, comparisonRef);
   const outside = changed.filter((path) => !allowed.has(path));
   if (outside.length) {
     throw new ImplementationError(
@@ -579,8 +680,17 @@ async function commitImplementation(
   plan: TaskPlan,
   jiraKey: string,
   changedPaths: string[],
+  comparisonRef?: string,
 ): Promise<string | null> {
-  await gitOutput(workspace, ['checkout', '-B', branch], 'Could not create the implementation branch');
+  const currentBranch = await git(workspace, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const mergeInProgress = await git(workspace, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
+  if (mergeInProgress.code === 0 && mergeInProgress.stdout.trim()) {
+    if (currentBranch.code !== 0 || currentBranch.stdout.trim() !== branch) {
+      throw new ImplementationError('The target branch merge is in progress outside the implementation branch.', 'ImplementationWorkspaceRefMismatch');
+    }
+  } else {
+    await gitOutput(workspace, ['checkout', '-B', branch], 'Could not create the implementation branch');
+  }
   if (changedPaths.length) {
     await gitOutput(
       workspace,
@@ -588,7 +698,10 @@ async function commitImplementation(
       'Could not stage the implementation',
     );
   }
-  const stagedPathOutput = await gitOutput(workspace, ['diff', '--cached', '--name-only', '-z', '--'], 'Could not inspect the staged implementation');
+  const stagedDiffArgs = comparisonRef
+    ? ['diff', '--cached', '--name-only', '-z', comparisonRef, '--']
+    : ['diff', '--cached', '--name-only', '-z', '--'];
+  const stagedPathOutput = await gitOutput(workspace, stagedDiffArgs, 'Could not inspect the staged implementation');
   const allowed = new Set(plan.intendedFiles.map(normalizeProjectPath));
   const stagedOutside = stagedPathOutput.split('\0').filter(Boolean).map(normalizeProjectPath).filter((path) => !allowed.has(path));
   if (stagedOutside.length) {
@@ -598,7 +711,8 @@ async function commitImplementation(
     );
   }
   const staged = await git(workspace, ['diff', '--cached', '--quiet', '--']);
-  if (staged.code !== 0) {
+  const completingMerge = mergeInProgress.code === 0 && Boolean(mergeInProgress.stdout.trim());
+  if (completingMerge || staged.code !== 0) {
     const commit = await git(workspace, ['commit', '-m', `Implement ${jiraKey} pilot task`]);
     if (commit.code !== 0) {
       throw new ImplementationError(`Could not commit the implementation: ${commit.stderr.trim() || commit.stdout.trim()}`);
@@ -783,13 +897,19 @@ export async function runNativeImplementation(
   const now = options.now?.() ?? new Date();
   const branch = input.resume?.branch ?? implementationBranch(input.run.jiraKey, input.run.run);
   assertBranchPolicy(branch, input);
-  const baseRef = input.resume?.baseRef
+  let baseRef = input.resume?.baseRef
     ?? await resolveCommit(input.repositoryPath, input.ref ?? 'HEAD', 'The implementation base ref does not resolve to a commit');
   const correctionHeadSha = input.correctionHeadSha
     ? await resolveCorrectionHeadSha(input, input.correctionHeadSha)
     : null;
   const workspaceRef = correctionHeadSha ?? baseRef;
-  const workspace = await prepareWorkspace(input, baseRef, branch, workspaceRef);
+  const mergeTargetSha = input.mergeTargetBranch ? await fetchMergeTargetHead(input) : undefined;
+  const workspace = await prepareWorkspace(input, baseRef, branch, workspaceRef, mergeTargetSha);
+  if (input.mergeTargetBranch && mergeTargetSha) {
+    await mergeTargetIntoWorkspace(input, workspace, branch, mergeTargetSha);
+    baseRef = mergeTargetSha;
+  }
+  const scopeComparisonRef = input.mergeTargetBranch ? baseRef : undefined;
   await options.artifactRegistrar?.({
     run: { jiraKey: input.run.jiraKey, run: input.run.run },
     artifactType: 'worktree',
@@ -810,7 +930,7 @@ export async function runNativeImplementation(
     .map((phase) => ({ phase, text: prompts[phase] }));
 
   async function verifyAndCheckpoint(phase: ImplementationCheckpointPhase): Promise<void> {
-    await assertWriteScope(workspace, input.plan.plan);
+    await assertWriteScope(workspace, input.plan.plan, scopeComparisonRef);
     const evidence = await verifier(phase, workspace, input);
     verifyCheckpoint(phase, evidence);
     checkpoints[phase] = checkpoint(phase, evidence, options.now?.() ?? now);
@@ -844,7 +964,7 @@ export async function runNativeImplementation(
   if (!checkpoints.red || !checkpoints.green) {
     throw new ImplementationError('Native implementation requires both red and green TDD checkpoints.', 'ImplementationCheckpointMissing');
   }
-  const changed = await assertWriteScope(workspace, input.plan.plan);
+  const changed = await assertWriteScope(workspace, input.plan.plan, scopeComparisonRef);
   const newDependencies = await detectNewDependencies(workspace, baseRef, changed);
   const fingerprint = dependencyFingerprint(newDependencies);
   const approval = dependencyDecision(input.dependencyApproval);
@@ -887,7 +1007,7 @@ export async function runNativeImplementation(
 
   throwIfImplementerCancelled(input.cancellationSignal);
   await assertCurrentBranchIsNotProtected(workspace, input);
-  const commitSha = await commitImplementation(workspace, branch, baseRef, input.plan.plan, input.run.jiraKey, changed);
+  const commitSha = await commitImplementation(workspace, branch, baseRef, input.plan.plan, input.run.jiraKey, changed, scopeComparisonRef);
   throwIfImplementerCancelled(input.cancellationSignal);
   const remote = input.github.pushRemote ?? 'origin';
   await (options.pushBranch ?? defaultPushBranch)(workspace, branch, remote, input.github.token);

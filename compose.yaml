@@ -15,6 +15,7 @@ services:
       - postgres-data:/var/lib/postgresql
       - ./db/015-independent-review.sql:/docker-entrypoint-initdb.d/015-independent-review.sql:ro
       - ./db/017-pr-approval.sql:/docker-entrypoint-initdb.d/017-pr-approval.sql:ro
+      - ./db/021-merge-queue.sql:/docker-entrypoint-initdb.d/021-merge-queue.sql:ro
       - ./db/001-events.sql:/docker-entrypoint-initdb.d/001-events.sql:ro
       - ./db/002-jira-runs.sql:/docker-entrypoint-initdb.d/002-jira-runs.sql:ro
       - ./db/003-triage-decisions.sql:/docker-entrypoint-initdb.d/003-triage-decisions.sql:ro

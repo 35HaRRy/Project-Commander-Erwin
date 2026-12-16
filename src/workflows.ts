@@ -20,6 +20,8 @@ import { triageTaskForScheduledFiles } from './scheduler-scope';
 import type { SchedulerTerminalOutcome } from './task-scheduler';
 import { resolvePrApprovalMergeReadiness } from './pr-approval';
 import { groupSubtasks, subagentActivityMaximumAttempts, subagentWorkflowId, type SubagentScheduleItem } from './subagent-execution';
+import { mergeConflictHandoff, runNativeMergeQueueLoop, type MergeQueueMergeResult } from './merge-queue';
+import { implementationBranch } from './implementation-branch';
 
 const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -94,6 +96,18 @@ const { watchNativePrApprovalRevision } = proxyActivities<ReturnType<typeof crea
 });
 
 const { correctHumanRejectedNativeChange } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 minutes',
+  heartbeatTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { finishNativeMergeQueue, mergeNativeApprovedPr } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 minutes',
+  heartbeatTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumInterval: '1 minute' },
+});
+
+const { correctMergeQueueConflict } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 minutes',
   heartbeatTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -392,7 +406,7 @@ interface PlanningState {
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
   planApproval?: DecisionOutcome;
-  implementation?: { pullRequest: NativeImplementationResult['pullRequest'] };
+  implementation?: { pullRequest: NativeImplementationResult['pullRequest']; branch?: string };
 }
 
 type StepExecution = {
@@ -401,7 +415,7 @@ type StepExecution = {
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
   planApproval?: DecisionOutcome;
-  implementation?: { pullRequest: NativeImplementationResult['pullRequest'] };
+  implementation?: { pullRequest: NativeImplementationResult['pullRequest']; branch?: string };
 };
 
 function decisionEvidenceBase(evidenceBaseUrl: string | undefined): string {
@@ -521,7 +535,7 @@ async function runNativePrApprovalLoop(
   registry: ReturnType<typeof installDecisionHandler>,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
-): Promise<{ status: 'approved' | 'rejected'; detail: string }> {
+): Promise<{ status: 'approved' | 'rejected'; detail: string; approvedRevision?: string | null; approvedBy?: string | null }> {
   if (!supervisor) {
     throw ApplicationFailure.nonRetryable('A supervisor is required for native PR approval', 'PrApprovalSupervisorUnavailable');
   }
@@ -546,7 +560,7 @@ async function runNativePrApprovalLoop(
     const recorded = await recordNativePrApprovalDecision(identity, decision);
     if (recorded.status === 'stale') continue;
     if (decision.action === 'approve') {
-      return { status: 'approved', detail: recorded.record.detail };
+      return { status: 'approved', detail: recorded.record.detail, approvedRevision: recorded.record.approvedRevision, approvedBy: recorded.record.approvedBy };
     }
 
     const correction = await correctHumanRejectedNativeChange(
@@ -724,7 +738,7 @@ async function runBudgetedStep(
           throw ApplicationFailure.nonRetryable(detail, 'NativeImplementationUnavailable');
         }
         await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
-        return { status: implementation.status === 'rejected' ? 'rejected' : 'continue', implementation: implementation.status === 'succeeded' ? { pullRequest: implementation.pullRequest } : undefined };
+        return { status: implementation.status === 'rejected' ? 'rejected' : 'continue', implementation: implementation.status === 'succeeded' ? { pullRequest: implementation.pullRequest, branch: implementation.branch } : undefined };
       }
     }
 
@@ -802,6 +816,77 @@ async function runBudgetedStep(
         const detail = readiness.detail || 'The approved PR revision is not merge-ready';
         await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
         throw ApplicationFailure.nonRetryable(detail, 'PrApprovalNotMergeReady');
+      }
+      if (!planning.plan) {
+        const detail = 'The Task plan is required before entering the native merge queue';
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        throw ApplicationFailure.nonRetryable(detail, 'MergeQueuePlanMissing');
+      }
+      if (patched('native-merge-queue')) {
+        const pullRequest = planning.implementation.pullRequest;
+        const target = {
+          ...pullRequest,
+          // Histories written before the branch field can derive the deterministic implementation branch.
+          branch: planning.implementation.branch ?? implementationBranch(identity.jiraKey, identity.run),
+        };
+        const mergeResult = await runNativeMergeQueueLoop({
+          target,
+          approvedRevision: readiness.approvedRevision,
+          mergeApprovedRevision: async ({ revision, conflictRound }): Promise<MergeQueueMergeResult> => {
+            const result = await mergeNativeApprovedPr(identity, index, revision, conflictRound);
+            if (result.status === 'merged') {
+              return {
+                status: 'merged',
+                detail: result.detail,
+                mergeCommitSha: result.mergeCommitSha,
+                mergedAt: result.mergedAt,
+              };
+            }
+            return { status: result.status, detail: result.detail };
+          },
+          correctConflict: async (request) => correctMergeQueueConflict(
+            identity,
+            input.task,
+            planning.plan!,
+            request,
+            planning.triageOutcome?.routing.effort ?? 'medium',
+          ),
+          verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, planning),
+          renewApproval: async () => {
+            const renewed = await runNativePrApprovalLoop(
+              input,
+              identity,
+              steps.indexOf('human-approval') + 1,
+              supervisor,
+              registry,
+              planning,
+              evidenceBaseUrl,
+            );
+            if (renewed.status === 'rejected') return { status: 'rejected' as const, detail: renewed.detail };
+            if (!renewed.approvedRevision) {
+              return { status: 'rejected' as const, detail: 'Renewed approval did not bind a corrected PR revision' };
+            }
+            return {
+              status: 'approved' as const,
+              approvedRevision: renewed.approvedRevision,
+              approvedBy: renewed.approvedBy ?? '',
+              detail: renewed.detail,
+            };
+          },
+        });
+        if (mergeResult.status === 'merged') {
+          await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+          return { status: 'continue' };
+        }
+        const detail = mergeResult.detail || mergeConflictHandoff({ target, revision: readiness.approvedRevision, detail: 'The native merge queue did not merge the approved revision', round: 1 });
+        if (mergeResult.status === 'rejected') {
+          await finishNativeMergeQueue(identity, index, 'rejected', detail);
+          await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+          return { status: 'rejected' };
+        }
+        await finishNativeMergeQueue(identity, index, 'failed', detail);
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        throw ApplicationFailure.nonRetryable(detail, 'NativeMergeQueueNotMerged');
       }
     }
 

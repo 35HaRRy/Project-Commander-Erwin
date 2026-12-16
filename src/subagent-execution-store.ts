@@ -359,7 +359,7 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
       finishReview(child, input, new Date().toISOString());
       await pool.query(
         `UPDATE subagent_child_runs
-         SET review_status = $4, detail = $5, status = $6, completed_at = clock_timestamp()
+         SET review_status = $4, detail = $5, status = $6, completed_at = COALESCE(completed_at, clock_timestamp())
          WHERE jira_key = $1 AND run = $2 AND subtask_id = $3`,
         [run.jiraKey, run.run, subtaskId, child.reviewStatus, child.detail, child.status],
       );

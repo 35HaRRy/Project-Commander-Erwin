@@ -386,7 +386,7 @@ export function createJiraAgentTaskClient(config: {
         maxResults: '20',
         fields: 'summary,status,labels',
       });
-      const result = await request<{ issues?: JiraIssueResponse[] }>(`/rest/api/3/search?${query}`);
+      const result = await request<{ issues?: JiraIssueResponse[] }>(`/rest/api/3/search/jql?${query}`);
       return (result.issues ?? []).map(similarTask).filter((task): task is SimilarAgentTask => task !== null);
     },
     async createProposal(input) {

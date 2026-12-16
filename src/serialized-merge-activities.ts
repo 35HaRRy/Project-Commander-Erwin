@@ -12,6 +12,7 @@ import {
   serializedMergeLaneKey,
   serializedMergeProtectionProblem,
   validMergeSha,
+  type MechanicalMergeValidator,
   type SerializedMergeLaneRecordInput,
   type SerializedMergeProvider,
   type SerializedMergeRunStatus,
@@ -82,12 +83,44 @@ export function createSerializedMergeCoordinator(options: {
   maxTargetRefreshes?: number;
   lanePollMs?: number;
   ciPollMs?: number;
+  validateMechanicalMerge?: MechanicalMergeValidator;
 }) {
   const sleep = options.sleep ?? (async (milliseconds: number) => {
     const context = currentActivityContext();
     if (context) return activitySleep(milliseconds);
     await new Promise((resolve) => setTimeout(resolve, milliseconds));
   });
+  const validateMechanicalMerge = options.validateMechanicalMerge ?? (async () => false);
+
+  async function mechanicalHeadAccepted(input: {
+    record: SerializedMergeRunRecord;
+    currentHeadSha: string;
+    previousHeadSha: string;
+    targetSha: string;
+    parents: string[];
+  }): Promise<boolean> {
+    if (!mechanicalMergeHeadAccepted(input)) return false;
+    return validateMechanicalMerge({
+      currentHeadSha: input.currentHeadSha,
+      previousHeadSha: input.previousHeadSha,
+      targetSha: input.targetSha,
+      targetBranch: input.record.targetBranch,
+      pullRequestBranch: input.record.target.branch,
+    }).catch(() => false);
+  }
+
+  async function inspectProtection(github: SerializedMergeProvider, branch: string): Promise<{
+    inspection: MergeQueueInspection;
+    problem: string | null;
+  }> {
+    const inspection = await github.inspectTarget(branch);
+    const temporaryIssue = inspection.issues.find((issue) => issue.category === 'service')
+      ?? inspection.issues.find((issue) => issue.category === 'inconclusive');
+    if (temporaryIssue) {
+      throw new Error(`Temporary GitHub protection probe outcome requires retry: ${temporaryIssue.detail}`);
+    }
+    return { inspection, problem: serializedMergeProtectionProblem(inspection) };
+  }
   const maxCiPolls = options.maxCiPolls ?? 120;
   const maxTargetRefreshes = options.maxTargetRefreshes ?? 8;
   const lanePollMs = options.lanePollMs ?? 5_000;
@@ -205,7 +238,7 @@ export function createSerializedMergeCoordinator(options: {
   ): Promise<SerializedMergeActivityResult> {
     let record = initial;
     const context = currentActivityContext();
-    const requiredChecks = record.protection.requiredChecks.map((check) => ({ name: check.context, kind: 'tests' as const }));
+    let requiredChecks = record.protection.requiredChecks.map((check) => ({ name: check.context, kind: 'tests' as const }));
 
     for (let targetRefresh = 0; targetRefresh < maxTargetRefreshes; targetRefresh += 1) {
       context?.heartbeat('Revalidating the serialized merge target');
@@ -238,12 +271,18 @@ export function createSerializedMergeCoordinator(options: {
           const previousHead = record.mergeHeadSha ?? record.approvedRevision;
           const parents = await github.readCommitParents(currentHead).catch(() => [] as string[]);
           const recoveryTargetShas = [record.targetSha, branchForRecovery.sha].filter((value): value is string => Boolean(value));
-          if (!recoveryTargetShas.some((targetSha) => mechanicalMergeHeadAccepted({
-            currentHeadSha: currentHead,
-            previousHeadSha: previousHead,
-            targetSha,
-            parents,
-          }))) {
+          let recoveryAccepted = false;
+          for (const targetSha of recoveryTargetShas) {
+            recoveryAccepted = await mechanicalHeadAccepted({
+              record,
+              currentHeadSha: currentHead,
+              previousHeadSha: previousHead,
+              targetSha,
+              parents,
+            });
+            if (recoveryAccepted) break;
+          }
+          if (!recoveryAccepted) {
             return staleResult(
               run,
               record,
@@ -273,12 +312,18 @@ export function createSerializedMergeCoordinator(options: {
         if (!sameMergeSha(reconciled.pullRequest.headSha, previousHead)) {
           const branchAfterError = await github.readTargetBranch(record.targetBranch).catch(() => targetBeforeUpdate);
           const parents = await github.readCommitParents(reconciled.pullRequest.headSha).catch(() => [] as string[]);
-          if ([record.targetSha, targetBeforeUpdate.sha, branchAfterError.sha].filter((value): value is string => Boolean(value)).some((targetSha) => mechanicalMergeHeadAccepted({
-            currentHeadSha: reconciled.pullRequest.headSha,
-            previousHeadSha: previousHead,
-            targetSha,
-            parents,
-          }))) {
+          let uncertainUpdateAccepted = false;
+          for (const targetSha of [record.targetSha, targetBeforeUpdate.sha, branchAfterError.sha].filter((value): value is string => Boolean(value))) {
+            uncertainUpdateAccepted = await mechanicalHeadAccepted({
+              record,
+              currentHeadSha: reconciled.pullRequest.headSha,
+              previousHeadSha: previousHead,
+              targetSha,
+              parents,
+            });
+            if (uncertainUpdateAccepted) break;
+          }
+          if (uncertainUpdateAccepted) {
             update = { status: 'merged', sha: reconciled.pullRequest.headSha };
           } else {
             throw error;
@@ -316,6 +361,7 @@ export function createSerializedMergeCoordinator(options: {
       }
 
       let ciPassed = false;
+      let ciObservations: Awaited<ReturnType<SerializedMergeProvider['listChecks']>> = [];
       for (let poll = 0; poll < maxCiPolls && !ciPassed; poll += 1) {
         context?.heartbeat('Waiting for required checks on the serialized merge head');
         const current = await github.readPullRequest(record.target);
@@ -329,8 +375,8 @@ export function createSerializedMergeCoordinator(options: {
             `The PR head changed from serialized merge candidate ${mergeHead} to ${current.pullRequest.headSha} while checks were running`,
           );
         }
-        const observations = await github.listChecks(mergeHead, record.target);
-        const assessment = assessCiChecks({ headSha: mergeHead, requiredChecks, observations });
+        ciObservations = await github.listChecks(mergeHead, record.target);
+        const assessment = assessCiChecks({ headSha: mergeHead, requiredChecks, observations: ciObservations });
         if (assessment.status === 'passed') {
           ciPassed = true;
           break;
@@ -373,6 +419,29 @@ export function createSerializedMergeCoordinator(options: {
           record,
           `The PR head changed from CI-verified serialized merge candidate ${mergeHead} to ${snapshot.pullRequest.headSha} before merge`,
         );
+      }
+
+      const mergeProtection = await inspectProtection(github, record.targetBranch);
+      if (mergeProtection.problem) {
+        const detail = `GitHub cannot enforce the required serialized merge protections immediately before merge: ${mergeProtection.problem}`;
+        const stored = await finish(run, record, {
+          status: 'blocked', laneStatus: 'released', detail, outcome: 'blocked', mergeHeadSha: mergeHead,
+        });
+        return { status: 'blocked', detail, record: stored };
+      }
+      requiredChecks = mergeProtection.inspection.protection.requiredChecks.map((check) => ({ name: check.context, kind: 'tests' as const }));
+      record = { ...record, protection: mergeProtection.inspection.protection };
+      record = await saveProgress(run, record);
+      const finalAssessment = assessCiChecks({ headSha: mergeHead, requiredChecks, observations: ciObservations });
+      if (finalAssessment.status === 'failed') {
+        return conflictResult(
+          run,
+          record,
+          `Required checks failed on the combined serialized merge head ${mergeHead}: ${finalAssessment.failures.map((failure) => `${failure.name}: ${failure.detail}`).join(' | ')}`,
+        );
+      }
+      if (finalAssessment.status !== 'passed') {
+        throw new Error(`Required checks changed or became pending on serialized merge head ${mergeHead}; retry reassesses the updated protection requirements`);
       }
 
       context?.heartbeat('Merging the verified serialized merge head');
@@ -519,13 +588,9 @@ export function createSerializedMergeCoordinator(options: {
       };
       record = await saveProgress(run, record);
 
-      const currentInspection = await github.inspectTarget(record.targetBranch);
-      const temporaryIssue = currentInspection.issues.find((issue) => issue.category === 'service')
-        ?? currentInspection.issues.find((issue) => issue.category === 'inconclusive');
-      if (temporaryIssue) {
-        throw new Error(`Temporary GitHub protection probe outcome requires retry: ${temporaryIssue.detail}`);
-      }
-      const activeProtectionProblem = serializedMergeProtectionProblem(currentInspection);
+      const currentProtection = await inspectProtection(github, record.targetBranch);
+      const currentInspection = currentProtection.inspection;
+      const activeProtectionProblem = currentProtection.problem;
       if (activeProtectionProblem) {
         const detail = `Serialized merge fallback cannot run because GitHub-enforced protections are unavailable: ${activeProtectionProblem}`;
         const stored = await finish(run, record, {

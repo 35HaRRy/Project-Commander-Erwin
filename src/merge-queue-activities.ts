@@ -12,6 +12,7 @@ import { pgPrApprovalStore, type PrApprovalStore } from './pr-approval-store';
 import type { TaskPlanRecord } from './planner-store';
 import { githubMergeQueueProvider } from './github-merge-queue';
 import { githubSerializedMergeProvider } from './github-serialized-merge';
+import { gitMechanicalMergeValidator } from './git-merge-validation';
 import {
   evaluateMergeQueueSnapshot,
   type MergeQueueEntrySnapshot,
@@ -165,6 +166,12 @@ export function createMergeQueueActivities(
     repository: implementationConfig.github?.repository ?? '',
     sleep,
     maxCiPolls: maxPolls,
+    validateMechanicalMerge: implementationConfig.repositoryPath
+      ? gitMechanicalMergeValidator({
+          repositoryPath: implementationConfig.repositoryPath,
+          remote: implementationConfig.github?.pushRemote ?? 'origin',
+        })
+      : undefined,
   });
 
   async function save(record: MergeQueueLoopRecord, run: RunIdentity) {

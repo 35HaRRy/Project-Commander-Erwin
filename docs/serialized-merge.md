@@ -6,12 +6,6 @@ Repositories that cannot use GitHub Merge Queue use the serialized fallback in t
 
 PC Erwin creates one durable lane per repository and target branch in `serialized_merge_lanes` and records each Run in `serialized_merge_runs`. PostgreSQL lane locking and the partial unique index on active rows admit at most one pull request for that repository and target branch at a time. Different target branches progress independently. Queue position, attempts, branch-protection evidence, the approved head, the observed target-branch head and merge results survive activity retries and worker restarts.
 
-The serialized merge evidence is exposed at:
-
-```text
-GET /runs/:jiraKey/:run/serialized-merge
-```
-
 ## Protection requirements
 
 Before entering the lane, the worker requires all of the following on the target branch:
@@ -20,19 +14,19 @@ Before entering the lane, the worker requires all of the following on the target
 - required status checks are present;
 - strict required-status-check policy is enabled, so GitHub requires the pull request branch to be current before merging.
 
-If any requirement is missing, no branch or merge mutation is attempted. The Run is marked blocked, the missing protection is recorded, and the supervisor is notified through the Slack/n8n escalation with a link to the pull request.
+If any requirement is missing, no branch or merge mutation is attempted. The serialized merge is marked blocked, the missing protection is recorded, and the supervisor is notified through the Slack/n8n escalation with a link to the pull request. The merge-and-deploy workflow then keeps the Run open and rechecks the durable lane until the restored protections allow it to resume.
 
 ## Merge sequence
 
 At the front of the lane the worker rereads the pull request, target branch and head. It merges the target branch into the pull-request branch. When that produces a new mechanical merge head, required checks are evaluated against that exact head. If the target branch moves while checks run, the update and checks are repeated.
 
-Only after the checks pass on the current combined result does the worker call GitHub's direct merge endpoint with `sha` pinned to the expected pull-request head. GitHub's branch rules remain the enforcement boundary for currency and passing checks. If the pull-request head moves unexpectedly, the worker does not merge it. If the target moves, the combined result is reassessed before another attempt.
+Only after the checks pass on the current combined result does the worker re-read branch protection and reassess the current required checks. It then calls GitHub's direct merge endpoint with `sha` pinned to the expected pull-request head. GitHub's branch rules remain the enforcement boundary for currency and passing checks. If the pull-request head moves unexpectedly, the worker does not merge it. If the target moves, the combined result is reassessed before another attempt.
 
 ## Uncertain outcomes and restarts
 
 Network failures, timeouts and transient HTTP results after a mutation are uncertain. The worker rereads GitHub before continuing or retrying:
 
-- a branch update that actually created the mechanical merge head is accepted only when the new commit's parents include both the previous pull-request head and a recorded or current target-branch head;
+- a branch update that actually created the mechanical merge head is accepted only when its parents fit the expected previous head and target head and a local Git merge-tree comparison proves that its tree is exactly the clean mechanical merge of those commits, so extra unapproved edits cannot be hidden in a merge commit;
 - a direct merge that actually merged the pull request is recorded as merged instead of being repeated;
 - otherwise the activity fails retryably while the lane state remains durable.
 
@@ -46,4 +40,4 @@ Run cancellation releases a waiting or active lane after checking GitHub. If Git
 
 ## Fixture verification
 
-For an existing PostgreSQL volume, apply `db/023-serialized-merge.sql` before starting the API or worker; fresh Compose volumes run it through initdb. `npm run test:serialized-merge` uses local fixtures only. It covers protection validation, competing lanes, target updates outside PC Erwin, worker restart recovery, uncertain direct-merge reconciliation, unexpected-head rejection, conflict handoff and failing combined CI. `npm run test:merge-queue` additionally verifies that confirmed unsupported repositories select the fallback while service outages do not.
+For an existing PostgreSQL volume, apply `db/023-serialized-merge.sql` before starting the API or worker; fresh Compose volumes run it through initdb. `npm run test:serialized-merge` uses local fixtures plus the Compose PostgreSQL service. It covers protection validation, competing durable lanes, retargeted lanes, target updates outside PC Erwin, worker restart recovery, uncertain direct-merge reconciliation, mechanical merge-tree validation, unexpected-head rejection, conflict handoff and failing combined CI. `npm run test:merge-queue` additionally verifies that confirmed unsupported repositories select the fallback while service outages do not.

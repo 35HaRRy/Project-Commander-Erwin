@@ -44,9 +44,8 @@ CREATE INDEX serialized_merge_lane_waiting_order
     WHERE lane_status = 'waiting';
 
 GRANT SELECT, INSERT ON serialized_merge_lanes TO event_writer;
-GRANT UPDATE (repository, target_branch) ON serialized_merge_lanes TO event_writer;
 GRANT SELECT ON serialized_merge_lanes TO event_reader;
 GRANT SELECT, INSERT ON serialized_merge_runs TO event_writer;
-GRANT UPDATE (lane_status, status, current_round, pull_request, protection, attempts, approved_revision, approved_by, target_sha, merge_head_sha, merged_revision, merge_commit_sha, detail, queue_position, updated_at) ON serialized_merge_runs TO event_writer;
+GRANT UPDATE (lane_key, repository, target_branch, lane_status, status, current_round, pull_request, protection, attempts, approved_revision, approved_by, target_sha, merge_head_sha, merged_revision, merge_commit_sha, detail, queue_position, updated_at) ON serialized_merge_runs TO event_writer;
 GRANT SELECT ON serialized_merge_runs TO event_reader;
 GRANT USAGE, SELECT ON SEQUENCE serialized_merge_queue_seq TO event_writer;

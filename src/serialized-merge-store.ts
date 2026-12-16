@@ -116,6 +116,9 @@ async function writeWithClient(client: PoolClient, run: RunIdentity, input: Seri
        target_sha, merge_head_sha, merged_revision, merge_commit_sha, detail)
      VALUES ($1,$2,$3,$4,$5,$6,$7,nextval('serialized_merge_queue_seq'),$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14,$15,$16,$17,$18,$19,$20)
      ON CONFLICT (jira_key, run) DO UPDATE SET
+       lane_key = EXCLUDED.lane_key,
+       repository = EXCLUDED.repository,
+       target_branch = EXCLUDED.target_branch,
        queue_position = CASE
          WHEN serialized_merge_runs.lane_status IN ('completed', 'released') AND EXCLUDED.lane_status = 'waiting'
            THEN nextval('serialized_merge_queue_seq')
@@ -192,6 +195,9 @@ export function pgSerializedMergeStore(pool: Pool): SerializedMergeStore {
         const value = loopInput(input);
         await lockLane(client, value);
         const existing = await readWithClient(client, run, true);
+        if (existing && existing.laneKey !== value.laneKey && ['waiting', 'active'].includes(existing.laneStatus)) {
+          throw new Error(`Serialized merge retarget from ${existing.targetBranch} to ${value.targetBranch} is waiting for the old lane to release`);
+        }
         if (existing && ['waiting', 'active'].includes(existing.laneStatus)) {
           value.laneStatus = existing.laneStatus;
           value.queuePosition = existing.queuePosition;
@@ -305,6 +311,9 @@ export function inMemorySerializedMergeStore(): SerializedMergeStore {
         const key = keyFor(run);
         const existing = records.get(key);
         const value = clone(input);
+        if (existing && existing.laneKey !== value.laneKey && ['waiting', 'active'].includes(existing.laneStatus)) {
+          throw new Error(`Serialized merge retarget from ${existing.targetBranch} to ${value.targetBranch} is waiting for the old lane to release`);
+        }
         if (existing && ['waiting', 'active'].includes(existing.laneStatus)) {
           value.laneStatus = existing.laneStatus;
           value.queuePosition = existing.queuePosition;

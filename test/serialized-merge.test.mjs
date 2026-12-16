@@ -85,7 +85,7 @@ function providerFixture(options = {}) {
   const provider = {
     state,
     calls,
-    async inspectTarget() { return options.inspection ?? fallbackInspection(); },
+    async inspectTarget() { return options.inspectTarget ? options.inspectTarget() : (options.inspection ?? fallbackInspection()); },
     async readPullRequest(prTarget = target) {
       calls.reads += 1;
       if (reconciliationReadFailures > 0 && (state.heads.get(prTarget.number) ?? approvedSha) !== approvedSha) {
@@ -158,7 +158,7 @@ function providerFixture(options = {}) {
   return provider;
 }
 
-async function coordinatorHarness(t, provider, approvals = [[run, approvalRecord()]], existingStore = null) {
+async function coordinatorHarness(t, provider, approvals = [[run, approvalRecord()]], existingStore = null, coordinatorOptions = {}) {
   const { createSerializedMergeCoordinator } = await import('../dist/serialized-merge-activities.js');
   const { inMemorySerializedMergeStore } = await import('../dist/serialized-merge-store.js');
   const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
@@ -173,6 +173,8 @@ async function coordinatorHarness(t, provider, approvals = [[run, approvalRecord
     sleep: async (ms) => { await new Promise((resolve) => setTimeout(resolve, Math.min(ms, 1))); },
     maxCiPolls: 4,
     maxTargetRefreshes: 4,
+    validateMechanicalMerge: async () => true,
+    ...coordinatorOptions,
   });
   return { coordinator, store, approvalStore };
 }
@@ -236,6 +238,75 @@ test('the serialized merge store admits one competitor per repository and target
   const admitted = await store.refreshAdmission(competingRun);
   assert.equal(admitted.laneStatus, 'active');
   assert.equal((await store.read(run)).status, 'merged');
+});
+
+test('a terminal retargeted merge requeues in the lane for its new target branch', async () => {
+  const { inMemorySerializedMergeStore } = await import('../dist/serialized-merge-store.js');
+  const store = inMemorySerializedMergeStore();
+  const input = {
+    laneKey: 'example/project#main',
+    repository: 'example/project',
+    targetBranch: 'main',
+    laneStatus: 'waiting',
+    queuePosition: 0,
+    status: 'queued',
+    currentRound: 1,
+    target,
+    protection: fallbackInspection().protection,
+    attempts: [],
+    approvedRevision: approvedSha,
+    approvedBy: 'U123456',
+    targetSha: null,
+    mergeHeadSha: null,
+    mergedRevision: null,
+    mergeCommitSha: null,
+    detail: 'waiting',
+  };
+  const initial = await store.enqueue(run, input);
+  await store.finish(run, { ...initial, status: 'failed', laneStatus: 'released', detail: 'retargeted before merge' });
+  const retargetedInput = {
+    ...input,
+    laneKey: 'example/project#release',
+    targetBranch: 'release',
+    target: { ...target, baseBranch: 'release' },
+  };
+  const retargeted = await store.enqueue(run, retargetedInput);
+  assert.equal(retargeted.laneKey, 'example/project#release');
+  assert.equal(retargeted.targetBranch, 'release');
+  assert.equal(retargeted.laneStatus, 'active');
+});
+
+test('an active retargeted merge waits for the old lane to release before moving lanes', async () => {
+  const { inMemorySerializedMergeStore } = await import('../dist/serialized-merge-store.js');
+  const store = inMemorySerializedMergeStore();
+  const input = {
+    laneKey: 'example/project#main',
+    repository: 'example/project',
+    targetBranch: 'main',
+    laneStatus: 'waiting',
+    queuePosition: 0,
+    status: 'queued',
+    currentRound: 1,
+    target,
+    protection: fallbackInspection().protection,
+    attempts: [],
+    approvedRevision: approvedSha,
+    approvedBy: 'U123456',
+    targetSha: null,
+    mergeHeadSha: null,
+    mergedRevision: null,
+    mergeCommitSha: null,
+    detail: 'waiting',
+  };
+  const initial = await store.enqueue(run, input);
+  assert.equal(initial.laneStatus, 'active');
+  await assert.rejects(store.enqueue(run, {
+    ...input,
+    laneKey: 'example/project#release',
+    targetBranch: 'release',
+    target: { ...target, baseBranch: 'release' },
+  }), /waiting for the old lane to release/);
+  assert.equal((await store.read(run)).laneKey, 'example/project#main');
 });
 
 test('a clean approved head merges directly after required checks pass on the expected head', async (t) => {
@@ -374,6 +445,63 @@ test('an unexpected PR head is never merged and branch mutation is not attempted
   assert.equal((await store.read(run)).laneStatus, 'released');
 });
 
+test('a merge-shaped but content-unverified external head is never accepted as mechanical', async (t) => {
+  const provider = providerFixture();
+  provider.state.heads.set(target.number, externalSha);
+  provider.state.parents.set(externalSha, [approvedSha, targetSha]);
+  const { coordinator, store } = await coordinatorHarness(t, provider, [[run, approvalRecord()]], null, {
+    validateMechanicalMerge: async () => false,
+  });
+  const result = await coordinator.merge(run, 9, await mergeInput({ firstSnapshot: snapshotFor(provider.state) }));
+
+  assert.equal(result.status, 'stale');
+  assert.match(result.detail, /without a recorded mechanical target merge/);
+  assert.equal(provider.calls.updateBranch, 0);
+  assert.equal(provider.calls.merge, 0);
+  assert.equal((await store.read(run)).laneStatus, 'released');
+});
+
+test('protections are reverified immediately before the direct merge', async (t) => {
+  const invalidAtMerge = fallbackInspection({
+    protection: { protected: true, mergeQueueConfigured: false, strictRequiredChecks: false, requiredChecks: [{ context: 'test', appId: 1 }] },
+  });
+  let inspections = 0;
+  const provider = providerFixture({
+    inspectTarget: () => {
+      inspections += 1;
+      return inspections === 1 ? fallbackInspection() : invalidAtMerge;
+    },
+  });
+  const { coordinator, store } = await coordinatorHarness(t, provider);
+  const result = await coordinator.merge(run, 9, await mergeInput({ firstSnapshot: snapshotFor(provider.state) }));
+
+  assert.equal(result.status, 'blocked');
+  assert.match(result.detail, /up-to-date branches/);
+  assert.ok(inspections >= 2);
+  assert.equal(provider.calls.merge, 0);
+  assert.equal((await store.read(run)).status, 'blocked');
+});
+
+test('a blocked serialized merge can resume after the supervisor restores protections', async (t) => {
+  const invalidAtMerge = fallbackInspection({
+    protection: { protected: true, mergeQueueConfigured: false, strictRequiredChecks: false, requiredChecks: [{ context: 'test', appId: 1 }] },
+  });
+  let protectionValid = false;
+  const provider = providerFixture({
+    inspectTarget: () => (protectionValid ? fallbackInspection() : invalidAtMerge),
+  });
+  const { coordinator, store } = await coordinatorHarness(t, provider);
+  const input = await mergeInput({ firstSnapshot: snapshotFor(provider.state) });
+  const blocked = await coordinator.merge(run, 9, input);
+  assert.equal(blocked.status, 'blocked');
+  assert.equal((await store.read(run)).status, 'blocked');
+
+  protectionValid = true;
+  const resumed = await coordinator.merge(run, 9, input);
+  assert.equal(resumed.status, 'merged');
+  assert.equal((await store.read(run)).status, 'merged');
+});
+
 test('missing GitHub-enforced protections block before any merge mutation', async (t) => {
   const inspection = fallbackInspection({
     protection: { protected: true, mergeQueueConfigured: false, strictRequiredChecks: false, requiredChecks: [] },
@@ -412,6 +540,52 @@ test('failed CI on the updated combined result is a correction case, not a direc
   assert.match(result.detail, /CI|combined/i);
   assert.equal(provider.calls.merge, 0);
   assert.equal((await store.read(run)).laneStatus, 'released');
+});
+
+test('the git mechanical-merge validator accepts exact clean merge trees and rejects evil merges', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { gitMechanicalMergeValidator } = await import('../dist/git-merge-validation.js');
+  const repo = mkdtempSync(join(tmpdir(), 'serialized-merge-validation-'));
+  const git = (args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  const commit = (args) => git(['-c', 'user.email=fixture@example.test', '-c', 'user.name=Fixture', ...args]);
+  const write = (name, content) => writeFileSync(join(repo, name), content);
+
+  git(['init', '-q']);
+  write('shared.txt', 'base\n');
+  git(['add', 'shared.txt']);
+  commit(['commit', '-qm', 'base']);
+  const baseSha = git(['rev-parse', 'HEAD']);
+  write('implementation.txt', 'implementation\n');
+  git(['add', 'implementation.txt']);
+  commit(['commit', '-qm', 'implementation']);
+  const previousHeadSha = git(['rev-parse', 'HEAD']);
+  git(['checkout', '-q', '-b', 'target', baseSha]);
+  write('target.txt', 'target\n');
+  git(['add', 'target.txt']);
+  commit(['commit', '-qm', 'target']);
+  const targetBranchSha = git(['rev-parse', 'HEAD']);
+  git(['checkout', '-q', '-b', 'clean-merge', previousHeadSha]);
+  commit(['merge', '--no-ff', '--no-edit', targetBranchSha]);
+  const cleanMergeSha = git(['rev-parse', 'HEAD']);
+  git(['checkout', '-q', '-b', 'evil-merge', previousHeadSha]);
+  commit(['merge', '--no-commit', '--no-ff', targetBranchSha]);
+  write('evil.txt', 'unapproved\n');
+  git(['add', 'evil.txt']);
+  commit(['commit', '--no-edit', '-q']);
+  const evilMergeSha = git(['rev-parse', 'HEAD']);
+
+  const validate = gitMechanicalMergeValidator({ repositoryPath: repo });
+  const input = {
+    previousHeadSha,
+    targetSha: targetBranchSha,
+    targetBranch: 'target',
+    pullRequestBranch: 'clean-merge',
+  };
+  assert.equal(await validate({ ...input, currentHeadSha: cleanMergeSha }), true);
+  assert.equal(await validate({ ...input, currentHeadSha: evilMergeSha }), false);
 });
 
 test('the GitHub serialized merge provider pins the expected head and maps mutation outcomes', async () => {
@@ -456,6 +630,22 @@ test('the GitHub serialized merge provider treats transient mutation responses a
   await assert.rejects(
     provider.mergePullRequest({ number: target.number, headSha: approvedSha, commitTitle: 'title', commitMessage: 'message' }),
     (error) => error?.name === 'UncertainSerializedMergeError' && /reconciled|reconcile/i.test(error.message),
+  );
+});
+
+test('a base-branch race response from the direct merge mutation is retryable uncertainty', async () => {
+  const { githubSerializedMergeProvider } = await import('../dist/github-serialized-merge.js');
+  const provider = githubSerializedMergeProvider({
+    repository: 'example/project', baseBranch: 'main', token: 'fixture-token', apiUrl: 'https://github.example.test',
+  }, {
+    fetchFn: async () => new Response(JSON.stringify({ message: 'Base branch was modified. Review and try the merge again.' }), {
+      status: 422, headers: { 'content-type': 'application/json' },
+    }),
+  });
+
+  await assert.rejects(
+    provider.mergePullRequest({ number: target.number, headSha: approvedSha, commitTitle: 'title', commitMessage: 'message' }),
+    (error) => error?.name === 'UncertainSerializedMergeError' && /reconcile|retrying/i.test(error.message),
   );
 });
 

@@ -1,5 +1,5 @@
 import {
-  allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineSignal, defineUpdate, executeChild, isCancellation, log, patched,
+  allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineSignal, defineUpdate, executeChild, isCancellation, log, patched, sleep,
   proxyActivities, setHandler, workflowInfo,
 } from '@temporalio/workflow';
 import type { createActivities, ProducedTaskPlan } from './activities';
@@ -855,7 +855,7 @@ async function runBudgetedStep(
           // Histories written before the branch field can derive the deterministic implementation branch.
           branch: planning.implementation.branch ?? implementationBranch(identity.jiraKey, identity.run),
         };
-        const mergeResult = await runNativeMergeQueueLoop({
+        const runMergeLoop = () => runNativeMergeQueueLoop({
           target,
           approvedRevision: readiness.approvedRevision,
           mergeApprovedRevision: async ({ revision, conflictRound }): Promise<MergeQueueMergeResult> => {
@@ -905,12 +905,19 @@ async function runBudgetedStep(
             };
           },
         });
+        let mergeResult = await runMergeLoop();
+        let protectionEscalated = false;
+        while (mergeResult.status === 'blocked' && mergeResult.protectionBlocked && supervisor) {
+          if (!protectionEscalated) {
+            await notifyMergeProtectionEscalation({ run: identity, target, detail: mergeResult.detail, supervisor });
+            protectionEscalated = true;
+          }
+          await sleep('5 minutes');
+          mergeResult = await runMergeLoop();
+        }
         if (mergeResult.status === 'merged') {
           await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
           return { status: 'continue' };
-        }
-        if (mergeResult.status === 'blocked' && mergeResult.protectionBlocked && supervisor) {
-          await notifyMergeProtectionEscalation({ run: identity, target, detail: mergeResult.detail, supervisor });
         }
         const detail = mergeResult.detail || mergeConflictHandoff({ target, revision: readiness.approvedRevision, detail: 'The native merge queue did not merge the approved revision', round: 1 });
         if (mergeResult.status === 'rejected') {

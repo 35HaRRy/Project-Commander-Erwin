@@ -188,9 +188,11 @@ export function githubSerializedMergeProvider(
       const detail = errorMessage(body, `GitHub direct merge returned HTTP ${response.status}`);
       if (response.status === 409) return { status: 'head-mismatch', detail };
       if (response.status === 405 || response.status === 422) {
-        return /conflict|mergeable/i.test(detail)
-          ? { status: 'conflict', detail }
-          : { status: 'protection-blocked', detail };
+        if (/conflict|mergeable/i.test(detail)) return { status: 'conflict', detail };
+        if (/merge commits are not allowed|merge method|merging is disabled/i.test(detail)) {
+          return { status: 'protection-blocked', detail };
+        }
+        throw new UncertainSerializedMergeError(`GitHub direct merge was rejected while the head, target or checks may have moved; reconcile before retrying: ${detail}`);
       }
       throw new UncertainSerializedMergeError(`GitHub direct merge returned HTTP ${response.status}; reconcile the PR before retrying: ${detail}`);
     },

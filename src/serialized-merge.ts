@@ -68,6 +68,15 @@ export type DirectMergeResult =
   | { status: 'conflict'; detail: string }
   | { status: 'protection-blocked'; detail: string };
 
+
+export type MechanicalMergeValidator = (input: {
+  currentHeadSha: string;
+  previousHeadSha: string;
+  targetSha: string;
+  targetBranch: string;
+  pullRequestBranch: string;
+}) => Promise<boolean>;
+
 export interface SerializedMergeProvider {
   inspectTarget(branch?: string): Promise<MergeQueueInspection>;
   readPullRequest(target: MergeQueueTarget): Promise<SerializedMergeSnapshot>;

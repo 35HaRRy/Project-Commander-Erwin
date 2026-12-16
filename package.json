@@ -35,7 +35,7 @@
     "test:dashboard-compose": "node --test test/dashboard-compose.test.mjs",
     "capture:dashboard": "node scripts/capture-dashboard.mjs",
     "test:dashboard-visual": "node --test test/dashboard-visual.test.mjs",
-    "test:serialized-merge": "npm run build && node --test test/serialized-merge.test.mjs"
+    "test:serialized-merge": "npm run build && node --test test/serialized-merge.test.mjs test/serialized-merge-compose.test.mjs"
   },
   "dependencies": {
     "@temporalio/activity": "1.28.0",

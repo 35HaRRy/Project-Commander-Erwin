@@ -6,10 +6,16 @@ export type PostMergeRecordInput = Omit<PostMergeRecord, 'jiraKey' | 'run' | 'wo
 
 export type PostMergeRecordUpdate = Pick<PostMergeRecordInput, 'status' | 'jiraSync' | 'detail'>;
 
+export interface PostMergeCloseReservation {
+  jiraSync: PostMergeRecordInput['jiraSync'];
+  detail: string;
+}
+
 export interface PostMergeStore {
   read(run: RunKey): Promise<PostMergeRecord | null>;
   save(identity: RunIdentity, input: PostMergeRecordInput): Promise<PostMergeRecord>;
   update(run: RunKey, update: (record: PostMergeRecord) => PostMergeRecordUpdate): Promise<PostMergeRecord>;
+  beginClose(run: RunKey, reservation: PostMergeCloseReservation, leaseMs: number): Promise<PostMergeRecord | null>;
 }
 
 interface PostMergeRow {
@@ -131,6 +137,24 @@ export function pgPostMergeStore(pool: Pool): PostMergeStore {
       if (!row) throw new Error(`post-merge record disappeared for ${run.jiraKey} Run ${run.run}`);
       return recordFromRow(row);
     },
+
+    async beginClose(run, reservation, leaseMs) {
+      const result = await pool.query<PostMergeRow>(
+        `UPDATE post_merge_runs SET
+          status = 'closing',
+          jira_sync = $3::jsonb,
+          detail = $4,
+          updated_at = now()
+         WHERE jira_key = $1 AND run = $2
+           AND (
+             status = 'summarized'
+             OR (status = 'closing' AND updated_at <= now() - ($5::double precision * interval '1 millisecond'))
+           )
+         RETURNING *`,
+        [run.jiraKey, run.run, JSON.stringify(reservation.jiraSync), reservation.detail, leaseMs],
+      );
+      return result.rows[0] ? recordFromRow(result.rows[0]) : null;
+    },
   };
 }
 
@@ -174,6 +198,25 @@ export function inMemoryPostMergeStore(): PostMergeStore & { records: Map<string
         status: next.status,
         jiraSync: structuredClone(next.jiraSync),
         detail: next.detail,
+        updatedAt: now(),
+      };
+      records.set(recordKey, record);
+      return copy(record);
+    },
+
+    async beginClose(run, reservation, leaseMs) {
+      const recordKey = key(run);
+      const existing = records.get(recordKey);
+      if (!existing) return null;
+      const leaseExpiresAt = Date.parse(existing.updatedAt) + leaseMs;
+      const canReserve = existing.status === 'summarized'
+        || (existing.status === 'closing' && leaseExpiresAt <= Date.now());
+      if (!canReserve) return null;
+      const record: PostMergeRecord = {
+        ...existing,
+        status: 'closing',
+        jiraSync: structuredClone(reservation.jiraSync),
+        detail: reservation.detail,
         updatedAt: now(),
       };
       records.set(recordKey, record);

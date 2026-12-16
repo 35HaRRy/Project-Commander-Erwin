@@ -20,9 +20,16 @@ function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stag
   return async () => JSON.parse(await readFile(path, 'utf8')) as Stage1Bundle;
 }
 
-function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv) {
-  if (!env.JIRA_PILOT_RECORD && !env.JIRA_STEP_FIELD) return {};
+function legacyPilotReader(env: NodeJS.ProcessEnv): () => Promise<unknown> {
   const path = env.JIRA_PILOT_RECORD;
+  return async () => {
+    if (!path) return null;
+    return JSON.parse(await readFile(path, 'utf8'));
+  };
+}
+
+function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv, readLegacyPilot: () => Promise<unknown>) {
+  if (!env.JIRA_PILOT_RECORD && !env.JIRA_STEP_FIELD) return {};
   const { JIRA_RUN_FIELD, JIRA_STEP_FIELD, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, TEMPORAL_UI_URL } = env;
   if (!JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD) || !JIRA_STEP_FIELD
     || !jiraFieldPattern.test(JIRA_STEP_FIELD) || JIRA_STEP_FIELD === JIRA_RUN_FIELD
@@ -34,10 +41,6 @@ function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv) {
   if (!ui || !['https:', 'http:'].includes(ui.protocol) || ui.username || ui.password || ui.search || ui.hash) {
     throw new Error('TEMPORAL_UI_URL must be an HTTP(S) URL without credentials, query or fragment.');
   }
-  const readLegacyPilot = async () => {
-    if (!path) return null;
-    return JSON.parse(await readFile(path, 'utf8'));
-  };
   return createJiraActivities({
     runField: JIRA_RUN_FIELD, stepField: JIRA_STEP_FIELD, temporalUi: ui.href.replace(/\/$/, ''),
     authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'), cloudId: JIRA_CLOUD_ID,
@@ -213,13 +216,15 @@ async function main() {
   try {
     const { recordHumanDecision } = decisionStore(pool);
     const implementation = implementationConfig(process.env);
+    const readLegacyPilot = legacyPilotReader(process.env);
+    const readAdmittedProject = createProjectAdmissionReader(pool, readLegacyPilot);
     const worker = await Worker.create({
       connection,
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       activities: {
-        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMergeActivityConfig(process.env, implementation)),
-        ...jiraActivities(pool, process.env), recordHumanDecision,
+        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMergeActivityConfig(process.env, implementation, { readPilot: readAdmittedProject })),
+        ...jiraActivities(pool, process.env, readLegacyPilot), recordHumanDecision,
         ...slackActivities(process.env),
       },
     });

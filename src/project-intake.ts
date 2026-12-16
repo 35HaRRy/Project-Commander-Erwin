@@ -3,13 +3,17 @@ import type { RunIdentity } from './contracts';
 
 type PilotRecord = {
   version: number;
-  project: { jira: { baseUrl: string; projectKey: string; cloudId?: string | null } };
+  project: {
+    jira: { baseUrl: string; projectKey: string; cloudId?: string | null };
+    deploy?: { enabled: boolean; target: string | null };
+  };
   readiness: { canAcceptWork: boolean };
 };
 
 interface ProjectSettingsRow {
   settings: {
     jira?: { baseUrl?: string; projectKey?: string };
+    deploy?: { enabled?: boolean; target?: string | null };
   };
   lifecycle_status?: string;
   intake_enabled?: boolean;
@@ -39,7 +43,12 @@ export function createProjectAdmissionReader(
           const cloudId = typeof row.readiness?.jiraCloudId === 'string' ? row.readiness.jiraCloudId : null;
           const record: PilotRecord = {
             version: 1,
-            project: { jira: { baseUrl: jira.baseUrl, projectKey, cloudId } },
+            project: {
+              jira: { baseUrl: jira.baseUrl, projectKey, cloudId },
+              ...(row.settings?.deploy && typeof row.settings.deploy.enabled === 'boolean'
+                ? { deploy: { enabled: row.settings.deploy.enabled, target: row.settings.deploy.target ?? null } }
+                : {}),
+            },
             readiness: { canAcceptWork: true },
           };
           return record;

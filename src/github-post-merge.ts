@@ -21,10 +21,10 @@ export interface PostMergeDeploymentObservation {
 export interface PostMergeGitHubProvider {
   confirmMerge(target: { number: number }): Promise<PostMergePullRequestConfirmation>;
   listChangedFiles(target: { number: number }): Promise<string[]>;
-  deploymentForSha(sha: string): Promise<PostMergeDeploymentObservation>;
+  deploymentForSha(sha: string, target?: string): Promise<PostMergeDeploymentObservation>;
 }
 
-type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
+export type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -69,7 +69,19 @@ export function githubPostMergeProvider(
     } catch (error) {
       throw new Error(`GitHub post-merge request failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    if (!response.ok) throw new Error(`GitHub post-merge request returned HTTP ${response.status}`);
+    if (!response.ok) {
+      const message = `GitHub post-merge request returned HTTP ${response.status}`;
+      const rateLimited = response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after');
+      const retryable = [408, 429].includes(response.status) || response.status >= 500 || (response.status === 403 && rateLimited);
+      if (retryable) {
+        const seconds = Number(response.headers.get('retry-after'));
+        if (Number.isFinite(seconds) && seconds > 0) {
+          throw ApplicationFailure.create({ message, nextRetryDelay: seconds * 1000 });
+        }
+        throw new Error(message);
+      }
+      throw ApplicationFailure.nonRetryable(message, 'GitHubPostMergeRejected');
+    }
     try {
       return await response.json();
     } catch {
@@ -111,12 +123,22 @@ export function githubPostMergeProvider(
       throw new Error('GitHub changed-file pagination exceeded the post-merge collection limit');
     },
 
-    async deploymentForSha(sha) {
+    async deploymentForSha(sha, target) {
       const deployments = await request(`${repoPath}/deployments?sha=${encodeURIComponent(sha)}&per_page=100`);
       if (!Array.isArray(deployments)) throw new Error('GitHub did not return a deployment list');
-      const deployment = deployments.find(isObject);
+      const candidates = deployments.filter(isObject);
+      const normalizedTarget = target?.trim().toLowerCase();
+      const deployment = normalizedTarget
+        ? candidates.find((candidate) => text(candidate.environment)?.toLowerCase() === normalizedTarget)
+        : candidates[0];
       if (!deployment || typeof deployment.id !== 'number') {
-        return { state: 'none', detail: 'No deployment exists for the merge commit', url: null };
+        return {
+          state: 'none',
+          detail: normalizedTarget
+            ? `No deployment exists for the configured target ${target} on the merge commit`
+            : 'No deployment exists for the merge commit',
+          url: null,
+        };
       }
       const statuses = await request(`${repoPath}/deployments/${deployment.id}/statuses?per_page=10`);
       if (!Array.isArray(statuses)) throw new Error('GitHub did not return deployment statuses');
@@ -286,7 +308,10 @@ export function jiraPostMergeClient(
         const transitions = isObject(data) && Array.isArray(data.transitions) ? data.transitions.filter(isObject) : [];
         const transition = transitions.find((candidate) => isObject(candidate.to) && candidate.to.name === targetStatus);
         if (!transition || typeof transition.id !== 'string') {
-          throw new Error(`Jira has no available transition to ${targetStatus} for the post-merge close`);
+          throw ApplicationFailure.nonRetryable(
+            `Jira has no available transition to ${targetStatus} for the post-merge close`,
+            'JiraTransitionUnavailable',
+          );
         }
         await request(input.run.jiraKey, '/transitions', 'POST', { transition: { id: transition.id } });
         transitioned = true;

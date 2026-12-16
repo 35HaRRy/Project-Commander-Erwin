@@ -133,7 +133,7 @@ const writes = {
   },
   green: {
     writes: [{ path: 'src/feature.js', content: 'export function feature() { return true; }\n' }],
-    text: 'implemented the feature',
+    text: 'implemented the feature\nPC_ERWIN_AGENT_TASK_PROPOSALS: [{"kind":"prerequisite","title":"Provide inventory schema","summary":"The inventory schema migration must land first."}]',
   },
 };
 
@@ -171,6 +171,11 @@ test('native implementer records red and green TDD checkpoints, model usage and 
   assert.equal(result.modelUsage.contextWindowTokens, 200000);
   assert.equal(result.modelUsage.costUsd, 0.0012);
   assert.equal(result.pullRequest.number, 42);
+  assert.deepEqual(result.agentTaskProposals, [{
+    kind: 'prerequisite',
+    title: 'Provide inventory schema',
+    summary: 'The inventory schema migration must land first.',
+  }]);
   assert.equal(pr.state.createAttempts, 1);
   assert.match(pr.state.created[0].body, /Implementation evidence: https:\/\/erwin\.example\.test\/runs\/PILOT-13\/1\/implementation/);
   assert.match(pr.state.created[0].body, /Red TDD checkpoint: failing-test-observed/);

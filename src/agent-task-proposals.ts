@@ -263,6 +263,7 @@ export async function processAgentTaskProposals(
         ),
         fingerprint,
         createdTaskKey: targetKey,
+        slackNotifiedAt: prior?.slackNotifiedAt ?? null,
       });
       results.push(activated);
       continue;

@@ -27,7 +27,7 @@ async function main() {
         type: activityTypes.get(event.activityTaskStartedEventAttributes?.scheduledEventId?.toString()) ?? '',
       }));
     const postMergeProbes = activities.filter(({ type }) => ['completePostMerge', 'closeMergedRun'].includes(type));
-    assert.equal(postMergeProbes.filter(({ type }) => type === 'closeMergedRun').length, 1);
+    assert.ok(postMergeProbes.filter(({ type }) => type === 'closeMergedRun').length <= 1);
     assert.ok(postMergeProbes.filter(({ type }) => type === 'completePostMerge').length <= 1);
     assert.ok(postMergeProbes.every(({ attempt }) => attempt === 1));
     const stepActivities = activities.filter(({ type }) => !['completePostMerge', 'closeMergedRun'].includes(type));

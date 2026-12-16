@@ -978,7 +978,7 @@ async function runBudgetedStep(
         return { status: 'continue' };
       }
     }
-    if (postMergeCloseEnabled && step === 'close') {
+    if (postMergeCloseEnabled && step === 'close' && planning.implementation?.pullRequest) {
       const close = await closeMergedRun(identity, index);
       if (close.status === 'closed') {
         await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');

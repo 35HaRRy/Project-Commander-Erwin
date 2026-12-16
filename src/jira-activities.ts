@@ -169,6 +169,9 @@ export function createJiraActivities(
         jiraFailure(error);
       }
     },
+    async releaseJiraRun(run: RunIdentity) {
+      await store.release(run);
+    },
     async projectJiraIntake(run: RunIdentity, pilot: JiraPilot, namespace: string) {
       try {
         const jira = issueApi(pilot, run.jiraKey);

@@ -1,0 +1,249 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+
+const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
+
+function executablePinRow(overrides = {}) {
+  return {
+    role: 'planner',
+    agent: 'claude-code',
+    model: 'Opus',
+    account_alias: 'planner@example.test',
+    model_provider: 'anthropic',
+    account_id: crypto.randomUUID(),
+    provider: 'claude-code',
+    connection_state: 'available',
+    validation_status: 'available',
+    billing: { choice: 'subscription' },
+    connection_config: {
+      command: '/opt/claude-agent-acp',
+      args: ['--profile', 'planner'],
+      configHome: '/srv/erwin/claude-home',
+    },
+    capabilities: {
+      authentication: { status: 'verified' },
+      acp: {
+        protocolVersion: 1,
+        modelSelection: 'verified',
+        availableModels: [{ value: 'Opus', name: 'Opus' }],
+      },
+    },
+    validation_sample: { sessionCreated: true, modelSelectionVerified: true },
+    decision_key: 'planner-claude-opus',
+    tier: 'top',
+    execution: { protocol: 'acp', modelConfigId: 'model' },
+    ...overrides,
+  };
+}
+
+function poolReturning(rows) {
+  return {
+    async query() {
+      return { rows, rowCount: rows.length };
+    },
+  };
+}
+
+test('pinned execution resolves the account adapter, model and isolated credential-store environment', async () => {
+  const { resolvePinnedAgentExecution } = await import('../dist/agent-execution.js');
+  const execution = await resolvePinnedAgentExecution(
+    poolReturning([executablePinRow()]),
+    { jiraKey: 'PILOT-20', run: 1 },
+    'planner',
+    {
+      PATH: '/usr/bin',
+      ANTHROPIC_API_KEY: 'must-not-leak-for-subscription',
+      DATABASE_URL: 'must-not-leak',
+    },
+  );
+
+  assert.equal(execution.command, '/opt/claude-agent-acp');
+  assert.deepEqual(execution.args, ['--profile', 'planner']);
+  assert.equal(execution.model, 'Opus');
+  assert.equal(execution.tier, 'top');
+  assert.equal(execution.modelConfigId, 'model');
+  assert.equal(execution.accountAlias, 'planner@example.test');
+  assert.equal(execution.env.PATH, '/usr/bin');
+  assert.equal(execution.env.CLAUDE_CONFIG_DIR, '/srv/erwin/claude-home');
+  assert.equal(execution.env.ANTHROPIC_API_KEY, undefined);
+  assert.equal(execution.env.DATABASE_URL, undefined);
+});
+
+test('pinned execution maps a Claude family assignment to the account canonical model id', async () => {
+  const { resolvePinnedAgentExecution } = await import('../dist/agent-execution.js');
+  const execution = await resolvePinnedAgentExecution(
+    poolReturning([executablePinRow({
+      capabilities: {
+        authentication: { status: 'verified' },
+        acp: {
+          protocolVersion: 1,
+          modelSelection: 'verified',
+          availableModels: [{ value: 'claude-opus-4-6', name: 'Opus 4.6' }],
+        },
+      },
+    })]),
+    { jiraKey: 'PILOT-20', run: 1 },
+    'planner',
+    {},
+  );
+  assert.equal(execution.model, 'claude-opus-4-6');
+});
+
+test('pinned execution fails closed when the pin or executable decision-table evidence is absent', async () => {
+  const { resolvePinnedAgentExecution, AgentExecutionError } = await import('../dist/agent-execution.js');
+  await assert.rejects(
+    () => resolvePinnedAgentExecution(poolReturning([]), { jiraKey: 'PILOT-20', run: 1 }, 'planner', {}),
+    (error) => error instanceof AgentExecutionError && error.code === 'assignment-pin-missing',
+  );
+  await assert.rejects(
+    () => resolvePinnedAgentExecution(
+      poolReturning([executablePinRow({ decision_key: null, execution: null })]),
+      { jiraKey: 'PILOT-20', run: 1 },
+      'planner',
+      {},
+    ),
+    (error) => error instanceof AgentExecutionError && error.code === 'assignment-not-in-decision-table',
+  );
+  await assert.rejects(
+    () => resolvePinnedAgentExecution(
+      poolReturning([executablePinRow({
+        capabilities: {
+          authentication: { status: 'verified' },
+          acp: {
+            protocolVersion: 1,
+            modelSelection: 'verified',
+            availableModels: [{ value: 'Sonnet', name: 'Sonnet' }],
+          },
+        },
+      })]),
+      { jiraKey: 'PILOT-20', run: 1 },
+      'planner',
+      {},
+    ),
+    (error) => error instanceof AgentExecutionError && error.code === 'assignment-account-capability-unsupported',
+  );
+});
+
+
+test('decision-table model evidence uses exact Codex model ids and Claude family aliases', async () => {
+  const { accountSupportsModel } = await import('../dist/agent-assignments.js');
+  const account = (provider, availableModels) => ({
+    accountId: 'account',
+    provider,
+    accountAlias: `${provider}@example.test`,
+    connectionState: 'available',
+    validationStatus: 'available',
+    capabilities: { acp: { availableModels } },
+    validationSample: {},
+  });
+  assert.equal(accountSupportsModel(
+    account('codex', [{ value: 'gpt-5.4-codex', name: 'gpt-5.1-codex' }]),
+    'gpt-5.1-codex',
+  ), false);
+  assert.equal(accountSupportsModel(
+    account('codex', [{ value: 'gpt-5.1-codex', name: 'GPT Codex' }]),
+    'gpt-5.1-codex',
+  ), true);
+  assert.equal(accountSupportsModel(
+    account('claude-code', [{ value: 'claude-opus-4-6', name: 'Opus 4.6' }]),
+    'Opus',
+  ), true);
+
+  const { accountModelSelectionValue } = await import('../dist/agent-assignments.js');
+  assert.equal(accountModelSelectionValue(
+    account('claude-code', [
+      { value: 'claude-sonnet-4-5', description: 'Use instead of Opus for routine work' },
+      { value: 'claude-opus-4-6', name: 'Claude 4.6' },
+    ]),
+    'Opus',
+  ), 'claude-opus-4-6');
+});
+
+test('ACP planner selects the pinned model before prompting and fails closed when selection is unsupported', async () => {
+  const { runClaudeCodePlanner } = await import('../dist/claude-planner.js');
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-planner-model-'));
+  await writeFile(join(cwd, 'package.json'), '{"name":"planner-workspace"}\n');
+  const plan = {
+    specification: '# Plan\n\n## Goal\n\nDo the planned work.\n\n## Scope\n\nScoped.\n\n## Verification\n\nVerified.',
+    acceptanceCriteria: ['A validated plan is stored'],
+    subtasks: [{ id: 'implement', files: ['src/feature.ts'] }],
+    intendedFiles: ['src/feature.ts'],
+  };
+  const result = await runClaudeCodePlanner({
+    command: process.execPath,
+    args: [fixture, 'planner', '/dev/null', 'unused-file', 'fake-planner', JSON.stringify(plan)],
+    cwd,
+    env: { ...process.env },
+    jiraKey: 'PILOT-11',
+    prompt: 'Produce the exact JSON plan.',
+    model: 'Opus',
+  });
+  assert.deepEqual(result.output, plan);
+
+  await assert.rejects(() => runClaudeCodePlanner({
+    command: process.execPath,
+    args: [fixture, 'limited'],
+    cwd,
+    env: { ...process.env },
+    jiraKey: 'PILOT-11',
+    prompt: 'Produce the exact JSON plan.',
+    model: 'Opus',
+  }), /rejected ACP model selection/);
+});
+
+test('ACP implementer selects the pinned model before prompting and fails closed when selection is unsupported', async () => {
+  const { runClaudeCodeImplementer } = await import('../dist/claude-implementer.js');
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-implementer-model-'));
+  const result = await runClaudeCodeImplementer({
+    command: process.execPath,
+    args: [fixture, 'implementer'],
+    cwd,
+    env: { ...process.env },
+    writeScope: ['src/feature.ts'],
+    prompts: [{ phase: 'red', text: 'Run the red TDD phase.' }],
+    model: 'Sonnet',
+  });
+  assert.equal(result.phases.length, 1);
+  assert.equal(result.phases[0].phase, 'red');
+
+  await assert.rejects(() => runClaudeCodeImplementer({
+    command: process.execPath,
+    args: [fixture, 'limited'],
+    cwd,
+    env: { ...process.env },
+    writeScope: ['src/feature.ts'],
+    prompts: [{ phase: 'red', text: 'Run the red TDD phase.' }],
+    model: 'Sonnet',
+  }), /rejected ACP model selection/);
+});
+
+test('ACP model confirmation is exact for Codex and canonical for Claude family aliases', async () => {
+  const { ensureAcpModelSelection } = await import('../dist/acp-model-selection.js');
+  const client = {
+    async request() {
+      return { configOptions: [{ id: 'model', currentValue: 'gpt-5.1-codex-max' }] };
+    },
+  };
+  const created = { configOptions: [{ id: 'model', currentValue: 'gpt-5.1-codex-max' }] };
+  await assert.doesNotThrow(() => ensureAcpModelSelection(client, created, {
+    sessionId: 'session',
+    model: 'gpt-5.1-codex',
+    modelSelectionMode: 'family',
+    role: 'implementer',
+  }));
+  await assert.rejects(() => ensureAcpModelSelection(client, created, {
+    sessionId: 'session',
+    model: 'gpt-5.1-codex',
+    modelSelectionMode: 'exact',
+    role: 'implementer',
+  }), /did not confirm/);
+  await assert.rejects(() => ensureAcpModelSelection(client, created, {
+    sessionId: 'session',
+    model: 'gpt-5.1-codex',
+    role: 'implementer',
+  }), /did not confirm/);
+});

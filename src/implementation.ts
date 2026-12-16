@@ -21,6 +21,10 @@ export interface ImplementationAcpConfig {
   command: string;
   args?: string[];
   env: NodeJS.ProcessEnv;
+  model?: string;
+  modelConfigId?: string;
+  modelSelectionMode?: 'exact' | 'family';
+  modelProvider?: string;
 }
 
 export interface ImplementationGitHubConfig {
@@ -718,7 +722,7 @@ function pullRequestBody(input: NativeImplementationInput, state: {
     return `- ${label}: ${item.status}; evidence sha256 ${item.evidenceSha256 ?? 'unavailable'}${item.evidencePath ? ` (${item.evidencePath})` : ''}`;
   };
   return [
-    `Implements ${input.run.jiraKey} with the stored Claude Code plan using native execution.`,
+    `Implements ${input.run.jiraKey} with the stored implementation plan using native execution.`,
     '',
     '## Evidence',
     ...(implementation ? [`- Implementation evidence: ${implementation}`] : []),
@@ -772,8 +776,9 @@ export async function runNativeImplementation(
   options: NativeImplementationOptions = {},
 ): Promise<NativeImplementationResult> {
   const permitted = input.task?.project?.permittedProviders;
-  if (permitted && !permitted.some((provider) => provider.trim().toLowerCase() === 'anthropic')) {
-    throw new ImplementationError('The project does not permit anthropic for Claude Code implementation', 'ImplementerProviderNotPermitted');
+  const implementerProvider = input.acp.modelProvider ?? 'anthropic';
+  if (permitted && !permitted.some((provider) => provider.trim().toLowerCase() === implementerProvider.toLowerCase())) {
+    throw new ImplementationError(`The project does not permit ${implementerProvider} for pinned implementation`, 'ImplementerProviderNotPermitted');
   }
   const now = options.now?.() ?? new Date();
   const branch = input.resume?.branch ?? implementationBranch(input.run.jiraKey, input.run.run);
@@ -823,6 +828,9 @@ export async function runNativeImplementation(
       args: input.acp.args,
       cwd: workspace,
       env: input.acp.env,
+      model: input.acp.model,
+      modelConfigId: input.acp.modelConfigId,
+      modelSelectionMode: input.acp.modelSelectionMode,
       writeScope: input.plan.plan.intendedFiles,
       prompts: pendingPrompts,
       cancellationSignal: input.cancellationSignal,

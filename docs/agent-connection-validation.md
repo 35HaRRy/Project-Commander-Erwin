@@ -69,12 +69,13 @@ The command prints the same JSON it atomically saves. Exit `0` means every conne
 Each connection receives a `validationId`, `validatedAt`, `status`, capability summary, sample-session summary, unavailable reasons, and a correlated log. The sample exercises:
 
 1. ACP `initialize` and, when advertised, the optional read-only `auth/status` method; absence or method-not-found is recorded as unsupported.
-2. `session/new` in the harmless workspace.
-3. A short `session/prompt`, designed to request one harmless `printf` command through the agent's normal tool flow, and streamed `session/update` notifications.
-4. `session/request_permission` handling. The validator rejects permission requests for the harmless validation rather than allowing tool execution; an agent already configured to auto-approve may execute only that harmless `printf` command.
-5. `usage_update` capture for session token and cost visibility when the agent provides it. This is `sessionUsage`, not provider quota: ACP v1 does not expose remaining five-hour or weekly account quota, so `quota` is recorded as unsupported and ADR-0009's own-counter fallback applies.
-6. `session/close` when advertised, followed by stdin shutdown and an unforced exit code `0` where possible.
-7. Heartbeats around long-running ACP requests.
+2. `session/new` in the harmless workspace, including sanitized model inventory evidence when the agent exposes the `model` session config option.
+3. `session/set_config_option` for the current model when that inventory exists; acceptance marks session model selection verified, while absence or rejection leaves the account connected but excludes it from executable agent-assignment rows.
+4. A short `session/prompt`, designed to request one harmless `printf` command through the agent's normal tool flow, and streamed `session/update` notifications.
+5. `session/request_permission` handling. The validator rejects permission requests for the harmless validation rather than allowing tool execution; an agent already configured to auto-approve may execute only that harmless `printf` command.
+6. `usage_update` capture for session token and cost visibility when the agent provides it. This is `sessionUsage`, not provider quota: ACP v1 does not expose remaining five-hour or weekly account quota, so `quota` is recorded as unsupported and ADR-0009's own-counter fallback applies.
+7. `session/close` when advertised, followed by stdin shutdown and an unforced exit code `0` where possible.
+8. Heartbeats around long-running ACP requests.
 
 A connection is `available` when billing is explicit and respected, authentication and the sample session succeed, streaming and permission handling are observed, the turn completes with `end_turn`, and shutdown is clean. Optional capability limitations are still usable but visible in the dated record: for example missing `session/close`, missing `usage_update`, or no `auth/status` advertisement on a paid-API connection. Hard validation failures make the connection `unavailable`: for example missing subscription automation terms, an unconfirmed subscription billing source, an active API credential despite subscription billing, missing paid-API opt-in, unauthenticated accounts, an account without access to the sample operation or model, no observed permission request, an incomplete sample turn, protocol mismatch, or a command that cannot start.
 

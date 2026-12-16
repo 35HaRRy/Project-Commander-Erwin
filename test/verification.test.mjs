@@ -421,6 +421,34 @@ function runIdentity() {
   };
 }
 
+function implementerPinRow() {
+  return {
+    role: 'implementer',
+    agent: 'claude-code',
+    model: 'Sonnet',
+    account_alias: 'implementer@example.test',
+    model_provider: 'anthropic',
+    account_id: crypto.randomUUID(),
+    provider: 'claude-code',
+    connection_state: 'available',
+    validation_status: 'available',
+    billing: { choice: 'subscription' },
+    connection_config: {},
+    capabilities: {
+      authentication: { status: 'verified' },
+      acp: {
+        protocolVersion: 1,
+        modelSelection: 'verified',
+        availableModels: [{ value: 'Opus', name: 'Opus' }, { value: 'Sonnet', name: 'Sonnet' }],
+      },
+    },
+    validation_sample: { sessionCreated: true, modelSelectionVerified: true },
+    decision_key: 'implementer-claude-sonnet',
+    tier: 'mid',
+    execution: { protocol: 'acp', modelConfigId: 'model' },
+  };
+}
+
 test('a resumed terminal simulated verification still completes its timeline outcome idempotently', async () => {
   const { createVerificationActivities } = await import('../dist/verification-activities.js');
   const run = runIdentity();
@@ -468,6 +496,9 @@ test('a transient native CI error is retried without first writing a terminal ti
       const text = String(sql);
       queries.push({ sql: text, values });
       if (text.includes('FROM implementation_runs')) return { rows: [implementationRow], rowCount: 1 };
+      if (text.includes('FROM run_agent_assignment_pins')) {
+        return { rows: [implementerPinRow()], rowCount: 1 };
+      }
       if (text.includes('INSERT INTO verification_runs')) {
         verificationStoredRow = {
           workflow_id: values[2],
@@ -567,6 +598,7 @@ test('terminal native verification is reused only while the PR head is unchanged
       async query(sql, values = []) {
         const text = String(sql);
         if (text.includes('FROM implementation_runs')) return { rows: [implementationRow], rowCount: 1 };
+        if (text.includes('FROM run_agent_assignment_pins')) return { rows: [implementerPinRow()], rowCount: 1 };
         if (text.includes('INSERT INTO verification_runs')) {
           saves += 1;
           verificationStoredRow = {
@@ -690,6 +722,7 @@ test('an in-progress native verification retry preserves completed correction ro
     async query(sql, values = []) {
       const text = String(sql);
       if (text.includes('FROM implementation_runs')) return { rows: [implementationRow], rowCount: 1 };
+      if (text.includes('FROM run_agent_assignment_pins')) return { rows: [implementerPinRow()], rowCount: 1 };
       if (text.includes('INSERT INTO verification_runs')) {
         verificationStoredRow = {
           ...verificationStoredRow,

@@ -20,13 +20,14 @@ async function main() {
     const attempts = events.filter((event) => event.activityTaskStartedEventAttributes)
       .map((event) => event.activityTaskStartedEventAttributes?.attempt);
     const implementIndex = steps.indexOf('implement');
-    assert.equal(attempts.length, steps.length * 3 + 1);
-    assert.deepEqual(attempts, steps.flatMap((step, index) => {
+    const pinOffset = attempts.length === steps.length * 3 + 2 ? 1 : 0;
+    assert.equal(attempts.length, steps.length * 3 + 1 + pinOffset);
+    assert.deepEqual(attempts.slice(pinOffset), steps.flatMap((step, index) => {
       if (index === implementIndex) return [1, 2, 1];
       return step === 'plan' ? [1, 1, 1, 1] : [1, 1, 1];
     }));
     await Worker.runReplayHistory({ workflowsPath: require.resolve('./workflows') }, history, workflowId);
-    console.log(`Temporal history replay passed for ${workflowId} (${executionId}); implement succeeded on attempt ${attempts[implementIndex * 3 + 1]}`);
+    console.log(`Temporal history replay passed for ${workflowId} (${executionId}); implement succeeded on attempt ${attempts[pinOffset + implementIndex * 3 + 1]}`);
   } finally {
     await connection.close();
   }

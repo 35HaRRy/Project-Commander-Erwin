@@ -111,6 +111,14 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
     }
   });
   compose('up', '-d', '--wait');
+  for (const target of ['/tmp/claude-agent-acp', '/tmp/codex-acp']) {
+    compose('cp', 'test/fixtures/fake-acp-agent.mjs', `api:${target}`);
+    compose('cp', 'test/fixtures/fake-acp-agent.mjs', `worker:${target}`);
+  }
+  execFileSync(process.execPath, ['test/fixtures/bootstrap-test-accounts.mjs'], {
+    env: { ...env, PC_ERWIN_TEST_API_URL: api, PC_ERWIN_TEST_SKIP_COPY: '1' },
+    stdio: ['ignore', 'inherit', 'inherit'],
+  });
   await installWorkflows(dir);
   const identity = await start(1);
   const { deliveries } = await until(() => json(fake), (state) => state.deliveries.length >= 2);

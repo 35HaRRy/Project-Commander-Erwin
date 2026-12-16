@@ -1,6 +1,7 @@
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
+import { ensureAcpModelSelection } from './acp-model-selection.js';
 import { plannerWriteScope, taskPlanArtifactContents, validatePlannerOutput, type TaskPlan } from './planner';
 
 export class PlannerCancelledError extends Error {
@@ -21,6 +22,9 @@ export interface ClaudeCodePlannerOptions {
   env: NodeJS.ProcessEnv;
   jiraKey: string;
   prompt: string;
+  model?: string;
+  modelConfigId?: string;
+  modelSelectionMode?: 'exact' | 'family';
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
 }
@@ -184,11 +188,27 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
     }, options.timeoutMs ?? 60_000);
     const capabilities = isObject(initialized) && isObject(initialized.agentCapabilities) ? initialized.agentCapabilities : {};
     closeSupported = isObject(capabilities.sessionCapabilities) && capabilities.sessionCapabilities.close !== undefined;
-    const created = await client.request('session/new', { cwd: options.cwd, mcpServers: [] }, options.timeoutMs ?? 60_000);
+    const initialModelSelectionSupported = isObject(capabilities.sessionCapabilities) && isObject(capabilities.sessionCapabilities.options);
+    const modelConfigId = options.modelConfigId ?? 'model';
+    const created = await client.request('session/new', {
+      cwd: options.cwd,
+      mcpServers: [],
+      ...(options.model && initialModelSelectionSupported
+        ? { configOptions: [{ configId: modelConfigId, value: options.model }] }
+        : {}),
+    }, options.timeoutMs ?? 60_000);
     if (!isObject(created) || typeof created.sessionId !== 'string' || !created.sessionId) {
       throw new Error('Claude Code planner did not return an ACP session id.');
     }
     sessionId = created.sessionId;
+    await ensureAcpModelSelection(client, created, {
+      sessionId,
+      model: options.model,
+      modelConfigId,
+      modelSelectionMode: options.modelSelectionMode,
+      role: 'planner',
+      timeoutMs: options.timeoutMs,
+    });
     const prompt = await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: options.prompt }],

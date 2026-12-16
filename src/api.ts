@@ -24,6 +24,8 @@ import { pgAcceptanceTestStore } from './test-writer-store';
 import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-api';
 import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
+import { registerAgentAssignments } from './agent-assignment-api';
+import { validateRunAgentAssignments } from './agent-assignment-store';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -174,6 +176,7 @@ async function main() {
   const verificationStore = pgVerificationStore(pool);
   const acceptanceTestStore = pgAcceptanceTestStore(pool);
   const taskSchedulerStore = pgTaskSchedulerStore(pool);
+  await app.register(registerAgentAssignments, { pool });
 
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
@@ -284,6 +287,9 @@ async function main() {
       pool.query('SELECT 1 FROM task_scheduler_config LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_jira_blockers LIMIT 0'),
       pool.query('SELECT 1 FROM task_scheduler_events LIMIT 0'),
+      pool.query('SELECT 1 FROM agent_assignment_versions LIMIT 0'),
+      pool.query('SELECT 1 FROM agent_assignment_decision_options LIMIT 0'),
+      pool.query('SELECT 1 FROM run_agent_assignment_pins LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
       ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
       ...(SLACK_SIGNING_SECRET ? [pool.query('SELECT 1 FROM human_decisions LIMIT 0')] : []),
@@ -532,6 +538,14 @@ async function main() {
     const workflowId = workflowIdFor(input);
     let executionId = await findRecordedExecution(pool, input, workflowId);
     if (!executionId) {
+      const assignmentPreflight = await validateRunAgentAssignments(pool, input);
+      if (assignmentPreflight.validation.status === 'invalid') {
+        return reply.code(422).send({
+          message: 'Agent assignments are not executable from the assignment decision table',
+          setup: { action: 'connect-subscription-accounts' },
+          validation: assignmentPreflight.validation,
+        });
+      }
       await cancellationStore.registerLeadDispatch({ jiraKey: input.jiraKey, run: input.run, workflowId });
       let handle;
       try {

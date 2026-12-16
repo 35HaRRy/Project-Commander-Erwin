@@ -43,6 +43,7 @@ Development follows a vertical-slice principle: **start with a single task, end-
 - [Acceptance Test writer](docs/acceptance-test-writer.md) — exact-revision approval, scoped independent tests, immutable failing evidence and risk-only lifecycle ordering.
 - [Native implementation pilot](docs/native-implementation.md) — red/green TDD checkpoints, role permissions, dependency approval, budget settlement and traceable PR evidence.
 - [CI verification loop](docs/verification-loop.md) — stale-result filtering, transient retries, same-Run correction handoffs, effort escalation and three-round Blocked evidence.
+- [Resolve agent assignments](docs/agent-assignments.md) — executable decision-table assignments, project inheritance, verified PR approval, Run pinning and pinned agent execution.
 - [Project Brief](docs/PC%20Erwin.md) — full scope, architecture, task lifecycle, roles, routing, budget, memory, and operations.
 - [Architecture Decision Records (ADRs)](docs/architecture/) — rationale behind key system design decisions.
 - [Detailed Roadmap (TR)](docs/02-pc-erwin-yol-haritasi.md) — phase-by-phase breakdown, exit criteria, and estimated timeline.

@@ -231,7 +231,7 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
       labels: ['risk'],
       workType: 'documentation',
       affectedPaths: ['src/payments/webhook.ts', '.env.production'],
-      project: { confidential: true, permittedProviders: ['opencode', 'sol'] },
+      project: { confidential: true, permittedProviders: ['anthropic', 'openai'] },
     },
     plan: { subtasks: [{ id: 's1', files: ['src/payments/webhook.ts'] }] },
   });
@@ -256,8 +256,8 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
   assert.ok(initial.outcome.risk.matchedTriggers.some((t) => t.id === 'payments'));
   assert.ok(initial.outcome.risk.matchedTriggers.some((t) => t.id === 'secret-files'));
   assert.equal(initial.outcome.routing.requestedTier, 'cheap');
-  assert.equal(initial.outcome.routing.tier, 'mid');
-  assert.equal(initial.outcome.routing.model, 'Sol');
+  assert.equal(initial.outcome.routing.tier, 'cheap');
+  assert.equal(initial.outcome.routing.model, 'Haiku');
   assert.equal(reassessed.decisionPoint, 'execution-mode-reassessment');
   assert.equal(reassessed.outcome.mode, 'subagent-driven');
 

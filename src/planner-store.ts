@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import type { AgentProvider } from './acp-validation.js';
 import type { RunIdentity, RunKey } from './contracts';
 import {
   assertPlanUsesStandards,
@@ -18,7 +19,7 @@ export interface PlanClarityRecord {
 
 export interface SaveTaskPlanInput {
   plan: unknown;
-  plannerAgent: 'claude-code';
+  plannerAgent: AgentProvider;
   plannerMode: 'acp' | 'simulated';
   appliedStandards: PlanningStandards;
   clarity: PlanClarityRecord;
@@ -58,7 +59,7 @@ function normalizeInput(run: RunIdentity, input: SaveTaskPlanInput): TaskPlanRec
 interface PlanRow {
   workflowId: string;
   executionId: string;
-  plannerAgent: 'claude-code';
+  plannerAgent: AgentProvider;
   plannerMode: 'acp' | 'simulated';
   planSha256: string;
   plan: unknown;

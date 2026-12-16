@@ -20,20 +20,25 @@ import {
   type PostMergeDeployment,
   type PostMergeRecord,
   type TimelineMetricEvent,
+  type HumanWaitMetricRecord,
 } from './post-merge';
 import { pgPostMergeStore, type PostMergeStore } from './post-merge-store';
+import { validJiraBaseUrl } from './post-merge-config';
 import {
   githubPostMergeProvider,
   jiraPostMergeClient,
   type JiraPostMergeClient,
   type JiraPostMergeConfig,
   type PostMergeGitHubProvider,
+  type FetchLike,
 } from './github-post-merge';
 
 export interface PostMergeActivityConfig {
   github?: ImplementationGitHubConfig;
-  jira?: JiraPostMergeConfig;
+  jira?: Omit<JiraPostMergeConfig, 'baseUrl'> & { baseUrl?: string };
   evidenceBaseUrl?: string;
+  readPilot?: (run?: RunIdentity) => Promise<unknown>;
+  jiraFetch?: FetchLike;
 }
 
 export type CompletePostMergeResult =
@@ -53,8 +58,11 @@ export interface PostMergeActivityOptions {
   agentTaskProposalStore?: Pick<AgentTaskProposalStore, 'list'>;
   provider?: PostMergeGitHubProvider;
   jira?: JiraPostMergeClient;
+  jiraFetch?: FetchLike;
   readTimeline?: (run: RunKey) => Promise<TimelineMetricEvent[]>;
   readBudgetReservations?: (run: RunKey) => Promise<BudgetMetricReservation[]>;
+  readReadyAt?: (run: RunKey, intakeStartedAt?: string) => Promise<string | null>;
+  readHumanWaits?: (run: RunIdentity) => Promise<HumanWaitMetricRecord[]>;
   sleep?: (milliseconds: number) => Promise<void>;
   now?: () => Date;
   maxDeploymentPolls?: number;
@@ -95,6 +103,9 @@ export function createPostMergeActivities(
   const prApprovalStore = options.prApprovalStore ?? (pool ? pgPrApprovalStore(pool) : null);
   const agentTaskProposalStore = options.agentTaskProposalStore ?? (pool ? pgAgentTaskProposalStore(pool) : null);
   const provider = options.provider ?? (config.github ? githubPostMergeProvider(config.github) : null);
+  const staticJira = options.jira ?? (config.jira?.baseUrl
+    ? jiraPostMergeClient({ ...config.jira, baseUrl: config.jira.baseUrl }, options.jiraFetch ?? config.jiraFetch)
+    : null);
   const recordEvents = options.recordEvents ?? pool !== null;
   const now = options.now ?? (() => new Date());
   const maxDeploymentPolls = options.maxDeploymentPolls ?? 2_880;
@@ -104,6 +115,31 @@ export function createPostMergeActivities(
     if (context) return activitySleep(milliseconds);
     await new Promise((resolve) => setTimeout(resolve, milliseconds));
   });
+
+
+  async function jiraForRun(run: RunIdentity): Promise<JiraPostMergeClient | null> {
+    if (staticJira) return staticJira;
+    if (!config.jira || !config.readPilot) return null;
+    const record = await config.readPilot(run) as {
+      version?: number;
+      project?: { jira?: { baseUrl?: unknown; projectKey?: unknown; cloudId?: unknown } };
+      readiness?: { canAcceptWork?: boolean };
+    } | null;
+    const pilot = record?.project?.jira;
+    const projectKey = run.jiraKey.split('-')[0];
+    if (record?.version !== 1 || record.readiness?.canAcceptWork !== true
+      || typeof pilot?.baseUrl !== 'string' || pilot.projectKey !== projectKey) return null;
+    const cloudId = pilot.cloudId === null ? undefined : pilot.cloudId ?? config.jira.cloudId;
+    if (cloudId !== undefined && (typeof cloudId !== 'string'
+      || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(cloudId))) {
+      throw ApplicationFailure.nonRetryable('The admitted project has an invalid Jira cloud ID', 'JiraProjectConfigurationInvalid');
+    }
+    return jiraPostMergeClient({
+      baseUrl: validJiraBaseUrl(pilot.baseUrl),
+      authorization: config.jira.authorization,
+      ...(cloudId ? { cloudId } : {}),
+    }, options.jiraFetch ?? config.jiraFetch);
+  }
 
   async function timeline(run: RunKey): Promise<TimelineMetricEvent[]> {
     if (options.readTimeline) return options.readTimeline(run);
@@ -121,6 +157,51 @@ export function createPostMergeActivities(
       [run.jiraKey, run.run],
     );
     return rows.map((row) => ({ actualCostMicros: row.actual_cost_micros === null ? null : Number(row.actual_cost_micros) }));
+  }
+
+
+  async function readyAt(run: RunKey, intakeStartedAt?: string): Promise<string | null> {
+    if (options.readReadyAt) return options.readReadyAt(run, intakeStartedAt);
+    if (!pool) return null;
+    const scheduled = await pool.query<{ ready_at: Date | string }>(
+      `SELECT ready_at FROM task_scheduler_tasks WHERE jira_key = $1 AND run = $2`,
+      [run.jiraKey, run.run],
+    );
+    if (scheduled.rows[0]?.ready_at) return new Date(scheduled.rows[0].ready_at).toISOString();
+    if (!intakeStartedAt) return null;
+    const readyEvents = await pool.query<{ ready_at: string }>(
+      `SELECT detail->>'occurredAt' AS ready_at
+       FROM task_scheduler_events
+       WHERE event = 'jira-blocker-updated'
+         AND detail->>'jiraKey' = $1
+         AND detail->>'status' = 'ready'
+         AND (detail->>'occurredAt')::timestamptz <= $2::timestamptz
+       ORDER BY (detail->>'occurredAt')::timestamptz DESC
+       LIMIT 1`,
+      [run.jiraKey, intakeStartedAt],
+    );
+    const value = readyEvents.rows[0]?.ready_at;
+    return value ? new Date(value).toISOString() : null;
+  }
+
+  async function humanWaits(run: RunIdentity): Promise<HumanWaitMetricRecord[]> {
+    if (options.readHumanWaits) return options.readHumanWaits(run);
+    if (!pool) return [];
+    const { rows } = await pool.query<{ requested_at: Date | string; decided_at: Date | string }>(
+      `SELECT request.requested_at, decision.decided_at
+       FROM human_decision_requests request
+       JOIN human_decisions decision
+         ON decision.execution_id = request.execution_id
+        AND decision.gate = request.gate
+        AND decision.revision = request.revision
+        AND decision.decision_round = request.decision_round
+       WHERE request.jira_key = $1 AND request.run = $2 AND request.execution_id = $3`,
+      [run.jiraKey, run.run, run.executionId],
+    );
+    return rows.map((row) => ({
+      requestedAt: new Date(row.requested_at).toISOString(),
+      decidedAt: new Date(row.decided_at).toISOString(),
+    }));
   }
 
   function confirmedEvent(
@@ -150,7 +231,24 @@ export function createPostMergeActivities(
     };
   }
 
-  async function terminalDeployment(required: boolean, mergeCommitSha: string | null): Promise<PostMergeDeployment> {
+  async function configuredDeploymentTarget(run: RunIdentity): Promise<string | undefined> {
+    if (!config.readPilot) return undefined;
+    const record = await config.readPilot(run) as {
+      project?: {
+        jira?: { projectKey?: unknown };
+        deploy?: { enabled?: unknown; target?: unknown };
+      };
+    } | null;
+    if (record?.project?.jira?.projectKey !== run.jiraKey.split('-')[0]) return undefined;
+    const deploy = record.project.deploy;
+    if (deploy?.enabled !== true) return undefined;
+    if (typeof deploy.target !== 'string' || !deploy.target.trim() || deploy.target.length > 200) {
+      throw ApplicationFailure.nonRetryable('The admitted project deployment target is invalid', 'PostMergeDeploymentTargetInvalid');
+    }
+    return deploy.target.trim();
+  }
+
+  async function terminalDeployment(required: boolean, mergeCommitSha: string | null, target?: string): Promise<PostMergeDeployment> {
     if (!required) {
       return { required: false, status: 'skipped', detail: 'No deploy label; deployment is not required', url: null };
     }
@@ -161,7 +259,7 @@ export function createPostMergeActivities(
     const context = currentActivityContext();
     for (let poll = 0; poll < maxDeploymentPolls; poll += 1) {
       context?.heartbeat('Waiting for the post-merge deployment result');
-      const observed = await provider.deploymentForSha(mergeCommitSha);
+      const observed = await provider.deploymentForSha(mergeCommitSha, target);
       if (observed.state === 'success') {
         return { required: true, status: 'succeeded', detail: observed.detail.slice(0, 1_000), url: observed.url };
       }
@@ -204,11 +302,15 @@ export function createPostMergeActivities(
       }
 
       const deployRequired = includesDeployLabel(task);
-      const deployment = await terminalDeployment(deployRequired, ingestion.mergeEvent.mergeCommitSha);
+      const deploymentTarget = deployRequired ? await configuredDeploymentTarget(run) : undefined;
+      const deployment = await terminalDeployment(deployRequired, ingestion.mergeEvent.mergeCommitSha, deploymentTarget);
       const outcome = deployment.status === 'failed' ? 'failed' : 'merged';
       const changedFiles = await provider.listChangedFiles(mergeRecord.target);
-      const [timelineRows, reservations, verification, independentReview, prApproval, proposals] = await Promise.all([
-        timeline(run),
+      const timelineRows = await timeline(run);
+      const intakeStartedAt = timelineRows.find((event) => event.step === 'intake' && event.outcome === 'started')?.occurredAt;
+      const [mergeReadyAt, decisionWaits, reservations, verification, independentReview, prApproval, proposals] = await Promise.all([
+        readyAt(run, intakeStartedAt),
+        humanWaits(run),
         budgetReservations(run),
         verificationStore?.read(run) ?? Promise.resolve(null),
         independentReviewStore?.read(run) ?? Promise.resolve(null),
@@ -217,10 +319,12 @@ export function createPostMergeActivities(
       ]);
       const metrics = buildPostMergeMetrics({
         mergeEvent: ingestion.mergeEvent,
+        readyAt: mergeReadyAt,
         timeline: timelineRows,
         verification,
         independentReview,
         prApproval,
+        humanWaits: decisionWaits,
         budgetReservations: reservations,
         changedFiles,
         deployment,
@@ -269,7 +373,7 @@ export function createPostMergeActivities(
     }
   }
 
-  function activitiesWith(jira: JiraPostMergeClient | undefined) {
+  function activitiesWith(jira?: JiraPostMergeClient) {
     async function close(run: RunIdentity, index: number): Promise<CloseMergedRunResult> {
       const existing = await postMergeStore.read(run);
       if (!existing || !['summarized', 'closing', 'closed'].includes(existing.status)) {
@@ -280,18 +384,20 @@ export function createPostMergeActivities(
         if (pool && recordEvents) await recordOutcome(pool, run, index, 'succeeded', 'Duplicate close reused the confirmed Jira synchronization', false);
         return { status: 'closed', duplicate: true, detail: 'Duplicate close reused the confirmed Jira synchronization', record: existing };
       }
-      if (!jira) {
+      const closeJira = jira ?? await jiraForRun(run);
+      if (!closeJira) {
         throw ApplicationFailure.nonRetryable('Jira post-merge close is not configured', 'PostMergeJiraUnavailable');
       }
       const attempt = existing.jiraSync.attempts + 1;
-      const closing = await postMergeStore.update(run, (record) => ({
-        ...record,
-        status: 'closing',
-        jiraSync: { ...record.jiraSync, status: 'in-progress', attempts: attempt },
+      const closing = await postMergeStore.beginClose(run, {
+        jiraSync: { ...existing.jiraSync, status: 'in-progress', attempts: attempt },
         detail: `Jira close synchronization attempt ${attempt} started`,
-      }));
+      }, 600_000);
+      if (!closing) {
+        throw new Error('Jira close is already reserved by an overlapping post-merge execution');
+      }
       try {
-        const result = await jira.closeRun({
+        const result = await closeJira.closeRun({
           run,
           outcome: closing.metrics.outcome,
           summary: closing.summary,
@@ -339,5 +445,5 @@ export function createPostMergeActivities(
     };
   }
 
-  return activitiesWith(options.jira ?? (config.jira ? jiraPostMergeClient(config.jira) : undefined));
+  return activitiesWith();
 }

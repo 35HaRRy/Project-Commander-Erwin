@@ -62,7 +62,7 @@ function prApprovalRecord() {
 }
 
 test('post-merge metrics record timing, rounds, files, spend and outcome in the Run summary', async () => {
-  const { buildPostMergeMetrics, renderRunSummary } = await import('../dist/post-merge.js');
+  const { buildPostMergeMetrics, renderRunSummary, retroProposalLinks } = await import('../dist/post-merge.js');
   const metrics = buildPostMergeMetrics({
     mergeEvent: mergeEvent(),
     timeline: [
@@ -115,6 +115,38 @@ test('post-merge metrics record timing, rounds, files, spend and outcome in the 
   assert.match(summary, /docs\/feature\.md/);
   assert.match(summary, /Preserve CI failure evidence/);
   assert.match(summary, /https:\/\/jira\.example\.test\/browse\/DEMO-99/);
+
+  const retroLinks = retroProposalLinks({
+    run,
+    apiBaseUrl: 'https://erwin.example.test',
+    agentTaskProposals: [],
+    metrics,
+  });
+  assert.equal(retroLinks[0].url, 'https://erwin.example.test/runs/DEMO-23/1/agent-task-proposals');
+});
+
+test('post-merge metrics use the recorded Ready time and every durable human decision wait', async () => {
+  const { buildPostMergeMetrics } = await import('../dist/post-merge.js');
+  const metrics = buildPostMergeMetrics({
+    mergeEvent: mergeEvent(),
+    readyAt: '2025-12-31T23:00:00.000Z',
+    timeline: [
+      { step: 'intake', outcome: 'started', occurredAt: '2026-01-01T00:00:00.000Z' },
+    ],
+    humanWaits: [
+      { requestedAt: '2026-01-01T01:00:00.000Z', decidedAt: '2026-01-01T01:30:00.000Z' },
+      { requestedAt: '2026-01-01T08:00:00.000Z', decidedAt: '2026-01-01T08:20:00.000Z' },
+    ],
+    prApproval: prApprovalRecord(),
+    verification: verificationRecord(),
+    independentReview: independentReviewRecord(),
+    budgetReservations: [],
+    changedFiles: [],
+    deployment: { required: false, status: 'skipped', detail: 'No deploy label', url: null },
+    outcome: 'merged',
+  });
+  assert.equal(metrics.leadTimeMs, 46_800_000);
+  assert.equal(metrics.humanWaitMs, 3_000_000);
 });
 
 test('duplicate and delayed confirmed merge events reconcile to one immutable merge identity', async () => {
@@ -210,14 +242,18 @@ function timelineFixture() {
   ];
 }
 
-async function activityFixture({ labels = [], deploymentStates = [], nows = [], maxDeploymentPolls = 2_880, pool = null, confirmedHeadSha = headSha, confirmedMergeCommitSha = mergeCommitSha } = {}) {
+async function activityFixture({
+  labels = [], deploymentStates = [], nows = [], maxDeploymentPolls = 2_880, pool = null,
+  confirmedHeadSha = headSha, confirmedMergeCommitSha = mergeCommitSha, readyAt = null, humanWaits = undefined,
+  deployTarget = undefined,
+} = {}) {
   const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
   const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
   const postMergeStore = inMemoryPostMergeStore();
   const mergeQueueStore = inMemoryMergeQueueStore();
   await mergeQueueStore.save(run, mergedQueueInput());
-  const calls = { confirm: 0, files: 0, deployments: 0, closes: [] };
+  const calls = { confirm: 0, files: 0, deployments: 0, deploymentTargets: [], closes: [] };
   const provider = {
     async confirmMerge(requested) {
       calls.confirm += 1;
@@ -237,8 +273,9 @@ async function activityFixture({ labels = [], deploymentStates = [], nows = [], 
       assert.equal(requested.number, 42);
       return ['src/feature.ts', 'docs/feature.md', 'README.md'];
     },
-    async deploymentForSha(sha) {
+    async deploymentForSha(sha, deploymentTarget) {
       calls.deployments += 1;
+      calls.deploymentTargets.push(deploymentTarget);
       assert.equal(sha, confirmedMergeCommitSha);
       return deploymentStates.shift() ?? { state: 'success', detail: 'Production deployment succeeded', url: 'https://deploy.example.test/1' };
     },
@@ -250,13 +287,27 @@ async function activityFixture({ labels = [], deploymentStates = [], nows = [], 
     },
   };
   const sleeps = [];
-  const activities = createPostMergeActivities(pool, { evidenceBaseUrl: 'https://erwin.example.test' }, {
+  const activities = createPostMergeActivities(pool, {
+    evidenceBaseUrl: 'https://erwin.example.test',
+    ...(deployTarget !== undefined ? {
+      readPilot: async () => ({
+        version: 1,
+        project: {
+          jira: { baseUrl: 'https://pilot.atlassian.net', projectKey: 'DEMO', cloudId: null },
+          deploy: { enabled: true, target: deployTarget },
+        },
+        readiness: { canAcceptWork: true },
+      }),
+    } : {}),
+  }, {
     postMergeStore,
     mergeQueueStore,
     provider,
     jira,
     readTimeline: async () => timelineFixture(),
     readBudgetReservations: async () => [{ actualCostMicros: 125_000 }, { actualCostMicros: 250_000 }],
+    readReadyAt: async () => readyAt,
+    ...(humanWaits !== undefined ? { readHumanWaits: async () => humanWaits } : {}),
     verificationStore: { async read() { return verificationRecord(); } },
     independentReviewStore: { async read() { return independentReviewRecord(); } },
     prApprovalStore: { async read() { return prApprovalRecord(); } },
@@ -268,6 +319,20 @@ async function activityFixture({ labels = [], deploymentStates = [], nows = [], 
   });
   return { activities, postMergeStore, calls, sleeps, labels };
 }
+
+test('the post-merge activity records Ready queue time and all durable human waits', async () => {
+  const fixture = await activityFixture({
+    readyAt: '2025-12-31T23:00:00.000Z',
+    humanWaits: [
+      { requestedAt: '2026-01-01T01:00:00.000Z', decidedAt: '2026-01-01T01:30:00.000Z' },
+      { requestedAt: '2026-01-01T08:00:00.000Z', decidedAt: '2026-01-01T08:20:00.000Z' },
+    ],
+  });
+  const result = await fixture.activities.completePostMerge(run, 10, { labels: [] });
+  assert.equal(result.status, 'summarized');
+  assert.equal(result.record.metrics.leadTimeMs, 46_800_000);
+  assert.equal(result.record.metrics.humanWaitMs, 3_000_000);
+});
 
 test('the post-merge activity records the confirmed merge once and reuses it for delayed duplicate delivery', async () => {
   const fixture = await activityFixture({ nows: [
@@ -295,6 +360,14 @@ test('post-merge evidence uses the confirmed merge commit when GitHub omits it l
   const result = await fixture.activities.completePostMerge(run, 10, { labels: [] });
   assert.equal(result.status, 'summarized');
   assert.equal(result.record.mergeEvent.mergeCommitSha, mergeCommitSha);
+});
+
+test('a deploy-labelled Task waits on the configured deployment target', async () => {
+  const fixture = await activityFixture({ labels: ['deploy'], deployTarget: 'production' });
+  const result = await fixture.activities.completePostMerge(run, 10, { labels: ['deploy'] });
+  assert.equal(result.status, 'summarized');
+  assert.deepEqual(fixture.calls.deploymentTargets, ['production']);
+  assert.match(result.record.deployment.detail, /Production deployment succeeded/);
 });
 
 test('a deploy-labelled Task waits for the terminal deployment result before the summary', async () => {
@@ -436,7 +509,13 @@ test('the GitHub post-merge provider reads the confirmed PR, changed files and d
       }
       if (path === '/api/repos/example/project/pulls/42/files?per_page=100&page=2') return Response.json([]);
       if (path === `/api/repos/example/project/deployments?sha=${mergeCommitSha}&per_page=100`) {
-        return Response.json([{ id: 77, environment: 'production', url: 'https://api.example.test/deployments/77' }]);
+        return Response.json([
+          { id: 76, environment: 'preview', url: 'https://api.example.test/deployments/76' },
+          { id: 77, environment: 'production', url: 'https://api.example.test/deployments/77' },
+        ]);
+      }
+      if (path === '/api/repos/example/project/deployments/76/statuses?per_page=10') {
+        return Response.json([{ state: 'success', description: 'Preview deployed', target_url: 'https://preview.example.test/1' }]);
       }
       if (path === '/api/repos/example/project/deployments/77/statuses?per_page=10') {
         return Response.json([{ state: 'success', description: 'Deployed', target_url: 'https://deploy.example.test/1' }]);
@@ -448,7 +527,7 @@ test('the GitHub post-merge provider reads the confirmed PR, changed files and d
   assert.equal(confirmation.merged, true);
   assert.equal(confirmation.mergeCommitSha, mergeCommitSha);
   assert.deepEqual(await provider.listChangedFiles({ number: 42 }), ['src/feature.ts', 'docs/feature.md']);
-  assert.deepEqual(await provider.deploymentForSha(mergeCommitSha), {
+  assert.deepEqual(await provider.deploymentForSha(mergeCommitSha, 'production'), {
     state: 'success', detail: 'Deployed', url: 'https://deploy.example.test/1',
   });
 });
@@ -528,6 +607,8 @@ test('the workflow and activity registry expose the real post-merge and close pa
   assert.match(workflowSource, /step === 'post-merge'[\s\S]{0,800}completePostMerge\(identity, index, input\.task\)/);
   assert.match(workflowSource, /step === 'close'[\s\S]{0,800}closeMergedRun\(identity, index\)/);
   assert.match(workflowSource, /completePostMerge[\s\S]{0,200}heartbeatTimeout: '2 minutes'/);
+  assert.match(workflowSource, /completePostMerge[\s\S]{0,220}maximumAttempts: 5/);
+  assert.match(workflowSource, /closeMergedRun[\s\S]{0,180}maximumAttempts: 8/);
 });
 
 test('transient deployment and Jira failures do not consume the retryable step outcome', async () => {
@@ -624,4 +705,209 @@ test('simulated fallback does not mark post-merge or close timeline events as re
   assert.equal((await activities.completePostMerge(run, 10, { labels: [] })).status, 'unavailable');
   assert.equal((await activities.closeMergedRun(run, 11)).status, 'unavailable');
   assert.equal(writes.length, 0);
+});
+
+test('human decision requests are recorded once with their exact request time', async () => {
+  const { createActivities } = await import('../dist/activities.js');
+  const writes = [];
+  const activities = createActivities({
+    query: async (sql, values = []) => {
+      writes.push({ sql, values });
+      return { rows: [], rowCount: 1 };
+    },
+  });
+  const request = {
+    gate: 'plan-approval',
+    revision: 'plan-revision-1',
+    decisionRound: 2,
+    reason: 'Approve the risky plan',
+    evidenceUrl: 'https://erwin.example.test/evidence',
+    actions: ['approve', 'reject'],
+  };
+  await activities.recordHumanDecisionRequest(run, request);
+  await activities.recordHumanDecisionRequest(run, request);
+  assert.equal(writes.length, 2);
+  assert.match(writes[0].sql, /INSERT INTO human_decision_requests/);
+  assert.match(writes[0].sql, /ON CONFLICT DO NOTHING/);
+  assert.deepEqual(writes[0].values.slice(0, 6), [run.jiraKey, run.run, run.executionId, 'plan-approval', 'plan-revision-1', 2]);
+});
+
+test('post-merge Jira close resolves the admitted project site when no static JIRA_BASE_URL is configured', async () => {
+  const { postMergeActivityConfig } = await import('../dist/post-merge-config.js');
+  const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
+  const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
+  const pilot = {
+    version: 1,
+    project: { jira: { baseUrl: 'https://project-site.atlassian.net', projectKey: 'DEMO', cloudId: null } },
+    readiness: { canAcceptWork: true },
+  };
+  const config = postMergeActivityConfig({
+    JIRA_EMAIL: 'ops@example.test',
+    JIRA_API_TOKEN: 'synthetic-token',
+    JIRA_PILOT_RECORD: '/fixtures/pilot.json',
+  }, {}, { readPilot: async () => pilot });
+  assert.equal(config.jira.baseUrl, undefined);
+  assert.equal(typeof config.readPilot, 'function');
+
+  const store = inMemoryPostMergeStore();
+  const mergeEventValue = mergeEvent();
+  const saved = await store.save(run, {
+    status: 'summarized',
+    mergeEvent: mergeEventValue,
+    deployment: { required: false, status: 'skipped', detail: 'No deploy label', url: null },
+    metrics: {
+      leadTimeMs: 1, humanWaitMs: 0, ciRounds: 1, ciFailures: 0, reviewRounds: 1,
+      changedFiles: [], spendMicros: 0, outcome: 'merged',
+    },
+    documentationChanges: [],
+    retroProposals: [],
+    links: { summaryUrl: 'https://erwin.example.test/runs/DEMO-23/1/post-merge' },
+    summary: 'Run summary evidence',
+    reportSha256: 'a'.repeat(64),
+    jiraSync: { status: 'pending', attempts: 0, detail: '' },
+    detail: 'ready',
+  });
+  const origins = [];
+  const activities = createPostMergeActivities(null, config, {
+    postMergeStore: store,
+    mergeQueueStore: { async read() { return null; }, async save() { throw new Error('unused'); } },
+    jiraFetch: async (url) => {
+      const requestUrl = new URL(url);
+      origins.push(requestUrl.origin);
+      if (requestUrl.pathname.endsWith('/comment')) {
+        return Response.json({
+          total: 1,
+          comments: [{
+            id: '44',
+            properties: [{ key: 'pc-erwin-post-merge-report', value: { workflowId: run.workflowId } }],
+          }],
+        });
+      }
+      if (requestUrl.pathname.endsWith('/comment/44')) return Response.json({ id: '44' });
+      if (requestUrl.pathname.endsWith(`/issue/${run.jiraKey}`)) {
+        return Response.json({ key: run.jiraKey, fields: { status: { name: 'Done' } } });
+      }
+      assert.fail(`Unexpected dynamic Jira URL ${url}`);
+    },
+  });
+  const closed = await activities.closeMergedRun(run, 11);
+  assert.equal(closed.status, 'closed');
+  assert.deepEqual([...new Set(origins)], ['https://project-site.atlassian.net']);
+  assert.equal((await store.read(run)).summary, saved.summary);
+});
+
+test('permanent GitHub and Jira configuration failures are non-retryable', async () => {
+  const { githubPostMergeProvider, jiraPostMergeClient } = await import('../dist/github-post-merge.js');
+  const github = githubPostMergeProvider({
+    repository: 'example/project',
+    token: 'synthetic-token',
+    apiUrl: 'https://github.example.test/api',
+  }, { fetchFn: async () => Response.json({ message: 'not found' }, { status: 404 }) });
+  const githubError = await github.confirmMerge({ number: 42 }).catch((caught) => caught);
+  assert.equal(githubError.nonRetryable, true);
+  assert.equal(githubError.type, 'GitHubPostMergeRejected');
+
+  const jira = jiraPostMergeClient({
+    baseUrl: 'https://jira.example.test',
+    authorization: 'Basic fixture',
+  }, async (url, options = {}) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/comment')) {
+      return Response.json({
+        total: 1,
+        comments: [{ id: '44', properties: [{ key: 'pc-erwin-post-merge-report', value: { workflowId: run.workflowId } }] }],
+      });
+    }
+    if (path.endsWith('/comment/44')) return Response.json({ id: '44' });
+    if ((options.method ?? 'GET') === 'GET' && path.endsWith(`/issue/${run.jiraKey}`)) {
+      return Response.json({ key: run.jiraKey, fields: { status: { name: 'In Progress' } } });
+    }
+    if (path.endsWith('/transitions')) return Response.json({ transitions: [{ id: '31', to: { name: 'Failed' } }] });
+    assert.fail(`Unexpected Jira fixture request ${url}`);
+  });
+  const jiraError = await jira.closeRun({
+    run,
+    outcome: 'merged',
+    summary: 'summary',
+    summaryUrl: 'https://erwin.example.test/summary',
+    reportSha256: 'c'.repeat(64),
+  }).catch((caught) => caught);
+  assert.equal(jiraError.nonRetryable, true);
+  assert.equal(jiraError.type, 'JiraTransitionUnavailable');
+});
+
+test('close reservation is atomic while an overlapping execution is still active', async () => {
+  const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
+  const store = inMemoryPostMergeStore();
+  await store.save(run, {
+    status: 'summarized',
+    mergeEvent: mergeEvent(),
+    deployment: { required: false, status: 'skipped', detail: 'No deploy label', url: null },
+    metrics: {
+      leadTimeMs: 1, humanWaitMs: 0, ciRounds: 1, ciFailures: 0, reviewRounds: 1,
+      changedFiles: [], spendMicros: 0, outcome: 'merged',
+    },
+    documentationChanges: [],
+    retroProposals: [],
+    links: { summaryUrl: 'https://erwin.example.test/runs/DEMO-23/1/post-merge' },
+    summary: 'Run summary evidence',
+    reportSha256: 'a'.repeat(64),
+    jiraSync: { status: 'pending', attempts: 0, detail: '' },
+    detail: 'ready',
+  });
+  const first = await store.beginClose(run, {
+    jiraSync: { status: 'in-progress', attempts: 1, detail: '' },
+    detail: 'closing',
+  }, 600_000);
+  assert.equal(first.status, 'closing');
+  assert.equal(await store.beginClose(run, {
+    jiraSync: { status: 'in-progress', attempts: 2, detail: '' },
+    detail: 'closing again',
+  }, 600_000), null);
+  const reclaimed = await store.beginClose(run, {
+    jiraSync: { status: 'in-progress', attempts: 2, detail: '' },
+    detail: 'closing again',
+  }, -1);
+  assert.equal(reclaimed.jiraSync.attempts, 2);
+});
+
+test('overlapping close retries cannot both enter the Jira write path', async () => {
+  const fixture = await activityFixture();
+  const completed = await fixture.activities.completePostMerge(run, 10, { labels: [] });
+  assert.equal(completed.status, 'summarized');
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let jiraCalls = 0;
+  const closing = fixture.activities.withJira({
+    async closeRun() {
+      jiraCalls += 1;
+      await gate;
+      return { status: 'closed', transitioned: true, commentId: '88' };
+    },
+  });
+  const first = closing.closeMergedRun(run, 11);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await assert.rejects(closing.closeMergedRun(run, 11), /already reserved|in progress/i);
+  release();
+  assert.equal((await first).status, 'closed');
+  assert.equal(jiraCalls, 1);
+});
+
+test('project admission carries the configured deployment target to post-merge evidence', async () => {
+  const { createProjectAdmissionReader } = await import('../dist/project-intake.js');
+  const reader = createProjectAdmissionReader({
+    query: async () => ({
+      rows: [{
+        lifecycle_status: 'ready',
+        intake_enabled: true,
+        readiness: { canAcceptWork: true, jiraCloudId: null },
+        settings: {
+          jira: { baseUrl: 'https://project-site.atlassian.net', projectKey: 'DEMO' },
+          deploy: { enabled: true, target: 'production' },
+        },
+      }],
+    }),
+  }, async () => null);
+  const record = await reader(run);
+  assert.equal(record.project.deploy.target, 'production');
 });

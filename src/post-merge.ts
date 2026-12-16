@@ -154,12 +154,19 @@ export interface BudgetMetricReservation {
   actualCostMicros: number | null;
 }
 
+export interface HumanWaitMetricRecord {
+  requestedAt?: string | null;
+  decidedAt?: string | null;
+}
+
 export function buildPostMergeMetrics(input: {
   mergeEvent: ConfirmedMergeEvent;
+  readyAt?: string | null;
   timeline: TimelineMetricEvent[];
   verification?: VerificationMetricRecord | null;
   independentReview?: ReviewMetricRecord | null;
   prApproval?: PrApprovalMetricRecord | null;
+  humanWaits?: HumanWaitMetricRecord[];
   budgetReservations?: BudgetMetricReservation[];
   changedFiles: string[];
   deployment: PostMergeDeployment;
@@ -168,17 +175,21 @@ export function buildPostMergeMetrics(input: {
   validateMergeEvent(input.mergeEvent);
   const intakeStart = input.timeline.find((event) => event.step === 'intake' && event.outcome === 'started')?.occurredAt
     ?? input.timeline.map((event) => event.occurredAt).sort()[0];
-  const startedMs = intakeStart ? Date.parse(intakeStart) : Number.NaN;
+  const readyMs = input.readyAt ? Date.parse(input.readyAt) : Number.NaN;
+  if (input.readyAt && !Number.isFinite(readyMs)) throw new Error('Post-merge metrics require a valid Ready timestamp when one is recorded.');
+  const startedMs = input.readyAt ? readyMs : intakeStart ? Date.parse(intakeStart) : Number.NaN;
   const mergedMs = Date.parse(input.mergeEvent.mergedAt);
   if (!Number.isFinite(startedMs) || !Number.isFinite(mergedMs) || mergedMs < startedMs) {
-    throw new Error('Post-merge metrics require an intake/merge timeline ordered before the confirmed merge.');
+    throw new Error('Post-merge metrics require a Ready/intake and merge timeline ordered before the confirmed merge.');
   }
-  const humanWaitMs = (input.prApproval?.rounds ?? []).reduce((sum, round) => {
-    const requested = round.requestedAt ? Date.parse(round.requestedAt) : Number.NaN;
-    const decided = round.decision?.decidedAt ? Date.parse(round.decision.decidedAt) : Number.NaN;
-    if (!Number.isFinite(requested) || !Number.isFinite(decided) || decided < requested) return sum;
-    return sum + decided - requested;
-  }, 0);
+  const waitInterval = (requestedAt: string | null | undefined, decidedAt: string | null | undefined) => {
+    const requested = requestedAt ? Date.parse(requestedAt) : Number.NaN;
+    const decided = decidedAt ? Date.parse(decidedAt) : Number.NaN;
+    return Number.isFinite(requested) && Number.isFinite(decided) && decided >= requested ? decided - requested : 0;
+  };
+  const humanWaitMs = input.humanWaits !== undefined
+    ? input.humanWaits.reduce((sum, wait) => sum + waitInterval(wait.requestedAt, wait.decidedAt), 0)
+    : (input.prApproval?.rounds ?? []).reduce((sum, round) => sum + waitInterval(round.requestedAt, round.decision?.decidedAt), 0);
   const verificationRounds = input.verification?.rounds ?? [];
   const ciRounds = verificationRounds.length || input.verification?.currentRound || 0;
   const ciFailures = verificationRounds.filter((round) => round.assessment?.status === 'failed' || (round.assessment?.failures?.length ?? 0) > 0).length;
@@ -227,7 +238,7 @@ export function retroProposalLinks(input: {
 }): RetroProposalLink[] {
   const base = input.apiBaseUrl?.trim().replace(/\/+$/, '');
   const proposalsUrl = base
-    ? `${base}/runs/${encodeURIComponent(input.run.jiraKey)}/${input.run}/agent-task-proposals`
+    ? `${base}/runs/${encodeURIComponent(input.run.jiraKey)}/${input.run.run}/agent-task-proposals`
     : null;
   const proposals: RetroProposalLink[] = (input.agentTaskProposals ?? []).map((proposal) => ({
     id: `agent-task-proposal:${proposal.fingerprint}`,

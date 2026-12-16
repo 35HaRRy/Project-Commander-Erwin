@@ -24,3 +24,17 @@ CREATE UNIQUE INDEX post_merge_event_once ON post_merge_runs ((merge_event->>'ev
 GRANT SELECT, INSERT ON post_merge_runs TO event_writer;
 GRANT UPDATE (status, jira_sync, detail, updated_at) ON post_merge_runs TO event_writer;
 GRANT SELECT ON post_merge_runs TO control_writer;
+
+CREATE TABLE human_decision_requests (
+    jira_key text NOT NULL,
+    run integer NOT NULL CHECK (run > 0),
+    execution_id uuid NOT NULL,
+    gate text NOT NULL CHECK (length(gate) BETWEEN 1 AND 100),
+    revision text NOT NULL CHECK (length(revision) BETWEEN 1 AND 300),
+    decision_round integer NOT NULL CHECK (decision_round > 0),
+    requested_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (execution_id, gate, revision, decision_round)
+);
+
+GRANT SELECT, INSERT ON human_decision_requests TO event_writer;
+GRANT SELECT ON human_decision_requests TO event_reader;

@@ -3,7 +3,7 @@ import type { AgentProvider } from './acp-validation';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, SimulationBudget, Step } from './contracts';
 import { recordCancellationOutcome, recordOutcome, recordStart, recordUnstartedFailure } from './events';
-import type { DecisionOutcome } from './human-decision';
+import type { DecisionOutcome, DecisionRequest } from './human-decision';
 import { BudgetInputError, costForStep, reservationCostForStep } from './budget';
 import { pgBudgetStore } from './budget-store';
 import { TriageRoutingError } from './triage';
@@ -504,6 +504,20 @@ export function createActivities(
     },
     async finishScheduledRun(run: RunIdentity, leaseToken: string, outcome: SchedulerTerminalOutcome, reason?: string) {
       await pgTaskSchedulerStore(pool).finishLease(run, leaseToken, outcome, reason);
+    },
+    async recordHumanDecisionRequest(run: RunIdentity, request: DecisionRequest) {
+      const decisionRound = request.decisionRound ?? 1;
+      if (!request.gate.trim() || request.gate.length > 100 || !request.revision.trim() || request.revision.length > 300
+        || !Number.isInteger(decisionRound) || decisionRound < 1) {
+        throw ApplicationFailure.nonRetryable('Human decision request evidence is invalid', 'HumanDecisionRequestInvalid');
+      }
+      await pool.query(
+        `INSERT INTO human_decision_requests
+         (jira_key, run, execution_id, gate, revision, decision_round)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT DO NOTHING`,
+        [run.jiraKey, run.run, run.executionId, request.gate, request.revision, decisionRound],
+      );
     },
     async startSimulatedDecision(run: RunIdentity, index: number) {
       await recordStart(pool, run, index, 'human-approval');

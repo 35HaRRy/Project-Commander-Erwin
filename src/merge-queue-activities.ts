@@ -403,7 +403,6 @@ export function createMergeQueueActivities(
           cancellationSignal: activity?.cancellationSignal,
           mergeTargetBranch: {
             branch: github.baseBranch,
-            remote: github.pushRemote,
           },
           resume: {
             branch: implementation.branch,

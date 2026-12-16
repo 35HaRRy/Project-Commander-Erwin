@@ -287,7 +287,7 @@ async function fetchMergeTargetHead(input: NativeImplementationInput): Promise<s
   if (!validGitBranchRef(mergeTarget.branch)) {
     throw new ImplementationError(`The merge target branch ${mergeTarget.branch} is not a safe git branch name.`, 'ImplementationConfigInvalid');
   }
-  const remote = mergeTarget.remote ?? input.github.pushRemote ?? 'origin';
+  const remote = mergeTarget.remote ?? 'origin';
   const ref = mergeTargetRef(input);
   const fetched = await git(resolve(input.repositoryPath), [
     'fetch', '--no-tags', remote, `+refs/heads/${mergeTarget.branch}:${ref}`,

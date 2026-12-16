@@ -589,8 +589,9 @@ test('merge queue correction merges the target branch without treating upstream 
 
   const correction = await runNativeImplementation({
     ...input,
+    github: { ...input.github, pushRemote: 'pushonly' },
     correctionHeadSha: first.commitSha,
-    mergeTargetBranch: { branch: 'master', remote: 'origin' },
+    mergeTargetBranch: { branch: 'master' },
     resume: {
       branch: first.branch,
       baseRef: first.baseRef,

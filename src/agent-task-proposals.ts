@@ -368,7 +368,7 @@ export function createJiraAgentTaskClient(config: {
     }
     if (!response.ok) {
       const message = `Jira request failed (HTTP ${response.status})`;
-      if (uncertainWrite && ([408, 429].includes(response.status) || response.status >= 500)) {
+      if (uncertainWrite && (response.status === 408 || response.status >= 500)) {
         throw new UncertainAgentTaskJiraError(message);
       }
       throw new Error(message);

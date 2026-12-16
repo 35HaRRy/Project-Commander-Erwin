@@ -297,6 +297,31 @@ test('the Jira adapter creates then reconciles an inactive Task through the real
   assert.match(notifications[0].taskUrl, /browse\/DEMO-200/);
 });
 
+test('a rate-limited Jira create stays retryable instead of becoming uncertain', async () => {
+  const { createJiraAgentTaskClient, UncertainAgentTaskJiraError } = await import('../dist/agent-task-proposals.js');
+  const client = createJiraAgentTaskClient({
+    baseUrl: 'https://jira.example.test',
+    projectKey: 'DEMO',
+    authorization: 'Basic fixture',
+    runField: 'customfield_10001',
+    send: async () => new Response('rate limited', { status: 429 }),
+  });
+
+  await assert.rejects(
+    client.createProposal({
+      fingerprint: 'a'.repeat(64),
+      title: 'Split catalog migration',
+      summary: 'The catalog migration exceeds the current scope.',
+      labels: ['disengaged'],
+    }),
+    (error) => {
+      assert.equal(error instanceof UncertainAgentTaskJiraError, false);
+      assert.match(error.message, /HTTP 429/);
+      return true;
+    },
+  );
+});
+
 test('non-blocking independent review findings become review follow-up proposals only', async () => {
   const { reviewFollowUpProposals } = await import('../dist/agent-task-proposals.js');
   const review = {

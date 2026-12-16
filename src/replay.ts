@@ -17,8 +17,20 @@ async function main() {
     ]);
     const history = await resumed.fetchHistory();
     const events = history.events ?? [];
-    const attempts = events.filter((event) => event.activityTaskStartedEventAttributes)
-      .map((event) => event.activityTaskStartedEventAttributes?.attempt);
+    const activityTypes = new Map(
+      events.filter((event) => event.activityTaskScheduledEventAttributes)
+        .map((event) => [event.eventId?.toString(), event.activityTaskScheduledEventAttributes?.activityType?.name ?? '']),
+    );
+    const activities = events.filter((event) => event.activityTaskStartedEventAttributes)
+      .map((event) => ({
+        attempt: event.activityTaskStartedEventAttributes?.attempt,
+        type: activityTypes.get(event.activityTaskStartedEventAttributes?.scheduledEventId?.toString()) ?? '',
+      }));
+    const postMergeProbes = activities.filter(({ type }) => ['completePostMerge', 'closeMergedRun'].includes(type));
+    assert.deepEqual(postMergeProbes.map(({ type }) => type), ['completePostMerge', 'closeMergedRun']);
+    assert.ok(postMergeProbes.every(({ attempt }) => attempt === 1));
+    const stepActivities = activities.filter(({ type }) => !['completePostMerge', 'closeMergedRun'].includes(type));
+    const attempts = stepActivities.map(({ attempt }) => attempt);
     const implementIndex = steps.indexOf('implement');
     const pinOffset = attempts.length === steps.length * 3 + 2 ? 1 : 0;
     assert.equal(attempts.length, steps.length * 3 + 1 + pinOffset);

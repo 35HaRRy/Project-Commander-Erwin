@@ -1,8 +1,8 @@
 export interface SubagentPlanSubtask {
   id: string;
-  files?: string[];
+  files?: readonly string[];
   module?: string | null;
-  dependsOn?: string[];
+  dependsOn?: readonly string[];
   needsSeparateContext?: boolean;
 }
 

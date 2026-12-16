@@ -125,3 +125,77 @@ test('in-memory evidence store records independent retry attempts and returns im
   const fresh = await store.readRun(run);
   assert.equal(fresh.children[0].status, 'succeeded');
 });
+
+test('subagent child implementation retries independently and leaves sibling children untouched', async () => {
+  const { buildSubagentExecutionSchedule } = await import('../dist/subagent-execution.js');
+  const { inMemorySubagentExecutionStore } = await import('../dist/subagent-execution-store.js');
+  const { createSubagentExecutionActivityLogic } = await import('../dist/subagent-execution-activities.js');
+  const store = inMemorySubagentExecutionStore();
+  const timeline = [];
+  const logic = createSubagentExecutionActivityLogic(store, {
+    async recordImplementStarted() { timeline.push('started'); },
+    async recordImplementOutcome(runKey, index, outcome, detail) { timeline.push(`${outcome}:${detail}`); },
+  });
+  const schedule = buildSubagentExecutionSchedule([
+    { id: 'retry-child', files: ['src/retry.ts'] },
+    { id: 'sibling', files: ['src/sibling.ts'] },
+  ], 60_000, false);
+  const produced = {
+    record: { plan: { subtasks: schedule.items.map(({ id, files, dependsOn, needsSeparateContext }) => ({ id, files, dependsOn, needsSeparateContext })) } },
+    reassessment: { mode: 'subagent-driven', reasons: ['three independent subtasks'] },
+  };
+  await logic.prepareSubagentExecution(run, 5, produced, schedule.parentBudgetMicros, false);
+
+  const retryItem = schedule.items.find(({ id }) => id === 'retry-child');
+  await assert.rejects(
+    logic.executeSubagentChild(run, retryItem, childIdentity, true, 1),
+    /transient/i,
+  );
+  const result = await logic.executeSubagentChild(run, retryItem, childIdentity, true, 2);
+  assert.equal(result.status, 'implemented');
+
+  const record = await store.readRun(run);
+  const retryChild = record.children.find(({ subtaskId }) => subtaskId === 'retry-child');
+  const sibling = record.children.find(({ subtaskId }) => subtaskId === 'sibling');
+  assert.equal(retryChild.attemptCount, 2);
+  assert.equal(retryChild.status, 'succeeded');
+  assert.equal(sibling.status, 'pending');
+  assert.equal(sibling.attemptCount, 0);
+});
+
+test('risk-labelled subagent children require individual review before success', async () => {
+  const { buildSubagentExecutionSchedule } = await import('../dist/subagent-execution.js');
+  const { inMemorySubagentExecutionStore } = await import('../dist/subagent-execution-store.js');
+  const { createSubagentExecutionActivityLogic } = await import('../dist/subagent-execution-activities.js');
+  const store = inMemorySubagentExecutionStore();
+  const logic = createSubagentExecutionActivityLogic(store, {
+    async recordImplementStarted() {},
+    async recordImplementOutcome() {},
+  });
+  const schedule = buildSubagentExecutionSchedule([
+    { id: 'risky-a', files: ['src/a.ts'] },
+    { id: 'risky-b', files: ['src/b.ts'] },
+  ], 60_000, true);
+  const produced = {
+    record: { plan: { subtasks: schedule.items.map(({ id, files, dependsOn, needsSeparateContext }) => ({ id, files, dependsOn, needsSeparateContext })) } },
+    reassessment: { mode: 'subagent-driven', reasons: ['Task is risk-labelled'] },
+  };
+  await logic.prepareSubagentExecution(run, 5, produced, schedule.parentBudgetMicros, true);
+
+  for (const [index, item] of schedule.items.entries()) {
+    await logic.executeSubagentChild(run, item, {
+      workflowId: `lead/SUB-1/1/subagent/${index + 1}-${item.id}`,
+      executionId: `44444444-4444-4444-8444-${String(index + 1).padStart(12, '0')}`,
+    }, false, 1);
+    const beforeReview = await store.readChild(run, item.id);
+    assert.equal(beforeReview.status, 'implemented');
+    assert.equal(beforeReview.reviewStatus, 'pending');
+    const review = await logic.reviewSubagentChild(run, item);
+    assert.equal(review.status, 'approved');
+  }
+
+  const finished = await logic.finishSubagentExecution(run, 5);
+  assert.equal(finished.status, 'succeeded');
+  assert.equal(finished.children.every(({ reviewStatus }) => reviewStatus === 'approved'), true);
+  assert.equal(finished.children.every(({ status }) => status === 'succeeded'), true);
+});

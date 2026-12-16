@@ -31,6 +31,7 @@ import type { SchedulerTerminalOutcome } from './task-scheduler';
 import { createTestWriterActivities, type TestWriterActivityConfig } from './test-writer-activities';
 import { AgentAssignmentValidationError, pinRunAgentAssignments } from './agent-assignment-store';
 import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
+import { createSubagentExecutionActivities } from './subagent-execution-activities';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -471,10 +472,14 @@ export function createActivities(
       scenario: NonNullable<Simulation['scenario']>,
       task?: SimulatedTaskInput,
       plan?: SimulatedPlanInput,
+      executionMode?: string,
     ) {
       await recordStart(pool, run, index, step);
       const fail = step === 'implement' && scenario === 'fail';
       let detail = fail ? 'Simulated implementation failure' : simulatedOutcomes[step];
+      if (!fail && step === 'independent-review' && executionMode) {
+        detail = `${detail}; final independent review in ${executionMode} execution is mandatory before any PR decision`;
+      }
       let triageOutcome: TriageOutcome | undefined;
       if (!fail && step === 'triage') {
         try {
@@ -516,5 +521,6 @@ export function createActivities(
     },
     ...createPrApprovalActivities(pool, implementationConfig),
     ...createIndependentReviewActivities(pool, implementationConfig),
+    ...createSubagentExecutionActivities(pool),
   };
 }

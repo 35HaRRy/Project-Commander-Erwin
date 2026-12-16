@@ -222,7 +222,7 @@ export function githubMergeQueueProvider(
     const baseSha = text(baseCommit.oid);
     const id = text(data.id);
     const enqueuedAt = text(data.enqueuedAt);
-    if (!id || !headSha || !baseSha || !enqueuedAt) return null;
+    if (!id || !enqueuedAt) return null;
     return {
       id,
       state: state as MergeQueueEntrySnapshot['state'],

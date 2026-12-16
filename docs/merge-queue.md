@@ -15,7 +15,7 @@ Unsupported repositories, missing configuration, inconclusive GitHub responses a
 
 ## Approved-head binding
 
-The approved revision is the full 40-character pull-request head SHA recorded by the human-approval step. `enqueuePullRequest` is called with `expectedHeadOid` set to that exact SHA. Every queue poll compares both the current PR head and the queue-entry head with the approved SHA. If either moved, the run does not merge that revision.
+The approved revision is the full 40-character pull-request head SHA recorded by the human-approval step. `enqueuePullRequest` is called with `expectedHeadOid` set to that exact SHA. Every queue poll compares the current PR head (`headRefOid`) with the approved SHA. A queue entry's `headCommit` and `baseCommit` are the synthetic merge-group commits GitHub tests together (and can be absent while the group is created); they are durable evidence, not the approved PR head. If the PR head moves, the run does not merge that revision.
 
 Queue state, branch protection evidence, attempts, the approved revision and the resulting merge commit are stored in `merge_queue_runs` and exposed at:
 

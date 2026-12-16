@@ -9,8 +9,8 @@ export interface MergeQueueEntrySnapshot {
   state: MergeQueueEntryState;
   position: number;
   enqueuedAt: string;
-  headSha: string;
-  baseSha: string;
+  headSha: string | null;
+  baseSha: string | null;
 }
 
 export interface MergeQueueSnapshot {
@@ -103,13 +103,6 @@ export function evaluateMergeQueueSnapshot(snapshot: MergeQueueSnapshot, approve
       return { status: 'uncertain', detail: 'GitHub says the PR is in the merge queue but did not return its queue entry' };
     }
     return { status: 'not-queued' };
-  }
-  if (!sameSha(entry.headSha, approvedRevision)) {
-    return {
-      status: 'stale-head',
-      currentHeadSha: entry.headSha,
-      detail: `The merge queue entry head ${entry.headSha} does not match approved revision ${approvedRevision}`,
-    };
   }
   if (entry.state === 'UNMERGEABLE') {
     return {

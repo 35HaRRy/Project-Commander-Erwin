@@ -7,6 +7,7 @@ const correctedHeadSha = '89abcdef0123456789abcdef0123456789abcdef';
 const followupHeadSha = 'cccccccccccccccccccccccccccccccccccccccc';
 const baseSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const mergeCommitSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const mergeGroupSha = 'dddddddddddddddddddddddddddddddddddddddd';
 const target = {
   number: 42,
   url: 'https://github.example.test/example/project/pull/42',
@@ -20,7 +21,7 @@ function entry(overrides = {}) {
     state: 'AWAITING_CHECKS',
     position: 1,
     enqueuedAt: '2026-12-16T00:00:00.000Z',
-    headSha,
+    headSha: mergeGroupSha,
     baseSha,
     ...overrides,
   };
@@ -93,7 +94,7 @@ function githubFixture(scenario, capture = { graphql: [], rest: [] }) {
       if (String(body.query).includes('enqueuePullRequest')) {
         return jsonResponse({ data: { enqueuePullRequest: { mergeQueueEntry: {
           id: 'MQUE_entry', state: 'QUEUED', position: 1, enqueuedAt: '2026-12-16T00:00:00.000Z',
-          headCommit: { oid: headSha }, baseCommit: { oid: baseSha },
+          headCommit: null, baseCommit: null,
         } } } });
       }
       if (String(body.query).includes('pullRequest(number:')) {
@@ -198,6 +199,19 @@ test('merge queue snapshots distinguish queued work, merged evidence, stale head
   }), headSha);
   assert.equal(mergedWithUnapprovedHead.status, 'stale-head');
   assert.equal(mergedWithUnapprovedHead.currentHeadSha, correctedHeadSha);
+
+  const queuedWithoutGroupCommits = evaluateMergeQueueSnapshot(snapshot({
+    pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true },
+    entry: entry({ state: 'QUEUED', headSha: null, baseSha: null }),
+  }), headSha);
+  assert.equal(queuedWithoutGroupCommits.status, 'queued');
+
+  const syntheticGroupHead = evaluateMergeQueueSnapshot(snapshot({
+    pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true },
+    entry: entry({ state: 'AWAITING_CHECKS', headSha: mergeGroupSha }),
+  }), headSha);
+  assert.equal(syntheticGroupHead.status, 'awaiting-checks');
+  assert.equal(syntheticGroupHead.entry.headSha, mergeGroupSha);
 
   const conflict = evaluateMergeQueueSnapshot(snapshot({
     pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true },
@@ -395,6 +409,29 @@ test('enqueuePullRequest pins the approved head and never calls a direct merge e
   assert.equal(mutation.variables.input.pullRequestId, 'PR_42');
   assert.equal(mutation.variables.input.clientMutationId, 'pc-erwin-DEMO-21-1');
   assert.ok(!capture.rest.some(({ path, method }) => method !== 'GET' || path.endsWith('/merge')));
+});
+
+test('enqueuePullRequest accepts an entry whose merge-group commits are not assigned yet', async () => {
+  const { githubMergeQueueProvider } = await import('../dist/github-merge-queue.js');
+  const fixture = githubFixture('native');
+  const provider = githubMergeQueueProvider(githubConfig, {
+    fetchFn: async (url, init) => {
+      if (String(JSON.parse(init?.body ?? '{}').query ?? '').includes('enqueuePullRequest')) {
+        return jsonResponse({ data: { enqueuePullRequest: { mergeQueueEntry: {
+          id: 'MQUE_entry', state: 'QUEUED', position: 1, enqueuedAt: '2026-12-16T00:00:00.000Z',
+          headCommit: null, baseCommit: null,
+        } } } });
+      }
+      return fixture(url, init);
+    },
+  });
+  const enqueued = await provider.enqueuePullRequest({
+    pullRequestNodeId: 'PR_42',
+    expectedHeadSha: headSha,
+    clientMutationId: 'pc-erwin-DEMO-21-1',
+  });
+  assert.equal(enqueued.state, 'QUEUED');
+  assert.equal(enqueued.headSha, null);
 });
 
 test('dequeuePullRequest targets the pull request node id', async () => {

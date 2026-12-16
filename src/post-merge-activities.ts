@@ -1,0 +1,323 @@
+import { createHash } from 'node:crypto';
+import { ApplicationFailure, Context, sleep as activitySleep } from '@temporalio/activity';
+import type { Pool } from 'pg';
+import type { RunIdentity, RunKey, SimulatedTaskInput } from './contracts';
+import { readTimeline as readStoredTimeline, recordOutcome, recordStart } from './events';
+import type { ImplementationGitHubConfig } from './implementation';
+import { pgVerificationStore, type VerificationStore } from './verification-store';
+import { pgIndependentReviewStore, type IndependentReviewStore } from './independent-review-store';
+import { pgPrApprovalStore, type PrApprovalStore } from './pr-approval-store';
+import { pgMergeQueueStore, type MergeQueueStore } from './merge-queue-store';
+import { pgAgentTaskProposalStore, type AgentTaskProposalStore } from './agent-task-proposals';
+import {
+  buildPostMergeMetrics,
+  documentationChangesForFiles,
+  ingestConfirmedMerge,
+  renderRunSummary,
+  retroProposalLinks,
+  type BudgetMetricReservation,
+  type ConfirmedMergeEvent,
+  type PostMergeDeployment,
+  type PostMergeRecord,
+  type TimelineMetricEvent,
+} from './post-merge';
+import { pgPostMergeStore, type PostMergeStore } from './post-merge-store';
+import {
+  githubPostMergeProvider,
+  jiraPostMergeClient,
+  type JiraPostMergeClient,
+  type JiraPostMergeConfig,
+  type PostMergeGitHubProvider,
+} from './github-post-merge';
+
+export interface PostMergeActivityConfig {
+  github?: ImplementationGitHubConfig;
+  jira?: JiraPostMergeConfig;
+  evidenceBaseUrl?: string;
+}
+
+export type CompletePostMergeResult =
+  | { status: 'summarized'; duplicate: boolean; detail: string; record: PostMergeRecord }
+  | { status: 'unavailable'; detail: string };
+
+export type CloseMergedRunResult =
+  | { status: 'closed'; duplicate: boolean; detail: string; record: PostMergeRecord }
+  | { status: 'unavailable'; detail: string };
+
+export interface PostMergeActivityOptions {
+  postMergeStore?: PostMergeStore;
+  mergeQueueStore?: MergeQueueStore;
+  verificationStore?: Pick<VerificationStore, 'read'>;
+  independentReviewStore?: Pick<IndependentReviewStore, 'read'>;
+  prApprovalStore?: Pick<PrApprovalStore, 'read'>;
+  agentTaskProposalStore?: Pick<AgentTaskProposalStore, 'list'>;
+  provider?: PostMergeGitHubProvider;
+  jira?: JiraPostMergeClient;
+  readTimeline?: (run: RunKey) => Promise<TimelineMetricEvent[]>;
+  readBudgetReservations?: (run: RunKey) => Promise<BudgetMetricReservation[]>;
+  sleep?: (milliseconds: number) => Promise<void>;
+  now?: () => Date;
+  maxDeploymentPolls?: number;
+  deploymentPollMs?: number;
+  recordEvents?: boolean;
+}
+
+function currentActivityContext(): Context | null {
+  try {
+    return Context.current();
+  } catch {
+    return null;
+  }
+}
+
+function includesDeployLabel(task?: SimulatedTaskInput): boolean {
+  return task?.labels?.some((label) => label.trim().toLowerCase() === 'deploy') === true;
+}
+
+function summaryUrl(config: PostMergeActivityConfig, run: RunKey): string {
+  const base = config.evidenceBaseUrl?.trim().replace(/\/+$/, '');
+  if (!base) return `urn:pc-erwin:run-summary:${encodeURIComponent(run.jiraKey)}:${run.run}`;
+  return `${base}/runs/${encodeURIComponent(run.jiraKey)}/${run.run}/post-merge`;
+}
+
+export function createPostMergeActivities(
+  pool: Pool | null,
+  config: PostMergeActivityConfig = {},
+  options: PostMergeActivityOptions = {},
+) {
+  if (!pool && (!options.postMergeStore || !options.mergeQueueStore)) {
+    throw new Error('createPostMergeActivities requires a PostgreSQL pool or injected stores.');
+  }
+  const postMergeStore = options.postMergeStore ?? pgPostMergeStore(pool!);
+  const mergeQueueStore = options.mergeQueueStore ?? pgMergeQueueStore(pool!);
+  const verificationStore = options.verificationStore ?? (pool ? pgVerificationStore(pool) : null);
+  const independentReviewStore = options.independentReviewStore ?? (pool ? pgIndependentReviewStore(pool) : null);
+  const prApprovalStore = options.prApprovalStore ?? (pool ? pgPrApprovalStore(pool) : null);
+  const agentTaskProposalStore = options.agentTaskProposalStore ?? (pool ? pgAgentTaskProposalStore(pool) : null);
+  const provider = options.provider ?? (config.github ? githubPostMergeProvider(config.github) : null);
+  const recordEvents = options.recordEvents ?? pool !== null;
+  const now = options.now ?? (() => new Date());
+  const maxDeploymentPolls = options.maxDeploymentPolls ?? 2_880;
+  const deploymentPollMs = options.deploymentPollMs ?? 30_000;
+  const sleep = options.sleep ?? (async (milliseconds: number) => {
+    const context = currentActivityContext();
+    if (context) return activitySleep(milliseconds);
+    await new Promise((resolve) => setTimeout(resolve, milliseconds));
+  });
+
+  async function timeline(run: RunKey): Promise<TimelineMetricEvent[]> {
+    if (options.readTimeline) return options.readTimeline(run);
+    if (!pool) return [];
+    const rows = await readStoredTimeline(pool, run);
+    return rows.map((row) => ({ step: row.step, outcome: row.outcome, occurredAt: new Date(row.occurredAt).toISOString() }));
+  }
+
+  async function budgetReservations(run: RunKey): Promise<BudgetMetricReservation[]> {
+    if (options.readBudgetReservations) return options.readBudgetReservations(run);
+    if (!pool) return [];
+    const { rows } = await pool.query<{ actual_cost_micros: string | number | null }>(
+      `SELECT actual_cost_micros FROM step_budget_reservations
+       WHERE jira_key = $1 AND run = $2 AND status = 'settled'`,
+      [run.jiraKey, run.run],
+    );
+    return rows.map((row) => ({ actualCostMicros: row.actual_cost_micros === null ? null : Number(row.actual_cost_micros) }));
+  }
+
+  function confirmedEvent(confirmation: Awaited<ReturnType<PostMergeGitHubProvider['confirmMerge']>>, target: { number: number }): ConfirmedMergeEvent {
+    if (!confirmation.merged || !confirmation.mergedAt) {
+      throw new Error(`GitHub has not confirmed the merge of PR #${target.number}; retrying post-merge reconciliation`);
+    }
+    const mergeSha = confirmation.mergeCommitSha ?? confirmation.headSha;
+    return {
+      eventId: `github:${config.github?.repository ?? 'fixture/repository'}:${target.number}:${mergeSha}`,
+      repository: config.github?.repository ?? 'fixture/repository',
+      pullRequest: {
+        number: target.number,
+        url: confirmation.url,
+        title: confirmation.title,
+        branch: confirmation.branch,
+        headSha: confirmation.headSha,
+      },
+      mergedRevision: confirmation.headSha,
+      mergeCommitSha: confirmation.mergeCommitSha,
+      mergedAt: confirmation.mergedAt,
+      observedAt: now().toISOString(),
+    };
+  }
+
+  async function terminalDeployment(required: boolean, mergeCommitSha: string | null): Promise<PostMergeDeployment> {
+    if (!required) {
+      return { required: false, status: 'skipped', detail: 'No deploy label; deployment is not required', url: null };
+    }
+    if (!mergeCommitSha) {
+      throw ApplicationFailure.nonRetryable('A deploy-labelled Task requires the merge commit SHA before deployment evidence can be collected', 'PostMergeMergeCommitMissing');
+    }
+    if (!provider) throw ApplicationFailure.nonRetryable('GitHub post-merge evidence is not configured', 'PostMergeGitHubUnavailable');
+    const context = currentActivityContext();
+    for (let poll = 0; poll < maxDeploymentPolls; poll += 1) {
+      context?.heartbeat('Waiting for the post-merge deployment result');
+      const observed = await provider.deploymentForSha(mergeCommitSha);
+      if (observed.state === 'success') {
+        return { required: true, status: 'succeeded', detail: observed.detail.slice(0, 1_000), url: observed.url };
+      }
+      if (observed.state === 'failure') {
+        return { required: true, status: 'failed', detail: observed.detail.slice(0, 1_000), url: observed.url };
+      }
+      if (poll + 1 < maxDeploymentPolls) await sleep(deploymentPollMs);
+    }
+    throw new Error('The post-merge deployment did not reach a terminal result before the activity deadline; retrying continues reconciliation');
+  }
+
+  async function complete(run: RunIdentity, index: number, task?: SimulatedTaskInput): Promise<CompletePostMergeResult> {
+    if (pool && recordEvents) await recordStart(pool, run, index, 'post-merge', false);
+    try {
+      if (!provider) return { status: 'unavailable', detail: 'GitHub post-merge evidence is not configured' };
+      const mergeRecord = await mergeQueueStore.read(run);
+      if (!mergeRecord || mergeRecord.status !== 'merged' || !mergeRecord.mergedRevision) {
+        return { status: 'unavailable', detail: 'No confirmed merged revision exists in the merge queue record' };
+      }
+      const confirmation = await provider.confirmMerge(mergeRecord.target);
+      const event = confirmedEvent(confirmation, mergeRecord.target);
+      const existing = await postMergeStore.read(run);
+      const ingestion = ingestConfirmedMerge(existing, event);
+      if (ingestion.status === 'duplicate' && existing && ['summarized', 'closing', 'closed'].includes(existing.status)) {
+        if (pool && recordEvents) await recordOutcome(pool, run, index, 'succeeded', 'Duplicate confirmed merge delivery reused the durable Run summary', false);
+        return { status: 'summarized', duplicate: true, detail: 'Duplicate confirmed merge delivery reused the durable Run summary', record: existing };
+      }
+
+      const deployRequired = includesDeployLabel(task);
+      const deployment = await terminalDeployment(deployRequired, ingestion.mergeEvent.mergeCommitSha);
+      const outcome = deployment.status === 'failed' ? 'failed' : 'merged';
+      const changedFiles = await provider.listChangedFiles(mergeRecord.target);
+      const [timelineRows, reservations, verification, independentReview, prApproval, proposals] = await Promise.all([
+        timeline(run),
+        budgetReservations(run),
+        verificationStore?.read(run) ?? Promise.resolve(null),
+        independentReviewStore?.read(run) ?? Promise.resolve(null),
+        prApprovalStore?.read(run) ?? Promise.resolve(null),
+        agentTaskProposalStore?.list(run) ?? Promise.resolve([]),
+      ]);
+      const metrics = buildPostMergeMetrics({
+        mergeEvent: ingestion.mergeEvent,
+        timeline: timelineRows,
+        verification,
+        independentReview,
+        prApproval,
+        budgetReservations: reservations,
+        changedFiles,
+        deployment,
+        outcome,
+      });
+      const links = { summaryUrl: summaryUrl(config, run) };
+      const retroProposals = retroProposalLinks({
+        run,
+        apiBaseUrl: config.evidenceBaseUrl,
+        agentTaskProposals: proposals,
+        metrics,
+      });
+      const documentationChanges = documentationChangesForFiles(metrics.changedFiles, ingestion.mergeEvent.pullRequest.url);
+      const summary = renderRunSummary({
+        run,
+        mergeEvent: ingestion.mergeEvent,
+        metrics,
+        documentationChanges,
+        retroProposals,
+        links,
+      });
+      const reportSha256 = createHash('sha256').update(summary).digest('hex');
+      const saved = await postMergeStore.save(run, {
+        status: 'summarized',
+        mergeEvent: ingestion.mergeEvent,
+        deployment,
+        metrics,
+        documentationChanges,
+        retroProposals,
+        links,
+        summary,
+        reportSha256,
+        jiraSync: { status: 'pending', attempts: 0, commentId: null, transitionedAt: null, lastError: null },
+        detail: deployment.required
+          ? `Post-merge summary recorded after deployment ${deployment.status}`
+          : 'Post-merge summary recorded; no deploy label required deployment evidence',
+      });
+      const detail = `${saved.detail}; summary ${saved.reportSha256.slice(0, 12)}`;
+      if (pool && recordEvents) await recordOutcome(pool, run, index, 'succeeded', detail, false);
+      return { status: 'summarized', duplicate: false, detail, record: saved };
+    } catch (error) {
+      if (pool && recordEvents) {
+        await recordOutcome(pool, run, index, 'failed', error instanceof Error ? error.message.slice(0, 500) : 'post-merge failed', false);
+      }
+      throw error;
+    }
+  }
+
+  function activitiesWith(jira: JiraPostMergeClient | undefined) {
+    async function close(run: RunIdentity, index: number): Promise<CloseMergedRunResult> {
+      if (pool && recordEvents) await recordStart(pool, run, index, 'close', false);
+      const existing = await postMergeStore.read(run);
+      if (!existing || !['summarized', 'closing', 'closed'].includes(existing.status)) {
+        return { status: 'unavailable', detail: 'No durable post-merge Run summary exists for Jira close' };
+      }
+      if (existing.status === 'closed' && existing.jiraSync.status === 'done') {
+        if (pool && recordEvents) await recordOutcome(pool, run, index, 'succeeded', 'Duplicate close reused the confirmed Jira synchronization', false);
+        return { status: 'closed', duplicate: true, detail: 'Duplicate close reused the confirmed Jira synchronization', record: existing };
+      }
+      if (!jira) {
+        throw ApplicationFailure.nonRetryable('Jira post-merge close is not configured', 'PostMergeJiraUnavailable');
+      }
+      const attempt = existing.jiraSync.attempts + 1;
+      const closing = await postMergeStore.update(run, (record) => ({
+        ...record,
+        status: 'closing',
+        jiraSync: { ...record.jiraSync, status: 'in-progress', attempts: attempt },
+        detail: `Jira close synchronization attempt ${attempt} started`,
+      }));
+      try {
+        const result = await jira.closeRun({
+          run,
+          outcome: closing.metrics.outcome,
+          summary: closing.summary,
+          summaryUrl: closing.links.summaryUrl,
+          reportSha256: closing.reportSha256,
+        });
+        const closed = await postMergeStore.update(run, (record) => ({
+          ...record,
+          status: 'closed',
+          jiraSync: {
+            ...record.jiraSync,
+            status: 'done',
+            attempts: attempt,
+            commentId: result.commentId,
+            transitionedAt: result.transitioned ? now().toISOString() : record.jiraSync.transitionedAt,
+            lastError: null,
+          },
+          detail: result.transitioned
+            ? `Jira close completed with report comment ${result.commentId}`
+            : `Jira was already closed; report comment ${result.commentId} reconciled`,
+        }));
+        if (pool && recordEvents) await recordOutcome(pool, run, index, 'succeeded', closed.detail, false);
+        return { status: 'closed', duplicate: false, detail: closed.detail, record: closed };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await postMergeStore.update(run, (record) => ({
+          ...record,
+          status: 'summarized',
+          jiraSync: { ...record.jiraSync, status: 'failed', attempts: attempt, lastError: message.slice(0, 1_000) },
+          detail: `Jira close synchronization attempt ${attempt} failed; durable report ${record.reportSha256} remains stored`,
+        }));
+        if (pool && recordEvents) await recordOutcome(pool, run, index, 'failed', message.slice(0, 500), false);
+        throw error;
+      }
+    }
+
+    return {
+      completePostMerge: complete,
+      closeMergedRun: close,
+      withJira(next: JiraPostMergeClient) {
+        return activitiesWith(next);
+      },
+    };
+  }
+
+  return activitiesWith(options.jira ?? (config.jira ? jiraPostMergeClient(config.jira) : undefined));
+}

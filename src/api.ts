@@ -107,7 +107,6 @@ const agentTaskProposalSchema = {
       title: { type: 'string', minLength: 1, maxLength: 255 },
       summary: { type: 'string', minLength: 1, maxLength: 4_000 },
       evidenceUrl: { type: 'string', minLength: 1, maxLength: 2_000, pattern: '^https://' },
-      sourceStep: { type: 'string', enum: stepNames },
     },
   },
 };

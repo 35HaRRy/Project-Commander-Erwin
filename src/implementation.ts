@@ -473,7 +473,6 @@ export function parseImplementerAgentTaskProposals(responseText: string): AgentT
       title: value.title.trim(),
       summary: value.summary.trim(),
       ...(typeof value.evidenceUrl === 'string' ? { evidenceUrl: value.evidenceUrl } : {}),
-      sourceStep: 'implement',
     });
   }
   return proposals;

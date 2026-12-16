@@ -97,7 +97,6 @@ export interface AgentTaskProposalInput {
   title: string;
   summary: string;
   evidenceUrl?: string;
-  sourceStep?: string;
 }
 
 export interface Simulation extends RunKey {

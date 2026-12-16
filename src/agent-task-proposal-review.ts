@@ -18,7 +18,6 @@ export function reviewFollowUpProposals(review: {
         title,
         summary: `Independent review round ${round.round} non-blocking finding at ${location}: ${finding.detail}`,
         ...(review.target?.url ? { evidenceUrl: review.target.url } : {}),
-        sourceStep: 'independent-review',
       });
     }
   }

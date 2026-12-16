@@ -66,7 +66,6 @@ test('eligible findings create an inactive Jira proposal and notify Slack for ac
     title: 'Fix flaky cache invalidation',
     summary: 'The implementer found an unrelated cache invalidation bug in the inventory module.',
     evidenceUrl: 'https://example.test/evidence/cache',
-    sourceStep: 'implement',
   }], {
     store: inMemoryAgentTaskProposalStore(),
     jira: {
@@ -264,7 +263,6 @@ test('the Jira adapter creates then reconciles an inactive Task through the real
     title: 'Clean up cache key naming',
     summary: 'Non-blocking reviewer follow-up: cache key names should describe their tenant scope.',
     evidenceUrl: 'https://example.test/review#finding-1',
-    sourceStep: 'independent-review',
   }], {
     store: inMemoryAgentTaskProposalStore(),
     jira: createJiraAgentTaskClient({
@@ -310,14 +308,12 @@ test('non-blocking independent review findings become review follow-up proposals
       title: 'Rename cache key for tenant scope',
       summary: 'Independent review round 1 non-blocking finding at src/b.ts:8: Rename cache key for tenant scope',
       evidenceUrl: 'https://github.com/example/project/pull/12',
-      sourceStep: 'independent-review',
     },
     {
       kind: 'review-follow-up',
       title: 'Document cache ownership',
       summary: 'Independent review round 1 non-blocking finding at src/c.ts: Document cache ownership',
       evidenceUrl: 'https://github.com/example/project/pull/12',
-      sourceStep: 'independent-review',
     },
   ]);
 });
@@ -410,7 +406,7 @@ test('a title-similar human Task is not converted into an inactive agent proposa
       async searchSimilar() {
         return [{
           key: 'DEMO-150',
-          title: 'Fix cache invalidation',
+          title: 'Fix cache invalidation defect',
           status: 'In Progress',
           labels: [],
           url: 'https://jira.example.test/browse/DEMO-150',
@@ -548,7 +544,6 @@ test('the post-merge activity stores durable proposal evidence through the workf
     kind: 'unrelated-finding',
     title: 'Fix orphaned cache entries',
     summary: 'Implementation found orphaned cache entries outside the current acceptance criteria.',
-    sourceStep: 'implement',
   }], 'U123456');
 
   assert.equal(slackDeliveries.length, 1);

@@ -31,7 +31,6 @@ export interface AgentTaskProposalInput {
   title: string;
   summary: string;
   evidenceUrl?: string;
-  sourceStep?: string;
 }
 
 export type AgentTaskProposalStatus = 'kept-in-run' | 'existing' | 'created' | 'create-uncertain';
@@ -103,6 +102,17 @@ export function agentTaskIntakeEligible(task: { status: string; labels: readonly
 
 function normalizeText(value: string): string {
   return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function similarTitle(first: string, second: string): boolean {
+  if (normalizeText(first) === normalizeText(second)) return true;
+  const tokens = (value: string) => new Set(normalizeText(value).match(/[a-z0-9]+/g) ?? []);
+  const firstTokens = tokens(first);
+  const secondTokens = tokens(second);
+  const smaller = Math.min(firstTokens.size, secondTokens.size);
+  if (smaller < 2) return false;
+  const overlap = [...firstTokens].filter((token) => secondTokens.has(token)).length;
+  return overlap / smaller >= 0.75;
 }
 
 function proposalFingerprint(input: AgentTaskProposalInput): string {
@@ -198,7 +208,7 @@ export async function processAgentTaskProposals(
     if (!targetKey) {
       const similar = await dependencies.jira.searchSimilar({ fingerprint, title: proposal.title });
       const fingerprintMatch = similar.find((task) => task.labels.includes(fingerprintLabel(fingerprint)));
-      const titleMatch = similar.find((task) => normalizeText(task.title) === normalizeText(proposal.title));
+      const titleMatch = similar.find((task) => similarTitle(task.title, proposal.title));
       if (!fingerprintMatch && titleMatch) {
         const record = await dependencies.store.save({
           ...baseRecord(

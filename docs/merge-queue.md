@@ -1,0 +1,45 @@
+# Native GitHub Merge Queue
+
+The merge-and-deploy step uses GitHub's native merge queue when the implementation produced a pull request and the human-approved revision is still the PR head. It never calls GitHub's direct merge endpoint.
+
+## Eligibility and protection
+
+Before queueing, the worker verifies all of the following against the target repository and branch:
+
+- the repository owner, visibility and plan support merge queues;
+- the target branch is protected;
+- merge queue is enabled for that branch;
+- at least one status check is required, so GitHub must validate the merge group that combines the current base branch with the approved pull-request head before merging.
+
+Unsupported repositories, missing configuration, inconclusive GitHub responses and GitHub service failures are recorded as distinct outcomes. Configuration failures stop the step. Temporary or uncertain outcomes are retried only after the current PR and queue state are read again.
+
+## Approved-head binding
+
+The approved revision is the full 40-character pull-request head SHA recorded by the human-approval step. `enqueuePullRequest` is called with `expectedHeadOid` set to that exact SHA. Every queue poll compares both the current PR head and the queue-entry head with the approved SHA. If either moved, the run does not merge that revision.
+
+Queue state, branch protection evidence, attempts, the approved revision and the resulting merge commit are stored in `merge_queue_runs` and exposed at:
+
+```text
+GET /runs/:jiraKey/:run/merge-queue
+```
+
+## Uncertain GitHub outcomes
+
+GitHub can accept an enqueue request while the response is lost or incomplete. The worker therefore reconciles before retrying: it reads the PR and merge-queue entry again and continues with the existing entry when GitHub already queued or merged the approved head. It does not blindly repeat `enqueuePullRequest`, which prevents duplicate queueing and duplicate merge attempts after retries.
+
+## Conflict recovery
+
+An `UNMERGEABLE` queue entry is a new-code situation. The same Run returns to implementation on the same branch and pull request. The correction handoff requires resolution against the current target branch and semantic compatibility with the combined result. After implementation produces a new head:
+
+1. CI verifies the corrected head;
+2. independent review approves it;
+3. the supervisor gives renewed human approval bound to that head;
+4. only then is the new approved head queued again.
+
+Repeated conflicts are bounded and then block the run for human attention rather than merging outside the queue.
+
+## Fixture verification
+
+`npm run test:merge-queue` uses local GitHub API fixtures. It verifies capability/protection classification, exact-head enqueueing, combined-check waiting states, merged evidence, conflict recovery order, stale-head rejection and uncertain-enqueue reconciliation. It does not use a real merge queue or real credentials.
+
+Repositories that use this pilot must run their required CI workflow on `merge_group` events as well as pull requests. This repository's CI workflow includes that trigger.

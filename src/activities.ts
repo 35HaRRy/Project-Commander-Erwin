@@ -14,6 +14,7 @@ import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, claudePlanner
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
 import { createPrApprovalActivities } from './pr-approval-activities';
+import { createMergeQueueActivities } from './merge-queue-activities';
 import {
   PlannerCancelledError,
   runClaudeCodePlanner,
@@ -102,6 +103,7 @@ export function createActivities(
       artifactRegistrar: (artifact) => cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail),
     }),
     ...createVerificationActivities(pool, implementationConfig),
+    ...createMergeQueueActivities(pool, implementationConfig),
     async pinRunAssignments(run: RunIdentity, task?: SimulatedTaskInput) {
       try {
         await pinRunAgentAssignments(pool, { jiraKey: run.jiraKey, run: run.run, task });

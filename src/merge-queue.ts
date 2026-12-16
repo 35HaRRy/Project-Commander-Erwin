@@ -136,11 +136,11 @@ export function mergeConflictHandoff(input: {
 export type MergeQueueMergeResult =
   | { status: 'merged'; detail: string; mergeCommitSha?: string | null; mergedAt?: string | null }
   | { status: 'conflict'; detail: string; entry?: MergeQueueEntrySnapshot }
-  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged'; detail: string };
+  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string };
 
 export type MergeQueueLoopResult =
   | { status: 'merged'; detail: string; mergeCommitSha?: string | null; mergedAt?: string | null; conflictRounds: number }
-  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged'; detail: string };
+  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string };
 
 export async function runNativeMergeQueueLoop(input: {
   target: MergeQueueTarget;

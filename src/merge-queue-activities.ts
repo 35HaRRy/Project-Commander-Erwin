@@ -134,7 +134,7 @@ export function createMergeQueueActivities(
   }
 
   return {
-    async mergeNativeApprovedPr(run: RunIdentity, index: number): Promise<MergeNativeApprovedPrResult> {
+    async mergeNativeApprovedPr(run: RunIdentity, index: number, expectedRevision?: string): Promise<MergeNativeApprovedPrResult> {
       const github = implementationConfig.github;
       if (!github) return { status: 'configuration-error', detail: 'GitHub merge queue is not configured' };
       if (pool && recordEvents) await recordStart(pool, run, index, 'merge-and-deploy', false);
@@ -164,11 +164,17 @@ export function createMergeQueueActivities(
         record.detail = detail;
         const stored = await save(record, run);
         await finishEvent(run, index, 'failed', detail);
+        if (status === 'service-error' || status === 'uncertain') {
+          throw new Error(`Temporary GitHub Merge Queue outcome requires retry: ${detail}`);
+        }
         return { status, detail, record: stored };
       }
 
       const target = approval.target;
       const approvedRevision = approval.approvedRevision;
+      if (expectedRevision && expectedRevision !== approvedRevision) {
+        return { status: 'stale', detail: `The approved revision changed from ${expectedRevision} to ${approvedRevision} before merge` };
+      }
       let record = await mergeQueueStore.read(run) ?? initialRecord({
         target,
         approvedRevision,
@@ -259,16 +265,16 @@ export function createMergeQueueActivities(
         if (evaluation.status === 'uncertain') {
           record.status = 'failed';
           record.detail = evaluation.detail;
-          const stored = await save(record, run);
+          await save(record, run);
           await finishEvent(run, index, 'failed', evaluation.detail);
-          return { status: 'uncertain', detail: evaluation.detail, record: stored };
+          throw new Error(`Uncertain GitHub Merge Queue outcome requires reconciliation retry: ${evaluation.detail}`);
         }
         if (poll >= maxPolls) {
           const detail = 'GitHub Merge Queue did not reach a terminal outcome before the activity timeout; retry reconciles the current PR state before any new enqueue';
           record.status = 'failed';
           record.detail = detail;
-          const stored = await save(record, run);
-          return { status: 'uncertain', detail, record: stored };
+          await save(record, run);
+          throw new Error(detail);
         }
         if ('entry' in evaluation) entry = evaluation.entry;
         record.status = evaluation.status === 'mergeable' ? 'merging' : 'queued';
@@ -300,6 +306,14 @@ export function createMergeQueueActivities(
       const implementation = await implementationStore.read(run);
       if (!implementation?.pullRequest || !implementation.branch) {
         return { status: 'unavailable', detail: 'Native implementation state is missing its branch or PR' };
+      }
+      const existing = await mergeQueueStore.read(run);
+      if (existing) {
+        await mergeQueueStore.save(run, {
+          ...existing,
+          status: 'correcting',
+          detail: `Merge queue conflict round ${input.round} is back in implementation`,
+        });
       }
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('Merge queue conflict correction'), 1_000);

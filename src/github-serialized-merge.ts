@@ -192,7 +192,6 @@ export function githubSerializedMergeProvider(
           ? { status: 'conflict', detail }
           : { status: 'protection-blocked', detail };
       }
-      if (response.status === 404) return { status: 'protection-blocked', detail: `GitHub could not find the PR or direct merge endpoint: ${detail}` };
       throw new UncertainSerializedMergeError(`GitHub direct merge returned HTTP ${response.status}; reconcile the PR before retrying: ${detail}`);
     },
   };

@@ -8,6 +8,12 @@ import { test } from 'node:test';
 import pg from 'pg';
 
 const migrationFiles = (await readdir('db')).filter((name) => /^\d{3}-.+\.sql$/.test(name)).sort();
+/** Safe to re-run, so a legacy volume runs it once more instead of recording it. */
+const rerunOnLegacy = '014-agent-assignments.sql';
+
+const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const summary = (applied, already) => new RegExp(`^Schema up to date: ${applied} applied, ${already} already applied\\.$`, 'm');
+const applying = (name) => new RegExp(`^Applying ${escape(name)}$`, 'm');
 
 function docker(...args) {
   return execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 }).trim();
@@ -70,7 +76,7 @@ test('a fresh volume applies every migration once and repeated runs change nothi
   const url = await startPostgres(t);
   const first = migrate(url);
   assertSucceeded(first);
-  assert.match(first.stdout, new RegExp(`${migrationFiles.length} applied, 0 already applied`));
+  assert.match(first.stdout, summary(migrationFiles.length, 0));
 
   const rows = await recorded(url);
   assert.deepEqual(rows.map((row) => row.filename), migrationFiles);
@@ -79,7 +85,7 @@ test('a fresh volume applies every migration once and repeated runs change nothi
 
   const second = migrate(url);
   assertSucceeded(second);
-  assert.match(second.stdout, new RegExp(`0 applied, ${migrationFiles.length} already applied`));
+  assert.match(second.stdout, summary(0, migrationFiles.length));
   assert.deepEqual(await recorded(url), rows);
 
   const privileges = await query(url, `SELECT role,
@@ -92,9 +98,11 @@ test('a fresh volume applies every migration once and repeated runs change nothi
   ]);
 });
 
+const overlayOnly = ['013-project-lifecycle.sql', '016-task-scheduling.sql', '018-acceptance-tests.sql'];
 for (const [label, initFiles] of [
   ['only earlier migrations', migrationFiles.filter((name) => name < '010')],
   ['every migration the previous Compose file mounted', migrationFiles],
+  ['no migrations from the overlay files', migrationFiles.filter((name) => !overlayOnly.includes(name))],
 ]) {
   test(`an existing initdb volume with ${label} upgrades without data loss`, async (t) => {
     const url = await startPostgres(t, initFiles);
@@ -103,10 +111,11 @@ for (const [label, initFiles] of [
 
     const result = migrate(url);
     assertSucceeded(result);
-    const pending = migrationFiles.filter((name) => !initFiles.includes(name));
-    assert.match(result.stdout, new RegExp(`${pending.length} applied, ${initFiles.length} already applied`));
-    for (const name of pending) assert.match(result.stdout, new RegExp(`Applying ${name}`));
-    for (const name of initFiles) assert.doesNotMatch(result.stdout, new RegExp(`Applying ${name}`));
+    const pending = migrationFiles.filter((name) => !initFiles.includes(name) || name === rerunOnLegacy);
+    const recordedAsApplied = initFiles.filter((name) => name !== rerunOnLegacy);
+    assert.match(result.stdout, summary(pending.length, recordedAsApplied.length));
+    for (const name of pending) assert.match(result.stdout, applying(name));
+    for (const name of recordedAsApplied) assert.doesNotMatch(result.stdout, applying(name));
 
     assert.deepEqual((await recorded(url)).map((row) => row.filename), migrationFiles);
     assert.deepEqual(await query(url, 'SELECT jira_key, detail FROM lead_events'), [{ jira_key: 'LEGACY-1', detail: 'kept' }]);
@@ -114,7 +123,7 @@ for (const [label, initFiles] of [
 
     const again = migrate(url);
     assertSucceeded(again);
-    assert.match(again.stdout, new RegExp(`0 applied, ${migrationFiles.length} already applied`));
+    assert.match(again.stdout, summary(0, migrationFiles.length));
   });
 }
 
@@ -155,4 +164,29 @@ test('an applied migration missing from the directory fails before anything new 
   const result = migrate(url, directory);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Applied migration 022-agent-task-proposals\.sql is missing/);
+});
+
+test('a new database in a cluster that already has the application roles migrates cleanly', async (t) => {
+  const url = await startPostgres(t);
+  assertSucceeded(migrate(url));
+  await query(url, 'CREATE DATABASE erwin_recreated');
+  const recreated = url.replace(/\/erwin$/, '/erwin_recreated');
+  const result = migrate(recreated);
+  assertSucceeded(result);
+  assert.match(result.stdout, summary(migrationFiles.length, 0));
+});
+
+test('misnamed files and explicit transaction control are rejected before anything runs', async (t) => {
+  const url = await startPostgres(t);
+  for (const [name, sql, message] of [
+    ['23-misnamed.sql', 'SELECT 1;\n', /Rename 23-misnamed\.sql to the NNN-name\.sql pattern/],
+    ['900-own-transaction.sql', 'BEGIN;\nCREATE TABLE own (id integer);\nCOMMIT;\n', /900-own-transaction\.sql contains "BEGIN;"/],
+  ]) {
+    const directory = await migrationCopy(t);
+    await writeFile(join(directory, name), sql);
+    const result = migrate(url, directory);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, message);
+    assert.equal((await query(url, "SELECT to_regclass('public.schema_migrations') AS present"))[0].present, null);
+  }
 });

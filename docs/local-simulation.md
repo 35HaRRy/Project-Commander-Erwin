@@ -20,7 +20,7 @@ The API is at `http://127.0.0.1:3000` and n8n is at `http://127.0.0.1:5678`. Pos
 
 The one-shot `migrate` service runs `node dist/migrate.js` as the `erwin` database owner after PostgreSQL is healthy, and `worker`, `api`, `maintenance-worker` and `maintenance-api` start only after it exits successfully. It applies every pending `db/NNN-name.sql` file in filename order, one transaction per file, and records each in `schema_migrations` with its SHA-256 checksum and applied time. Re-running it changes nothing. The application roles get no DDL rights and no access to `schema_migrations`.
 
-The run stops with a non-zero exit, and the dependent services stay down, when a migration fails or when an already-applied file was edited or removed. Add a new numbered file instead of editing an applied one. `docker compose logs migrate` shows what was applied or what stopped it.
+The run stops with a non-zero exit, and the dependent services stay down, when a migration fails or when an already-applied file was edited or removed. Add a new numbered file instead of editing an applied one, and leave `BEGIN`/`COMMIT` out of it because the runner already wraps each file in a transaction. `docker compose logs migrate` shows what was applied or what stopped it.
 
 Volumes created before this service existed were initialized through `/docker-entrypoint-initdb.d/`. On its first run against such a volume, `migrate` records the files whose objects already exist as applied, then applies the rest, without deleting data. No manual `psql` step is needed after pulling new migrations: `docker compose up --build --wait` applies them.
 

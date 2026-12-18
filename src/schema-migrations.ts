@@ -20,6 +20,9 @@ export class MigrationError extends Error {}
 /** Ordered migration files: three-digit prefix, then a name, e.g. `001-events.sql`. */
 export const migrationFilePattern = /^\d{3}-[A-Za-z0-9._-]+\.sql$/;
 
+/** Statements that would end the runner's per-file transaction early. PL/pgSQL `BEGIN` takes no semicolon. */
+const transactionControl = /^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|ABORT)(\s+(WORK|TRANSACTION))?\s*;/im;
+
 /** Arbitrary constant shared by every runner so concurrent starts apply migrations once. */
 const advisoryLockKey = 5_464_617_206_401_064;
 
@@ -37,6 +40,9 @@ const all = (...conditions: string[]) => conditions.join(' AND ');
  * was created, so each file is recorded as applied only when every object it is known by
  * is present. Files whose objects are absent run as ordinary pending migrations. Files
  * added after automated migrations need no entry here.
+ *
+ * 014 is deliberately absent: it is safe to re-run, and earlier volumes may hold an older
+ * version of it whose data fixes were applied by hand, so it runs once on every legacy volume.
  */
 export const legacyMigrationMarkers: Readonly<Record<string, string>> = {
   '001-events.sql': relation('lead_events'),
@@ -62,9 +68,6 @@ export const legacyMigrationMarkers: Readonly<Record<string, string>> = {
   ),
   '012-verification-loop.sql': relation('verification_runs'),
   '013-project-lifecycle.sql': relation('project_lifecycle'),
-  '014-agent-assignments.sql': all(
-    relation('agent_assignment_versions'), relation('agent_assignment_decision_options'), relation('run_agent_assignment_pins'),
-  ),
   '015-independent-review.sql': relation('independent_review_runs'),
   '016-task-scheduling.sql': all(relation('task_scheduler_tasks'), relation('task_scheduler_events')),
   '017-pr-approval.sql': all(relation('pr_approval_runs'), column('human_decisions', 'decision_round')),
@@ -79,15 +82,24 @@ export function migrationChecksum(contents: Buffer | string): string {
 }
 
 export async function loadMigrations(directory: string): Promise<Migration[]> {
-  const filenames = (await readdir(directory)).filter((name) => migrationFilePattern.test(name)).sort();
+  const sqlFiles = (await readdir(directory)).filter((name) => name.endsWith('.sql')).sort();
+  const misnamed = sqlFiles.filter((name) => !migrationFilePattern.test(name));
+  if (misnamed.length) {
+    throw new MigrationError(`Rename ${misnamed.join(', ')} to the NNN-name.sql pattern so it is applied in order.`);
+  }
   const seen = new Set<string>();
   const migrations: Migration[] = [];
-  for (const filename of filenames) {
+  for (const filename of sqlFiles) {
     const prefix = filename.slice(0, 3);
     if (seen.has(prefix)) throw new MigrationError(`Two migrations share the number ${prefix} in ${directory}.`);
     seen.add(prefix);
     const contents = await readFile(join(directory, filename));
-    migrations.push({ filename, checksum: migrationChecksum(contents), sql: contents.toString('utf8') });
+    const sql = contents.toString('utf8');
+    const control = transactionControl.exec(sql);
+    if (control) {
+      throw new MigrationError(`${filename} contains "${control[0].trim()}". Remove it: each migration already runs in its own transaction.`);
+    }
+    migrations.push({ filename, checksum: migrationChecksum(contents), sql });
   }
   return migrations;
 }
@@ -110,29 +122,25 @@ async function startTracking(
   const baselined: string[] = [];
   await client.query('BEGIN');
   try {
-    const { rows: [{ legacy }] } = await client.query<{ legacy: boolean }>(
-      `SELECT ${relation('lead_events')} AS legacy`,
-    );
     await client.query(`CREATE TABLE schema_migrations (
       filename text PRIMARY KEY,
       checksum text NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}$'),
       applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
     )`);
-    if (legacy) {
-      log('Existing schema without schema_migrations found; recording migrations applied by PostgreSQL initialization.');
-      for (const migration of migrations) {
-        const marker = legacyMigrationMarkers[migration.filename];
-        if (!marker) continue;
-        const { rows: [{ present }] } = await client.query<{ present: boolean }>(`SELECT (${marker}) AS present`);
-        if (!present) continue;
-        await client.query(
-          'INSERT INTO schema_migrations (filename, checksum) VALUES ($1, $2)',
-          [migration.filename, migration.checksum],
-        );
-        baselined.push(migration.filename);
-      }
+    // A fresh database matches no marker, so this only records anything on a legacy volume.
+    for (const migration of migrations) {
+      const marker = legacyMigrationMarkers[migration.filename];
+      if (!marker) continue;
+      const { rows: [{ present }] } = await client.query<{ present: boolean }>(`SELECT (${marker}) AS present`);
+      if (!present) continue;
+      await client.query(
+        'INSERT INTO schema_migrations (filename, checksum) VALUES ($1, $2)',
+        [migration.filename, migration.checksum],
+      );
+      baselined.push(migration.filename);
     }
     await client.query('COMMIT');
+    if (baselined.length) log('Existing schema found; recorded the migrations PostgreSQL initialization had applied.');
   } catch (error) {
     await rollback(client);
     throw new MigrationError(`Could not start migration tracking: ${errorMessage(error)}`);
@@ -173,9 +181,13 @@ export async function runMigrations(
     }
 
     const done = new Set(rows.map((row) => row.filename));
+    const latestApplied = rows.at(-1)?.filename;
     const applied: string[] = [];
     for (const migration of migrations) {
       if (done.has(migration.filename)) continue;
+      if (latestApplied && migration.filename < latestApplied) {
+        log(`Warning: ${migration.filename} is applied after the later ${latestApplied}.`);
+      }
       log(`Applying ${migration.filename}`);
       await client.query('BEGIN');
       try {

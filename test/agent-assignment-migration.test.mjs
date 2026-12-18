@@ -62,7 +62,7 @@ test('rerunning migration 014 removes only unexecutable roles from active assign
     'project override migration test', 'migration-test', 'reviewer', clock_timestamp(), clock_timestamp(), 'operator'
   )`);
 
-  execFileSync('docker', ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-v', 'ON_ERROR_STOP=1'], {
+  execFileSync('docker', ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-v', 'ON_ERROR_STOP=1', '--single-transaction'], {
     input: readFileSync('db/014-agent-assignments.sql'), stdio: ['pipe', 'pipe', 'inherit'], timeout: 60_000,
   });
 

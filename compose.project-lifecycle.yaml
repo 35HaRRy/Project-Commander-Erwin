@@ -1,4 +1,0 @@
-services:
-  postgres:
-    volumes:
-      - ./db/013-project-lifecycle.sql:/docker-entrypoint-initdb.d/013-project-lifecycle.sql:ro

@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { appendFile, cp, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'node:test';
+import pg from 'pg';
+
+const migrationFiles = (await readdir('db')).filter((name) => /^\d{3}-.+\.sql$/.test(name)).sort();
+
+function docker(...args) {
+  return execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 }).trim();
+}
+
+/** Starts a throwaway PostgreSQL 18 cluster, optionally initialized the way Compose used to. */
+async function startPostgres(t, initFiles = []) {
+  const mounts = initFiles.flatMap((name) => ['-v', `${resolve('db', name)}:/docker-entrypoint-initdb.d/${name}:ro`]);
+  const id = docker('run', '-d', '--rm', '-e', 'POSTGRES_USER=erwin', '-e', 'POSTGRES_PASSWORD=local-postgres',
+    '-e', 'POSTGRES_DB=erwin', '-p', '127.0.0.1::5432', ...mounts, 'postgres:18');
+  t.after(() => docker('rm', '-f', id));
+  const port = docker('port', id, '5432/tcp').split('\n')[0].split(':').pop();
+  const url = `postgresql://erwin:local-postgres@127.0.0.1:${port}/erwin`;
+  const deadline = Date.now() + 90_000;
+  for (;;) {
+    try {
+      // The image only listens on TCP once initialization scripts have finished.
+      docker('exec', id, 'pg_isready', '-h', '127.0.0.1', '-U', 'erwin', '-d', 'erwin');
+      await query(url, 'SELECT 1');
+      return url;
+    } catch (error) {
+      if (Date.now() > deadline) throw error;
+      await delay(250);
+    }
+  }
+}
+
+async function query(url, sql, params = []) {
+  const client = new pg.Client({ connectionString: url });
+  await client.connect();
+  try {
+    return (await client.query(sql, params)).rows;
+  } finally {
+    await client.end();
+  }
+}
+
+function migrate(url, directory = 'db') {
+  return spawnSync(process.execPath, ['dist/migrate.js'], {
+    encoding: 'utf8',
+    timeout: 120_000,
+    env: { ...process.env, MIGRATION_DATABASE_URL: url, MIGRATIONS_DIRECTORY: directory },
+  });
+}
+
+function assertSucceeded(result) {
+  assert.equal(result.status, 0, `migrate failed:\n${result.stdout}\n${result.stderr}`);
+}
+
+const recorded = (url) => query(url, 'SELECT filename, checksum, applied_at FROM schema_migrations ORDER BY filename');
+
+async function migrationCopy(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'erwin-migrations-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await cp('db', directory, { recursive: true });
+  return directory;
+}
+
+test('a fresh volume applies every migration once and repeated runs change nothing', async (t) => {
+  const url = await startPostgres(t);
+  const first = migrate(url);
+  assertSucceeded(first);
+  assert.match(first.stdout, new RegExp(`${migrationFiles.length} applied, 0 already applied`));
+
+  const rows = await recorded(url);
+  assert.deepEqual(rows.map((row) => row.filename), migrationFiles);
+  for (const row of rows) assert.match(row.checksum, /^[0-9a-f]{64}$/);
+  assert.equal((await query(url, "SELECT to_regclass('public.agent_task_proposals') IS NOT NULL AS present"))[0].present, true);
+
+  const second = migrate(url);
+  assertSucceeded(second);
+  assert.match(second.stdout, new RegExp(`0 applied, ${migrationFiles.length} already applied`));
+  assert.deepEqual(await recorded(url), rows);
+
+  const privileges = await query(url, `SELECT role,
+      has_schema_privilege(role, 'public', 'CREATE') AS can_create,
+      has_table_privilege(role, 'public.schema_migrations', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AS can_touch_tracking
+    FROM unnest(ARRAY['event_writer', 'event_reader']) AS role ORDER BY role`);
+  assert.deepEqual(privileges, [
+    { role: 'event_reader', can_create: false, can_touch_tracking: false },
+    { role: 'event_writer', can_create: false, can_touch_tracking: false },
+  ]);
+});
+
+for (const [label, initFiles] of [
+  ['only earlier migrations', migrationFiles.filter((name) => name < '010')],
+  ['every migration the previous Compose file mounted', migrationFiles],
+]) {
+  test(`an existing initdb volume with ${label} upgrades without data loss`, async (t) => {
+    const url = await startPostgres(t, initFiles);
+    await query(url, `INSERT INTO lead_events VALUES
+      ('LEGACY-1', 1, 'lead/LEGACY-1/1', gen_random_uuid(), 1, 'intake', 'started', now(), NULL, true, 'kept')`);
+
+    const result = migrate(url);
+    assertSucceeded(result);
+    const pending = migrationFiles.filter((name) => !initFiles.includes(name));
+    assert.match(result.stdout, new RegExp(`${pending.length} applied, ${initFiles.length} already applied`));
+    for (const name of pending) assert.match(result.stdout, new RegExp(`Applying ${name}`));
+    for (const name of initFiles) assert.doesNotMatch(result.stdout, new RegExp(`Applying ${name}`));
+
+    assert.deepEqual((await recorded(url)).map((row) => row.filename), migrationFiles);
+    assert.deepEqual(await query(url, 'SELECT jira_key, detail FROM lead_events'), [{ jira_key: 'LEGACY-1', detail: 'kept' }]);
+    assert.equal((await query(url, "SELECT to_regclass('public.merge_queue_runs') IS NOT NULL AS present"))[0].present, true);
+
+    const again = migrate(url);
+    assertSucceeded(again);
+    assert.match(again.stdout, new RegExp(`0 applied, ${migrationFiles.length} already applied`));
+  });
+}
+
+test('a failed migration stops the run and leaves nothing of itself behind', async (t) => {
+  const url = await startPostgres(t);
+  const directory = await migrationCopy(t);
+  await writeFile(join(directory, '900-broken.sql'), 'CREATE TABLE half_done (id integer);\nSELECT * FROM missing_table;\n');
+  await writeFile(join(directory, '901-after.sql'), 'CREATE TABLE after_broken (id integer);\n');
+
+  const result = migrate(url, directory);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Migration 900-broken\.sql failed: relation "missing_table" does not exist/);
+  assert.deepEqual((await recorded(url)).map((row) => row.filename), migrationFiles);
+  assert.deepEqual(await query(url, `SELECT to_regclass('public.half_done') AS half_done,
+    to_regclass('public.after_broken') AS after_broken`), [{ half_done: null, after_broken: null }]);
+});
+
+test('a modified applied migration fails before anything new runs', async (t) => {
+  const url = await startPostgres(t);
+  assertSucceeded(migrate(url));
+  const directory = await migrationCopy(t);
+  await appendFile(join(directory, '004-human-decisions.sql'), '\n-- edited after it was applied\n');
+  await writeFile(join(directory, '900-new.sql'), 'CREATE TABLE new_after_edit (id integer);\n');
+
+  const result = migrate(url, directory);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Applied migration 004-human-decisions\.sql was modified/);
+  assert.equal((await query(url, "SELECT to_regclass('public.new_after_edit') AS present"))[0].present, null);
+  assert.equal((await recorded(url)).length, migrationFiles.length);
+});
+
+test('an applied migration missing from the directory fails before anything new runs', async (t) => {
+  const url = await startPostgres(t);
+  assertSucceeded(migrate(url));
+  const directory = await migrationCopy(t);
+  await rm(join(directory, '022-agent-task-proposals.sql'));
+
+  const result = migrate(url, directory);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Applied migration 022-agent-task-proposals\.sql is missing/);
+});

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomInt, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 function compose(...args) {
@@ -61,7 +62,9 @@ test('rerunning migration 014 removes only unexecutable roles from active assign
     'project override migration test', 'migration-test', 'reviewer', clock_timestamp(), clock_timestamp(), 'operator'
   )`);
 
-  compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-v', 'ON_ERROR_STOP=1', '-f', '/docker-entrypoint-initdb.d/014-agent-assignments.sql');
+  execFileSync('docker', ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-v', 'ON_ERROR_STOP=1'], {
+    input: readFileSync('db/014-agent-assignments.sql'), stdio: ['pipe', 'pipe', 'inherit'], timeout: 60_000,
+  });
 
   const originalGlobal = JSON.parse(psql(`SELECT jsonb_build_object(
     'status', status,

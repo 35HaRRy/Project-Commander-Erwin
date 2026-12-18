@@ -24,13 +24,7 @@ The default [Compose simulation](local-simulation.md) does not enable Jira intak
    docker compose -f compose.yaml -f compose.jira.yaml up --build --wait
    ```
 
-   For an existing local simulation database, apply the new table migration before enabling the overlay. Compose runs it automatically on fresh volumes. Do not delete the existing volume.
-
-   ```sh
-   docker compose up -d --wait postgres
-   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
-     -f /docker-entrypoint-initdb.d/002-jira-runs.sql
-   ```
+   The `migrate` service applies `db/002-jira-runs.sql` automatically, including on an existing volume. Do not delete the existing volume.
 
 ## Webhook setup
 

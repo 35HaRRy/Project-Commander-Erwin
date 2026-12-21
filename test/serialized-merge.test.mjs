@@ -825,6 +825,12 @@ test('the git mechanical-merge validator accepts exact clean merge trees and rej
   };
   assert.equal(await validate({ ...input, currentHeadSha: cleanMergeSha }), true);
   assert.equal(await validate({ ...input, currentHeadSha: evilMergeSha }), false);
+
+  const unreachable = gitMechanicalMergeValidator({ repositoryPath: repo, remote: 'missing-remote' });
+  await assert.rejects(
+    unreachable({ ...input, currentHeadSha: sha('9') }),
+    /unable to fetch refs for mechanical merge validation/i,
+  );
 });
 
 test('the GitHub serialized merge provider pins the expected head and maps mutation outcomes', async () => {

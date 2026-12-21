@@ -44,25 +44,27 @@ export function gitMechanicalMergeValidator(input: {
   const remote = input.remote ?? 'origin';
   return async (merge) => {
     if (![merge.currentHeadSha, merge.previousHeadSha, merge.targetSha].every(validMergeSha)) return false;
-    try {
-      const missing = [];
-      for (const sha of [merge.currentHeadSha, merge.previousHeadSha, merge.targetSha]) {
-        if (!await hasCommit(repositoryPath, sha)) missing.push(sha);
-      }
-      if (missing.length) {
-        await git(repositoryPath, ['fetch', '--no-tags', remote, `refs/heads/${merge.targetBranch}`, `refs/heads/${merge.pullRequestBranch}`]);
-      }
-      for (const sha of [merge.currentHeadSha, merge.previousHeadSha, merge.targetSha]) {
-        if (!await hasCommit(repositoryPath, sha)) return false;
-      }
-      const mergeTree = await git(repositoryPath, ['merge-tree', '--write-tree', merge.previousHeadSha, merge.targetSha]);
-      if (mergeTree.code !== 0) return false;
-      const expectedTree = mergeTree.stdout.split('\n').map((line) => line.trim()).find((line) => /^[0-9a-f]{40}$/i.test(line));
-      if (!expectedTree) return false;
-      const actualTree = await gitOutput(repositoryPath, ['rev-parse', `${merge.currentHeadSha}^{tree}`]);
-      return sameMergeSha(actualTree, expectedTree);
-    } catch {
-      return false;
+    const missing = [];
+    for (const sha of [merge.currentHeadSha, merge.previousHeadSha, merge.targetSha]) {
+      if (!await hasCommit(repositoryPath, sha)) missing.push(sha);
     }
+    if (missing.length) {
+      const fetched = await git(repositoryPath, ['fetch', '--no-tags', remote, `refs/heads/${merge.targetBranch}`, `refs/heads/${merge.pullRequestBranch}`]);
+      if (fetched.code !== 0) {
+        throw new Error(`Unable to fetch refs for mechanical merge validation from ${remote}: ${fetched.stderr.trim() || `git exited ${fetched.code}`}`);
+      }
+    }
+    for (const sha of [merge.currentHeadSha, merge.previousHeadSha, merge.targetSha]) {
+      if (!await hasCommit(repositoryPath, sha)) return false;
+    }
+    const mergeTree = await git(repositoryPath, ['merge-tree', '--write-tree', merge.previousHeadSha, merge.targetSha]);
+    if (mergeTree.code === 1) return false;
+    if (mergeTree.code !== 0) {
+      throw new Error(`Unable to compare the mechanical merge tree: ${mergeTree.stderr.trim() || `git exited ${mergeTree.code}`}`);
+    }
+    const expectedTree = mergeTree.stdout.split('\n').map((line) => line.trim()).find((line) => /^[0-9a-f]{40}$/i.test(line));
+    if (!expectedTree) throw new Error('Unable to read the expected mechanical merge tree from git merge-tree output');
+    const actualTree = await gitOutput(repositoryPath, ['rev-parse', `${merge.currentHeadSha}^{tree}`]);
+    return sameMergeSha(actualTree, expectedTree);
   };
 }

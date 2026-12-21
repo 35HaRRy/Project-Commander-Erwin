@@ -17,6 +17,7 @@ export interface ListProposalsFilter {
   scope?: MemoryScope;
   proposalKind?: MemoryProposalKind;
   limit?: number;
+  offset?: number;
 }
 
 export interface AppendProposalsResult {
@@ -38,6 +39,7 @@ export interface RetroMemoryStore {
     proposals: readonly MemoryProposal[],
   ): Promise<AppendProposalsResult>;
   listProposals(filter?: ListProposalsFilter): Promise<MemoryProposalEvent[]>;
+  readProposalByFingerprint(run: RunKey, proposalFingerprint: string): Promise<MemoryProposalEvent | null>;
 }
 
 interface RetroRunRow {
@@ -232,12 +234,21 @@ export function pgRetroMemoryStore(pool: Pick<Pool, 'query'>): RetroMemoryStore 
       if (filter.proposalKind) push('proposal_kind = ?', filter.proposalKind);
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
       const limit = Math.min(Math.max(filter.limit ?? 200, 1), 1000);
-      values.push(limit);
+      const offset = Math.max(filter.offset ?? 0, 0);
+      values.push(limit, offset);
       const { rows } = await pool.query<MemoryProposalEventRow>(
-        `SELECT * FROM memory_proposal_events ${where} ORDER BY occurred_at ASC, event_id ASC LIMIT $${values.length}`,
+        `SELECT * FROM memory_proposal_events ${where} ORDER BY occurred_at DESC, event_id DESC LIMIT $${values.length - 1} OFFSET $${values.length}`,
         values,
       );
       return rows.map(proposalEventFromRow);
+    },
+
+    async readProposalByFingerprint(run, proposalFingerprint) {
+      const { rows } = await pool.query<MemoryProposalEventRow>(
+        'SELECT * FROM memory_proposal_events WHERE jira_key = $1 AND run = $2 AND proposal_fingerprint = $3',
+        [run.jiraKey, run.run, proposalFingerprint],
+      );
+      return rows[0] ? proposalEventFromRow(rows[0]) : null;
     },
   };
 }
@@ -335,8 +346,15 @@ export function inMemoryRetroMemoryStore(): RetroMemoryStore {
       if (filter.projectKey) results = results.filter((item) => item.projectKey === filter.projectKey);
       if (filter.scope) results = results.filter((item) => item.scope === filter.scope);
       if (filter.proposalKind) results = results.filter((item) => item.proposalKind === filter.proposalKind);
+      results.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt) || b.eventId.localeCompare(a.eventId));
       const limit = Math.min(Math.max(filter.limit ?? 200, 1), 1000);
-      return results.slice(0, limit).map((item) => structuredClone(item));
+      const offset = Math.max(filter.offset ?? 0, 0);
+      return results.slice(offset, offset + limit).map((item) => structuredClone(item));
+    },
+
+    async readProposalByFingerprint(run, proposalFingerprint) {
+      const item = eventsByKey.get(eventKey(run.jiraKey, run.run, proposalFingerprint));
+      return item ? structuredClone(item) : null;
     },
   };
 }

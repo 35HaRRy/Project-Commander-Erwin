@@ -242,7 +242,7 @@ export function createRetroMemoryActivities(
       run: { jiraKey: identity.jiraKey, run: identity.run },
     });
     const appended = await store.appendProposals(identity, [proposal]);
-    const event = appended.events.find((item) => item.proposalFingerprint === proposal.proposalFingerprint);
+    const event = await store.readProposalByFingerprint(identity, proposal.proposalFingerprint);
     if (!event) {
       throw new Error('Failed to load recorded memory invalidation proposal event.');
     }

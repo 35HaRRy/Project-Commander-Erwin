@@ -64,7 +64,7 @@ function snapshotFor(state, number = target.number) {
 
 function passingChecks(headSha) {
   return [{
-    name: 'test', headSha, status: 'completed', conclusion: 'success', state: null,
+    name: 'test', headSha, appId: 1, status: 'completed', conclusion: 'success', state: null,
     detail: 'passed', url: null, observedAt: '2026-12-16T00:01:00.000Z',
   }];
 }
@@ -132,7 +132,7 @@ function providerFixture(options = {}) {
       if (options.pendingChecks) return [];
       if (options.failingChecks) {
         return [{
-          name: 'test', headSha, status: 'completed', conclusion: 'failure', state: null,
+          name: 'test', headSha, appId: 1, status: 'completed', conclusion: 'failure', state: null,
           detail: 'combined CI failed', url: null, observedAt: '2026-12-16T00:01:00.000Z',
         }];
       }
@@ -659,7 +659,7 @@ test('failed CI on the updated combined result is a correction case, not a direc
 test('a timed-out required check on the current merge head is a correction case instead of wedging the lane', async (t) => {
   const provider = providerFixture({ movedTarget: true });
   provider.listChecks = async (headSha) => [{
-    name: 'test', headSha, status: 'completed', conclusion: 'timed_out', state: null,
+    name: 'test', headSha, appId: 1, status: 'completed', conclusion: 'timed_out', state: null,
     detail: 'check timed out', url: null, observedAt: '2026-12-16T00:01:00.000Z',
   }];
   const { coordinator, store } = await coordinatorHarness(t, provider);
@@ -669,6 +669,53 @@ test('a timed-out required check on the current merge head is a correction case 
   assert.match(result.detail, /timed out|timed_out/i);
   assert.equal(provider.calls.merge, 0);
   assert.equal((await store.read(run)).laneStatus, 'released');
+});
+
+test('a same-name cancellation from another app does not supersede the required passing check', async (t) => {
+  const provider = providerFixture({ movedTarget: true });
+  provider.listChecks = async (headSha) => [
+    {
+      name: 'test', headSha, appId: 1, status: 'completed', conclusion: 'success', state: null,
+      detail: 'required app passed', url: null, observedAt: '2026-12-16T00:01:00.000Z',
+    },
+    {
+      name: 'test', headSha, appId: 2, status: 'completed', conclusion: 'cancelled', state: null,
+      detail: 'unrelated app cancelled', url: null, observedAt: '2026-12-16T00:02:00.000Z',
+    },
+  ];
+  const { coordinator } = await coordinatorHarness(t, provider);
+  const result = await coordinator.merge(run, 9, await mergeInput({ firstSnapshot: snapshotFor(provider.state) }));
+
+  assert.equal(result.status, 'merged');
+  assert.deepEqual(provider.calls.mergeShas, [updatedSha]);
+});
+
+test('a same-name cancellation from another app does not trigger correction while another required check is pending', async (t) => {
+  const inspection = fallbackInspection({
+    protection: {
+      ...fallbackInspection().protection,
+      requiredChecks: [{ context: 'test', appId: 1 }, { context: 'lint', appId: 3 }],
+    },
+  });
+  const provider = providerFixture({ movedTarget: true, inspection });
+  provider.listChecks = async (headSha) => [
+    {
+      name: 'test', headSha, appId: 1, status: 'completed', conclusion: 'success', state: null,
+      detail: 'required app passed', url: null, observedAt: '2026-12-16T00:01:00.000Z',
+    },
+    {
+      name: 'test', headSha, appId: 2, status: 'completed', conclusion: 'cancelled', state: null,
+      detail: 'unrelated app cancelled', url: null, observedAt: '2026-12-16T00:02:00.000Z',
+    },
+  ];
+  const { coordinator, store } = await coordinatorHarness(t, provider);
+
+  await assert.rejects(
+    coordinator.merge(run, 9, await mergeInput({ inspection, firstSnapshot: snapshotFor(provider.state) })),
+    /did not pass|activity limit|retry continues/i,
+  );
+  assert.equal((await store.read(run)).laneStatus, 'active');
+  assert.equal(provider.calls.merge, 0);
 });
 
 test('the git mechanical-merge validator accepts exact clean merge trees and rejects evil merges', async () => {

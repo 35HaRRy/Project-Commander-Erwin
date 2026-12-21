@@ -106,7 +106,11 @@ export function createSerializedMergeCoordinator(options: {
       targetSha: input.targetSha,
       targetBranch: input.record.targetBranch,
       pullRequestBranch: input.record.target.branch,
-    }).catch(() => false);
+    });
+  }
+
+  function checksForProtection(protection: SerializedMergeRunRecord['protection']): RequiredVerificationCheck[] {
+    return protection.requiredChecks.map((check) => ({ name: check.context, kind: 'tests' as const, appId: check.appId }));
   }
 
   function terminalUnsuccessfulRequiredCheck(input: {
@@ -117,6 +121,7 @@ export function createSerializedMergeCoordinator(options: {
     for (const required of input.requiredChecks) {
       const current = input.observations
         .filter((observation) => observation.name?.trim().toLowerCase() === required.name.trim().toLowerCase())
+        .filter((observation) => required.appId == null || observation.appId === required.appId)
         .filter((observation) => observation.headSha && sameMergeSha(observation.headSha, input.headSha))
         .sort((left, right) => {
           const time = (value?: string | null) => {
@@ -267,7 +272,7 @@ export function createSerializedMergeCoordinator(options: {
   ): Promise<SerializedMergeActivityResult> {
     let record = initial;
     const context = currentActivityContext();
-    let requiredChecks = record.protection.requiredChecks.map((check) => ({ name: check.context, kind: 'tests' as const }));
+    let requiredChecks = checksForProtection(record.protection);
 
     for (let targetRefresh = 0; targetRefresh < maxTargetRefreshes; targetRefresh += 1) {
       context?.heartbeat('Revalidating the serialized merge target');
@@ -488,7 +493,7 @@ export function createSerializedMergeCoordinator(options: {
         });
         return { status: 'blocked', detail, record: stored };
       }
-      requiredChecks = mergeProtection.inspection.protection.requiredChecks.map((check) => ({ name: check.context, kind: 'tests' as const }));
+      requiredChecks = checksForProtection(mergeProtection.inspection.protection);
       record = { ...record, protection: mergeProtection.inspection.protection };
       record = await saveProgress(run, record);
       const finalAssessment = assessCiChecks({ headSha: mergeHead, requiredChecks, observations: ciObservations });

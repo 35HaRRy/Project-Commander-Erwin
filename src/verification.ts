@@ -8,6 +8,7 @@ export type VerificationCheckOutcome = 'passed' | 'failed' | 'pending' | 'transi
 export interface RequiredVerificationCheck {
   name: string;
   kind: VerificationCheckKind;
+  appId?: number | null;
 }
 
 export interface VerificationTarget {
@@ -19,6 +20,7 @@ export interface VerificationTarget {
 
 export interface CiCheckObservation {
   name: string;
+  appId?: number | null;
   headSha?: string | null;
   status?: string | null;
   conclusion?: string | null;
@@ -129,7 +131,8 @@ export function assessCiChecks(input: {
   let staleIgnored = 0;
 
   for (const required of input.requiredChecks) {
-    const candidates = grouped.get(normalizeName(required.name)) ?? [];
+    const candidates = (grouped.get(normalizeName(required.name)) ?? [])
+      .filter((candidate) => required.appId == null || candidate.appId === required.appId);
     const stale = candidates.filter((candidate) => candidate.headSha && candidate.headSha !== input.headSha);
     const current = candidates
       .filter((candidate) => candidate.headSha === input.headSha)

@@ -488,7 +488,7 @@ test('a confirmed unsupported merge queue uses the serialized fallback instead o
     async mergeTargetIntoPullRequestBranch() { calls.updateBranch += 1; return { status: 'up-to-date' }; },
     async listChecks(head) {
       calls.checks.push(head);
-      return [{ name: 'test', headSha: head, status: 'completed', conclusion: 'success', detail: 'passed' }];
+      return [{ name: 'test', appId: 1, headSha: head, status: 'completed', conclusion: 'success', detail: 'passed' }];
     },
     async mergePullRequest(input) {
       calls.merge.push(input.headSha);

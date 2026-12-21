@@ -493,6 +493,12 @@ export async function registerProviderRoutingApi(
     },
   }, async (request, reply) => {
     const runNumber = request.query.run !== undefined ? Number(request.query.run) : undefined;
+    if (runNumber !== undefined && !request.query.jiraKey) {
+      return reply.code(400).send({
+        error: 'invalid-input',
+        message: 'jiraKey is required when filtering interventions by run',
+      });
+    }
     if (runNumber !== undefined && runNumber > 2_147_483_647) {
       return reply.code(400).send({ error: 'invalid-input', message: 'Run number is out of range' });
     }

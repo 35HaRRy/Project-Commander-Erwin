@@ -1063,6 +1063,15 @@ export function pgProviderRoutingStore(pool: Pool) {
         );
         return res.rows.map(mapInterventionRow);
       }
+      if (run !== undefined) {
+        const res = await pool.query<InterventionRow>(
+          `SELECT * FROM provider_routing_interventions
+            WHERE run = $1
+            ORDER BY created_at DESC`,
+          [run],
+        );
+        return res.rows.map(mapInterventionRow);
+      }
       const res = await pool.query<InterventionRow>(
         `SELECT * FROM provider_routing_interventions ORDER BY created_at DESC`,
       );

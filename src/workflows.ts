@@ -411,6 +411,17 @@ function installRecoveryAndEditHandlers(identity: RunIdentity) {
   };
 }
 
+function restartTargetIndex(stepIdx: number, planningEnabled: boolean, hasClarity: boolean): number {
+  const planIdx = steps.indexOf('plan');
+  if (stepIdx < planIdx) {
+    return stepIdx;
+  }
+  if (planningEnabled && !hasClarity) {
+    return steps.indexOf('clarity-gate');
+  }
+  return planIdx;
+}
+
 type RecoveryController = ReturnType<typeof installRecoveryAndEditHandlers>;
 
 async function failUnstartedStep(
@@ -1287,7 +1298,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             channel: command.channel,
             detail: { reason: 'restart-from-plan', fromStep: step },
           });
-          stepIdx = steps.indexOf('plan');
+          stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
           continue;
         }
         if (command.command === 'cancel') {
@@ -1374,7 +1385,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
               channel: command.channel,
               detail: { reason: 'restart-from-plan', fromStep: step },
             });
-            stepIdx = steps.indexOf('plan');
+            stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
             continue;
           }
           schedulerOutcome = 'cancelled';
@@ -1400,7 +1411,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
           channel: 'workflow',
           detail: { reason: 'restart-from-plan', fromStep: step },
         });
-        stepIdx = steps.indexOf('plan');
+        stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
         continue;
       }
       if (execution.status === 'cancelled') {
@@ -1446,7 +1457,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
               afterStep: step,
             },
           });
-          stepIdx = steps.indexOf('plan');
+          stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
           continue;
         }
       }

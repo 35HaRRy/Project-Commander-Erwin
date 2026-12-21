@@ -915,7 +915,7 @@ export function pgProviderCapacityStore(pool: Pool) {
                RETURNING *`
             : `UPDATE provider_capacity_policies
                SET weekly_full_until = $2,
-                   weekly_reset_at = GREATEST(weekly_reset_at, $2),
+                   weekly_reset_at = $2,
                    updated_at = $3
                WHERE provider = $1
                RETURNING *`,

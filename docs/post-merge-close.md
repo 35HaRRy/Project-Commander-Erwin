@@ -1,6 +1,6 @@
 # Post-merge Run summary and close
 
-Stage 1 closes a merged Task through two durable activities after the native merge queue confirms a merge.
+Stage 1 closes a merged Task through two durable activities after durable merge evidence confirms a merge, whether the merge used the native queue or the serialized fallback.
 
 ## Evidence recorded
 

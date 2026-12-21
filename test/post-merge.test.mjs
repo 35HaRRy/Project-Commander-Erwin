@@ -261,14 +261,38 @@ async function activityFixture({
   labels = [], deploymentStates = [], nows = [], maxDeploymentPolls = 2_880, pool = null,
   confirmedHeadSha = headSha, confirmedMergeCommitSha = mergeCommitSha, queuedMergeCommitSha = mergeCommitSha,
   readyAt = null, humanWaits = undefined,
-  deployTarget = undefined, useDefaultReadyAt = true,
+  deployTarget = undefined, useDefaultReadyAt = true, useSerializedMergeEvidence = false,
 } = {}) {
   const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
   const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const { inMemorySerializedMergeStore } = await import('../dist/serialized-merge-store.js');
   const postMergeStore = inMemoryPostMergeStore();
   const mergeQueueStore = inMemoryMergeQueueStore();
-  await mergeQueueStore.save(run, { ...mergedQueueInput(), mergeCommitSha: queuedMergeCommitSha });
+  const serializedMergeStore = inMemorySerializedMergeStore();
+  if (useSerializedMergeEvidence) {
+    await serializedMergeStore.finish(run, {
+      laneKey: 'example/project:main',
+      repository: 'example/project',
+      targetBranch: 'main',
+      laneStatus: 'completed',
+      queuePosition: 1,
+      status: 'merged',
+      currentRound: 1,
+      target,
+      protection: { protected: true, mergeQueueConfigured: false, strictRequiredChecks: true, requiredChecks: [] },
+      attempts: [],
+      approvedRevision: '9999999999999999999999999999999999999999',
+      approvedBy: 'U123456',
+      targetSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      mergeHeadSha: confirmedHeadSha,
+      mergedRevision: confirmedHeadSha,
+      mergeCommitSha: queuedMergeCommitSha,
+      detail: 'GitHub confirms the serialized merge',
+    });
+  } else {
+    await mergeQueueStore.save(run, { ...mergedQueueInput(), mergeCommitSha: queuedMergeCommitSha });
+  }
   const calls = { confirm: 0, files: 0, deployments: 0, deploymentTargets: [], closes: [] };
   let currentConfirmedMergeCommitSha = confirmedMergeCommitSha;
   const provider = {
@@ -319,6 +343,7 @@ async function activityFixture({
   }, {
     postMergeStore,
     mergeQueueStore,
+    serializedMergeStore,
     provider,
     jira,
     readTimeline: async () => timelineFixture(),
@@ -340,6 +365,14 @@ async function activityFixture({
     setConfirmedMergeCommitSha(value) { currentConfirmedMergeCommitSha = value; },
   };
 }
+
+test('the post-merge activity accepts serialized merge evidence when no merge queue record exists', async () => {
+  const fixture = await activityFixture({ useSerializedMergeEvidence: true });
+  const result = await fixture.activities.completePostMerge(run, 10, { labels: [] });
+  assert.equal(result.status, 'summarized');
+  assert.equal(result.record.mergeEvent.mergedRevision, headSha);
+  assert.equal(result.record.mergeEvent.mergeCommitSha, mergeCommitSha);
+});
 
 test('the post-merge activity records Ready queue time and all durable human waits', async () => {
   const fixture = await activityFixture({
@@ -859,6 +892,7 @@ test('simulated fallback does not mark post-merge or close timeline events as re
   const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
   const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const { inMemorySerializedMergeStore } = await import('../dist/serialized-merge-store.js');
   const writes = [];
   const pool = {
     query: async (_sql, params = []) => {
@@ -869,6 +903,7 @@ test('simulated fallback does not mark post-merge or close timeline events as re
   const activities = createPostMergeActivities(pool, {}, {
     postMergeStore: inMemoryPostMergeStore(),
     mergeQueueStore: inMemoryMergeQueueStore(),
+    serializedMergeStore: inMemorySerializedMergeStore(),
     provider: {
       async confirmMerge() { throw new Error('must not be called'); },
       async listChangedFiles() { return []; },

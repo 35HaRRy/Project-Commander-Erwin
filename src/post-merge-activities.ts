@@ -8,6 +8,7 @@ import { pgVerificationStore, type VerificationStore } from './verification-stor
 import { pgIndependentReviewStore, type IndependentReviewStore } from './independent-review-store';
 import { pgPrApprovalStore, type PrApprovalStore } from './pr-approval-store';
 import { pgMergeQueueStore, type MergeQueueStore } from './merge-queue-store';
+import { pgSerializedMergeStore, type SerializedMergeStore } from './serialized-merge-store';
 import { pgAgentTaskProposalStore, type AgentTaskProposalStore } from './agent-task-proposals';
 import {
   buildPostMergeMetrics,
@@ -57,6 +58,7 @@ export interface PostMergeSpendProjection {
 export interface PostMergeActivityOptions {
   postMergeStore?: PostMergeStore;
   mergeQueueStore?: MergeQueueStore;
+  serializedMergeStore?: Pick<SerializedMergeStore, 'read'>;
   verificationStore?: Pick<VerificationStore, 'read'>;
   independentReviewStore?: Pick<IndependentReviewStore, 'read'>;
   prApprovalStore?: Pick<PrApprovalStore, 'read'>;
@@ -120,6 +122,7 @@ export function createPostMergeActivities(
   }
   const postMergeStore = options.postMergeStore ?? pgPostMergeStore(pool!);
   const mergeQueueStore = options.mergeQueueStore ?? pgMergeQueueStore(pool!);
+  const serializedMergeStore = options.serializedMergeStore ?? (pool ? pgSerializedMergeStore(pool) : null);
   const verificationStore = options.verificationStore ?? (pool ? pgVerificationStore(pool) : null);
   const independentReviewStore = options.independentReviewStore ?? (pool ? pgIndependentReviewStore(pool) : null);
   const prApprovalStore = options.prApprovalStore ?? (pool ? pgPrApprovalStore(pool) : null);
@@ -348,12 +351,20 @@ export function createPostMergeActivities(
     throw new Error('The post-merge deployment did not reach a terminal result before the activity deadline; retrying continues reconciliation');
   }
 
+  async function confirmedMergeRecord(run: RunKey): Promise<{ target: { number: number }; mergedRevision: string; mergeCommitSha: string | null } | null> {
+    const queued = await mergeQueueStore.read(run);
+    if (queued?.status === 'merged' && queued.mergedRevision) return { ...queued, mergedRevision: queued.mergedRevision };
+    const serialized = await serializedMergeStore?.read(run);
+    if (serialized?.status === 'merged' && serialized.mergedRevision) return { ...serialized, mergedRevision: serialized.mergedRevision };
+    return null;
+  }
+
   async function complete(run: RunIdentity, index: number, task?: SimulatedTaskInput, spendProjection?: PostMergeSpendProjection): Promise<CompletePostMergeResult> {
     try {
       if (!provider) return { status: 'unavailable', detail: 'GitHub post-merge evidence is not configured' };
-      const mergeRecord = await mergeQueueStore.read(run);
-      if (!mergeRecord || mergeRecord.status !== 'merged' || !mergeRecord.mergedRevision) {
-        return { status: 'unavailable', detail: 'No confirmed merged revision exists in the merge queue record' };
+      const mergeRecord = await confirmedMergeRecord(run);
+      if (!mergeRecord) {
+        return { status: 'unavailable', detail: 'No confirmed merged revision exists in the durable merge evidence' };
       }
       if (pool && recordEvents) await recordStart(pool, run, index, 'post-merge', false);
       const confirmation = await provider.confirmMerge(mergeRecord.target);

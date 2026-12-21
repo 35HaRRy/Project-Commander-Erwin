@@ -476,8 +476,7 @@ export function createPostMergeActivities(
         }
         return { status: 'closed', duplicate: true, detail: 'Duplicate close reused the confirmed Jira synchronization', record: existing };
       }
-      const closeJira = jira ?? await jiraForRun(run);
-      if (!closeJira) {
+      if (!jira && !staticJira && !config.jira) {
         return { status: 'unavailable', detail: 'Jira post-merge close is not configured' };
       }
       if (pool && recordEvents) await recordStart(pool, run, index, 'close', false);
@@ -498,6 +497,10 @@ export function createPostMergeActivities(
           throw new Error('Jira close is already reserved by an overlapping post-merge execution');
         }
         try {
+          const closeJira = jira ?? await jiraForRun(run);
+          if (!closeJira) {
+            throw ApplicationFailure.nonRetryable('Jira post-merge close is not configured', 'JiraPostMergeUnavailable');
+          }
           const result = await closeJira.closeRun({
             run,
             outcome: closing.metrics.outcome,

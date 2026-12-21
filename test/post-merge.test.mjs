@@ -393,7 +393,10 @@ test('a configured Jira close fails non-retryably when project routing is unavai
     const close = await fixture.activities.closeMergedRun(run, 11).then(() => null, (error) => error);
     assert.equal(close?.type, 'JiraProjectConfigurationInvalid');
     assert.equal(close?.nonRetryable, true);
-    assert.equal((await fixture.postMergeStore.read(run)).jiraSync.attempts, 0);
+    const stored = await fixture.postMergeStore.read(run);
+    assert.equal(stored.jiraSync.status, 'failed');
+    assert.equal(stored.jiraSync.attempts, 1);
+    assert.match(stored.jiraSync.lastError, /routing/);
   }
 });
 

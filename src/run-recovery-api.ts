@@ -4,7 +4,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { Pool } from 'pg';
 import { workflowIdFor, type RunKey } from './contracts';
 import type { pgCancellationStore } from './cancellation-store';
-import type { ClassifiedJiraEdit } from './jira-edits';
+import { classifyJiraEditEvent, type ClassifiedJiraEdit, type JiraWebhookPayload } from './jira-edits';
 import {
   jiraEditSignalName,
   recoveryCommands,
@@ -310,5 +310,45 @@ export const registerRunRecoveryRoutes: FastifyPluginAsync<{ controller: RunReco
   }, async (request) => {
     const reopens = await controller.store.listReopens(request.params.jiraKey);
     return { jiraKey: request.params.jiraKey, reopens };
+  });
+
+  app.post<{ Params: { jiraKey: string }; Body: JiraWebhookPayload & { runField?: string } }>('/tasks/:jiraKey/jira-edits', {
+    schema: {
+      params: {
+        type: 'object',
+        properties: {
+          jiraKey: { type: 'string', pattern: jiraKeyPattern },
+        },
+      },
+      body: {
+        type: 'object',
+      },
+    },
+  }, async (request, reply) => {
+    const runField = typeof request.body.runField === 'string' && /^customfield_[1-9][0-9]*$/.test(request.body.runField)
+      ? request.body.runField
+      : (process.env.JIRA_RUN_FIELD || 'customfield_10001');
+    const payload: JiraWebhookPayload = {
+      ...request.body,
+      webhookEvent: request.body.webhookEvent ?? 'jira:issue_updated',
+      issue: {
+        ...request.body.issue,
+        key: request.params.jiraKey,
+      },
+    };
+    const edit = classifyJiraEditEvent(payload, runField);
+    const hasEdit = Boolean(edit.descriptionChanged || edit.cancelled || edit.reopened || edit.recoveryCommand);
+    if (!hasEdit) {
+      return reply.code(204).send();
+    }
+    await controller.handleJiraEdit(edit);
+    return reply.code(202).send({
+      jiraKey: edit.jiraKey,
+      run: edit.run,
+      descriptionChanged: Boolean(edit.descriptionChanged),
+      cancelled: Boolean(edit.cancelled),
+      reopened: Boolean(edit.reopened),
+      recoveryCommand: edit.recoveryCommand?.command ?? null,
+    });
   });
 };

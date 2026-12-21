@@ -473,12 +473,12 @@ export function pgBudgetStore(pool: Pool) {
           };
         }
         const activePeriod = globalRow.current_period;
-        const priorTaskActivity = await client.query<{ exists: number }>(
+        const priorRunActivity = await client.query<{ exists: number }>(
           `SELECT 1 AS exists FROM step_budget_reservations
-           WHERE task_account_id = $1 AND period_month = $2 LIMIT 1`,
-          [taskRow.account_id, activePeriod],
+           WHERE jira_key = $1 AND run = $2 LIMIT 1`,
+          [input.run.jiraKey, input.run.run],
         );
-        const isNewTask = !priorTaskActivity.rows[0];
+        const isNewRun = !priorRunActivity.rows[0];
         const increase = await approvedIncrease(client, taskRow.account_id);
         const balances = lockedRows.map((row) => account(row, row.scope === 'task' ? increase : 0));
         const warnings: BudgetWarning[] = [];
@@ -537,7 +537,7 @@ export function pgBudgetStore(pool: Pool) {
           }
           if (
             balance.scope !== 'task'
-            && isNewTask
+            && (balance.scope === 'global' || isNewRun)
             && isBufferReached(committedAfter, balance.effectiveCeilingMicros, balance.bufferPercent)
           ) {
             await insertEvent(client, {

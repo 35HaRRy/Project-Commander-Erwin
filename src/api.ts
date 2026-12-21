@@ -218,11 +218,21 @@ async function main() {
   const subagentExecutionStore = pgSubagentExecutionStore(pool);
   const agentTaskProposalStore = pgAgentTaskProposalStore(pool);
   const taskSchedulerStore = pgTaskSchedulerStore(pool);
-  const recoveryController = createRunRecoveryController({ pool, client: temporal, cancellationStore });
+  const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD, JIRA_SUPERVISOR_ACTORS } = process.env;
+  const jiraSupervisors = (JIRA_SUPERVISOR_ACTORS ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const recoveryController = createRunRecoveryController({
+    pool,
+    client: temporal,
+    cancellationStore,
+    jiraSupervisors,
+    requireJiraSupervisor: Boolean(JIRA_WEBHOOK_SECRET || jiraSupervisors.length > 0),
+  });
   await app.register(registerRunRecoveryRoutes, { controller: recoveryController });
   await app.register(registerAgentAssignments, { pool });
 
-  const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
     if (!JIRA_WEBHOOK_SECRET || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
       throw new Error('Set JIRA_WEBHOOK_SECRET and a valid JIRA_RUN_FIELD together to enable Jira intake.');

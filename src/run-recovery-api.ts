@@ -19,6 +19,8 @@ export interface RunRecoveryControllerDeps {
   pool: Pool;
   client: Client;
   cancellationStore: ReturnType<typeof pgCancellationStore>;
+  jiraSupervisors?: string[];
+  requireJiraSupervisor?: boolean;
 }
 
 const jiraKeyPattern = '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$';
@@ -35,8 +37,24 @@ function isWorkflowClosedError(error: unknown): boolean {
   return /workflow execution already completed|workflow not found/i.test(message);
 }
 
-export function createRunRecoveryController({ pool, client, cancellationStore }: RunRecoveryControllerDeps) {
+export function createRunRecoveryController({
+  pool,
+  client,
+  cancellationStore,
+  jiraSupervisors = [],
+  requireJiraSupervisor = false,
+}: RunRecoveryControllerDeps) {
   const store = pgRunRecoveryStore(pool);
+  const allowedJiraSupervisors = new Set(
+    jiraSupervisors.map((entry) => entry.trim().toLowerCase()).filter(Boolean),
+  );
+
+  function isAuthorizedJiraSupervisor(actor: string): boolean {
+    if (!requireJiraSupervisor && allowedJiraSupervisors.size === 0) {
+      return true;
+    }
+    return allowedJiraSupervisors.has(actor.trim().toLowerCase());
+  }
 
   async function cancelRunWorkflow(run: RunKey, actor: string, reason: string) {
     let workflowId = workflowIdFor(run);
@@ -200,6 +218,20 @@ export function createRunRecoveryController({ pool, client, cancellationStore }:
     if (edit.recoveryCommand) {
       const targetRun = await resolveTargetRun();
       if (targetRun !== null) {
+        if (!isAuthorizedJiraSupervisor(edit.recoveryCommand.actor)) {
+          await store.recordEvent({
+            jiraKey: edit.jiraKey,
+            run: targetRun,
+            eventType: 'jira-recovery-unauthorized',
+            actor: edit.recoveryCommand.actor,
+            channel: 'jira',
+            detail: {
+              command: edit.recoveryCommand.command,
+              commandId: edit.recoveryCommand.commandId,
+            },
+          });
+          return;
+        }
         const result = await submitRecoveryCommand({
           jiraKey: edit.jiraKey,
           run: targetRun,

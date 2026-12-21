@@ -15,6 +15,7 @@ import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
 import { createPrApprovalActivities } from './pr-approval-activities';
 import { createRetroMemoryActivities } from './retro-memory-activities';
+import { createMemoryConsolidationActivities } from './memory-consolidation-activities';
 import { createMergeQueueActivities } from './merge-queue-activities';
 import {
   PlannerCancelledError,
@@ -123,6 +124,7 @@ export function createActivities(
   const implementationStore = pgImplementationStore(pool);
   const subagentExecutionStore = pgSubagentExecutionStore(pool);
   const mergeQueueActivities = createMergeQueueActivities(pool, implementationConfig);
+  const memoryConsolidationActivities = createMemoryConsolidationActivities(pool);
   return {
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
@@ -133,6 +135,7 @@ export function createActivities(
     async pinRunAssignments(run: RunIdentity, task?: SimulatedTaskInput) {
       try {
         await pinRunAgentAssignments(pool, { jiraKey: run.jiraKey, run: run.run, task });
+        await memoryConsolidationActivities.pinRunMemoryContext(run);
       } catch (error) {
         if (error instanceof AgentAssignmentValidationError) {
           throw ApplicationFailure.nonRetryable(error.message, 'AgentAssignmentInvalid');
@@ -221,7 +224,7 @@ export function createActivities(
       await recordStart(pool, run, index, 'plan');
       const activity = currentActivityContext();
       const cancellationSignal = activity?.cancellationSignal;
-      const standards = clarity.assessment.standards;
+      const baseStandards = clarity.assessment.standards;
       const resolution: ClarityResolution = {
         action: clarity.decision?.action === 'grill' || clarity.decision?.action === 'start-as-is'
           ? clarity.decision.action
@@ -245,6 +248,18 @@ export function createActivities(
           throw ApplicationFailure.nonRetryable(detail, 'PlannerProviderNotPermitted');
         }
       }
+      const pinnedMemory = await memoryConsolidationActivities.readRunMemoryContextPin(run);
+      const memoryInstructions = pinnedMemory && pinnedMemory.effectiveEntries.length > 0
+        ? pinnedMemory.effectiveEntries.map(
+          (entry) => `[${entry.scope}/${entry.changeKind} ${entry.targetPath} v${entry.version}] ${entry.title}: ${entry.lesson}`,
+        )
+        : [];
+      const standards = memoryInstructions.length > 0
+        ? {
+          ...baseStandards,
+          plannerInstructions: [...baseStandards.plannerInstructions, ...memoryInstructions],
+        }
+        : baseStandards;
       const stored = await planStore.readPlan(run);
       if (stored) {
         if (stored.plannerMode === 'acp' && plannerConfig.cwd) {
@@ -642,5 +657,7 @@ export function createActivities(
       ...postMergeConfig,
     }),
     ...createRetroMemoryActivities(pool),
+    consolidateMemoryOnTaskClose: memoryConsolidationActivities.consolidateMemoryOnTaskClose,
+    pinRunMemoryContext: memoryConsolidationActivities.pinRunMemoryContext,
   };
 }

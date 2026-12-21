@@ -9,6 +9,10 @@ import {
   createMaintenanceActivities, maintenanceDatabaseConfig, maintenanceRolePassword, maintenanceTaskQueue,
   type MemoryRepositorySource,
 } from './maintenance';
+import {
+  createMemoryConsolidationActivities,
+  WEEKLY_MEMORY_CONSOLIDATION_SCHEDULE_ID,
+} from './memory-consolidation-activities';
 
 function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
   if (!env.MAINTENANCE_MEMORY_REPOSITORIES) return [];
@@ -81,6 +85,18 @@ function scheduleOptions(): ScheduleOptions[] {
       policies: { pauseOnFailure: false },
       memo: { purpose: 'Daily retention enforcement', policy: 'docs/backup-retention.md', cron: '0 5 * * *' },
     },
+    {
+      scheduleId: WEEKLY_MEMORY_CONSOLIDATION_SCHEDULE_ID,
+      spec: { cronExpressions: ['0 3 * * 0'] },
+      action: {
+        type: 'startWorkflow',
+        workflowType: 'memoryConsolidationWeeklyWorkflow',
+        args: [{ scheduleId: WEEKLY_MEMORY_CONSOLIDATION_SCHEDULE_ID }],
+        ...shared,
+      },
+      policies: { pauseOnFailure: false },
+      memo: { purpose: 'Weekly single-writer memory consolidation', policy: 'docs/memory-consolidation.md', cron: '0 3 * * 0' },
+    },
   ];
 }
 
@@ -111,13 +127,16 @@ async function main(): Promise<void> {
       connection: nativeConnection,
       taskQueue: maintenanceTaskQueue,
       workflowsPath: require.resolve('./maintenance-workflows'),
-      activities: createMaintenanceActivities({
-        writerPool,
-        readerPool,
-        backupRoot: process.env.MAINTENANCE_BACKUP_ROOT ?? '/backups',
-        memoryRepositories: memoryRepositories(process.env),
-        temporal,
-      }),
+      activities: {
+        ...createMaintenanceActivities({
+          writerPool,
+          readerPool,
+          backupRoot: process.env.MAINTENANCE_BACKUP_ROOT ?? '/backups',
+          memoryRepositories: memoryRepositories(process.env),
+          temporal,
+        }),
+        consolidateMemoryWeekly: createMemoryConsolidationActivities(writerPool).consolidateMemoryWeekly,
+      },
     });
     await worker.run();
   } finally {

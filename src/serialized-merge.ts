@@ -104,6 +104,13 @@ export class UncertainSerializedMergeError extends Error {
   }
 }
 
+export class MechanicalMergeValidationConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MechanicalMergeValidationConfigurationError';
+  }
+}
+
 export function validMergeSha(value: string): boolean {
   return /^[0-9a-f]{40}$/i.test(value);
 }

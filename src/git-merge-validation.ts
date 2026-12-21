@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
-import { sameMergeSha, validMergeSha, type MechanicalMergeValidator } from './serialized-merge';
+import { MechanicalMergeValidationConfigurationError, sameMergeSha, validMergeSha, type MechanicalMergeValidator } from './serialized-merge';
 
 interface ProcessResult {
   code: number;
@@ -60,11 +60,16 @@ export function gitMechanicalMergeValidator(input: {
     const mergeTree = await git(repositoryPath, ['merge-tree', '--write-tree', merge.previousHeadSha, merge.targetSha]);
     if (mergeTree.code === 1) return false;
     if (mergeTree.code !== 0) {
-      throw new Error(`Unable to compare the mechanical merge tree: ${mergeTree.stderr.trim() || `git exited ${mergeTree.code}`}`);
+      throw new MechanicalMergeValidationConfigurationError(`Unable to compare the mechanical merge tree: ${mergeTree.stderr.trim() || `git exited ${mergeTree.code}`}`);
     }
     const expectedTree = mergeTree.stdout.split('\n').map((line) => line.trim()).find((line) => /^[0-9a-f]{40}$/i.test(line));
-    if (!expectedTree) throw new Error('Unable to read the expected mechanical merge tree from git merge-tree output');
-    const actualTree = await gitOutput(repositoryPath, ['rev-parse', `${merge.currentHeadSha}^{tree}`]);
+    if (!expectedTree) throw new MechanicalMergeValidationConfigurationError('Unable to read the expected mechanical merge tree from git merge-tree output');
+    let actualTree: string;
+    try {
+      actualTree = await gitOutput(repositoryPath, ['rev-parse', `${merge.currentHeadSha}^{tree}`]);
+    } catch (error) {
+      throw new MechanicalMergeValidationConfigurationError(`Unable to read the updated merge head tree: ${error instanceof Error ? error.message : String(error)}`);
+    }
     return sameMergeSha(actualTree, expectedTree);
   };
 }

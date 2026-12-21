@@ -6,6 +6,7 @@ import { assessCiChecks, type CiCheckObservation, type RequiredVerificationCheck
 import {
   appendSerializedMergeAttempt,
   initialSerializedMergeRecord,
+  MechanicalMergeValidationConfigurationError,
   mechanicalMergeHeadAccepted,
   sameMergeSha,
   serializedMergeConflictHandoff,
@@ -677,7 +678,16 @@ export function createSerializedMergeCoordinator(options: {
       }
       record = { ...record, protection: currentInspection.protection };
       record = await saveProgress(run, record);
-      return attemptActiveMerge(run, record, github);
+      try {
+        return await attemptActiveMerge(run, record, github);
+      } catch (error) {
+        if (!(error instanceof MechanicalMergeValidationConfigurationError)) throw error;
+        const detail = `Serialized merge cannot validate the mechanical target merge in this environment: ${error.message}`;
+        const stored = await finish(run, record, {
+          status: 'failed', laneStatus: 'released', detail, outcome: 'configuration-error',
+        });
+        return { status: 'configuration-error', detail, record: stored };
+      }
     },
 
     async cancel(run: RunIdentity): Promise<CancelSerializedMergeResult> {

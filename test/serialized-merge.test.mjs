@@ -781,6 +781,41 @@ test('a same-name cancellation from another app does not trigger correction whil
   assert.equal(provider.calls.merge, 0);
 });
 
+test('a permanent mechanical-validation failure releases the lane as a configuration error', async (t) => {
+  const { MechanicalMergeValidationConfigurationError } = await import('../dist/serialized-merge.js');
+  const provider = providerFixture({ movedTarget: true });
+  const secondTarget = { ...target, number: 43, branch: 'pc-erwin/demo-23/run-1' };
+  let validationFailures = 1;
+  const { coordinator, store } = await coordinatorHarness(
+    t,
+    provider,
+    [[run, approvalRecord()], [competingRun, approvalRecord()]],
+    null,
+    {
+      validateMechanicalMerge: async () => {
+        if (validationFailures > 0) {
+          validationFailures -= 1;
+          throw new MechanicalMergeValidationConfigurationError('git merge-tree does not support --write-tree');
+        }
+        return true;
+      },
+    },
+  );
+
+  const result = await coordinator.merge(run, 9, await mergeInput({ firstSnapshot: snapshotFor(provider.state) }));
+
+  assert.equal(result.status, 'configuration-error');
+  assert.match(result.detail, /mechanical merge validation|merge-tree/i);
+  assert.equal((await store.read(run)).laneStatus, 'released');
+
+  const second = await coordinator.merge(competingRun, 9, await mergeInput({
+    target: secondTarget,
+    firstSnapshot: snapshotFor(provider.state, 43),
+  }));
+  assert.equal(second.status, 'merged');
+  assert.equal((await store.read(competingRun)).laneStatus, 'completed');
+});
+
 test('mechanical merge parent validation requires exactly the implementation and pinned target parents', async () => {
   const { mechanicalMergeHeadAccepted } = await import('../dist/serialized-merge.js');
   const input = {

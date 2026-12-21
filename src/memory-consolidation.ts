@@ -445,6 +445,28 @@ export function planConsolidation(
         continue;
       }
 
+      const invalidationProposal = onlyBucket.members.find((item) => item.proposalKind === 'invalidation') ?? representative;
+      if (
+        invalidationProposal.invalidatesEntryId
+        && invalidationProposal.invalidatesEntryId !== group.existingEntry.entryId
+      ) {
+        conflicts.push({
+          scope: group.scope,
+          projectKey: group.projectKey,
+          changeKind: group.changeKind,
+          memoryType: group.memoryType,
+          topicKey: group.topicKey,
+          targetPath: group.targetPath,
+          conflictKind: 'conflicting-invalidation',
+          existingEntryId: group.existingEntry.entryId,
+          existingRevisionId: group.existingEntry.currentRevisionId,
+          existingLesson: group.existingEntry.lesson,
+          competingProposals: [toCompetingSummary(invalidationProposal)],
+          sourceProposalEventIds: allEventIds,
+        });
+        continue;
+      }
+
       // Verified invalidation targeting the existing entry
       for (const duplicate of onlyBucket.members.slice(1)) {
         deduplicatedLinks.push({
@@ -454,7 +476,6 @@ export function planConsolidation(
           representativeEventId: representative.eventId,
         });
       }
-      const invalidationProposal = onlyBucket.members.find((item) => item.proposalKind === 'invalidation') ?? representative;
       changes.push({
         action: 'invalidate',
         entryId: group.existingEntry.entryId,
@@ -471,7 +492,7 @@ export function planConsolidation(
         lessonHash,
         evidence: mergedEvidence,
         sourceProposalEventIds: allEventIds,
-        invalidatesEntryId: invalidationProposal.invalidatesEntryId ?? group.existingEntry.entryId,
+        invalidatesEntryId: group.existingEntry.entryId,
       });
       continue;
     }
@@ -656,6 +677,8 @@ export function buildConsolidationApprovalArtifact(input: {
       changeKind: item.changeKind,
       topicKey: item.topicKey,
       targetPath: item.targetPath,
+      title: item.title,
+      lesson: item.lesson,
       lessonHash: item.lessonHash,
       sourceProposalEventIds: [...item.sourceProposalEventIds].sort(),
     })),
@@ -731,5 +754,9 @@ export function renderConsolidationPrBody(input: {
     lines.push('');
   }
 
-  return lines.join('\n');
+  const rendered = lines.join('\n');
+  const MAX_BODY_CHARS = 48_000;
+  if (rendered.length <= MAX_BODY_CHARS) return rendered;
+  const suffix = '\n\n... (truncated to fit PR body limit; inspect GET /memory/consolidation/conflicts for full details)\n';
+  return rendered.slice(0, MAX_BODY_CHARS - suffix.length) + suffix;
 }

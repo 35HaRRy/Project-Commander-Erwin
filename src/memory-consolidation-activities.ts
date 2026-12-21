@@ -134,7 +134,7 @@ export interface MemoryConsolidationActivityOptions {
 export function githubConsolidationPrSubmitterFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): ConsolidationPrSubmitter | undefined {
-  const token = env.MEMORY_CONSOLIDATION_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim();
+  const token = env.MEMORY_CONSOLIDATION_GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim();
   const apiUrl = env.MEMORY_CONSOLIDATION_GITHUB_API_URL?.trim() || env.GITHUB_API_URL?.trim();
   if (!token) return undefined;
   if (apiUrl && !apiUrl.startsWith('https://')) return undefined;

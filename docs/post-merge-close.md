@@ -4,7 +4,7 @@ Stage 1 closes a merged Task through two durable activities after durable merge 
 
 ## Evidence recorded
 
-`completePostMerge` reconciles the merge-queue record with GitHub before writing `post_merge_runs`:
+`completePostMerge` reconciles the durable merge-queue or serialized-merge record with GitHub before writing `post_merge_runs`:
 
 - lead time from the actual Jira Ready transition evidenced by webhook changelog/create metadata (falling back to the earliest observed Ready state when transition evidence is absent, then intake for older evidence) to the confirmed merge timestamp;
 - exact human wait across every durable human decision request, including PR approval, plan, clarity, dependency and budget approvals;
@@ -24,7 +24,7 @@ A Task without the `deploy` label skips deployment evidence. A Task with `deploy
 
 ## Jira close idempotency
 
-`closeMergedRun` first atomically reserves the durable close state and holds a PostgreSQL advisory close fence across the external write path. An overlapping timed-out retry is refused before entering that path twice; even if the original activity outlives its Temporal timeout, it still holds the database fence, so a retry cannot concurrently post the report. Temporal retries remain available beyond the stale ten-minute reservation, which can be reclaimed after the original database fence is released. The activity first verifies that the Jira Run number in `JIRA_RUN_FIELD` still belongs to the closing Run; an older Run neither comments on nor transitions a reopened Task owned by a newer Run. It then writes the report comment with the `pc-erwin-post-merge-report` comment property, then transitions the issue to `Done` (or `Failed` for a failed deployment outcome). Retries first reconcile existing Jira state:
+`closeMergedRun` first atomically reserves the durable close state and holds a PostgreSQL advisory close fence across the external write path. An overlapping timed-out retry is refused before entering that path twice; even if the original activity outlives its Temporal timeout, it still holds the database fence, so a retry cannot concurrently post the report. Temporal retries remain available beyond the stale ten-minute reservation, which can be reclaimed after the original database fence is released. The activity verifies that the Jira Run number in `JIRA_RUN_FIELD` still belongs to the closing Run before writing and again immediately before transitioning; an older Run neither comments on nor transitions a reopened Task owned by a newer Run. It then writes the report comment with the `pc-erwin-post-merge-report` comment property, then transitions the issue to `Done` (or `Failed` for a failed deployment outcome). Retries first reconcile existing Jira state:
 
 - an already-closed issue is not transitioned again;
 - an existing marked comment is updated instead of posted again;
@@ -34,7 +34,7 @@ A Task without the `deploy` label skips deployment evidence. A Task with `deploy
 
 The Jira site is either a static `JIRA_BASE_URL` or the project routing record already used for intake. Existing merged Runs keep that routing even when the project later stops admitting new intake. When the record supplies a scoped Jira Cloud ID, the close uses the Atlassian gateway for that project. Post-merge activity retries are bounded, while permanent GitHub/Jira rejection, Run ownership mismatch or missing transition configuration fails non-retryably for human attention. `JIRA_RUN_FIELD` is required whenever post-merge Jira credentials are configured.
 
-Local simulation remains unchanged when no confirmed native merge record exists. Real GitHub/Jira writes require their existing environment credentials; tests use fixtures only.
+Local simulation remains unchanged when no confirmed durable merge record exists. If a merged standalone Run has no Jira close routing, close remains unavailable and the workflow uses its simulated close fallback rather than failing after the merge. Real GitHub/Jira writes require their existing environment credentials; tests use fixtures only.
 
 ## Database migration
 

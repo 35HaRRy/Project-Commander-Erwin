@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS run_recovery_events (
         'replan-queued',
         'replan-executed',
         'jira-cancel-received',
-        'jira-reopen-allocated'
+        'jira-reopen-allocated',
+        'jira-recovery-unauthorized'
     )),
     step_number smallint CHECK (step_number IS NULL OR step_number BETWEEN 1 AND 11),
     step text,

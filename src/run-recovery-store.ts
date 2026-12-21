@@ -14,7 +14,8 @@ export type RecoveryEventType =
   | 'replan-queued'
   | 'replan-executed'
   | 'jira-cancel-received'
-  | 'jira-reopen-allocated';
+  | 'jira-reopen-allocated'
+  | 'jira-recovery-unauthorized';
 
 export interface RecoveryCommandRecord {
   commandId: string;

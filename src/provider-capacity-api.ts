@@ -1,0 +1,406 @@
+import type { FastifyInstance } from 'fastify';
+import type { Pool } from 'pg';
+import {
+  capacityBillingChoices,
+  capacitySources,
+  ProviderCapacityInputError,
+  weeklyPaceDecisions,
+  workPriorities,
+  type CapacityBillingChoice,
+  type CapacitySource,
+  type FallbackCandidate,
+  type WeeklyPaceDecision,
+  type WorkPriority,
+} from './provider-capacity';
+import { pgProviderCapacityStore } from './provider-capacity-store';
+
+export interface ProviderCapacityApiOptions {
+  pool: Pool;
+}
+
+const providerPattern = '^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,99}$';
+const jiraKeyPattern = '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$';
+const tokenCount = { type: 'integer', minimum: 0, maximum: 1_000_000_000_000 };
+
+const fallbackCandidateSchema = {
+  type: 'object',
+  required: ['provider', 'model', 'billingChoice'],
+  additionalProperties: false,
+  properties: {
+    provider: { type: 'string', pattern: providerPattern },
+    model: { type: 'string', minLength: 1, maxLength: 120 },
+    billingChoice: { type: 'string', enum: capacityBillingChoices },
+    free: { type: 'boolean' },
+    accountAlias: { type: 'string', minLength: 1, maxLength: 120 },
+  },
+};
+
+export async function registerProviderCapacityApi(
+  app: FastifyInstance,
+  options: ProviderCapacityApiOptions,
+): Promise<void> {
+  const store = pgProviderCapacityStore(options.pool);
+
+  app.put<{
+    Params: { provider: string };
+    Body: {
+      billingChoice: CapacityBillingChoice;
+      quotaSource?: CapacitySource;
+      fiveHourLimitTokens: number;
+      fiveHourUsedTokens?: number;
+      fiveHourWindowStartedAt?: string;
+      fiveHourResetAt?: string;
+      weeklyLimitTokens: number;
+      weeklyUsedTokens?: number;
+      weekStartedAt?: string;
+      weeklyResetAt?: string;
+      paceBufferPercent?: number;
+      now?: string;
+    };
+  }>('/provider-capacity/providers/:provider', {
+    schema: {
+      params: {
+        type: 'object',
+        required: ['provider'],
+        properties: { provider: { type: 'string', pattern: providerPattern } },
+      },
+      body: {
+        type: 'object',
+        required: ['billingChoice', 'fiveHourLimitTokens', 'weeklyLimitTokens'],
+        additionalProperties: false,
+        properties: {
+          billingChoice: { type: 'string', enum: capacityBillingChoices },
+          quotaSource: { type: 'string', enum: capacitySources },
+          fiveHourLimitTokens: tokenCount,
+          fiveHourUsedTokens: tokenCount,
+          fiveHourWindowStartedAt: { type: 'string', minLength: 1, maxLength: 64 },
+          fiveHourResetAt: { type: 'string', minLength: 1, maxLength: 64 },
+          weeklyLimitTokens: tokenCount,
+          weeklyUsedTokens: tokenCount,
+          weekStartedAt: { type: 'string', minLength: 1, maxLength: 64 },
+          weeklyResetAt: { type: 'string', minLength: 1, maxLength: 64 },
+          paceBufferPercent: { type: 'integer' },
+          now: { type: 'string', minLength: 1, maxLength: 64 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    try {
+      const summary = await store.configureProvider({
+        provider: request.params.provider,
+        ...request.body,
+      });
+      return reply.code(200).send(summary);
+    } catch (error) {
+      if (error instanceof ProviderCapacityInputError) {
+        return reply.code(400).send({ message: error.message });
+      }
+      throw error;
+    }
+  });
+
+  app.post<{
+    Params: { provider: string };
+    Body: {
+      fiveHourLimitTokens?: number;
+      fiveHourUsedTokens?: number;
+      fiveHourRemainingTokens?: number;
+      fiveHourResetAt: string;
+      weeklyLimitTokens?: number;
+      weeklyUsedTokens?: number;
+      weeklyRemainingTokens?: number;
+      weeklyResetAt: string;
+      recordedAt?: string;
+    };
+  }>('/provider-capacity/providers/:provider/quota-reading', {
+    schema: {
+      params: {
+        type: 'object',
+        required: ['provider'],
+        properties: { provider: { type: 'string', pattern: providerPattern } },
+      },
+      body: {
+        type: 'object',
+        required: ['fiveHourResetAt', 'weeklyResetAt'],
+        additionalProperties: false,
+        properties: {
+          fiveHourLimitTokens: tokenCount,
+          fiveHourUsedTokens: tokenCount,
+          fiveHourRemainingTokens: tokenCount,
+          fiveHourResetAt: { type: 'string', minLength: 1, maxLength: 64 },
+          weeklyLimitTokens: tokenCount,
+          weeklyUsedTokens: tokenCount,
+          weeklyRemainingTokens: tokenCount,
+          weeklyResetAt: { type: 'string', minLength: 1, maxLength: 64 },
+          recordedAt: { type: 'string', minLength: 1, maxLength: 64 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    try {
+      const summary = await store.recordQuotaReading({
+        provider: request.params.provider,
+        ...request.body,
+      });
+      if (!summary) return reply.code(404).send({ message: 'Provider capacity policy not found' });
+      return reply.code(200).send(summary);
+    } catch (error) {
+      if (error instanceof ProviderCapacityInputError) {
+        return reply.code(400).send({ message: error.message });
+      }
+      throw error;
+    }
+  });
+
+  app.post<{
+    Params: { provider: string };
+    Body: {
+      scope?: 'five-hour' | 'weekly';
+      resetAt: string;
+      reason?: string;
+      now?: string;
+    };
+  }>('/provider-capacity/providers/:provider/limit-error', {
+    schema: {
+      params: {
+        type: 'object',
+        required: ['provider'],
+        properties: { provider: { type: 'string', pattern: providerPattern } },
+      },
+      body: {
+        type: 'object',
+        required: ['resetAt'],
+        additionalProperties: false,
+        properties: {
+          scope: { type: 'string', enum: ['five-hour', 'weekly'] },
+          resetAt: { type: 'string', minLength: 1, maxLength: 64 },
+          reason: { type: 'string', minLength: 1, maxLength: 500 },
+          now: { type: 'string', minLength: 1, maxLength: 64 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    try {
+      const result = await store.recordLimitError({
+        provider: request.params.provider,
+        ...request.body,
+      });
+      if (!result) return reply.code(404).send({ message: 'Provider capacity policy not found' });
+      return reply.code(200).send(result);
+    } catch (error) {
+      if (error instanceof ProviderCapacityInputError) {
+        return reply.code(400).send({ message: error.message });
+      }
+      throw error;
+    }
+  });
+
+  app.post<{
+    Body: {
+      budgetReservationId: string;
+      jiraKey: string;
+      run: number;
+      stepNumber: number;
+      provider: string;
+      model?: string;
+      billingChoice?: CapacityBillingChoice;
+      estimatedTokens: number;
+      priority?: WorkPriority;
+      role?: 'planner' | 'implementer' | 'reviewer';
+      implementerProvider?: string;
+      permittedProviders?: string[];
+      confidential?: boolean;
+      fallbackCandidates?: FallbackCandidate[];
+      now?: string;
+    };
+  }>('/provider-capacity/check', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['budgetReservationId', 'jiraKey', 'run', 'stepNumber', 'provider', 'estimatedTokens'],
+        additionalProperties: false,
+        properties: {
+          budgetReservationId: { type: 'string', minLength: 1, maxLength: 128 },
+          jiraKey: { type: 'string', pattern: jiraKeyPattern },
+          run: { type: 'integer', minimum: 1, maximum: 2_147_483_647 },
+          stepNumber: { type: 'integer', minimum: 1, maximum: 11 },
+          provider: { type: 'string', pattern: providerPattern },
+          model: { type: 'string', minLength: 1, maxLength: 120 },
+          billingChoice: { type: 'string', enum: capacityBillingChoices },
+          estimatedTokens: tokenCount,
+          priority: { type: 'string', enum: workPriorities },
+          role: { type: 'string', enum: ['planner', 'implementer', 'reviewer'] },
+          implementerProvider: { type: 'string', pattern: providerPattern },
+          permittedProviders: {
+            type: 'array',
+            maxItems: 50,
+            items: { type: 'string', pattern: providerPattern },
+          },
+          confidential: { type: 'boolean' },
+          fallbackCandidates: {
+            type: 'array',
+            maxItems: 20,
+            items: fallbackCandidateSchema,
+          },
+          now: { type: 'string', minLength: 1, maxLength: 64 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    try {
+      const result = await store.checkStepCapacity(request.body);
+      const code = result.status === 'allowed' || result.status === 'fallback' ? 200 : 409;
+      return reply.code(code).send(result);
+    } catch (error) {
+      if (error instanceof ProviderCapacityInputError) {
+        return reply.code(400).send({ message: error.message });
+      }
+      throw error;
+    }
+  });
+
+  app.post<{
+    Params: { stepCheckId: string };
+    Body: {
+      actualTokens: number;
+      now?: string;
+    };
+  }>('/provider-capacity/steps/:stepCheckId/complete', {
+    schema: {
+      params: {
+        type: 'object',
+        required: ['stepCheckId'],
+        properties: { stepCheckId: { type: 'string', minLength: 1, maxLength: 128 } },
+      },
+      body: {
+        type: 'object',
+        required: ['actualTokens'],
+        additionalProperties: false,
+        properties: {
+          actualTokens: tokenCount,
+          now: { type: 'string', minLength: 1, maxLength: 64 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    try {
+      const result = await store.completeStepUsage({
+        stepCheckId: request.params.stepCheckId,
+        ...request.body,
+      });
+      if (!result) return reply.code(404).send({ message: 'Capacity step check not found' });
+      return reply.code(200).send(result);
+    } catch (error) {
+      if (error instanceof ProviderCapacityInputError) {
+        return reply.code(400).send({ message: error.message });
+      }
+      throw error;
+    }
+  });
+
+  app.post<{
+    Params: { provider: string };
+    Body: {
+      decision: WeeklyPaceDecision;
+      actor: string;
+      reason?: string;
+      now?: string;
+    };
+  }>('/provider-capacity/providers/:provider/pace-decision', {
+    schema: {
+      params: {
+        type: 'object',
+        required: ['provider'],
+        properties: { provider: { type: 'string', pattern: providerPattern } },
+      },
+      body: {
+        type: 'object',
+        required: ['decision', 'actor'],
+        additionalProperties: false,
+        properties: {
+          decision: { type: 'string', enum: weeklyPaceDecisions },
+          actor: { type: 'string', minLength: 1, maxLength: 200 },
+          reason: { type: 'string', minLength: 1, maxLength: 500 },
+          now: { type: 'string', minLength: 1, maxLength: 64 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    try {
+      const result = await store.recordPaceDecision({
+        provider: request.params.provider,
+        ...request.body,
+      });
+      if (!result) return reply.code(404).send({ message: 'Provider capacity policy not found' });
+      return reply.code(200).send(result);
+    } catch (error) {
+      if (error instanceof ProviderCapacityInputError) {
+        return reply.code(400).send({ message: error.message });
+      }
+      throw error;
+    }
+  });
+
+  app.post<{
+    Body: {
+      provider: string;
+      nextWeekStartedAt: string;
+      nextWeeklyResetAt?: string;
+      trigger?: string;
+      actor?: string;
+      now?: string;
+    };
+  }>('/provider-capacity/pace-resets', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['provider', 'nextWeekStartedAt'],
+        additionalProperties: false,
+        properties: {
+          provider: { type: 'string', pattern: providerPattern },
+          nextWeekStartedAt: { type: 'string', minLength: 1, maxLength: 64 },
+          nextWeeklyResetAt: { type: 'string', minLength: 1, maxLength: 64 },
+          trigger: { type: 'string', minLength: 1, maxLength: 100 },
+          actor: { type: 'string', minLength: 1, maxLength: 200 },
+          now: { type: 'string', minLength: 1, maxLength: 64 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    try {
+      const result = await store.resetWeeklyPace(request.body);
+      if (!result) return reply.code(404).send({ message: 'Provider capacity policy not found' });
+      return reply.code(result.duplicate ? 200 : 201).send(result);
+    } catch (error) {
+      if (error instanceof ProviderCapacityInputError) {
+        return reply.code(400).send({ message: error.message });
+      }
+      throw error;
+    }
+  });
+
+  app.get<{
+    Querystring: { provider?: string; now?: string };
+  }>('/provider-capacity/overview', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          provider: { type: 'string', pattern: providerPattern },
+          now: { type: 'string', minLength: 1, maxLength: 64 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    try {
+      const overview = await store.readOverview(request.query.provider, request.query.now);
+      return reply.code(200).send(overview);
+    } catch (error) {
+      if (error instanceof ProviderCapacityInputError) {
+        return reply.code(400).send({ message: error.message });
+      }
+      throw error;
+    }
+  });
+}

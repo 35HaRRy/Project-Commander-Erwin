@@ -557,3 +557,230 @@ test('surfaced conflicts require explicit human resolution and open a resolution
   assert.equal(effective.effectiveEntries.length, 1);
   assert.equal(effective.effectiveEntries[0].lesson, 'Retry transient network errors 3 times.');
 });
+
+test('review hardening: manifest includes full guidance, mismatched invalidation conflicts, oversized PR body truncates, stale base rejects, and rejected resolution reopens conflict', async () => {
+  // 1. Approval artifact includes title + lesson and oversized PR body stays <= 48_000 chars
+  const longConflicts = Array.from({ length: 120 }, (_, i) => ({
+    conflictId: `conflict-${i}`,
+    conflictKind: 'proposal-vs-proposal',
+    changeKind: 'memory',
+    topicKey: `topic-${i}`,
+    targetPath: `memory/topic-${i}.md`,
+    existingLesson: null,
+    competingProposals: [
+      {
+        eventId: `ev-${i}-a`,
+        jiraKey: `BIG-${i}`,
+        run: 1,
+        proposalKind: 'memory',
+        title: `Topic ${i}`,
+        lesson: 'x'.repeat(600),
+        sourceKind: 'test-result',
+        evidence: [],
+        occurredAt: '2026-12-21T10:00:00.000Z',
+      },
+    ],
+  }));
+  const artifact = buildConsolidationApprovalArtifact({
+    batchId: 'batch-sec-0003',
+    scope: 'project',
+    projectKey: 'BIG',
+    changes: [{
+      action: 'create',
+      entryId: 'mem_abc',
+      existingEntryId: null,
+      existingRevisionId: null,
+      scope: 'project',
+      projectKey: 'BIG',
+      changeKind: 'memory',
+      memoryType: 'semantic',
+      topicKey: 'guidance',
+      targetPath: 'memory/guidance.md',
+      title: 'Exact Guidance Title',
+      lesson: 'Exact guidance lesson text verified in artifact.',
+      lessonHash: 'a'.repeat(64),
+      evidence: [],
+      sourceProposalEventIds: ['ev-1'],
+      invalidatesEntryId: null,
+    }],
+    conflictIds: [],
+  });
+  assert.match(artifact.content, /Exact Guidance Title/);
+  assert.match(artifact.content, /Exact guidance lesson text verified in artifact\./);
+
+  const boundedBody = renderConsolidationPrBody({
+    batchId: 'batch-big',
+    triggerKind: 'weekly',
+    scope: 'project',
+    projectKey: 'BIG',
+    changes: [],
+    conflicts: longConflicts,
+    deduplicatedCount: 0,
+    approvalMarker: artifact.approvalMarker,
+  });
+  assert.equal(boundedBody.length <= 48_000, true);
+  assert.match(boundedBody, /truncated to fit PR body limit/i);
+
+  // 2. Mismatched invalidatesEntryId surfaces conflicting-invalidation instead of overwriting
+  const activeEntry = {
+    entryId: 'mem_real_active',
+    scope: 'project',
+    projectKey: 'BIG',
+    changeKind: 'memory',
+    memoryType: 'semantic',
+    topicKey: 'guidance',
+    targetPath: 'memory/guidance.md',
+    status: 'active',
+    currentVersion: 1,
+    currentRevisionId: randomUUID(),
+    title: 'Active Guidance',
+    lesson: 'Original active lesson.',
+    lessonHash: '0'.repeat(64),
+    evidence: [],
+    createdAt: '2026-12-21T09:00:00.000Z',
+    updatedAt: '2026-12-21T09:00:00.000Z',
+  };
+  const mismatchPlan = planConsolidation([
+    makeProposalEvent({
+      proposalKind: 'invalidation',
+      category: 'invalidation',
+      sourceKind: 'test-result',
+      invalidatesEntryId: 'mem_nonexistent_target',
+      scope: 'project',
+      projectKey: 'BIG',
+      targetPath: 'memory/guidance.md',
+      title: 'Wrong target',
+      lesson: 'Replacement lesson.',
+      proposalFingerprint: 'f'.repeat(64),
+    }),
+  ], [activeEntry]);
+  assert.equal(mismatchPlan.changes.length, 0);
+  assert.equal(mismatchPlan.conflicts.length, 1);
+  assert.equal(mismatchPlan.conflicts[0].conflictKind, 'conflicting-invalidation');
+
+  // 3. Rejecting a resolution PR reopens the conflict, and stale base revision rejects approval
+  const retroStore = inMemoryRetroMemoryStore();
+  const consolidationStore = inMemoryConsolidationStore();
+  const activities = createMemoryConsolidationActivities(null, {
+    retroStore,
+    store: consolidationStore,
+    approvalVerifier: {
+      async verify(input) {
+        return {
+          status: 'verified',
+          evidence: {
+            verifiedAt: '2026-12-21T15:00:00.000Z',
+            repository: '35HaRRy/Project-Commander-Erwin',
+            number: input.pullRequest.number,
+            headSha: 'fixture-head-700',
+            reviewId: 900700,
+            reviewUrl: `${input.pullRequest.url}#pullrequestreview-900700`,
+            reviewerLogin: input.approvedBy,
+            submittedAt: input.approvedAt,
+            state: 'APPROVED',
+            commitId: 'fixture-head-700',
+          },
+        };
+      },
+    },
+    prSubmitter: async () => ({
+      prNumber: 700,
+      prUrl: 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/700',
+      prHeadSha: 'fixture-head-700',
+    }),
+  });
+
+  const run1 = { jiraKey: 'REOP-1', run: 1, workflowId: 'wf-reop-1', executionId: randomUUID() };
+  const appended = await retroStore.appendProposals(run1, [
+    makeProposalEvent({
+      jiraKey: 'REOP-1',
+      run: 1,
+      projectKey: 'REOP',
+      targetPath: 'memory/reopen-check.md',
+      title: 'Reopen check',
+      lesson: 'Lesson A',
+      proposalFingerprint: 'c'.repeat(64),
+    }),
+    makeProposalEvent({
+      jiraKey: 'REOP-1',
+      run: 1,
+      projectKey: 'REOP',
+      targetPath: 'memory/reopen-check.md',
+      title: 'Reopen check',
+      lesson: 'Lesson B',
+      proposalFingerprint: 'd'.repeat(64),
+    }),
+  ]);
+  const res = await activities.runConsolidation({ triggerKind: 'weekly', projectKey: 'REOP' });
+  const conflictId = res.conflicts[0].conflictId;
+  const resolved = await activities.resolveConflict(conflictId, {
+    actor: 'erwin-owner',
+    resolution: 'accept-proposal',
+    winningProposalEventId: appended.events[0].eventId,
+  });
+  await activities.rejectPrBatch(resolved.prBatch.batchId, {
+    actor: 'erwin-owner',
+    reason: 'Pick Lesson B instead',
+  });
+  const reopened = await consolidationStore.readConflict(conflictId);
+  assert.equal(reopened?.status, 'open');
+  assert.equal(reopened?.resolutionPrBatchId, null);
+
+  // Stale base revision check: two pending batches targeting same new entry -> second fails with 409
+  const batchA = await consolidationStore.createPrBatch({
+    batchId: randomUUID(),
+    consolidationRunId: res.run.consolidationRunId,
+    scope: 'project',
+    projectKey: 'REOP',
+    repository: '35HaRRy/Project-Commander-Erwin',
+    branchName: 'erwin/test-a',
+    title: 'Batch A',
+    body: 'Body A',
+    prNumber: 700,
+    prUrl: 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/700',
+    prHeadSha: 'fixture-head-700',
+    approvalMarker: artifact.approvalMarker,
+    approvalArtifactPath: artifact.path,
+    approvalArtifactContent: artifact.content,
+    changes: [artifact.content ? {
+      action: 'create',
+      entryId: 'mem_race_target',
+      existingEntryId: null,
+      existingRevisionId: null,
+      scope: 'project',
+      projectKey: 'REOP',
+      changeKind: 'memory',
+      memoryType: 'semantic',
+      topicKey: 'race',
+      targetPath: 'memory/race.md',
+      title: 'Race A',
+      lesson: 'Lesson A',
+      lessonHash: '1'.repeat(64),
+      evidence: [],
+      sourceProposalEventIds: [appended.events[0].eventId],
+      invalidatesEntryId: null,
+    } : null].filter(Boolean),
+    renderedFiles: [],
+    conflictIds: [],
+  });
+  const batchB = await consolidationStore.createPrBatch({
+    ...batchA,
+    batchId: randomUUID(),
+    branchName: 'erwin/test-b',
+  });
+  await activities.approvePrBatch(batchA.batchId, {
+    actor: 'erwin-owner',
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-21T15:00:00.000Z',
+    pullRequest: { url: batchA.prUrl, number: batchA.prNumber },
+  });
+  await assert.rejects(
+    activities.approvePrBatch(batchB.batchId, {
+      actor: 'erwin-owner',
+      approvedBy: 'erwin-owner',
+      approvedAt: '2026-12-21T15:00:00.000Z',
+      pullRequest: { url: batchB.prUrl, number: batchB.prNumber },
+    }),
+    /already created/i,
+  );
+});

@@ -224,7 +224,19 @@ export function createActivities(
       await recordStart(pool, run, index, 'plan');
       const activity = currentActivityContext();
       const cancellationSignal = activity?.cancellationSignal;
-      const standards = clarity.assessment.standards;
+      const baseStandards = clarity.assessment.standards;
+      const pinnedMemory = await memoryConsolidationActivities.readRunMemoryContextPin(run);
+      const memoryInstructions = pinnedMemory && pinnedMemory.effectiveEntries.length > 0
+        ? pinnedMemory.effectiveEntries.map(
+          (entry) => `[${entry.scope}/${entry.changeKind} ${entry.targetPath} v${entry.version}] ${entry.title}: ${entry.lesson}`,
+        )
+        : [];
+      const standards = memoryInstructions.length > 0
+        ? {
+          ...baseStandards,
+          plannerInstructions: [...baseStandards.plannerInstructions, ...memoryInstructions],
+        }
+        : baseStandards;
       const resolution: ClarityResolution = {
         action: clarity.decision?.action === 'grill' || clarity.decision?.action === 'start-as-is'
           ? clarity.decision.action

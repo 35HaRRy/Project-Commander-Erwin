@@ -648,6 +648,10 @@ export function createMemoryConsolidationActivities(
     return store.pinRunMemoryContext(identity, effective);
   }
 
+  async function readRunMemoryContextPin(run: { jiraKey: string; run: number }): Promise<RunMemoryContextPinRecord | null> {
+    return store.readRunMemoryContextPin(run);
+  }
+
   return {
     runConsolidation,
     consolidateMemoryOnTaskClose,
@@ -657,5 +661,6 @@ export function createMemoryConsolidationActivities(
     resolveConflict,
     readEffectiveMemory,
     pinRunMemoryContext,
+    readRunMemoryContextPin,
   };
 }

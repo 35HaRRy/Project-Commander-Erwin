@@ -1449,7 +1449,8 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (execution.implementation) planning.implementation = execution.implementation;
       if (execution.independentReview) planning.independentReview = execution.independentReview;
       if (execution.status === 'rejected') {
-        if (runRecoveryEnabled && (effectiveInput.recovery?.pauseOnFailure || effectiveInput.recovery?.enabled)) {
+        const isRecoverableBlock = step === 'verify' || step === 'independent-review';
+        if (isRecoverableBlock && runRecoveryEnabled && (effectiveInput.recovery?.pauseOnFailure || effectiveInput.recovery?.enabled)) {
           const checkpointId = recoveryController.nextCheckpointId('blocked', stepNumber);
           recoveryController.prepareCheckpoint(checkpointId);
           const checkpoint = await openRecoveryCheckpoint({

@@ -562,7 +562,10 @@ export function pgRunRecoveryStore(pool: Pool) {
            UNION
            SELECT run, workflow_id FROM lead_events_with_archive WHERE jira_key = $1 AND step_number = 1
          ) starts
-         WHERE NOT EXISTS (
+         WHERE EXISTS (
+           SELECT 1 FROM run_recovery_checkpoints waiting
+           WHERE waiting.jira_key = $1 AND waiting.run = starts.run AND waiting.status = 'waiting'
+         ) OR NOT EXISTS (
            SELECT 1 FROM lead_events_with_archive terminal
            WHERE terminal.jira_key = $1 AND terminal.run = starts.run
              AND (terminal.outcome IN ('failed', 'cancelled', 'rejected')

@@ -271,9 +271,12 @@ interface RecoveryBody {
   reason?: string;
 }
 
-export const registerRunRecoveryRoutes: FastifyPluginAsync<{ controller: RunRecoveryController }> = async (
+export const registerRunRecoveryRoutes: FastifyPluginAsync<{
+  controller: RunRecoveryController;
+  allowUnsignedJiraEdits?: boolean;
+}> = async (
   app,
-  { controller },
+  { controller, allowUnsignedJiraEdits = false },
 ) => {
   app.post<{ Params: { jiraKey: string; run: string }; Body: RecoveryBody }>('/runs/:jiraKey/:run/recovery', {
     schema: {
@@ -373,6 +376,11 @@ export const registerRunRecoveryRoutes: FastifyPluginAsync<{ controller: RunReco
       },
     },
   }, async (request, reply) => {
+    if (!allowUnsignedJiraEdits) {
+      return reply.code(401).send({
+        message: 'Unsigned Jira edit requests are disabled; use signed POST /webhooks/jira.',
+      });
+    }
     const runField = typeof request.body.runField === 'string' && /^customfield_[1-9][0-9]*$/.test(request.body.runField)
       ? request.body.runField
       : (process.env.JIRA_RUN_FIELD || 'customfield_10001');

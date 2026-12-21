@@ -230,7 +230,10 @@ async function main() {
     jiraSupervisors,
     requireJiraSupervisor: Boolean(JIRA_WEBHOOK_SECRET || jiraSupervisors.length > 0),
   });
-  await app.register(registerRunRecoveryRoutes, { controller: recoveryController });
+  await app.register(registerRunRecoveryRoutes, {
+    controller: recoveryController,
+    allowUnsignedJiraEdits: !JIRA_WEBHOOK_SECRET,
+  });
   await app.register(registerAgentAssignments, { pool });
 
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {

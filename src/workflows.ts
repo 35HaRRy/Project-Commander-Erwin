@@ -455,6 +455,7 @@ type StepExecution = {
     agentTaskProposals?: NativeImplementationResult['agentTaskProposals'];
   };
   independentReview?: Parameters<typeof reviewFollowUpProposals>[0];
+  runOutcome?: 'merged' | 'failed';
 };
 
 function decisionEvidenceBase(evidenceBaseUrl: string | undefined): string {
@@ -980,7 +981,7 @@ async function runBudgetedStep(
       const postMerge = await completePostMerge(identity, index, input.task);
       if (postMerge.status === 'summarized') {
         await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
-        return { status: 'continue' };
+        return { status: 'continue', runOutcome: postMerge.record.metrics.outcome };
       }
     }
     if (postMergeCloseEnabled && step === 'close' && planning.implementation?.pullRequest) {
@@ -1053,6 +1054,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (execution.planApproval) planning.planApproval = execution.planApproval;
       if (execution.implementation) planning.implementation = execution.implementation;
       if (execution.independentReview) planning.independentReview = execution.independentReview;
+      if (execution.runOutcome === 'failed') schedulerOutcome = 'failed';
       if (execution.status === 'rejected') {
         schedulerOutcome = 'failed';
         return;

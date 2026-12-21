@@ -701,6 +701,8 @@ test('the workflow and activity registry expose the real post-merge and close pa
   assert.match(workflowSource, /completePostMerge[\s\S]{0,220}maximumAttempts: 5/);
   assert.match(workflowSource, /closeMergedRun[\s\S]{0,420}maximumAttempts: 11/);
   assert.match(workflowSource, /closeMergedRun[\s\S]{0,420}heartbeatTimeout: '2 seconds'/);
+  assert.match(workflowSource, /runOutcome: postMerge\.record\.metrics\.outcome/);
+  assert.match(workflowSource, /execution\.runOutcome === 'failed'[\s\S]{0,200}schedulerOutcome = 'failed'/);
 });
 
 test('transient deployment and Jira failures do not consume the retryable step outcome', async () => {

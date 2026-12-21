@@ -481,14 +481,15 @@ export function createPostMergeActivities(
       }
       if (pool && recordEvents) await recordStart(pool, run, index, 'close', false);
       const attempt = existing.jiraSync.attempts + 1;
-      const fence = await acquireCloseFence(run);
-      const closeStore = fence && !options.postMergeStore ? pgPostMergeStore(fence.client) : postMergeStore;
-      const eventPool = (fence ? fence.client as unknown as Pool : pool) as Pool;
       const context = currentActivityContext();
       context?.heartbeat('Jira post-merge close started');
       const heartbeats = context ? setInterval(() => context.heartbeat('Jira post-merge close in progress'), 500) : null;
       heartbeats?.unref();
+      let fence: { client: PoolClient; release: () => Promise<void> } | null = null;
       try {
+        fence = await acquireCloseFence(run);
+        const closeStore = fence && !options.postMergeStore ? pgPostMergeStore(fence.client) : postMergeStore;
+        const eventPool = (fence ? fence.client as unknown as Pool : pool) as Pool;
         const closing = await closeStore.beginClose(run, {
           jiraSync: { ...existing.jiraSync, status: 'in-progress', attempts: attempt },
           detail: `Jira close synchronization attempt ${attempt} started`,

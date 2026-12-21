@@ -30,7 +30,7 @@ A Task without the `deploy` label skips deployment evidence. A Task with `deploy
 - an existing marked comment is updated instead of posted again;
 - ambiguous comment or transition responses are safe to retry because the next attempt inspects Jira before writing;
 - the PostgreSQL copy of the report is never replaced or deleted by close retries;
-- close heartbeats make workflow cancellation observable to in-flight Jira requests, and cancellation is checked again before the final transition write.
+- close heartbeats start before waiting for the isolated fence pool, make workflow cancellation observable to queued and in-flight Jira requests, and cancellation is checked again before the final transition write.
 
 The Jira site is either a static `JIRA_BASE_URL` or the project routing record already used for intake. Existing merged Runs keep that routing even when the project later stops admitting new intake. When the record supplies a scoped Jira Cloud ID, the close uses the Atlassian gateway for that project. Post-merge activity retries are bounded, while permanent GitHub/Jira rejection, Run ownership mismatch, missing transition configuration or missing/malformed routing for configured Jira close fails non-retryably for human attention. `JIRA_RUN_FIELD` is required whenever post-merge Jira credentials are configured.
 

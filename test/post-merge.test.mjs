@@ -1357,6 +1357,11 @@ test('a close reservation uses the fence connection instead of waiting for a sec
   const workerSource = await readFile('src/worker.ts', 'utf8');
   assert.match(workerSource, /postMergeFencePool[\s\S]{0,240}max: 2/);
   assert.match(workerSource, /postMergeFencePool\.end\(\)/);
+  const activitiesSource = await readFile('src/post-merge-activities.ts', 'utf8');
+  const firstHeartbeat = activitiesSource.indexOf("context?.heartbeat('Jira post-merge close started')");
+  const fenceWait = activitiesSource.indexOf('await acquireCloseFence(run)');
+  assert.ok(firstHeartbeat >= 0);
+  assert.ok(fenceWait > firstHeartbeat, 'close heartbeats must start before waiting for the isolated fence pool');
 });
 
 test('project admission carries the configured deployment target to post-merge evidence', async () => {

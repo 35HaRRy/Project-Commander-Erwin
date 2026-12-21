@@ -600,6 +600,27 @@ test('the GitHub post-merge provider reads the confirmed PR, changed files and d
   });
 });
 
+test('the GitHub post-merge provider collects the API maximum of 3000 changed files', async () => {
+  const { githubPostMergeProvider } = await import('../dist/github-post-merge.js');
+  const provider = githubPostMergeProvider({
+    repository: 'example/project',
+    token: 'synthetic-token',
+    apiUrl: 'https://github.example.test/api',
+  }, {
+    fetchFn: async (url) => {
+      const page = Number(new URL(url).searchParams.get('page'));
+      if (page >= 1 && page <= 30) {
+        return Response.json(Array.from({ length: 100 }, (_, index) => ({ filename: `src/file-${(page - 1) * 100 + index}.ts` })));
+      }
+      if (page === 31) return Response.json([]);
+      assert.fail(`Unexpected changed-file page ${page}`);
+    },
+  });
+  const files = await provider.listChangedFiles({ number: 42 });
+  assert.equal(files.length, 3_000);
+  assert.equal(files[2_999], 'src/file-2999.ts');
+});
+
 test('the post-merge API returns durable Run summary evidence or a precise 404', async () => {
   const { registerPostMergeApi } = await import('../dist/post-merge-api.js');
   const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');

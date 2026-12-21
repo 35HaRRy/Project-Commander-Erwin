@@ -111,7 +111,7 @@ export function githubPostMergeProvider(
 
     async listChangedFiles(target) {
       const files: string[] = [];
-      for (let page = 1; page <= 10; page += 1) {
+      for (let page = 1; page <= 30; page += 1) {
         const batch = await request(`${repoPath}/pulls/${target.number}/files?per_page=100&page=${page}`);
         if (!Array.isArray(batch)) throw new Error('GitHub did not return a changed-file list');
         for (const item of batch) {
@@ -120,7 +120,7 @@ export function githubPostMergeProvider(
         }
         if (!Array.isArray(batch) || batch.length < 100) return [...new Set(files)];
       }
-      throw new Error('GitHub changed-file pagination exceeded the post-merge collection limit');
+      return [...new Set(files)];
     },
 
     async deploymentForSha(sha, target) {

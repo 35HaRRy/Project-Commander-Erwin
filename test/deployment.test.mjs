@@ -530,6 +530,16 @@ test('completePostMerge uses the recorded deployment outcome before closure with
   assert.equal(summary.record.metrics.outcome, 'failed');
 });
 
+test('recordDeploymentIntervention marks stuck or cancelled runs for intervention even when no prior record exists', async () => {
+  const { store, activities, run } = activityFixture();
+  const recorded = await activities.recordDeploymentIntervention(run, 9, 'Provider outage exhausted retries');
+  assert.equal(recorded.status, 'intervention-required');
+  const stored = await store.read(run);
+  assert.equal(stored?.status, 'intervention-required');
+  assert.equal(stored?.interventionRequired, true);
+  assert.match(stored?.interventionDetail ?? '', /Provider outage exhausted retries/);
+});
+
 test('registerDeploymentApi serves durable deployment records and intervention listings', async () => {
   const { store, activities, run } = activityFixture({ smokeStatuses: ['failed'] });
   const app = Fastify();

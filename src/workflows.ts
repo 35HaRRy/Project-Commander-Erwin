@@ -974,32 +974,52 @@ async function runBudgetedStep(
         }
         if (mergeResult.status === 'merged') {
           if (deployEnabled) {
-            const deployed = await deployConfirmedMerge(identity, index, input.task, mergeResult.mergeCommitSha ?? null);
-            if (deployed.status === 'rollback-proposed' && deployed.record.rollbackProposal) {
-              const proposal = deployed.record.rollbackProposal;
-              if (!supervisor) {
-                await recordDeploymentIntervention(
-                  identity,
-                  index,
-                  `Rollback proposed for ${proposal.target} after failure (${proposal.reason}), but no supervisor is configured; operator intervention required`,
-                );
-              } else {
-                const decision = await resolveHumanDecision(identity, {
-                  gate: 'rollback-approval',
-                  revision: proposal.revision,
-                  decisionRound: 1,
-                  reason: `Deployment or smoke check failed on ${proposal.target} (${proposal.reason}). Approve rollback to ${proposal.rollbackToRevision ?? 'previous healthy revision'} or reject for manual intervention.`,
-                  evidenceUrl: proposal.evidenceUrl,
-                  actions: ['approve', 'reject'],
-                }, supervisor, registry, true);
-                if (decision.action === 'approve') {
-                  const rolledBack = await executeApprovedRollback(identity, index, decision);
-                  if (rolledBack.status === 'rollback-failed') {
+            let activeTarget = 'configured deployment target';
+            let activeEvidenceUrl = `${decisionEvidenceBase(evidenceBaseUrl)}/runs/${encodeURIComponent(identity.jiraKey)}/${identity.run}/deployment`;
+            try {
+              const deployed = await deployConfirmedMerge(identity, index, input.task, mergeResult.mergeCommitSha ?? null);
+              if ('record' in deployed && deployed.record.target) activeTarget = deployed.record.target;
+              if (deployed.status === 'rollback-proposed' && deployed.record.rollbackProposal) {
+                const proposal = deployed.record.rollbackProposal;
+                activeTarget = proposal.target;
+                activeEvidenceUrl = proposal.evidenceUrl;
+                if (!supervisor) {
+                  await recordDeploymentIntervention(
+                    identity,
+                    index,
+                    `Rollback proposed for ${proposal.target} after failure (${proposal.reason}), but no supervisor is configured; operator intervention required`,
+                  );
+                } else {
+                  const decision = await resolveHumanDecision(identity, {
+                    gate: 'rollback-approval',
+                    revision: proposal.revision,
+                    decisionRound: 1,
+                    reason: `Deployment or smoke check failed on ${proposal.target} (${proposal.reason}). Approve rollback to ${proposal.rollbackToRevision ?? 'previous healthy revision'} or reject for manual intervention.`,
+                    evidenceUrl: proposal.evidenceUrl,
+                    actions: ['approve', 'reject'],
+                  }, supervisor, registry, true);
+                  if (decision.action === 'approve') {
+                    const rolledBack = await executeApprovedRollback(identity, index, decision);
+                    if (rolledBack.status === 'rollback-failed') {
+                      try {
+                        await notifyDeploymentIntervention({
+                          run: identity,
+                          target: proposal.target,
+                          detail: rolledBack.detail,
+                          evidenceUrl: proposal.evidenceUrl,
+                          supervisor,
+                        });
+                      } catch {
+                        log.warn('Deployment intervention notification failed; intervention remains recorded');
+                      }
+                    }
+                  } else {
+                    const rejected = await recordRollbackRejection(identity, index, decision);
                     try {
                       await notifyDeploymentIntervention({
                         run: identity,
                         target: proposal.target,
-                        detail: rolledBack.detail,
+                        detail: rejected.detail,
                         evidenceUrl: proposal.evidenceUrl,
                         supervisor,
                       });
@@ -1007,21 +1027,33 @@ async function runBudgetedStep(
                       log.warn('Deployment intervention notification failed; intervention remains recorded');
                     }
                   }
-                } else {
-                  const rejected = await recordRollbackRejection(identity, index, decision);
+                }
+              }
+            } catch (error) {
+              const interventionReason = isCancellation(error)
+                ? `Run was cancelled while deployment or rollback approval was pending on ${activeTarget}; operator intervention required`
+                : `Deployment or rollback failed after exhausting retries on ${activeTarget}: ${error instanceof Error ? error.message : String(error)}; operator intervention required`;
+              await CancellationScope.nonCancellable(async () => {
+                try {
+                  await recordDeploymentIntervention(identity, index, interventionReason);
+                } catch {
+                  log.warn('Failed to persist deployment intervention record after deployment error/cancellation');
+                }
+                if (supervisor) {
                   try {
                     await notifyDeploymentIntervention({
                       run: identity,
-                      target: proposal.target,
-                      detail: rejected.detail,
-                      evidenceUrl: proposal.evidenceUrl,
+                      target: activeTarget,
+                      detail: interventionReason,
+                      evidenceUrl: activeEvidenceUrl,
                       supervisor,
                     });
                   } catch {
                     log.warn('Deployment intervention notification failed; intervention remains recorded');
                   }
                 }
-              }
+              });
+              throw error;
             }
           }
           await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');

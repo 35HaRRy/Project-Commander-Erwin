@@ -436,21 +436,32 @@ export function createDeploymentActivities(
     index: number,
     detail: string,
   ): Promise<RecordRollbackRejectionResult> {
+    const interventionDetail = detail.trim().slice(0, 4_000) || 'Deployment requires operator intervention';
     const existing = await store.read(run);
-    if (!existing) {
-      throw ApplicationFailure.nonRetryable(
-        `No deployment record exists for ${run.jiraKey} Run ${run.run}`,
-        'DeploymentRecordMissing',
-      );
-    }
-    const interventionDetail = detail.trim().slice(0, 4_000);
-    const saved = await store.update(run, (record) => ({
-      ...record,
-      status: 'intervention-required',
-      interventionRequired: true,
-      interventionDetail,
-      detail: interventionDetail,
-    }));
+    const saved = existing
+      ? await store.update(run, (record) => ({
+          ...record,
+          status: 'intervention-required',
+          interventionRequired: true,
+          interventionDetail,
+          detail: interventionDetail,
+        }))
+      : await store.save(run, {
+          status: 'intervention-required',
+          deployRequired: true,
+          target: null,
+          mergeCommitSha: null,
+          idempotencyKey: null,
+          deployment: null,
+          smokeCheck: null,
+          rollbackProposal: null,
+          rollbackDecision: null,
+          rollbackExecution: null,
+          recoveryCheck: null,
+          interventionRequired: true,
+          interventionDetail,
+          detail: interventionDetail,
+        });
     if (pool && recordEvents) {
       await recordStart(pool, run, index, 'merge-and-deploy', false);
       await recordOutcome(pool, run, index, 'failed', interventionDetail, false);

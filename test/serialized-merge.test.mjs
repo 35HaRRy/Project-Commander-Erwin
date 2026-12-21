@@ -435,6 +435,27 @@ test('a target advance during a pinned branch update is refreshed without invali
   assert.equal((await store.read(run)).targetSha, advancedTargetSha);
 });
 
+test('a conflict from an obsolete pinned target is retried against the advanced target before correction', async (t) => {
+  const provider = providerFixture({ movedTarget: true });
+  const advancedTargetSha = sha('d');
+  const originalUpdate = provider.mergeTargetIntoPullRequestBranch;
+  provider.mergeTargetIntoPullRequestBranch = async (input) => {
+    if (input.targetSha === movedTargetSha) {
+      provider.calls.updateBranch += 1;
+      provider.state.targetSha = advancedTargetSha;
+      return { status: 'conflict', detail: 'the obsolete target conflicts' };
+    }
+    return originalUpdate(input);
+  };
+  const { coordinator, store } = await coordinatorHarness(t, provider);
+  const result = await coordinator.merge(run, 9, await mergeInput({ firstSnapshot: snapshotFor(provider.state) }));
+
+  assert.equal(result.status, 'merged');
+  assert.equal(provider.calls.updateBranch, 2);
+  assert.deepEqual(provider.calls.mergeShas, [updatedSha]);
+  assert.equal((await store.read(run)).targetSha, advancedTargetSha);
+});
+
 test('a commit-parent read outage after the branch update is retryable and does not invalidate approval', async (t) => {
   const provider = providerFixture({ movedTarget: true });
   const originalParents = provider.readCommitParents;

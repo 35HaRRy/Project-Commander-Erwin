@@ -368,6 +368,15 @@ export function createSerializedMergeCoordinator(options: {
       }
 
       if (update.status === 'conflict') {
+        const targetAfterConflict = await github.readTargetBranch(record.targetBranch);
+        if (!sameMergeSha(targetAfterConflict.sha, targetBeforeUpdate.sha)) {
+          record = {
+            ...record,
+            detail: `Target branch ${record.targetBranch} moved from ${targetBeforeUpdate.sha} to ${targetAfterConflict.sha} while the pinned update conflicted; retrying the current target before correction`,
+          };
+          record = await saveProgress(run, record);
+          continue;
+        }
         return conflictResult(run, record, `GitHub could not merge ${record.targetBranch} into the PR branch: ${update.detail}`);
       }
 

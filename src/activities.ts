@@ -660,6 +660,7 @@ export function createActivities(
       ...postMergeConfig,
     }),
     ...createDeploymentActivities(pool, {
+      github: implementationConfig.github,
       evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
       readPilot: postMergeConfig.readPilot,
       ...deploymentConfig,

@@ -5,6 +5,7 @@ import { recordOutcome, recordStart } from './events';
 import type { DecisionOutcome } from './human-decision';
 import { pgMergeQueueStore, type MergeQueueStore } from './merge-queue-store';
 import { pgSerializedMergeStore, type SerializedMergeStore } from './serialized-merge-store';
+import { githubPostMergeProvider, type PostMergeGitHubProvider } from './github-post-merge';
 import {
   buildRollbackProposal,
   deploymentIdempotencyKey,
@@ -40,6 +41,7 @@ export interface DeploymentActivityOptions {
   mergeQueueStore?: Pick<MergeQueueStore, 'read'>;
   serializedMergeStore?: Pick<SerializedMergeStore, 'read'>;
   provider?: DeploymentProvider;
+  githubProvider?: Pick<PostMergeGitHubProvider, 'confirmMerge'>;
   readMergeCommitSha?: (run: RunKey) => Promise<string | null>;
   now?: () => Date;
   recordEvents?: boolean;
@@ -72,6 +74,7 @@ export function createDeploymentActivities(
   const serializedMergeStore = options.serializedMergeStore ?? (pool ? pgSerializedMergeStore(pool) : null);
   const now = options.now ?? (() => new Date());
   const provider = options.provider ?? (config.provider ? httpDeploymentProvider(config.provider, fetch, now) : null);
+  const githubProvider = options.githubProvider ?? (config.github ? githubPostMergeProvider(config.github) : null);
   const recordEvents = options.recordEvents ?? pool !== null;
 
   async function projectDeployConfig(run: RunIdentity): Promise<ProjectDeployConfig | null> {
@@ -94,9 +97,23 @@ export function createDeploymentActivities(
   async function mergeCommitShaForRun(run: RunKey): Promise<string | null> {
     if (options.readMergeCommitSha) return options.readMergeCommitSha(run);
     const queued = await mergeQueueStore?.read(run);
-    if (queued?.status === 'merged') return queued.mergeCommitSha ?? null;
+    if (queued?.status === 'merged') {
+      if (queued.mergeCommitSha) return queued.mergeCommitSha;
+      if (githubProvider && queued.target) {
+        const confirmation = await githubProvider.confirmMerge(queued.target);
+        if (confirmation.merged && confirmation.mergeCommitSha) return confirmation.mergeCommitSha;
+      }
+      return null;
+    }
     const serialized = await serializedMergeStore?.read(run);
-    if (serialized?.status === 'merged') return serialized.mergeCommitSha ?? null;
+    if (serialized?.status === 'merged') {
+      if (serialized.mergeCommitSha) return serialized.mergeCommitSha;
+      if (githubProvider && serialized.target) {
+        const confirmation = await githubProvider.confirmMerge(serialized.target);
+        if (confirmation.merged && confirmation.mergeCommitSha) return confirmation.mergeCommitSha;
+      }
+      return null;
+    }
     return null;
   }
 

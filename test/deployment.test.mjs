@@ -425,6 +425,84 @@ test('httpDeploymentProvider fails smoke checks when response body disconnects o
   assert.equal(plainText.status, 'passed');
 });
 
+test('deployConfirmedMerge queries GitHub confirmMerge to backfill a missing merge commit SHA', async () => {
+  const store = inMemoryDeploymentStore(() => new Date('2026-12-21T15:30:00.000Z'));
+  const deployedRevisions = [];
+  let confirmCalls = 0;
+  const activities = createDeploymentActivities(null, {
+    evidenceBaseUrl: 'http://127.0.0.1:3000',
+    readPilot: async () => ({
+      version: 1,
+      project: {
+        jira: { projectKey: 'ERW' },
+        deploy: { enabled: true, target: 'staging' },
+      },
+    }),
+  }, {
+    store,
+    mergeQueueStore: {
+      async read() {
+        return {
+          status: 'merged',
+          mergeCommitSha: null,
+          mergedRevision: previousSha,
+          target: { repository: '35HaRRy/Project-Commander-Erwin', number: 42, branch: 'feat/42', base: 'master', url: 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/42' },
+        };
+      },
+    },
+    githubProvider: {
+      async confirmMerge() {
+        confirmCalls += 1;
+        return {
+          merged: true,
+          mergeCommitSha: sha,
+          headSha: previousSha,
+          mergedAt: '2026-12-21T15:29:00.000Z',
+          additions: 1,
+          deletions: 0,
+          changedFiles: 1,
+        };
+      },
+    },
+    provider: {
+      async deploy(input) {
+        deployedRevisions.push(input.revision);
+        return {
+          deploymentId: 'dep-backfilled',
+          status: 'succeeded',
+          target: input.target,
+          revision: input.revision,
+          previousRevision: previousSha,
+          url: null,
+          detail: 'Deployed',
+          deployedAt: '2026-12-21T15:30:00.000Z',
+        };
+      },
+      async runSmokeCheck(input) {
+        return {
+          status: 'passed',
+          phase: input.phase,
+          target: input.target,
+          revision: input.revision,
+          url: null,
+          httpStatus: 200,
+          detail: 'Healthy',
+          checkedAt: '2026-12-21T15:30:01.000Z',
+        };
+      },
+      async rollback() {
+        throw new Error('should not rollback');
+      },
+    },
+    now: () => new Date('2026-12-21T15:30:00.000Z'),
+  });
+  const run = { jiraKey: 'ERW-42', run: 1, workflowId: 'lead/ERW-42/1', executionId: '00000000-0000-4000-8000-000000000001' };
+  const result = await activities.deployConfirmedMerge(run, 9, { labels: ['deploy'] });
+  assert.equal(result.status, 'succeeded');
+  assert.equal(confirmCalls, 1);
+  assert.deepEqual(deployedRevisions, [sha]);
+});
+
 test('deployConfirmedMerge refuses to deploy when confirmed merge commit SHA is not yet available', async () => {
   const { calls, activities, run } = activityFixture({ mergeCommitSha: null });
   await assert.rejects(

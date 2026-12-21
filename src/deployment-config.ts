@@ -1,7 +1,9 @@
 import type { RunIdentity } from './contracts';
+import type { ImplementationGitHubConfig } from './implementation';
 import { validDeploymentUrl, type HttpDeploymentProviderConfig } from './deployment';
 
 export interface DeploymentActivityConfig {
+  github?: ImplementationGitHubConfig;
   provider?: HttpDeploymentProviderConfig;
   evidenceBaseUrl?: string;
   readPilot?: (run?: RunIdentity) => Promise<unknown>;

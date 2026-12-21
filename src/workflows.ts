@@ -121,7 +121,7 @@ const { completePostMerge } = proxyActivities<ReturnType<typeof createActivities
   retry: { initialInterval: '5 seconds', maximumInterval: '5 minutes', maximumAttempts: 5 },
 });
 
-const { captureRetroLessons } = proxyActivities<ReturnType<typeof createActivities>>({
+const { captureRetroLessons, consolidateMemoryOnTaskClose } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '2 minutes',
   retry: { initialInterval: '1 second', maximumInterval: '15 seconds', maximumAttempts: 5 },
 });
@@ -647,6 +647,7 @@ async function runBudgetedStep(
   evidenceBaseUrl: string | undefined,
   postMergeCloseEnabled: boolean,
   retroMemoryProposalsEnabled: boolean,
+  memoryConsolidationEnabled: boolean,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
   const budgetReservation = await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry, postMergeCloseEnabled);
@@ -1004,6 +1005,13 @@ async function runBudgetedStep(
     if (postMergeCloseEnabled && step === 'close' && planning.implementation?.pullRequest) {
       const close = await closeMergedRun(identity, index);
       if (close.status === 'closed') {
+        if (memoryConsolidationEnabled) {
+          try {
+            await consolidateMemoryOnTaskClose(identity, { projectKey: input.jiraKey.split('-')[0] });
+          } catch {
+            // Consolidation failure is recorded in memory_consolidation_runs and retried on weekly schedule or via API.
+          }
+        }
         await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
         return { status: 'continue' };
       }
@@ -1051,6 +1059,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const subagentChildWorkflowsEnabled = patched('subagent-child-workflows');
   const postMergeCloseEnabled = patched('post-merge-close');
   const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
+  const memoryConsolidationEnabled = patched('memory-consolidation');
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
@@ -1064,7 +1073,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       currentStepNumber = stepNumber;
       currentStep = step;
       const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl, postMergeCloseEnabled, retroMemoryProposalsEnabled)
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl, postMergeCloseEnabled, retroMemoryProposalsEnabled, memoryConsolidationEnabled)
         : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;

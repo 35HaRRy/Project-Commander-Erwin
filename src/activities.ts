@@ -15,6 +15,7 @@ import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
 import { createPrApprovalActivities } from './pr-approval-activities';
 import { createRetroMemoryActivities } from './retro-memory-activities';
+import { createMemoryConsolidationActivities } from './memory-consolidation-activities';
 import { createMergeQueueActivities } from './merge-queue-activities';
 import {
   PlannerCancelledError,
@@ -123,6 +124,7 @@ export function createActivities(
   const implementationStore = pgImplementationStore(pool);
   const subagentExecutionStore = pgSubagentExecutionStore(pool);
   const mergeQueueActivities = createMergeQueueActivities(pool, implementationConfig);
+  const memoryConsolidationActivities = createMemoryConsolidationActivities(pool);
   return {
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
@@ -133,6 +135,7 @@ export function createActivities(
     async pinRunAssignments(run: RunIdentity, task?: SimulatedTaskInput) {
       try {
         await pinRunAgentAssignments(pool, { jiraKey: run.jiraKey, run: run.run, task });
+        await memoryConsolidationActivities.pinRunMemoryContext(run);
       } catch (error) {
         if (error instanceof AgentAssignmentValidationError) {
           throw ApplicationFailure.nonRetryable(error.message, 'AgentAssignmentInvalid');
@@ -642,5 +645,7 @@ export function createActivities(
       ...postMergeConfig,
     }),
     ...createRetroMemoryActivities(pool),
+    consolidateMemoryOnTaskClose: memoryConsolidationActivities.consolidateMemoryOnTaskClose,
+    pinRunMemoryContext: memoryConsolidationActivities.pinRunMemoryContext,
   };
 }

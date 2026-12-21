@@ -35,6 +35,7 @@ services:
       - ./db/026-shared-budgets.sql:/docker-entrypoint-initdb.d/026-shared-budgets.sql:ro
       - ./db/027-provider-capacity.sql:/docker-entrypoint-initdb.d/027-provider-capacity.sql:ro
       - ./db/029-retro-memory-proposals.sql:/docker-entrypoint-initdb.d/029-retro-memory-proposals.sql:ro
+      - ./db/030-provider-routing.sql:/docker-entrypoint-initdb.d/030-provider-routing.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s

@@ -15,6 +15,7 @@ import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, s
 import { pgBudgetStore } from './budget-store';
 import { registerSharedBudgetApi } from './shared-budget-api';
 import { registerProviderCapacityApi } from './provider-capacity-api';
+import { registerProviderRoutingApi } from './provider-routing-api';
 import { pgPrApprovalStore } from './pr-approval-store';
 import { pgMergeQueueStore } from './merge-queue-store';
 import { pgTriageStore } from './triage-store';
@@ -324,6 +325,7 @@ async function main() {
   });
   await registerSharedBudgetApi(app, { pool });
   await registerProviderCapacityApi(app, { pool });
+  await registerProviderRoutingApi(app, { pool });
   await registerDashboardStatic(app);
   if (SLACK_SIGNING_SECRET || SLACK_TEAM_ID || SLACK_SUPERVISOR_ID) {
     if (!SLACK_SIGNING_SECRET || !SLACK_TEAM_ID || !slackTeamId.test(SLACK_TEAM_ID)

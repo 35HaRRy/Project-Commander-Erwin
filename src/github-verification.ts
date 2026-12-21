@@ -88,8 +88,10 @@ export function githubCiVerificationProvider(
         const runs = isObject(data) && Array.isArray(data.check_runs) ? data.check_runs : [];
         return runs.filter(isObject).map((run): CiCheckObservation => {
           const output = isObject(run.output) ? run.output : {};
+          const app = isObject(run.app) ? run.app : {};
           return {
             name: text(run.name) ?? 'unnamed-check',
+            appId: typeof app.id === 'number' ? app.id : null,
             headSha: text(run.head_sha) ?? headSha,
             status: text(run.status),
             conclusion: text(run.conclusion),

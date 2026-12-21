@@ -1,5 +1,5 @@
 import {
-  allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineSignal, defineUpdate, executeChild, isCancellation, log, patched,
+  allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineSignal, defineUpdate, executeChild, isCancellation, log, patched, sleep,
   proxyActivities, setHandler, workflowInfo,
 } from '@temporalio/workflow';
 import type { createActivities, ProducedTaskPlan } from './activities';
@@ -115,6 +115,11 @@ const { correctMergeQueueConflict } = proxyActivities<ReturnType<typeof createAc
 });
 
 const { notifyIndependentReviewEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { notifyMergeProtectionEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
@@ -850,9 +855,10 @@ async function runBudgetedStep(
           // Histories written before the branch field can derive the deterministic implementation branch.
           branch: planning.implementation.branch ?? implementationBranch(identity.jiraKey, identity.run),
         };
-        const mergeResult = await runNativeMergeQueueLoop({
+        const runMergeLoop = (approvedRevision = readiness.approvedRevision, conflictRound = 0) => runNativeMergeQueueLoop({
           target,
-          approvedRevision: readiness.approvedRevision,
+          approvedRevision,
+          initialConflictRound: conflictRound,
           mergeApprovedRevision: async ({ revision, conflictRound }): Promise<MergeQueueMergeResult> => {
             const result = await mergeNativeApprovedPr(identity, index, revision, conflictRound);
             if (result.status === 'merged') {
@@ -863,7 +869,12 @@ async function runBudgetedStep(
                 mergedAt: result.mergedAt,
               };
             }
-            return { status: result.status, detail: result.detail };
+            return {
+              status: result.status,
+              detail: result.detail,
+              ...(result.handoff ? { handoff: result.handoff } : {}),
+              ...(result.protectionBlocked ? { protectionBlocked: true } : {}),
+            };
           },
           correctConflict: async (request) => correctMergeQueueConflict(
             identity,
@@ -895,6 +906,22 @@ async function runBudgetedStep(
             };
           },
         });
+        let mergeResult = await runMergeLoop();
+        let mergeLoopConflictRound = mergeResult.conflictRounds ?? 0;
+        let protectionEscalated = false;
+        while (mergeResult.status === 'blocked' && mergeResult.protectionBlocked && supervisor) {
+          if (!protectionEscalated) {
+            try {
+              await notifyMergeProtectionEscalation({ run: identity, target, detail: mergeResult.detail, supervisor });
+            } catch {
+              log.warn('Merge protection escalation notification failed; continuing to poll for restored protection');
+            }
+            protectionEscalated = true;
+          }
+          await sleep('5 minutes');
+          mergeResult = await runMergeLoop(mergeResult.approvedRevision ?? readiness.approvedRevision, mergeLoopConflictRound);
+          mergeLoopConflictRound = mergeResult.conflictRounds ?? mergeLoopConflictRound;
+        }
         if (mergeResult.status === 'merged') {
           await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
           return { status: 'continue' };

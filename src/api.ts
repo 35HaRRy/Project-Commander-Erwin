@@ -329,6 +329,7 @@ async function main() {
       pool.query('SELECT 1 FROM control_actions LIMIT 0'),
       pool.query('SELECT 1 FROM pr_approval_runs LIMIT 0'),
       pool.query('SELECT 1 FROM merge_queue_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM serialized_merge_runs LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),
       pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),

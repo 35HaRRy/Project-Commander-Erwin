@@ -1,6 +1,6 @@
 # Native GitHub Merge Queue
 
-The merge-and-deploy step uses GitHub's native merge queue when the implementation produced a pull request and the human-approved revision is still the PR head. It never calls GitHub's direct merge endpoint.
+The merge-and-deploy step uses GitHub's native merge queue when the implementation produced a pull request, the repository supports Merge Queue and the human-approved revision is still the PR head. This native path never calls GitHub's direct merge endpoint; repositories confirmed as ineligible use the serialized fallback instead.
 
 ## Eligibility and protection
 
@@ -41,6 +41,10 @@ Repeated conflicts are bounded and then block the run for human attention rather
 GitHub also removes a pull request from the queue when merge-group checks fail, time out or no longer satisfy branch requirements. When an entry disappears before merge, the worker treats the combined result as a correction case rather than queueing the unchanged approved head again.
 
 The target branch is the pull request's current `baseRefName`, not merely the configured default branch. Retargeted pull requests therefore use the protection and merge queue of the branch they will actually merge into, and conflict correction merges that same target branch. Because `enqueuePullRequest` cannot pin the base branch, the activity rereads the PR immediately after enqueue and while polling; a retarget makes the outcome uncertain, fails the attempt, and requires a reconciled retry that reinspects the new target before any merge can proceed.
+
+## Repositories without Merge Queue
+
+When GitHub confirms that Merge Queue is unsupported for the repository owner, visibility and plan, the merge-and-deploy step uses the serialized fallback described in [serialized-merge.md](serialized-merge.md). Eligible repositories that merely have Merge Queue disabled remain configuration errors, and service or inconclusive probes never select the fallback.
 
 ## Cancellation
 

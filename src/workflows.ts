@@ -286,6 +286,7 @@ async function resolveNativePrApprovalDecision(
 function installRecoveryAndEditHandlers(identity: RunIdentity) {
   let activeCheckpoint: RunCheckpoint | null = null;
   let expectingCheckpointId: string | null = null;
+  let checkpointSequence = 0;
   let pendingCommand: RecoveryCommandInput | null = null;
   let pendingReplan: JiraEditSignal | null = null;
   const seenJiraEditEventIds = new Set<string>();
@@ -378,6 +379,10 @@ function installRecoveryAndEditHandlers(identity: RunIdentity) {
   });
 
   return {
+    nextCheckpointId(prefix: string, stepNumber: number): string {
+      checkpointSequence++;
+      return `${prefix}:${stepNumber}:${checkpointSequence}`;
+    },
     prepareCheckpoint(checkpointId: string) {
       expectingCheckpointId = checkpointId;
     },
@@ -429,7 +434,6 @@ async function reserveWithBudgetApproval(
   recoveryController?: RecoveryController,
   runRecoveryEnabled = false,
 ): Promise<{ reservedCostMicros: number; action?: 'restart-from-plan' | 'cancel' }> {
-  let recoveryAttempt = 0;
   for (;;) {
     const reservation = await reserveStepBudget(identity, index, step, input.budget);
     if (reservation.status === 'cancelled') {
@@ -459,8 +463,7 @@ async function reserveWithBudgetApproval(
       input.budget?.approvalIncreaseMicros ?? 0,
     );
     if (runRecoveryEnabled && recoveryController && (input.recovery?.budgetBlockViaRecovery || input.recovery?.enabled)) {
-      recoveryAttempt++;
-      const checkpointId = `budget:${index}:${recoveryAttempt}`;
+      const checkpointId = recoveryController.nextCheckpointId('budget', index);
       recoveryController.prepareCheckpoint(checkpointId);
       const checkpoint = await openRecoveryCheckpoint({
         run: identity,
@@ -1227,7 +1230,6 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
   let effectiveInput = input;
-  let recoveryAttempt = 0;
   let pauseAtStepConsumed = false;
   try {
     if (effectiveInput.schedulerCapacity) {
@@ -1243,8 +1245,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
 
       if (runRecoveryEnabled && !pauseAtStepConsumed && effectiveInput.recovery?.pauseAtStep === step) {
         pauseAtStepConsumed = true;
-        recoveryAttempt++;
-        const checkpointId = `blocked:${stepNumber}:${recoveryAttempt}`;
+        const checkpointId = recoveryController.nextCheckpointId('blocked', stepNumber);
         recoveryController.prepareCheckpoint(checkpointId);
         const checkpoint = await openRecoveryCheckpoint({
           run: identity,
@@ -1321,8 +1322,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
           : { status: await runUnbudgetedStep(effectiveInput, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       } catch (error) {
         if (!isCancellation(error) && runRecoveryEnabled && (effectiveInput.recovery?.pauseOnFailure || effectiveInput.recovery?.enabled)) {
-          recoveryAttempt++;
-          const checkpointId = `failed:${stepNumber}:${recoveryAttempt}`;
+          const checkpointId = recoveryController.nextCheckpointId('failed', stepNumber);
           const message = error instanceof Error ? error.message : String(error);
           recoveryController.prepareCheckpoint(checkpointId);
           const checkpoint = await openRecoveryCheckpoint({

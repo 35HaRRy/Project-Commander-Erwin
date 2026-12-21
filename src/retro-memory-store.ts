@@ -140,8 +140,6 @@ export function pgRetroMemoryStore(pool: Pick<Pool, 'query'>): RetroMemoryStore 
            (jira_key, run, project_key, workflow_id, execution_id, status, attempts, proposal_count, detail, last_error)
          VALUES ($1, $2, $3, $4, $5, 'running', 1, 0, 'Retro attempt 1 started', NULL)
          ON CONFLICT (jira_key, run) DO UPDATE SET
-           workflow_id = EXCLUDED.workflow_id,
-           execution_id = EXCLUDED.execution_id,
            status = 'running',
            attempts = retro_runs.attempts + 1,
            detail = 'Retro attempt ' || (retro_runs.attempts + 1) || ' started',
@@ -274,9 +272,9 @@ export function inMemoryRetroMemoryStore(): RetroMemoryStore {
       const record: RetroRunRecord = {
         jiraKey: identity.jiraKey,
         run: identity.run,
-        projectKey,
-        workflowId: identity.workflowId,
-        executionId: identity.executionId,
+        projectKey: existing?.projectKey ?? projectKey,
+        workflowId: existing?.workflowId ?? identity.workflowId,
+        executionId: existing?.executionId ?? identity.executionId,
         status: 'running',
         attempts,
         proposalCount: existing?.proposalCount ?? 0,

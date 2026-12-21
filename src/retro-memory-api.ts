@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyPluginAsync } from 'fastify';
 import type { Pool } from 'pg';
-import { workflowIdFor } from './contracts';
+import { workflowIdFor, type RunIdentity, type RunKey } from './contracts';
 import {
+  isVerifiedInvalidationSource,
   UnverifiedInvalidationSourceError,
   type MemoryProposalKind,
   type MemoryScope,
   type ProposalEvidenceItem,
+  type VerifiedInvalidationSource,
 } from './retro-memory';
-import { createRetroMemoryActivities, type CaptureRetroOptions } from './retro-memory-activities';
+import { createRetroMemoryActivities } from './retro-memory-activities';
 import { pgRetroMemoryStore, type RetroMemoryStore } from './retro-memory-store';
 
 export interface RetroMemoryApiOptions {
@@ -21,6 +23,87 @@ const runNumber = { type: 'string', pattern: '^[1-9][0-9]{0,9}$' };
 const projectKeySchema = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}$' };
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+async function resolveRunIdentity(
+  pool: Pool | undefined,
+  store: RetroMemoryStore,
+  key: RunKey,
+  requested: { workflowId?: string; executionId?: string },
+): Promise<RunIdentity> {
+  const existingRetro = await store.readRetroRun(key);
+  if (existingRetro) {
+    return {
+      jiraKey: key.jiraKey,
+      run: key.run,
+      workflowId: existingRetro.workflowId,
+      executionId: existingRetro.executionId,
+    };
+  }
+  if (pool) {
+    const { rows } = await pool.query<{ workflow_id: string; execution_id: string }>(
+      `SELECT workflow_id, execution_id FROM verification_runs WHERE jira_key = $1 AND run = $2
+       UNION ALL
+       SELECT workflow_id, execution_id FROM independent_review_runs WHERE jira_key = $1 AND run = $2
+       UNION ALL
+       SELECT workflow_id, execution_id FROM post_merge_runs WHERE jira_key = $1 AND run = $2
+       LIMIT 1`,
+      [key.jiraKey, key.run],
+    );
+    if (rows[0]) {
+      return {
+        jiraKey: key.jiraKey,
+        run: key.run,
+        workflowId: rows[0].workflow_id,
+        executionId: rows[0].execution_id,
+      };
+    }
+  }
+  const workflowId = typeof requested.workflowId === 'string' && requested.workflowId.trim()
+    ? requested.workflowId.trim()
+    : workflowIdFor(key);
+  const executionId = typeof requested.executionId === 'string' && uuidPattern.test(requested.executionId)
+    ? requested.executionId
+    : randomUUID();
+  return { jiraKey: key.jiraKey, run: key.run, workflowId, executionId };
+}
+
+async function hasDurableVerifiedEvidence(
+  pool: Pool | undefined,
+  key: RunKey,
+  sourceKind: VerifiedInvalidationSource,
+): Promise<boolean> {
+  if (!pool) return false;
+  if (sourceKind === 'test-result') {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM verification_runs WHERE jira_key = $1 AND run = $2
+       UNION ALL
+       SELECT 1 FROM post_merge_runs WHERE jira_key = $1 AND run = $2
+       LIMIT 1`,
+      [key.jiraKey, key.run],
+    );
+    return rows.length > 0;
+  }
+  if (sourceKind === 'code') {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM implementation_runs WHERE jira_key = $1 AND run = $2
+       UNION ALL
+       SELECT 1 FROM independent_review_runs WHERE jira_key = $1 AND run = $2
+       UNION ALL
+       SELECT 1 FROM post_merge_runs WHERE jira_key = $1 AND run = $2
+       LIMIT 1`,
+      [key.jiraKey, key.run],
+    );
+    return rows.length > 0;
+  }
+  const { rows } = await pool.query(
+    `SELECT 1 FROM human_decisions WHERE jira_key = $1 AND run = $2
+     UNION ALL
+     SELECT 1 FROM pr_approval_runs WHERE jira_key = $1 AND run = $2
+     LIMIT 1`,
+    [key.jiraKey, key.run],
+  );
+  return rows.length > 0;
+}
+
 export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> = async (app, options) => {
   const store = options.store ?? (options.pool ? pgRetroMemoryStore(options.pool) : null);
   if (!store) throw new Error('registerRetroMemoryApi requires a PostgreSQL pool or RetroMemoryStore.');
@@ -28,24 +111,33 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
 
   app.post<{
     Params: { jiraKey: string; run: string };
-    Body?: CaptureRetroOptions & { workflowId?: string; executionId?: string };
+    Body?: { projectKey?: string; workflowId?: string; executionId?: string };
   }>('/runs/:jiraKey/:run/retro', {
     schema: {
       params: { type: 'object', properties: { jiraKey, run: runNumber }, required: ['jiraKey', 'run'] },
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          projectKey: projectKeySchema,
+          workflowId: { type: 'string', minLength: 1, maxLength: 300 },
+          executionId: { type: 'string', minLength: 1, maxLength: 100 },
+        },
+      },
     },
   }, async (request, reply) => {
     const run = Number(request.params.run);
     if (run > 2_147_483_647) return reply.code(400).send({ message: 'Run number is out of range' });
     const body = request.body ?? {};
-    const workflowId = typeof body.workflowId === 'string' && body.workflowId.trim()
-      ? body.workflowId.trim()
-      : workflowIdFor({ jiraKey: request.params.jiraKey, run });
-    const executionId = typeof body.executionId === 'string' && uuidPattern.test(body.executionId)
-      ? body.executionId
-      : randomUUID();
-    const result = await activities.captureRetroLessons(
-      { jiraKey: request.params.jiraKey, run, workflowId, executionId },
+    const identity = await resolveRunIdentity(
+      options.pool,
+      store,
+      { jiraKey: request.params.jiraKey, run },
       body,
+    );
+    const result = await activities.captureRetroLessons(
+      identity,
+      body.projectKey ? { projectKey: body.projectKey } : {},
     );
     return reply.code(200).send(result);
   });
@@ -76,6 +168,7 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
       scope?: MemoryScope;
       proposalKind?: MemoryProposalKind;
       limit?: string;
+      offset?: string;
     };
   }>('/memory/proposals', {
     schema: {
@@ -88,6 +181,7 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
           scope: { type: 'string', enum: ['project', 'global'] },
           proposalKind: { type: 'string', enum: ['memory', 'skill', 'invalidation'] },
           limit: { type: 'string', pattern: '^[1-9][0-9]{0,3}$' },
+          offset: { type: 'string', pattern: '^[0-9]{1,6}$' },
         },
       },
     },
@@ -100,6 +194,7 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
       ...(query.scope ? { scope: query.scope } : {}),
       ...(query.proposalKind ? { proposalKind: query.proposalKind } : {}),
       ...(query.limit ? { limit: Number(query.limit) } : {}),
+      ...(query.offset ? { offset: Number(query.offset) } : {}),
     });
     return { proposals };
   });
@@ -123,6 +218,7 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
     schema: {
       body: {
         type: 'object',
+        additionalProperties: false,
         required: ['jiraKey', 'run', 'scope', 'invalidatesEntryId', 'targetPath', 'title', 'lesson', 'sourceKind', 'evidence'],
         properties: {
           jiraKey,
@@ -141,6 +237,7 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
             minItems: 1,
             items: {
               type: 'object',
+              additionalProperties: false,
               required: ['source', 'ref', 'summary'],
               properties: {
                 source: { type: 'string', minLength: 1, maxLength: 100 },
@@ -155,11 +252,24 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
     },
   }, async (request, reply) => {
     const body = request.body;
-    const workflowId = body.workflowId?.trim() || workflowIdFor({ jiraKey: body.jiraKey, run: body.run });
-    const executionId = body.executionId && uuidPattern.test(body.executionId) ? body.executionId : randomUUID();
+    const key = { jiraKey: body.jiraKey, run: body.run };
+    if (!isVerifiedInvalidationSource(body.sourceKind)) {
+      return reply.code(403).send({
+        error: 'UnverifiedInvalidationSourceError',
+        message: `Memory entry invalidation requires a verified source (code, test-result, user); received "${body.sourceKind}".`,
+      });
+    }
+    const verifiedEvidenceExists = await hasDurableVerifiedEvidence(options.pool, key, body.sourceKind);
+    if (!verifiedEvidenceExists) {
+      return reply.code(403).send({
+        error: 'UnverifiedInvalidationSourceError',
+        message: `No durable ${body.sourceKind} evidence found for ${body.jiraKey} Run ${body.run}.`,
+      });
+    }
+    const identity = await resolveRunIdentity(options.pool, store, key, body);
     try {
       const result = await activities.recordInvalidationProposal(
-        { jiraKey: body.jiraKey, run: body.run, workflowId, executionId },
+        identity,
         {
           scope: body.scope,
           projectKey: body.projectKey,

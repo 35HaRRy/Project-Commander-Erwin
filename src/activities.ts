@@ -33,6 +33,7 @@ import { createTestWriterActivities, type TestWriterActivityConfig } from './tes
 import { AgentAssignmentValidationError, pinRunAgentAssignments } from './agent-assignment-store';
 import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 import { createSubagentExecutionActivities } from './subagent-execution-activities';
+import { createRunRecoveryActivities } from './run-recovery-activities';
 import { pgSubagentExecutionStore } from './subagent-execution-store';
 import {
   createAgentTaskProposalNotifier,
@@ -614,5 +615,6 @@ export function createActivities(
     ...createPrApprovalActivities(pool, implementationConfig),
     ...createIndependentReviewActivities(pool, implementationConfig),
     ...createSubagentExecutionActivities(pool),
+    ...createRunRecoveryActivities(pool),
   };
 }

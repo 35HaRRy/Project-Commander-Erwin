@@ -1,0 +1,179 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+test('parseJiraRecoveryLabel extracts recovery commands from newly added or present Jira labels', async () => {
+  const { parseJiraRecoveryLabel } = await import('../dist/run-recovery.js');
+
+  assert.equal(parseJiraRecoveryLabel(['erwin:continue']), 'continue');
+  assert.equal(parseJiraRecoveryLabel(['erwin:restart-from-plan']), 'restart-from-plan');
+  assert.equal(parseJiraRecoveryLabel(['erwin:cancel']), 'cancel');
+  assert.equal(parseJiraRecoveryLabel(['risk', 'backend']), null);
+  // Cancel takes precedence over restart-from-plan and continue when multiple are added at once.
+  assert.equal(parseJiraRecoveryLabel(['erwin:continue', 'erwin:cancel']), 'cancel');
+  assert.equal(parseJiraRecoveryLabel(['erwin:continue', 'erwin:restart-from-plan']), 'restart-from-plan');
+  // When previousLabels is given, only newly added labels trigger a command.
+  assert.equal(parseJiraRecoveryLabel(['erwin:continue', 'risk'], ['erwin:continue']), null);
+  assert.equal(parseJiraRecoveryLabel(['erwin:continue', 'erwin:restart-from-plan'], ['erwin:continue']), 'restart-from-plan');
+});
+
+test('parseRecoveryBinding validates Jira key, run, executionId, checkpointId and step', async () => {
+  const { parseRecoveryBinding } = await import('../dist/run-recovery.js');
+
+  const valid = {
+    jiraKey: 'PILOT_1-42',
+    run: 2,
+    executionId: '4f341c33-ff90-4ece-9382-d3efb39d4f49',
+    checkpointId: 'budget:5:1',
+    step: 'implement',
+  };
+  assert.deepEqual(parseRecoveryBinding(JSON.stringify(valid)), valid);
+  assert.equal(parseRecoveryBinding('not-json'), null);
+  assert.equal(parseRecoveryBinding(JSON.stringify({ ...valid, jiraKey: 'bad' })), null);
+  assert.equal(parseRecoveryBinding(JSON.stringify({ ...valid, run: 0 })), null);
+  assert.equal(parseRecoveryBinding(JSON.stringify({ ...valid, executionId: 'not-uuid' })), null);
+  assert.equal(parseRecoveryBinding(JSON.stringify({ ...valid, checkpointId: '' })), null);
+  assert.equal(parseRecoveryBinding(JSON.stringify({ ...valid, step: 'unknown-step' })), null);
+});
+
+test('buildRecoverySlackMessage includes checkpoint details, budget approval wording, and all three actions', async () => {
+  const { buildRecoverySlackMessage } = await import('../dist/run-recovery.js');
+
+  const budgetMessage = buildRecoverySlackMessage({
+    run: {
+      jiraKey: 'PILOT-7',
+      run: 1,
+      workflowId: 'lead/PILOT-7/1',
+      executionId: '4f341c33-ff90-4ece-9382-d3efb39d4f49',
+    },
+    checkpoint: {
+      checkpointId: 'budget:5:1',
+      kind: 'budget-block',
+      stepNumber: 5,
+      step: 'implement',
+      detail: 'Task budget exceeded by 250000 micro-USD',
+      requiredBudgetIncreaseMicros: 250_000,
+    },
+    supervisor: 'U123456',
+  });
+
+  assert.equal(budgetMessage.recipient, 'U123456');
+  assert.match(budgetMessage.message.text, /PILOT-7 Run 1/);
+  assert.match(budgetMessage.message.text, /250000 micro-USD/);
+  assert.match(budgetMessage.message.text, /extra budget/i);
+  const actionsBlock = budgetMessage.message.blocks.find((block) => block.type === 'actions');
+  assert.deepEqual(
+    actionsBlock.elements.map((button) => button.action_id),
+    ['recovery:continue', 'recovery:restart-from-plan', 'recovery:cancel'],
+  );
+  for (const button of actionsBlock.elements) {
+    assert.deepEqual(JSON.parse(button.value), {
+      jiraKey: 'PILOT-7',
+      run: 1,
+      executionId: '4f341c33-ff90-4ece-9382-d3efb39d4f49',
+      checkpointId: 'budget:5:1',
+      step: 'implement',
+    });
+  }
+});
+
+test('classifyJiraEditEvent detects description changes, cancellations, reopens and recovery labels', async () => {
+  const { classifyJiraEditEvent } = await import('../dist/jira-edits.js');
+
+  const descEdit = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000001000,
+    user: { emailAddress: 'lead@example.com' },
+    issue: {
+      key: 'PILOT-10',
+      fields: {
+        description: 'New acceptance scope',
+        status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } },
+        customfield_10001: 1,
+      },
+    },
+    changelog: {
+      id: 'chg-101',
+      items: [{ field: 'description', fromString: 'Old scope', toString: 'New acceptance scope' }],
+    },
+  }, 'customfield_10001');
+
+  assert.equal(descEdit.descriptionChanged?.eventId, 'chg-101');
+  assert.equal(descEdit.descriptionChanged?.description, 'New acceptance scope');
+  assert.equal(descEdit.descriptionChanged?.actor, 'lead@example.com');
+  assert.equal(descEdit.cancelled, null);
+  assert.equal(descEdit.reopened, null);
+  assert.equal(descEdit.recoveryCommand, null);
+
+  const cancelledEdit = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000002000,
+    user: { displayName: 'Supervisor' },
+    issue: {
+      key: 'PILOT-10',
+      fields: {
+        status: { name: 'Cancelled', statusCategory: { key: 'done' } },
+        customfield_10001: 1,
+      },
+    },
+    changelog: {
+      id: 'chg-102',
+      items: [{ field: 'status', fromString: 'In Progress', toString: 'Cancelled' }],
+    },
+  }, 'customfield_10001');
+
+  assert.equal(cancelledEdit.cancelled?.actor, 'Supervisor');
+  assert.equal(cancelledEdit.cancelled?.eventId, 'chg-102');
+  assert.equal(cancelledEdit.reopened, null);
+
+  const reopenedEdit = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000003000,
+    user: { accountId: 'acct-99' },
+    issue: {
+      key: 'PILOT-10',
+      fields: {
+        status: { name: 'Ready', statusCategory: { key: 'new' } },
+        customfield_10001: 1,
+      },
+    },
+    changelog: {
+      id: 'chg-103',
+      items: [{ field: 'status', fromString: 'Done', toString: 'Ready' }],
+    },
+  }, 'customfield_10001');
+
+  assert.equal(reopenedEdit.reopened?.eventId, 'chg-103');
+  assert.equal(reopenedEdit.reopened?.previousRun, 1);
+  assert.equal(reopenedEdit.reopened?.fromStatus, 'Done');
+  assert.equal(reopenedEdit.reopened?.toStatus, 'Ready');
+  assert.equal(reopenedEdit.reopened?.actor, 'acct-99');
+
+  const labelEdit = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000004000,
+    user: { emailAddress: 'sup@example.com' },
+    issue: {
+      key: 'PILOT-10',
+      fields: {
+        labels: ['erwin:continue'],
+        customfield_10001: 1,
+      },
+    },
+    changelog: {
+      id: 'chg-104',
+      items: [{ field: 'labels', fromString: '', toString: 'erwin:continue' }],
+    },
+  }, 'customfield_10001');
+
+  assert.equal(labelEdit.recoveryCommand?.command, 'continue');
+  assert.equal(labelEdit.recoveryCommand?.commandId, 'jira-label:chg-104:continue');
+  assert.equal(labelEdit.recoveryCommand?.actor, 'sup@example.com');
+
+  // Identical description change is a no-op.
+  const noopDesc = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    issue: { key: 'PILOT-10', fields: { description: 'Same', customfield_10001: 1 } },
+    changelog: { id: 'chg-105', items: [{ field: 'description', fromString: 'Same', toString: 'Same' }] },
+  }, 'customfield_10001');
+  assert.equal(noopDesc.descriptionChanged, null);
+});

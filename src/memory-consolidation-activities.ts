@@ -591,11 +591,12 @@ export function createMemoryConsolidationActivities(
 
         const entryId = conflict.existingEntryId
           ?? buildEntryId(conflict.scope, conflict.projectKey, conflict.changeKind, conflict.topicKey);
+        const currentEntry = await store.readEntry(entryId);
         const change: PlannedConsolidationChange = {
-          action: conflict.existingEntryId ? 'update' : 'create',
+          action: currentEntry ? 'update' : 'create',
           entryId,
-          existingEntryId: conflict.existingEntryId,
-          existingRevisionId: conflict.existingRevisionId,
+          existingEntryId: currentEntry?.entryId ?? null,
+          existingRevisionId: currentEntry?.currentRevisionId ?? null,
           scope: conflict.scope,
           projectKey: conflict.projectKey,
           changeKind: conflict.changeKind,

@@ -303,7 +303,7 @@ export function createSerializedMergeCoordinator(options: {
         } else {
           const branchForRecovery = await github.readTargetBranch(record.targetBranch);
           const previousHead = record.mergeHeadSha ?? record.approvedRevision;
-          const parents = await github.readCommitParents(currentHead).catch(() => [] as string[]);
+          const parents = await github.readCommitParents(currentHead);
           const recoveryTargetShas = [record.targetSha, branchForRecovery.sha].filter((value): value is string => Boolean(value));
           let recoveryAccepted = false;
           for (const targetSha of recoveryTargetShas) {
@@ -338,16 +338,16 @@ export function createSerializedMergeCoordinator(options: {
       try {
         update = await github.mergeTargetIntoPullRequestBranch({
           targetBranch: targetBeforeUpdate.name,
+          targetSha: targetBeforeUpdate.sha,
           pullRequestBranch: record.target.branch,
           commitMessage: `Merge ${targetBeforeUpdate.name} before serialized merge of PR #${record.target.number}`,
         });
       } catch (error) {
         const reconciled = await github.readPullRequest(record.target);
         if (!sameMergeSha(reconciled.pullRequest.headSha, previousHead)) {
-          const branchAfterError = await github.readTargetBranch(record.targetBranch).catch(() => targetBeforeUpdate);
-          const parents = await github.readCommitParents(reconciled.pullRequest.headSha).catch(() => [] as string[]);
+          const parents = await github.readCommitParents(reconciled.pullRequest.headSha);
           let uncertainUpdateAccepted = false;
-          for (const targetSha of [record.targetSha, targetBeforeUpdate.sha, branchAfterError.sha].filter((value): value is string => Boolean(value))) {
+          for (const targetSha of [record.targetSha, targetBeforeUpdate.sha].filter((value): value is string => Boolean(value))) {
             uncertainUpdateAccepted = await mechanicalHeadAccepted({
               record,
               currentHeadSha: reconciled.pullRequest.headSha,
@@ -374,7 +374,7 @@ export function createSerializedMergeCoordinator(options: {
       let mergeHead = previousHead;
       if (update.status === 'merged') {
         if (!validMergeSha(update.sha)) throw new Error(`GitHub returned invalid updated PR head ${update.sha}`);
-        const updatedParents = await github.readCommitParents(update.sha).catch(() => [] as string[]);
+        const updatedParents = await github.readCommitParents(update.sha);
         const exactMechanicalMerge = await mechanicalHeadAccepted({
           record,
           currentHeadSha: update.sha,
@@ -386,7 +386,7 @@ export function createSerializedMergeCoordinator(options: {
           return staleResult(
             run,
             record,
-            `GitHub updated the PR branch to ${update.sha}, but that head is not the exact mechanical merge of approved implementation head ${previousHead} and target ${targetBeforeUpdate.sha}; fresh review and approval are required`,
+            `GitHub updated the PR branch to ${update.sha}, but that head is not the exact mechanical merge of approved implementation head ${previousHead} and pinned target ${targetBeforeUpdate.sha}; fresh review and approval are required`,
           );
         }
         mergeHead = update.sha;

@@ -84,6 +84,7 @@ export interface SerializedMergeProvider {
   readCommitParents(sha: string): Promise<string[]>;
   mergeTargetIntoPullRequestBranch(input: {
     targetBranch: string;
+    targetSha: string;
     pullRequestBranch: string;
     commitMessage: string;
   }): Promise<UpdateBranchResult>;

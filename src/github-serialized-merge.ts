@@ -129,6 +129,7 @@ export function githubSerializedMergeProvider(
 
     async mergeTargetIntoPullRequestBranch(input: {
       targetBranch: string;
+      targetSha: string;
       pullRequestBranch: string;
       commitMessage: string;
     }): Promise<UpdateBranchResult> {
@@ -137,7 +138,7 @@ export function githubSerializedMergeProvider(
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           base: input.pullRequestBranch,
-          head: input.targetBranch,
+          head: input.targetSha,
           commit_message: input.commitMessage,
         }),
       });

@@ -117,9 +117,10 @@ function providerFixture(options = {}) {
       }
       const head = state.heads.get(pullRequestNumber) ?? approvedSha;
       const headParents = state.parents.get(head) ?? [];
-      if (headParents.includes(state.targetSha)) return { status: 'up-to-date' };
+      const mergeTargetSha = input.targetSha ?? state.targetSha;
+      if (headParents.includes(mergeTargetSha)) return { status: 'up-to-date' };
       const nextHead = head === approvedSha ? updatedSha : remergedSha;
-      state.parents.set(nextHead, [head, state.targetSha]);
+      state.parents.set(nextHead, [head, mergeTargetSha]);
       state.heads.set(pullRequestNumber, nextHead);
       if (lostUpdateAfterMutation > 0) {
         lostUpdateAfterMutation -= 1;
@@ -414,6 +415,47 @@ test('retargeting after CI but before the direct merge is never merged through t
   assert.match(result.detail, /base branch changed|retargeting/i);
   assert.equal(provider.calls.merge, 0);
   assert.equal((await store.read(run)).laneStatus, 'released');
+});
+
+test('a target advance during a pinned branch update is refreshed without invalidating approval', async (t) => {
+  const provider = providerFixture({ movedTarget: true });
+  const advancedTargetSha = sha('d');
+  const originalUpdate = provider.mergeTargetIntoPullRequestBranch;
+  provider.mergeTargetIntoPullRequestBranch = async (input) => {
+    provider.state.targetSha = advancedTargetSha;
+    return originalUpdate(input);
+  };
+  const { coordinator, store } = await coordinatorHarness(t, provider);
+  const result = await coordinator.merge(run, 9, await mergeInput({ firstSnapshot: snapshotFor(provider.state) }));
+
+  assert.equal(result.status, 'merged');
+  assert.equal(provider.calls.updateBranch, 2);
+  assert.deepEqual(provider.calls.checks, [updatedSha, remergedSha]);
+  assert.deepEqual(provider.calls.mergeShas, [remergedSha]);
+  assert.equal((await store.read(run)).targetSha, advancedTargetSha);
+});
+
+test('a commit-parent read outage after the branch update is retryable and does not invalidate approval', async (t) => {
+  const provider = providerFixture({ movedTarget: true });
+  const originalParents = provider.readCommitParents;
+  let parentOutages = 2;
+  provider.readCommitParents = async (commitSha) => {
+    if (commitSha === updatedSha && parentOutages > 0) {
+      parentOutages -= 1;
+      throw new Error('temporary commit parent outage');
+    }
+    return originalParents(commitSha);
+  };
+  const { coordinator, store } = await coordinatorHarness(t, provider);
+  const input = await mergeInput({ firstSnapshot: snapshotFor(provider.state) });
+
+  await assert.rejects(coordinator.merge(run, 9, input), /temporary commit parent outage/);
+  assert.equal((await store.read(run)).laneStatus, 'active');
+  await assert.rejects(coordinator.merge(run, 9, input), /temporary commit parent outage/);
+  assert.equal((await store.read(run)).laneStatus, 'active');
+  const retried = await coordinator.merge(run, 9, input);
+  assert.equal(retried.status, 'merged');
+  assert.equal((await store.read(run)).status, 'merged');
 });
 
 test('an active retargeted lane is reconciled and released instead of rejecting every retry', async (t) => {
@@ -780,12 +822,12 @@ test('the GitHub serialized merge provider pins the expected head and maps mutat
   }, { fetchFn });
 
   const update = await provider.mergeTargetIntoPullRequestBranch({
-    targetBranch: 'main', pullRequestBranch: target.branch, commitMessage: 'Merge main',
+    targetBranch: 'main', targetSha, pullRequestBranch: target.branch, commitMessage: 'Merge main',
   });
   assert.deepEqual(update, { status: 'merged', sha: updatedSha });
   assert.equal(calls[0].url, 'https://github.example.test/repos/example/project/merges');
   assert.equal(calls[0].body.base, target.branch);
-  assert.equal(calls[0].body.head, 'main');
+  assert.equal(calls[0].body.head, targetSha);
 
   const merged = await provider.mergePullRequest({
     number: target.number, headSha: updatedSha, commitTitle: 'merge title', commitMessage: 'merge message',

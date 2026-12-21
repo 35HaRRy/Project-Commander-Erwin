@@ -1037,6 +1037,70 @@ test('post-merge close fences external Jira writes with a PostgreSQL advisory lo
   assert.equal(busy.releases, 1);
 });
 
+test('a close reservation uses the fence connection instead of waiting for a second pooled connection', async () => {
+  const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
+  const merge = mergeEvent();
+  const record = (status, jiraSync = { status: 'pending', attempts: 0, commentId: null, transitionedAt: null, lastError: null }) => ({
+    jira_key: run.jiraKey,
+    run: run.run,
+    workflow_id: run.workflowId,
+    execution_id: run.executionId,
+    status,
+    merge_event: merge,
+    deployment: { required: false, status: 'skipped', detail: 'No deploy label', url: null },
+    metrics: {
+      leadTimeMs: 1, humanWaitMs: 0, ciRounds: 1, ciFailures: 0, reviewRounds: 1,
+      changedFiles: [], spendMicros: 0, outcome: 'merged',
+    },
+    documentation_changes: [],
+    retro_proposals: [],
+    links: { summaryUrl: 'https://erwin.example.test/runs/DEMO-23/1/post-merge' },
+    summary: 'Run summary evidence',
+    report_sha256: 'a'.repeat(64),
+    jira_sync: jiraSync,
+    detail: 'ready',
+    created_at: new Date('2026-01-01T12:00:00.000Z'),
+    updated_at: new Date('2026-01-01T12:00:00.000Z'),
+  });
+  let current = record('summarized');
+  const poolQueries = [];
+  const clientQueries = [];
+  const client = {
+    async query(sql, values = []) {
+      clientQueries.push({ sql, values });
+      if (sql.includes('pg_try_advisory_lock')) return { rows: [{ acquired: true }] };
+      if (sql.includes('pg_advisory_unlock')) return { rows: [] };
+      if (sql.includes('SELECT * FROM post_merge_runs')) return { rows: [current] };
+      if (sql.includes('UPDATE post_merge_runs')) {
+        const closing = values[2] && typeof values[2] === 'string' && values[2].startsWith('{')
+          ? JSON.parse(values[2])
+          : current.jira_sync;
+        current = record(values[2] === 'closing' || sql.includes("status = 'closing'") ? 'closing' : values[2] ?? current.status, closing);
+        return { rows: [current] };
+      }
+      return { rows: [], rowCount: 1 };
+    },
+    release() {},
+  };
+  const pool = {
+    connect: async () => client,
+    async query(sql, values = []) {
+      poolQueries.push({ sql, values });
+      if (sql.includes('SELECT * FROM post_merge_runs')) return { rows: [current] };
+      return { rows: [], rowCount: 1 };
+    },
+  };
+  const activities = createPostMergeActivities(pool, {}, { recordEvents: false }).withJira({
+    async closeRun() {
+      return { status: 'closed', transitioned: true, commentId: '88' };
+    },
+  });
+  const closed = await activities.closeMergedRun(run, 11);
+  assert.equal(closed.status, 'closed');
+  assert.equal(clientQueries.filter(({ sql }) => sql.includes('UPDATE post_merge_runs')).length, 2);
+  assert.equal(poolQueries.filter(({ sql }) => sql.includes('UPDATE post_merge_runs')).length, 0);
+});
+
 test('project admission carries the configured deployment target to post-merge evidence', async () => {
   const { createProjectAdmissionReader } = await import('../dist/project-intake.js');
   const reader = createProjectAdmissionReader({

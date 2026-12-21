@@ -89,7 +89,7 @@ function inputValues(identity: RunIdentity, input: PostMergeRecordInput): unknow
   ];
 }
 
-export function pgPostMergeStore(pool: Pool): PostMergeStore {
+export function pgPostMergeStore(pool: Pick<Pool, 'query'>): PostMergeStore {
   const sql = `SELECT * FROM post_merge_runs WHERE jira_key = $1 AND run = $2`;
   return {
     async read(run) {

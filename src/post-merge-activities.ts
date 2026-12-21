@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { ApplicationFailure, Context, sleep as activitySleep } from '@temporalio/activity';
-import type { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import type { RunIdentity, RunKey, SimulatedTaskInput } from './contracts';
 import { readTimeline as readStoredTimeline, recordOutcome, recordStart } from './events';
 import type { ImplementationGitHubConfig } from './implementation';
@@ -107,6 +107,7 @@ export function createPostMergeActivities(
     ? jiraPostMergeClient({ ...config.jira, baseUrl: config.jira.baseUrl }, options.jiraFetch ?? config.jiraFetch)
     : null);
   const recordEvents = options.recordEvents ?? pool !== null;
+  let dedicatedCloseFencePool: Pool | null = null;
   const now = options.now ?? (() => new Date());
   const maxDeploymentPolls = options.maxDeploymentPolls ?? 2_880;
   const deploymentPollMs = options.deploymentPollMs ?? 30_000;
@@ -146,9 +147,17 @@ export function createPostMergeActivities(
     return [digest.readInt32BE(0), digest.readInt32BE(4)];
   }
 
-  async function acquireCloseFence(run: RunKey): Promise<{ release: () => Promise<void> } | null> {
+  function closeFencePool(): Pool | null {
     if (!pool || typeof pool.connect !== 'function') return null;
-    const client = await pool.connect();
+    if (!(pool instanceof Pool)) return pool;
+    dedicatedCloseFencePool ??= new Pool({ ...pool.options, max: 2 });
+    return dedicatedCloseFencePool;
+  }
+
+  async function acquireCloseFence(run: RunKey): Promise<{ client: PoolClient; release: () => Promise<void> } | null> {
+    const fencePool = closeFencePool();
+    if (!fencePool) return null;
+    const client = await fencePool.connect();
     const key = closeFenceKey(run);
     try {
       const { rows } = await client.query<{ acquired: boolean }>(
@@ -161,6 +170,7 @@ export function createPostMergeActivities(
       throw error;
     }
     return {
+      client,
       async release() {
         try {
           await client.query('SELECT pg_advisory_unlock($1, $2)', key);
@@ -431,8 +441,10 @@ export function createPostMergeActivities(
       }
       const attempt = existing.jiraSync.attempts + 1;
       const fence = await acquireCloseFence(run);
+      const closeStore = fence && !options.postMergeStore ? pgPostMergeStore(fence.client) : postMergeStore;
+      const eventPool = (fence ? fence.client as unknown as Pool : pool) as Pool;
       try {
-        const closing = await postMergeStore.beginClose(run, {
+        const closing = await closeStore.beginClose(run, {
           jiraSync: { ...existing.jiraSync, status: 'in-progress', attempts: attempt },
           detail: `Jira close synchronization attempt ${attempt} started`,
         }, 600_000);
@@ -447,7 +459,7 @@ export function createPostMergeActivities(
             summaryUrl: closing.links.summaryUrl,
             reportSha256: closing.reportSha256,
           });
-          const closed = await postMergeStore.update(run, (record) => ({
+          const closed = await closeStore.update(run, (record) => ({
             ...record,
             status: 'closed',
             jiraSync: {
@@ -462,18 +474,18 @@ export function createPostMergeActivities(
               ? `Jira close completed with report comment ${result.commentId}`
               : `Jira was already closed; report comment ${result.commentId} reconciled`,
           }));
-          if (pool && recordEvents) await recordOutcome(pool, run, index, 'succeeded', closed.detail, false);
+          if (pool && recordEvents) await recordOutcome(eventPool, run, index, 'succeeded', closed.detail, false);
           return { status: 'closed', duplicate: false, detail: closed.detail, record: closed };
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          await postMergeStore.update(run, (record) => ({
+          await closeStore.update(run, (record) => ({
             ...record,
             status: 'summarized',
             jiraSync: { ...record.jiraSync, status: 'failed', attempts: attempt, lastError: message.slice(0, 1_000) },
             detail: `Jira close synchronization attempt ${attempt} failed; durable report ${record.reportSha256} remains stored`,
           }));
           if (pool && recordEvents && error instanceof ApplicationFailure && error.nonRetryable) {
-            await recordOutcome(pool, run, index, 'failed', message.slice(0, 500), false);
+            await recordOutcome(eventPool, run, index, 'failed', message.slice(0, 500), false);
           }
           throw error;
         }

@@ -37,6 +37,8 @@ import { registerAgentAssignments } from './agent-assignment-api';
 import { validateRunAgentAssignments } from './agent-assignment-store';
 import { pgPostMergeStore } from './post-merge-store';
 import { registerPostMergeApi } from './post-merge-api';
+import { pgDeploymentStore } from './deployment-store';
+import { registerDeploymentApi } from './deployment-api';
 import { registerRetroMemoryApi } from './retro-memory-api';
 import { registerMemoryConsolidationApi } from './memory-consolidation-api';
 import type { jiraLead, lead } from './workflows';
@@ -226,6 +228,7 @@ async function main() {
   const taskSchedulerStore = pgTaskSchedulerStore(pool);
   await app.register(registerAgentAssignments, { pool });
   await app.register(registerPostMergeApi, { store: pgPostMergeStore(pool) });
+  await app.register(registerDeploymentApi, { store: pgDeploymentStore(pool) });
   await app.register(registerRetroMemoryApi, { pool });
   await app.register(registerMemoryConsolidationApi, { pool });
 
@@ -365,6 +368,7 @@ async function main() {
       pool.query('SELECT 1 FROM merge_queue_runs LIMIT 0'),
       pool.query('SELECT 1 FROM serialized_merge_runs LIMIT 0'),
       pool.query('SELECT 1 FROM post_merge_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM deployment_runs LIMIT 0'),
       pool.query('SELECT 1 FROM retro_runs LIMIT 0'),
       pool.query('SELECT 1 FROM memory_proposal_events LIMIT 0'),
       pool.query('SELECT 1 FROM memory_consolidation_runs LIMIT 0'),

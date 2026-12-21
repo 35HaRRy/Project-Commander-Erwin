@@ -44,6 +44,8 @@ import {
   processAgentTaskProposals as processAgentTaskProposalRecords,
 } from './agent-task-proposals';
 import { createPostMergeActivities, type PostMergeActivityConfig } from './post-merge-activities';
+import { createDeploymentActivities } from './deployment-activities';
+import type { DeploymentActivityConfig } from './deployment-config';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -116,6 +118,7 @@ export function createActivities(
   testWriterConfig: TestWriterActivityConfig = {},
   agentTaskProposalConfig: AgentTaskProposalActivityConfig = {},
   postMergeConfig: PostMergeActivityConfig = {},
+  deploymentConfig: DeploymentActivityConfig = {},
 ) {
   const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
   const budgetStore = pgBudgetStore(pool);
@@ -655,6 +658,12 @@ export function createActivities(
       github: implementationConfig.github,
       evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
       ...postMergeConfig,
+    }),
+    ...createDeploymentActivities(pool, {
+      github: implementationConfig.github,
+      evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
+      readPilot: postMergeConfig.readPilot,
+      ...deploymentConfig,
     }),
     ...createRetroMemoryActivities(pool),
     consolidateMemoryOnTaskClose: memoryConsolidationActivities.consolidateMemoryOnTaskClose,

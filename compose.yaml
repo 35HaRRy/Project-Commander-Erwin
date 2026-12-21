@@ -37,6 +37,7 @@ services:
       - ./db/029-retro-memory-proposals.sql:/docker-entrypoint-initdb.d/029-retro-memory-proposals.sql:ro
       - ./db/030-provider-routing.sql:/docker-entrypoint-initdb.d/030-provider-routing.sql:ro
       - ./db/031-memory-consolidation.sql:/docker-entrypoint-initdb.d/031-memory-consolidation.sql:ro
+      - ./db/032-deployments.sql:/docker-entrypoint-initdb.d/032-deployments.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s
@@ -104,6 +105,10 @@ services:
       N8N_DECISION_TOKEN: ${N8N_DECISION_TOKEN:-}
       GH_TOKEN: ${GH_TOKEN:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      DEPLOY_PROVIDER_URL: ${DEPLOY_PROVIDER_URL:-}
+      DEPLOY_SMOKE_URL: ${DEPLOY_SMOKE_URL:-}
+      DEPLOY_ROLLBACK_URL: ${DEPLOY_ROLLBACK_URL:-}
+      DEPLOY_PROVIDER_TOKEN: ${DEPLOY_PROVIDER_TOKEN:-}
     depends_on:
       temporal:
         condition: service_healthy

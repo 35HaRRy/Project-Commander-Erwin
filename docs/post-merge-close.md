@@ -20,7 +20,7 @@ The rendered report is stored before any Jira write. Report evidence, merge iden
 
 ## Deployment rule
 
-A Task without the `deploy` label skips deployment evidence. A Task with `deploy` waits for the merge commit deployment to reach success or failure before the summary is completed. When the admitted project has `deploy.enabled` and a target alias, only the GitHub deployment whose environment matches that configured target decides the result. A failed deployment is preserved in the Run outcome instead of being hidden. The Lead still closes the Task as `Failed`, but the scheduler terminal outcome is `failed`, so dependent work is not released as though the deployment succeeded.
+A Task without the `deploy` label skips deployment evidence. A Task with `deploy` waits for the merge commit deployment to reach success or failure before the summary is completed. If GitHub temporarily omits the merge commit SHA in the documented backfill state, deployment evidence collection remains retryable and reconciles the confirmed merge again instead of failing permanently before waiting. When the admitted project has `deploy.enabled` and a target alias, only the GitHub deployment whose environment matches that configured target decides the result. A failed deployment is preserved in the Run outcome instead of being hidden. The Lead still closes the Task as `Failed`, but the scheduler terminal outcome is `failed`, so dependent work is not released as though the deployment succeeded.
 
 ## Jira close idempotency
 

@@ -479,6 +479,24 @@ test('post-merge evidence uses the confirmed merge commit when GitHub omits it l
   assert.equal(result.record.mergeEvent.mergeCommitSha, mergeCommitSha);
 });
 
+test('a deploy-labelled Task retries reconciliation until GitHub backfills the merge commit SHA', async () => {
+  const fixture = await activityFixture({ confirmedMergeCommitSha: null, queuedMergeCommitSha: null });
+  const missing = await fixture.activities.completePostMerge(run, 10, { labels: ['deploy'] })
+    .then(() => null, (error) => error);
+  assert.ok(missing instanceof Error);
+  assert.equal(missing.type, undefined);
+  assert.match(missing.message, /merge commit SHA/);
+  assert.equal(fixture.calls.deployments, 0);
+
+  fixture.setConfirmedMergeCommitSha(mergeCommitSha);
+  const result = await fixture.activities.completePostMerge(run, 10, { labels: ['deploy'] });
+  assert.equal(result.status, 'summarized');
+  assert.equal(result.record.mergeEvent.mergeCommitSha, mergeCommitSha);
+  assert.equal(result.record.deployment.status, 'succeeded');
+  assert.equal(fixture.calls.confirm, 2);
+  assert.equal(fixture.calls.deployments, 1);
+});
+
 test('a deploy-labelled Task waits on the configured deployment target', async () => {
   const fixture = await activityFixture({ labels: ['deploy'], deployTarget: 'production' });
   const result = await fixture.activities.completePostMerge(run, 10, { labels: ['deploy'] });

@@ -321,7 +321,7 @@ export function createPostMergeActivities(
       return { required: false, status: 'skipped', detail: 'No deploy label; deployment is not required', url: null };
     }
     if (!mergeCommitSha) {
-      throw ApplicationFailure.nonRetryable('A deploy-labelled Task requires the merge commit SHA before deployment evidence can be collected', 'PostMergeMergeCommitMissing');
+      throw new Error('GitHub has not yet reported the merge commit SHA required for deployment evidence; retrying post-merge reconciliation');
     }
     if (!provider) throw ApplicationFailure.nonRetryable('GitHub post-merge evidence is not configured', 'PostMergeGitHubUnavailable');
     const context = currentActivityContext();

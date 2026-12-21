@@ -499,12 +499,13 @@ export function pgRunRecoveryStore(pool: Pool) {
           [input.jiraKey],
         );
         const maxPersistedRun = latest.rows[0]?.max_run ?? 0;
+        const requestedRun = typeof input.previousRun === 'number' ? input.previousRun : null;
         const operatorPreIncremented = maxPersistedRun > 0
-          && input.previousRun !== undefined
-          && input.previousRun > maxPersistedRun;
+          && requestedRun !== null
+          && requestedRun > maxPersistedRun;
         const previousRun = operatorPreIncremented
           ? maxPersistedRun
-          : Math.max(input.previousRun ?? 0, maxPersistedRun);
+          : Math.max(requestedRun ?? 0, maxPersistedRun);
 
         const byPreviousRun = await client.query<ReopenRow>(
           'SELECT * FROM jira_task_reopens WHERE jira_key = $1 AND previous_run = $2',
@@ -515,7 +516,7 @@ export function pgRunRecoveryStore(pool: Pool) {
         }
 
         const allocatedRun = operatorPreIncremented
-          ? input.previousRun!
+          ? requestedRun
           : previousRun + 1;
         const inserted = await client.query<ReopenRow>(
           `INSERT INTO jira_task_reopens

@@ -18,6 +18,7 @@ import { pgMergeQueueStore } from './merge-queue-store';
 import { pgTriageStore } from './triage-store';
 import { pgTaskPlanStore } from './planner-store';
 import { pgCancellationStore, type RunCancellation } from './cancellation-store';
+import { createRunRecoveryController, registerRunRecoveryRoutes } from './run-recovery-api';
 import { pgImplementationStore } from './implementation-store';
 import { registerSubscriptionAccounts } from './subscription-accounts';
 import { pgIndependentReviewStore } from './independent-review-store';
@@ -217,6 +218,8 @@ async function main() {
   const subagentExecutionStore = pgSubagentExecutionStore(pool);
   const agentTaskProposalStore = pgAgentTaskProposalStore(pool);
   const taskSchedulerStore = pgTaskSchedulerStore(pool);
+  const recoveryController = createRunRecoveryController({ pool, client: temporal, cancellationStore });
+  await app.register(registerRunRecoveryRoutes, { controller: recoveryController });
   await app.register(registerAgentAssignments, { pool });
 
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
@@ -229,6 +232,9 @@ async function main() {
       runField: JIRA_RUN_FIELD,
       async recordStatus(jiraKey, status, occurredAt) {
         await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook', occurredAt);
+      },
+      async handleEdit(edit) {
+        await recoveryController.handleJiraEdit(edit);
       },
       async routeRun(input) {
         if (await findJiraExecution(pool, input)) return;
@@ -319,6 +325,7 @@ async function main() {
       team: SLACK_TEAM_ID,
       supervisor: SLACK_SUPERVISOR_ID,
       submit: submitLeadDecision,
+      submitRecovery: recoveryController.submitRecoveryCommand,
     });
   }
 
@@ -575,6 +582,16 @@ async function main() {
           subagent: subagentSchema,
           agentTaskProposals: agentTaskProposalSchema,
           supervisor: { type: 'string', minLength: 1, maxLength: 200 },
+          recovery: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              enabled: { type: 'boolean' },
+              budgetBlockViaRecovery: { type: 'boolean' },
+              pauseOnFailure: { type: 'boolean' },
+              pauseAtStep: { type: 'string', enum: stepNames },
+            },
+          },
         },
       },
     },

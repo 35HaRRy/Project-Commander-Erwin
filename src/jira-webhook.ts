@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { FastifyPluginAsync } from 'fastify';
 import type { RunKey } from './contracts';
 import type { JiraTaskStatus } from './task-scheduler';
+import { classifyJiraEditEvent, type ClassifiedJiraEdit } from './jira-edits';
 
 export const jiraKeyPattern = /^[A-Z][A-Z0-9_]+-[1-9][0-9]*$/;
 export const jiraFieldPattern = /^customfield_[1-9][0-9]*$/;
@@ -14,6 +15,7 @@ interface WebhookOptions {
   runField: string;
   routeRun: (run: RunKey) => Promise<void>;
   recordStatus?: (jiraKey: string, status: JiraTaskStatus, occurredAt?: Date) => Promise<void>;
+  handleEdit?: (edit: ClassifiedJiraEdit) => Promise<void>;
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -67,9 +69,18 @@ export const registerJiraWebhook: FastifyPluginAsync<WebhookOptions> = async (ap
     const eventDate = typeof event.timestamp === 'number' ? new Date(event.timestamp) : null;
     const occurredAt = eventDate && Number.isFinite(eventDate.getTime()) ? eventDate : undefined;
     if (status && options.recordStatus) await options.recordStatus(jiraKey, status, occurredAt);
+    const edit = event.webhookEvent === 'jira:issue_updated' ? classifyJiraEditEvent(event, options.runField) : null;
+    const hasEdit = Boolean(edit && (edit.descriptionChanged || edit.cancelled || edit.reopened || edit.recoveryCommand));
+    if (hasEdit && edit && options.handleEdit) {
+      await options.handleEdit(edit);
+    }
     const run = event.issue?.fields?.[options.runField];
     if (!isRunNumber(run)) {
-      return reply.code(204).send();
+      return reply.code(hasEdit ? 202 : 204).send();
+    }
+
+    if (hasEdit) {
+      return reply.code(202).send();
     }
 
     await options.routeRun({ jiraKey, run });

@@ -742,6 +742,7 @@ export function pgProviderCapacityStore(pool: Pool) {
 
         const fiveHourStart = new Date(fiveHourResetAt.getTime() - FIVE_HOUR_WINDOW_MS);
         const weekStart = new Date(weeklyResetAt.getTime() - WEEK_WINDOW_MS);
+        const startedNewWeek = weekStart.getTime() > row.week_started_at.getTime();
 
         const updated = await client.query<PolicyRow>(
           `UPDATE provider_capacity_policies
@@ -762,6 +763,11 @@ export function pgProviderCapacityStore(pool: Pool) {
                  WHEN weekly_full_until IS NOT NULL AND weekly_full_until <= $9 THEN NULL
                  ELSE weekly_full_until
                END,
+               pace_status = CASE WHEN $11 THEN 'within-pace' ELSE pace_status END,
+               active_pace_decision = CASE WHEN $11 THEN NULL ELSE active_pace_decision END,
+               pace_decision_actor = CASE WHEN $11 THEN NULL ELSE pace_decision_actor END,
+               pace_decision_reason = CASE WHEN $11 THEN NULL ELSE pace_decision_reason END,
+               pace_decided_at = CASE WHEN $11 THEN NULL ELSE pace_decided_at END,
                last_reading_at = $9,
                updated_at = $9
            WHERE provider = $1
@@ -777,6 +783,7 @@ export function pgProviderCapacityStore(pool: Pool) {
             weekStart,
             recordedAt,
             weeklyResetAt,
+            startedNewWeek,
           ],
         );
         const running = await runningStepsCountFor(client, provider);

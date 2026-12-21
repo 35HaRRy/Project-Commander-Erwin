@@ -1121,6 +1121,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
   const fullDeliveryEnabled = patched('jira-lead-full-delivery');
   const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
+  const memoryConsolidationEnabled = patched('memory-consolidation');
   let deliveries = 0;
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -1170,6 +1171,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
             evidenceBaseUrl,
             true,
             retroMemoryProposalsEnabled,
+            memoryConsolidationEnabled,
           );
           if (execution.clarity) planning.clarity = execution.clarity;
           if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;

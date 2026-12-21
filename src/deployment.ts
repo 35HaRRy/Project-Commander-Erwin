@@ -331,11 +331,39 @@ export function httpDeploymentProvider(
           checkedAt: now().toISOString(),
         };
       }
-      let body: unknown = null;
+      let rawText: string;
       try {
-        body = await response.json();
-      } catch {
-        body = null;
+        rawText = await response.text();
+      } catch (error) {
+        return {
+          status: 'failed',
+          phase: input.phase,
+          target: input.target,
+          revision: input.revision,
+          url: targetUrl.href,
+          httpStatus: response.status,
+          detail: `Smoke check response body incomplete: ${error instanceof Error ? error.message : String(error)}`.slice(0, 1_000),
+          checkedAt: now().toISOString(),
+        };
+      }
+      let body: unknown = null;
+      const trimmed = rawText.trim();
+      const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+      if (trimmed && (contentType.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('['))) {
+        try {
+          body = JSON.parse(trimmed);
+        } catch {
+          return {
+            status: 'failed',
+            phase: input.phase,
+            target: input.target,
+            revision: input.revision,
+            url: targetUrl.href,
+            httpStatus: response.status,
+            detail: `Smoke check returned malformed JSON body (HTTP ${response.status})`.slice(0, 1_000),
+            checkedAt: now().toISOString(),
+          };
+        }
       }
       const data = isObject(body) ? body : {};
       const healthy = response.ok && data.status !== 'failed' && data.status !== 'unhealthy' && data.status !== 'degraded';

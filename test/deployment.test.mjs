@@ -326,6 +326,52 @@ function activityFixture({
   return { store, calls, provider, activities, run };
 }
 
+test('httpDeploymentProvider fails smoke checks when response body disconnects or contains malformed JSON', async () => {
+  const provider = httpDeploymentProvider(
+    {
+      deployUrl: 'https://deploy.example.test/deploy',
+      smokeUrl: 'https://deploy.example.test/health',
+      rollbackUrl: 'https://deploy.example.test/rollback',
+    },
+    async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      async text() {
+        throw new Error('socket hang up');
+      },
+    }),
+  );
+  const disconnected = await provider.runSmokeCheck({
+    run: { jiraKey: 'ERW-42', run: 1 },
+    target: 'staging',
+    revision: sha,
+    phase: 'post-deploy',
+  });
+  assert.equal(disconnected.status, 'failed');
+  assert.match(disconnected.detail, /incomplete|socket hang up/i);
+
+  const malformedProvider = httpDeploymentProvider(
+    {
+      deployUrl: 'https://deploy.example.test/deploy',
+      smokeUrl: 'https://deploy.example.test/health',
+      rollbackUrl: 'https://deploy.example.test/rollback',
+    },
+    async () => new Response('{"status":"ok"', {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  );
+  const malformed = await malformedProvider.runSmokeCheck({
+    run: { jiraKey: 'ERW-42', run: 1 },
+    target: 'staging',
+    revision: sha,
+    phase: 'post-deploy',
+  });
+  assert.equal(malformed.status, 'failed');
+  assert.match(malformed.detail, /malformed JSON/i);
+});
+
 test('deployConfirmedMerge refuses to deploy when confirmed merge commit SHA is not yet available', async () => {
   const { calls, activities, run } = activityFixture({ mergeCommitSha: null });
   await assert.rejects(

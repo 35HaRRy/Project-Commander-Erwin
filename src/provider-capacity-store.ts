@@ -667,10 +667,10 @@ export function pgProviderCapacityStore(pool: Pool) {
 
       const hasExplicitFiveHourUsed = input.fiveHourUsedTokens !== undefined;
       const hasExplicitWeeklyUsed = input.weeklyUsedTokens !== undefined;
-      const hasExplicitFiveHourWindow =
-        input.fiveHourWindowStartedAt !== undefined || input.fiveHourResetAt !== undefined;
-      const hasExplicitWeeklyWindow =
-        input.weekStartedAt !== undefined || input.weeklyResetAt !== undefined;
+      const hasExplicitFiveHourStart = input.fiveHourWindowStartedAt !== undefined;
+      const hasExplicitFiveHourReset = input.fiveHourResetAt !== undefined;
+      const hasExplicitWeekStart = input.weekStartedAt !== undefined;
+      const hasExplicitWeekReset = input.weeklyResetAt !== undefined;
 
       return withTransaction(pool, async (client) => {
         const result = await client.query<PolicyRow>(
@@ -701,7 +701,7 @@ export function pgProviderCapacityStore(pool: Pool) {
                ELSE provider_capacity_policies.five_hour_window_started_at
              END,
              five_hour_reset_at = CASE
-               WHEN $16 THEN EXCLUDED.five_hour_reset_at
+               WHEN $16 OR $17 THEN EXCLUDED.five_hour_reset_at
                ELSE provider_capacity_policies.five_hour_reset_at
              END,
              five_hour_full_until = CASE
@@ -711,45 +711,45 @@ export function pgProviderCapacityStore(pool: Pool) {
              END,
              weekly_limit_tokens = EXCLUDED.weekly_limit_tokens,
              weekly_used_tokens = CASE
-               WHEN $15 OR ($17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at)
+               WHEN $15 OR ($18 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at)
                  THEN EXCLUDED.weekly_used_tokens
                ELSE provider_capacity_policies.weekly_used_tokens
              END,
              week_started_at = CASE
-               WHEN $17 THEN EXCLUDED.week_started_at
+               WHEN $18 THEN EXCLUDED.week_started_at
                ELSE provider_capacity_policies.week_started_at
              END,
              weekly_reset_at = CASE
-               WHEN $17 THEN EXCLUDED.weekly_reset_at
+               WHEN $18 OR $19 THEN EXCLUDED.weekly_reset_at
                ELSE provider_capacity_policies.weekly_reset_at
              END,
              weekly_full_until = CASE
-               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+               WHEN $18 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
                  THEN NULL
                ELSE provider_capacity_policies.weekly_full_until
              END,
              pace_status = CASE
-               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+               WHEN $18 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
                  THEN 'within-pace'
                ELSE provider_capacity_policies.pace_status
              END,
              active_pace_decision = CASE
-               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+               WHEN $18 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
                  THEN NULL
                ELSE provider_capacity_policies.active_pace_decision
              END,
              pace_decision_actor = CASE
-               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+               WHEN $18 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
                  THEN NULL
                ELSE provider_capacity_policies.pace_decision_actor
              END,
              pace_decision_reason = CASE
-               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+               WHEN $18 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
                  THEN NULL
                ELSE provider_capacity_policies.pace_decision_reason
              END,
              pace_decided_at = CASE
-               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+               WHEN $18 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
                  THEN NULL
                ELSE provider_capacity_policies.pace_decided_at
              END,
@@ -772,8 +772,10 @@ export function pgProviderCapacityStore(pool: Pool) {
             now,
             hasExplicitFiveHourUsed,
             hasExplicitWeeklyUsed,
-            hasExplicitFiveHourWindow,
-            hasExplicitWeeklyWindow,
+            hasExplicitFiveHourStart,
+            hasExplicitFiveHourReset,
+            hasExplicitWeekStart,
+            hasExplicitWeekReset,
           ],
         );
         const running = await runningStepsCountFor(client, provider);

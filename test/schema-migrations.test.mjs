@@ -51,6 +51,17 @@ async function query(url, sql, params = []) {
   }
 }
 
+async function queryAs(url, role, sql) {
+  const client = new pg.Client({ connectionString: url });
+  await client.connect();
+  try {
+    await client.query(`SET ROLE ${role}`);
+    return (await client.query(sql)).rows;
+  } finally {
+    await client.end();
+  }
+}
+
 function migrate(url, directory = 'db') {
   return spawnSync(process.execPath, ['dist/migrate.js'], {
     encoding: 'utf8',
@@ -103,6 +114,9 @@ for (const [label, initFiles] of [
   ['only earlier migrations', migrationFiles.filter((name) => name < '010')],
   ['every migration the previous Compose file mounted', migrationFiles],
   ['no migrations from the overlay files', migrationFiles.filter((name) => !overlayOnly.includes(name))],
+  // The maintenance worker applied 010 to existing volumes at startup, including ones that never got 005.
+  ['the maintenance migration but not the duration migration',
+    migrationFiles.filter((name) => name < '011' && name !== '005-lead-event-duration.sql')],
 ]) {
   test(`an existing initdb volume with ${label} upgrades without data loss`, async (t) => {
     const url = await startPostgres(t, initFiles);
@@ -120,6 +134,9 @@ for (const [label, initFiles] of [
     assert.deepEqual((await recorded(url)).map((row) => row.filename), migrationFiles);
     assert.deepEqual(await query(url, 'SELECT jira_key, detail FROM lead_events'), [{ jira_key: 'LEGACY-1', detail: 'kept' }]);
     assert.equal((await query(url, "SELECT to_regclass('public.merge_queue_runs') IS NOT NULL AS present"))[0].present, true);
+    assert.deepEqual(await query(url, `SELECT data_type FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'lead_events' AND column_name = 'duration_ms'`), [{ data_type: 'bigint' }]);
+    assert.deepEqual(await queryAs(url, 'event_reader', 'SELECT jira_key FROM lead_events_with_archive'), [{ jira_key: 'LEGACY-1' }]);
 
     const again = migrate(url);
     assertSucceeded(again);

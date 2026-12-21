@@ -289,6 +289,41 @@ test('a protection block after conflict correction exposes the renewed revision 
   assert.equal(result.approvedRevision, followupHeadSha);
 });
 
+test('resuming a protection-blocked loop preserves already consumed correction rounds', async () => {
+  const { runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
+  const first = await runNativeMergeQueueLoop({
+    target,
+    approvedRevision: headSha,
+    mergeApprovedRevision: async ({ revision }) => (revision === headSha
+      ? { status: 'conflict', detail: 'conflict' }
+      : { status: 'blocked', detail: 'protection unavailable', protectionBlocked: true }),
+    correctConflict: async () => ({ status: 'corrected', headSha: correctedHeadSha, detail: 'corrected' }),
+    verifyAndReview: async () => ({ status: 'approved', detail: 'approved evidence' }),
+    renewApproval: async () => ({ status: 'approved', approvedRevision: followupHeadSha, approvedBy: 'U123456', detail: 'renewed' }),
+    maxConflictRounds: 2,
+  });
+  assert.equal(first.conflictRounds, 1);
+
+  let corrections = 0;
+  const resumed = await runNativeMergeQueueLoop({
+    target,
+    approvedRevision: followupHeadSha,
+    initialConflictRound: first.conflictRounds,
+    mergeApprovedRevision: async () => ({ status: 'conflict', detail: 'still conflicting' }),
+    correctConflict: async () => {
+      corrections += 1;
+      return { status: 'corrected', headSha: correctedHeadSha, detail: 'corrected' };
+    },
+    verifyAndReview: async () => ({ status: 'approved', detail: 'approved evidence' }),
+    renewApproval: async () => ({ status: 'approved', approvedRevision: correctedHeadSha, approvedBy: 'U123456', detail: 'renewed' }),
+    maxConflictRounds: 2,
+  });
+
+  assert.equal(resumed.status, 'blocked');
+  assert.equal(corrections, 1);
+  assert.equal(resumed.conflictRounds, 2);
+});
+
 test('conflict recovery stops when renewed approval rejects the correction and bounds repeated conflicts', async () => {
   const { runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
   let mergeCalls = 0;
@@ -303,7 +338,8 @@ test('conflict recovery stops when renewed approval rejects the correction and b
     verifyAndReview: async () => ({ status: 'approved', detail: 'approved evidence' }),
     renewApproval: async () => ({ status: 'rejected', detail: 'supervisor rejected the correction' }),
   });
-  assert.deepEqual(rejected, { status: 'rejected', detail: 'supervisor rejected the correction' });
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(rejected.detail, 'supervisor rejected the correction');
   assert.equal(mergeCalls, 1);
 
   let corrections = 0;

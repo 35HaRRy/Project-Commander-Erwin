@@ -855,9 +855,10 @@ async function runBudgetedStep(
           // Histories written before the branch field can derive the deterministic implementation branch.
           branch: planning.implementation.branch ?? implementationBranch(identity.jiraKey, identity.run),
         };
-        const runMergeLoop = (approvedRevision = readiness.approvedRevision) => runNativeMergeQueueLoop({
+        const runMergeLoop = (approvedRevision = readiness.approvedRevision, conflictRound = 0) => runNativeMergeQueueLoop({
           target,
           approvedRevision,
+          initialConflictRound: conflictRound,
           mergeApprovedRevision: async ({ revision, conflictRound }): Promise<MergeQueueMergeResult> => {
             const result = await mergeNativeApprovedPr(identity, index, revision, conflictRound);
             if (result.status === 'merged') {
@@ -906,6 +907,7 @@ async function runBudgetedStep(
           },
         });
         let mergeResult = await runMergeLoop();
+        let mergeLoopConflictRound = mergeResult.conflictRounds ?? 0;
         let protectionEscalated = false;
         while (mergeResult.status === 'blocked' && mergeResult.protectionBlocked && supervisor) {
           if (!protectionEscalated) {
@@ -917,7 +919,8 @@ async function runBudgetedStep(
             protectionEscalated = true;
           }
           await sleep('5 minutes');
-          mergeResult = await runMergeLoop(mergeResult.approvedRevision ?? readiness.approvedRevision);
+          mergeResult = await runMergeLoop(mergeResult.approvedRevision ?? readiness.approvedRevision, mergeLoopConflictRound);
+          mergeLoopConflictRound = mergeResult.conflictRounds ?? mergeLoopConflictRound;
         }
         if (mergeResult.status === 'merged') {
           await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');

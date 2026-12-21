@@ -138,12 +138,13 @@ export type MergeQueueMergeResult =
 
 export type MergeQueueLoopResult =
   | { status: 'merged'; detail: string; mergeCommitSha?: string | null; mergedAt?: string | null; conflictRounds: number }
-  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string; protectionBlocked?: boolean; approvedRevision?: string };
+  | { status: 'blocked' | 'rejected' | 'stale' | 'unsupported' | 'configuration-error' | 'service-error' | 'closed-unmerged' | 'uncertain'; detail: string; protectionBlocked?: boolean; approvedRevision?: string; conflictRounds?: number };
 
 export async function runNativeMergeQueueLoop(input: {
   target: MergeQueueTarget;
   approvedRevision: string;
   maxConflictRounds?: number;
+  initialConflictRound?: number;
   mergeApprovedRevision: (request: { revision: string; conflictRound: number }) => Promise<MergeQueueMergeResult>;
   correctConflict: (request: {
     round: number;
@@ -163,19 +164,29 @@ export async function runNativeMergeQueueLoop(input: {
   if (!Number.isInteger(maxConflictRounds) || maxConflictRounds < 1 || maxConflictRounds > 10) {
     throw new Error('maxConflictRounds must be an integer between 1 and 10.');
   }
+  if (!Number.isInteger(input.initialConflictRound ?? 0) || (input.initialConflictRound ?? 0) < 0 || (input.initialConflictRound ?? 0) > maxConflictRounds) {
+    throw new Error('initialConflictRound must be an integer between 0 and maxConflictRounds.');
+  }
   let revision = input.approvedRevision;
-  for (let conflictRound = 0;;) {
+  for (let conflictRound = input.initialConflictRound ?? 0;;) {
     const merged = await input.mergeApprovedRevision({ revision, conflictRound });
     if (merged.status === 'merged') {
       return { ...merged, conflictRounds: conflictRound };
     }
     if (merged.status !== 'conflict') {
-      return { status: merged.status, detail: merged.detail, approvedRevision: revision, ...(merged.protectionBlocked ? { protectionBlocked: true } : {}) };
+      return {
+        status: merged.status,
+        detail: merged.detail,
+        approvedRevision: revision,
+        conflictRounds: conflictRound,
+        ...(merged.protectionBlocked ? { protectionBlocked: true } : {}),
+      };
     }
     if (conflictRound >= maxConflictRounds) {
       return {
         status: 'blocked',
         detail: `The merge queue still could not merge the PR after ${maxConflictRounds} conflict correction rounds: ${merged.detail}`,
+        conflictRounds: conflictRound,
       };
     }
 

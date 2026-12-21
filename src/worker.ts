@@ -213,24 +213,30 @@ async function main() {
   const connection = await NativeConnection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   pool.on('error', (error: Error) => console.error('Idle PostgreSQL connection lost', error));
+  const postMergeFencePool = new Pool({ connectionString: process.env.DATABASE_URL, max: 2 });
+  postMergeFencePool.on('error', (error: Error) => console.error('Idle PostgreSQL post-merge fence connection lost', error));
   try {
     const { recordHumanDecision } = decisionStore(pool);
     const implementation = implementationConfig(process.env);
     const readLegacyPilot = legacyPilotReader(process.env);
     const readProjectRouting = createProjectRoutingReader(pool, readLegacyPilot);
+    const postMerge = {
+      ...postMergeActivityConfig(process.env, implementation, { readPilot: readProjectRouting }),
+      fencePool: postMergeFencePool,
+    };
     const worker = await Worker.create({
       connection,
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       activities: {
-        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMergeActivityConfig(process.env, implementation, { readPilot: readProjectRouting })),
+        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMerge),
         ...jiraActivities(pool, process.env, readLegacyPilot), recordHumanDecision,
         ...slackActivities(process.env),
       },
     });
     await worker.run();
   } finally {
-    await Promise.all([pool.end(), connection.close()]);
+    await Promise.all([pool.end(), postMergeFencePool.end(), connection.close()]);
   }
 }
 

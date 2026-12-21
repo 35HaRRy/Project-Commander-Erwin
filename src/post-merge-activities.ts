@@ -41,6 +41,7 @@ export interface PostMergeActivityConfig {
   evidenceBaseUrl?: string;
   readPilot?: (run?: RunIdentity) => Promise<unknown>;
   jiraFetch?: FetchLike;
+  fencePool?: Pick<Pool, 'connect'>;
 }
 
 export type CompletePostMergeResult =
@@ -128,6 +129,7 @@ export function createPostMergeActivities(
   const prApprovalStore = options.prApprovalStore ?? (pool ? pgPrApprovalStore(pool) : null);
   const agentTaskProposalStore = options.agentTaskProposalStore ?? (pool ? pgAgentTaskProposalStore(pool) : null);
   const provider = options.provider ?? (config.github ? githubPostMergeProvider(config.github) : null);
+  const fencePool = config.fencePool ?? pool;
   const staticJira = options.jira ?? (config.jira?.baseUrl
     ? jiraPostMergeClient({ ...config.jira, baseUrl: config.jira.baseUrl }, options.jiraFetch ?? config.jiraFetch, jiraActivityHooks())
     : null);
@@ -144,7 +146,10 @@ export function createPostMergeActivities(
 
   async function jiraForRun(run: RunIdentity): Promise<JiraPostMergeClient | null> {
     if (staticJira) return staticJira;
-    if (!config.jira || !config.readPilot) return null;
+    if (!config.jira) return null;
+    if (!config.readPilot) {
+      throw ApplicationFailure.nonRetryable('Jira post-merge close requires project routing when JIRA_BASE_URL is not static', 'JiraProjectConfigurationInvalid');
+    }
     const record = await config.readPilot(run) as {
       version?: number;
       project?: { jira?: { baseUrl?: unknown; projectKey?: unknown; cloudId?: unknown } };
@@ -152,7 +157,9 @@ export function createPostMergeActivities(
     } | null;
     const pilot = record?.project?.jira;
     const projectKey = run.jiraKey.split('-')[0];
-    if (record?.version !== 1 || typeof pilot?.baseUrl !== 'string' || pilot.projectKey !== projectKey) return null;
+    if (record?.version !== 1 || typeof pilot?.baseUrl !== 'string' || pilot.projectKey !== projectKey) {
+      throw ApplicationFailure.nonRetryable(`Jira post-merge close has no valid admitted project routing for ${projectKey}`, 'JiraProjectConfigurationInvalid');
+    }
     const pilotCloudId = pilot.cloudId !== undefined ? pilot.cloudId : record.readiness?.jiraCloudId;
     const cloudId = pilotCloudId === null ? undefined : pilotCloudId ?? config.jira.cloudId;
     if (cloudId !== undefined && (typeof cloudId !== 'string'
@@ -173,8 +180,8 @@ export function createPostMergeActivities(
   }
 
   async function acquireCloseFence(run: RunKey): Promise<{ client: PoolClient; release: () => Promise<void> } | null> {
-    if (!pool || typeof pool.connect !== 'function') return null;
-    const client = await pool.connect();
+    if (!fencePool || typeof fencePool.connect !== 'function') return null;
+    const client = await fencePool.connect();
     const key = closeFenceKey(run);
     try {
       const { rows } = await client.query<{ acquired: boolean }>(

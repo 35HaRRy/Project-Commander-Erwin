@@ -302,16 +302,19 @@ export function jiraPostMergeClient(
 
   return {
     async closeRun(input) {
-      const issue = await request(input.run.jiraKey, '') as JiraIssueState | null;
-      const owningRun = issue?.fields?.[config.runField];
-      if (owningRun !== input.run.run) {
-        throw ApplicationFailure.nonRetryable(
-          `Jira issue ${input.run.jiraKey} belongs to Run ${String(owningRun)}, not closing Run ${input.run.run}`,
-          'JiraRunOwnershipMismatch',
-        );
-      }
+      const assertOwnership = (issue: JiraIssueState | null) => {
+        const owningRun = issue?.fields?.[config.runField];
+        if (owningRun !== input.run.run) {
+          throw ApplicationFailure.nonRetryable(
+            `Jira issue ${input.run.jiraKey} belongs to Run ${String(owningRun)}, not closing Run ${input.run.run}`,
+            'JiraRunOwnershipMismatch',
+          );
+        }
+      };
+      assertOwnership(await request(input.run.jiraKey, '') as JiraIssueState | null);
       const comment = reportComment(input);
       let existing = await findComment(input);
+      assertOwnership(await request(input.run.jiraKey, '') as JiraIssueState | null);
       let commentId: string;
       if (existing) {
         await request(input.run.jiraKey, `/comment/${encodeURIComponent(existing.id)}`, 'PUT', comment);
@@ -327,13 +330,7 @@ export function jiraPostMergeClient(
       }
 
       const currentIssue = await request(input.run.jiraKey, '') as JiraIssueState | null;
-      const currentOwningRun = currentIssue?.fields?.[config.runField];
-      if (currentOwningRun !== input.run.run) {
-        throw ApplicationFailure.nonRetryable(
-          `Jira issue ${input.run.jiraKey} belongs to Run ${String(currentOwningRun)}, not closing Run ${input.run.run}`,
-          'JiraRunOwnershipMismatch',
-        );
-      }
+      assertOwnership(currentIssue);
       const targetStatus = input.outcome === 'failed' ? 'Failed' : 'Done';
       const currentStatus = currentIssue?.fields?.status?.name;
       let transitioned = false;

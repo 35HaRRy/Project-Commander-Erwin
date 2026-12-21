@@ -262,6 +262,7 @@ async function activityFixture({
   confirmedHeadSha = headSha, confirmedMergeCommitSha = mergeCommitSha, queuedMergeCommitSha = mergeCommitSha,
   readyAt = null, humanWaits = undefined,
   deployTarget = undefined, useDefaultReadyAt = true, useSerializedMergeEvidence = false, includeJira = true,
+  jiraConfig = undefined, routingRecord = undefined,
 } = {}) {
   const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
   const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
@@ -330,15 +331,19 @@ async function activityFixture({
   const sleeps = [];
   const activities = createPostMergeActivities(pool, {
     evidenceBaseUrl: 'https://erwin.example.test',
-    ...(deployTarget !== undefined ? {
-      readPilot: async () => ({
-        version: 1,
-        project: {
-          jira: { baseUrl: 'https://pilot.atlassian.net', projectKey: 'DEMO', cloudId: null },
-          deploy: { enabled: true, target: deployTarget },
-        },
-        readiness: { canAcceptWork: true },
-      }),
+    ...(jiraConfig ? { jira: jiraConfig } : {}),
+    ...(deployTarget !== undefined || jiraConfig ? {
+      readPilot: async () => {
+        if (jiraConfig) return routingRecord;
+        return {
+          version: 1,
+          project: {
+            jira: { baseUrl: 'https://pilot.atlassian.net', projectKey: 'DEMO', cloudId: null },
+            deploy: { enabled: true, target: deployTarget },
+          },
+          readiness: { canAcceptWork: true },
+        };
+      },
     } : {}),
   }, {
     postMergeStore,
@@ -374,6 +379,22 @@ test('a standalone merged Run without Jira close configuration falls back instea
   assert.equal(close.status, 'unavailable');
   assert.equal((await fixture.postMergeStore.read(run)).jiraSync.status, 'pending');
   assert.equal((await fixture.postMergeStore.read(run)).jiraSync.attempts, 0);
+});
+
+test('a configured Jira close fails non-retryably when project routing is unavailable', async () => {
+  const jiraConfig = { authorization: 'Basic synthetic', runField: 'customfield_10001' };
+  for (const routingRecord of [
+    null,
+    { version: 1, project: { jira: { baseUrl: 'https://other.atlassian.net', projectKey: 'OTHER', cloudId: null } } },
+  ]) {
+    const fixture = await activityFixture({ includeJira: false, jiraConfig, routingRecord });
+    const summary = await fixture.activities.completePostMerge(run, 10, { labels: [] });
+    assert.equal(summary.status, 'summarized');
+    const close = await fixture.activities.closeMergedRun(run, 11).then(() => null, (error) => error);
+    assert.equal(close?.type, 'JiraProjectConfigurationInvalid');
+    assert.equal(close?.nonRetryable, true);
+    assert.equal((await fixture.postMergeStore.read(run)).jiraSync.attempts, 0);
+  }
 });
 
 test('the post-merge activity accepts serialized merge evidence when no merge queue record exists', async () => {
@@ -617,9 +638,9 @@ test('ambiguous Jira comment and transition responses reconcile without a second
   assert.equal(stored.jiraSync.status, 'done');
 });
 
-test('Jira close rereads issue ownership and status immediately before transitioning', async () => {
+test('Jira close rechecks ownership before comment writes and status before transitioning', async () => {
   const { jiraPostMergeClient } = await import('../dist/github-post-merge.js');
-  async function closeAfterMutation(mutate) {
+  async function closeAfterMutation(mutate, mutationPoint = 'comment-post') {
     const issue = { key: run.jiraKey, fields: { status: { name: 'In Progress' }, customfield_10001: run.run } };
     const requests = [];
     const client = jiraPostMergeClient({
@@ -632,9 +653,12 @@ test('Jira close rereads issue ownership and status immediately before transitio
       const method = options.method ?? 'GET';
       requests.push([method, path]);
       if (path === '/' && method === 'GET') return Response.json(structuredClone(issue));
-      if (path === '/comment' && method === 'GET') return Response.json({ total: 0, comments: [] });
+      if (path === '/comment' && method === 'GET') {
+        if (mutationPoint === 'comment-reconciliation') mutate(issue);
+        return Response.json({ total: 0, comments: [] });
+      }
       if (path === '/comment' && method === 'POST') {
-        mutate(issue);
+        if (mutationPoint === 'comment-post') mutate(issue);
         return Response.json({ id: '901' }, { status: 201 });
       }
       if (path === '/transitions' && method === 'GET') return Response.json({ transitions: [{ id: '31', to: { name: 'Done' } }] });
@@ -655,7 +679,12 @@ test('Jira close rereads issue ownership and status immediately before transitio
   assert.equal(alreadyDone.result.status, 'closed');
   assert.equal(alreadyDone.result.transitioned, false);
   assert.equal(alreadyDone.requests.some(([method, path]) => method === 'POST' && path === '/transitions'), false);
-  assert.equal(alreadyDone.requests.filter(([method, path]) => method === 'GET' && path === '/').length, 2);
+  assert.equal(alreadyDone.requests.filter(([method, path]) => method === 'GET' && path === '/').length, 3);
+
+  const reassignedBeforeWrite = await closeAfterMutation((issue) => { issue.fields.customfield_10001 = 2; }, 'comment-reconciliation');
+  assert.equal(reassignedBeforeWrite.result.type, 'JiraRunOwnershipMismatch');
+  assert.equal(reassignedBeforeWrite.requests.some(([method, path]) => method === 'POST' && path === '/comment'), false);
+  assert.equal(reassignedBeforeWrite.requests.some(([method, path]) => method === 'POST' && path === '/transitions'), false);
 
   const reassigned = await closeAfterMutation((issue) => { issue.fields.customfield_10001 = 2; });
   assert.equal(reassigned.result.type, 'JiraRunOwnershipMismatch');
@@ -1299,14 +1328,19 @@ test('a close reservation uses the fence connection instead of waiting for a sec
     },
     release() {},
   };
+  let sharedPoolConnects = 0;
+  const fencePool = { connect: async () => client };
   const pool = new Pool({ connectionString: 'postgresql://erwin:unused@127.0.0.1:1/erwin', connectionTimeoutMillis: 100 });
-  pool.connect = async () => client;
+  pool.connect = async () => {
+    sharedPoolConnects += 1;
+    return client;
+  };
   pool.query = async (sql, values = []) => {
     poolQueries.push({ sql, values });
     if (sql.includes('SELECT * FROM post_merge_runs')) return { rows: [current] };
     return { rows: [], rowCount: 1 };
   };
-  const activities = createPostMergeActivities(pool, {}, { recordEvents: false }).withJira({
+  const activities = createPostMergeActivities(pool, { fencePool }, { recordEvents: false }).withJira({
     async closeRun() {
       return { status: 'closed', transitioned: true, commentId: '88' };
     },
@@ -1315,6 +1349,11 @@ test('a close reservation uses the fence connection instead of waiting for a sec
   assert.equal(closed.status, 'closed');
   assert.equal(clientQueries.filter(({ sql }) => sql.includes('UPDATE post_merge_runs')).length, 2);
   assert.equal(poolQueries.filter(({ sql }) => sql.includes('UPDATE post_merge_runs')).length, 0);
+  assert.equal(sharedPoolConnects, 0);
+  const { readFile } = await import('node:fs/promises');
+  const workerSource = await readFile('src/worker.ts', 'utf8');
+  assert.match(workerSource, /postMergeFencePool[\s\S]{0,240}max: 2/);
+  assert.match(workerSource, /postMergeFencePool\.end\(\)/);
 });
 
 test('project admission carries the configured deployment target to post-merge evidence', async () => {

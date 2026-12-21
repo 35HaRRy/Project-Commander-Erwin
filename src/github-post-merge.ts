@@ -326,8 +326,16 @@ export function jiraPostMergeClient(
         }
       }
 
+      const currentIssue = await request(input.run.jiraKey, '') as JiraIssueState | null;
+      const currentOwningRun = currentIssue?.fields?.[config.runField];
+      if (currentOwningRun !== input.run.run) {
+        throw ApplicationFailure.nonRetryable(
+          `Jira issue ${input.run.jiraKey} belongs to Run ${String(currentOwningRun)}, not closing Run ${input.run.run}`,
+          'JiraRunOwnershipMismatch',
+        );
+      }
       const targetStatus = input.outcome === 'failed' ? 'Failed' : 'Done';
-      const currentStatus = issue?.fields?.status?.name;
+      const currentStatus = currentIssue?.fields?.status?.name;
       let transitioned = false;
       if (currentStatus !== targetStatus) {
         const data = await request(input.run.jiraKey, '/transitions');

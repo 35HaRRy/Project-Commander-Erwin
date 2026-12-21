@@ -599,6 +599,51 @@ test('ambiguous Jira comment and transition responses reconcile without a second
   assert.equal(stored.jiraSync.status, 'done');
 });
 
+test('Jira close rereads issue ownership and status immediately before transitioning', async () => {
+  const { jiraPostMergeClient } = await import('../dist/github-post-merge.js');
+  async function closeAfterMutation(mutate) {
+    const issue = { key: run.jiraKey, fields: { status: { name: 'In Progress' }, customfield_10001: run.run } };
+    const requests = [];
+    const client = jiraPostMergeClient({
+      baseUrl: 'https://pilot.atlassian.net',
+      authorization: 'Basic synthetic',
+      runField: 'customfield_10001',
+    }, async (url, options = {}) => {
+      const requestUrl = new URL(url);
+      const path = requestUrl.pathname.replace(`/rest/api/3/issue/${run.jiraKey}`, '') || '/';
+      const method = options.method ?? 'GET';
+      requests.push([method, path]);
+      if (path === '/' && method === 'GET') return Response.json(structuredClone(issue));
+      if (path === '/comment' && method === 'GET') return Response.json({ total: 0, comments: [] });
+      if (path === '/comment' && method === 'POST') {
+        mutate(issue);
+        return Response.json({ id: '901' }, { status: 201 });
+      }
+      if (path === '/transitions' && method === 'GET') return Response.json({ transitions: [{ id: '31', to: { name: 'Done' } }] });
+      if (path === '/transitions' && method === 'POST') return new Response(null, { status: 204 });
+      assert.fail(`Unexpected Jira request ${method} ${path}`);
+    });
+    const result = await client.closeRun({
+      run,
+      outcome: 'merged',
+      summary: 'Run summary evidence',
+      summaryUrl: 'https://erwin.example.test/runs/DEMO-23/1/post-merge',
+      reportSha256: 'a'.repeat(64),
+    }).catch((error) => error);
+    return { result, requests };
+  }
+
+  const alreadyDone = await closeAfterMutation((issue) => { issue.fields.status.name = 'Done'; });
+  assert.equal(alreadyDone.result.status, 'closed');
+  assert.equal(alreadyDone.result.transitioned, false);
+  assert.equal(alreadyDone.requests.some(([method, path]) => method === 'POST' && path === '/transitions'), false);
+  assert.equal(alreadyDone.requests.filter(([method, path]) => method === 'GET' && path === '/').length, 2);
+
+  const reassigned = await closeAfterMutation((issue) => { issue.fields.customfield_10001 = 2; });
+  assert.equal(reassigned.result.type, 'JiraRunOwnershipMismatch');
+  assert.equal(reassigned.requests.some(([method, path]) => method === 'POST' && path === '/transitions'), false);
+});
+
 test('the GitHub post-merge provider reads the confirmed PR, changed files and deployment state', async () => {
   const { githubPostMergeProvider } = await import('../dist/github-post-merge.js');
   const paths = [];

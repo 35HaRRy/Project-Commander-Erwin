@@ -138,14 +138,13 @@ export function createDeploymentActivities(
 
     const deployConfig = await projectDeployConfig(run);
     const eligibility = evaluateDeployEligibility(task, deployConfig);
-    const mergeCommitSha = mergeCommitShaOverride ?? await mergeCommitShaForRun(run);
 
     if (!eligibility.shouldDeploy || !eligibility.target) {
       const saved = await store.save(run, {
         status: 'skipped',
         deployRequired: false,
         target: null,
-        mergeCommitSha,
+        mergeCommitSha: mergeCommitShaOverride ?? null,
         idempotencyKey: null,
         deployment: null,
         smokeCheck: null,
@@ -163,6 +162,7 @@ export function createDeploymentActivities(
     if (!provider) {
       return { status: 'unavailable', detail: 'Deployment provider is not configured for labelled deployment' };
     }
+    const mergeCommitSha = mergeCommitShaOverride ?? await mergeCommitShaForRun(run);
     if (!mergeCommitSha) {
       throw new Error('Confirmed merge commit SHA is not yet available for deployment; retrying');
     }

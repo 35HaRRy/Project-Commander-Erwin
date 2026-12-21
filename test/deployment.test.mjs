@@ -512,6 +512,39 @@ test('deployConfirmedMerge refuses to deploy when confirmed merge commit SHA is 
   assert.equal(calls.deploy.length, 0);
 });
 
+test('deployConfirmedMerge skips unlabelled tasks without calling GitHub confirmMerge', async () => {
+  const store = inMemoryDeploymentStore(() => new Date('2026-12-21T15:30:00.000Z'));
+  const activities = createDeploymentActivities(null, {
+    evidenceBaseUrl: 'http://127.0.0.1:3000',
+    readPilot: async () => ({
+      version: 1,
+      project: { jira: { projectKey: 'ERW' }, deploy: { enabled: true, target: 'staging' } },
+    }),
+  }, {
+    store,
+    mergeQueueStore: {
+      async read() {
+        return {
+          status: 'merged',
+          mergeCommitSha: null,
+          mergedRevision: previousSha,
+          target: { repository: '35HaRRy/Project-Commander-Erwin', number: 42, branch: 'feat/42', base: 'master', url: 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/42' },
+        };
+      },
+    },
+    githubProvider: {
+      async confirmMerge() {
+        throw new Error('GitHub unavailable');
+      },
+    },
+    now: () => new Date('2026-12-21T15:30:00.000Z'),
+  });
+  const run = { jiraKey: 'ERW-42', run: 1, workflowId: 'lead/ERW-42/1', executionId: '00000000-0000-4000-8000-000000000001' };
+  const result = await activities.deployConfirmedMerge(run, 9, { labels: ['feature'] });
+  assert.equal(result.status, 'skipped');
+  assert.equal(result.record.interventionRequired, false);
+});
+
 test('deployConfirmedMerge skips unlabelled tasks and records skipped outcome durably', async () => {
   const { store, calls, activities, run } = activityFixture();
   const result = await activities.deployConfirmedMerge(run, 9, { labels: ['feature'] });

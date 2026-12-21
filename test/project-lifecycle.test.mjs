@@ -606,3 +606,27 @@ test('project admission falls back to the legacy pilot while the lifecycle table
   const read = createProjectAdmissionReader(pool, async () => legacy);
   assert.equal(await read({ jiraKey: 'PILOT-1' }), legacy);
 });
+
+test('project admission keeps legacy pilot validation semantics outside lifecycle records', async () => {
+  const { createProjectAdmissionReader } = await import('../dist/project-intake.js');
+  const legacy = { version: 1, readiness: { canAcceptWork: false }, project: { jira: { baseUrl: 'https://pilot.atlassian.net', projectKey: 'PILOT' } } };
+  const pool = { async query() { return { rows: [] }; } };
+  const read = createProjectAdmissionReader(pool, async () => legacy);
+  assert.equal(await read({ jiraKey: 'PILOT-1' }), legacy);
+});
+
+test('an invalid lifecycle record does not fall back to the legacy pilot', async () => {
+  const { createProjectAdmissionReader, createProjectRoutingReader } = await import('../dist/project-intake.js');
+  const legacy = { version: 1, readiness: { canAcceptWork: true }, project: { jira: { baseUrl: 'https://pilot.atlassian.net', projectKey: 'SECOND' } } };
+  const pool = {
+    async query() {
+      return { rows: [{
+        settings: { jira: { baseUrl: 'https://second.atlassian.net', projectKey: 'OTHER' } },
+        lifecycle_status: 'ready', intake_enabled: true,
+        readiness: { canAcceptWork: true },
+      }] };
+    },
+  };
+  assert.equal(await createProjectAdmissionReader(pool, async () => legacy)({ jiraKey: 'SECOND-9' }), null);
+  assert.equal(await createProjectRoutingReader(pool, async () => legacy)({ jiraKey: 'SECOND-9' }), null);
+});

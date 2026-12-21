@@ -225,7 +225,7 @@ test('GitHub verification provider reads the PR head and normalizes check runs a
         return Response.json({ check_runs: [{
           name: 'test', head_sha: 'sha-current', status: 'completed', conclusion: 'success',
           html_url: 'https://ci.example.test/test', completed_at: '2026-01-01T00:00:00.000Z',
-          output: { title: 'tests passed', summary: '5 passed' },
+          app: { id: 7 }, output: { title: 'tests passed', summary: '5 passed' },
         }] });
       }
       if (String(url).includes('/check-runs?')) return Response.json({ check_runs: [] });
@@ -245,7 +245,7 @@ test('GitHub verification provider reads the PR head and normalizes check runs a
   const checks = await provider.listChecks('sha-current', prTarget);
   assert.equal(checks.length, 2);
   assert.deepEqual(checks.find((check) => check.name === 'test'), {
-    name: 'test', headSha: 'sha-current', status: 'completed', conclusion: 'success', state: null,
+    name: 'test', appId: 7, headSha: 'sha-current', status: 'completed', conclusion: 'success', state: null,
     detail: 'tests passed — 5 passed', url: 'https://ci.example.test/test', observedAt: '2026-01-01T00:00:00.000Z',
   });
   assert.deepEqual(checks.find((check) => check.name === 'lint'), {

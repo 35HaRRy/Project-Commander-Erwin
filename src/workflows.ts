@@ -1,5 +1,5 @@
 import {
-  allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineSignal, defineUpdate, executeChild, isCancellation, log, patched,
+  allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineSignal, defineUpdate, executeChild, isCancellation, log, patched, sleep,
   proxyActivities, setHandler, workflowInfo,
 } from '@temporalio/workflow';
 import type { createActivities, ProducedTaskPlan } from './activities';
@@ -23,8 +23,9 @@ import { reviewFollowUpProposals } from './agent-task-proposal-review';
 import { groupSubtasks, subagentActivityMaximumAttempts, subagentWorkflowId, type SubagentScheduleItem } from './subagent-execution';
 import { mergeConflictHandoff, runNativeMergeQueueLoop, type MergeQueueMergeResult } from './merge-queue';
 import { implementationBranch } from './implementation-branch';
+import { costForStep } from './budget';
 
-const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
+const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, recordJiraIntakeStep, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
   heartbeatTimeout: '20 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -114,7 +115,46 @@ const { correctMergeQueueConflict } = proxyActivities<ReturnType<typeof createAc
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
+const { completePostMerge } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '1 day',
+  heartbeatTimeout: '2 minutes',
+  retry: { initialInterval: '5 seconds', maximumInterval: '5 minutes', maximumAttempts: 5 },
+});
+
+const {
+  deployConfirmedMerge,
+  executeApprovedRollback,
+  recordRollbackRejection,
+  recordDeploymentIntervention,
+} = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '10 minutes',
+  heartbeatTimeout: '30 seconds',
+  retry: { initialInterval: '2 seconds', maximumInterval: '1 minute', maximumAttempts: 5 },
+});
+
+const { captureRetroLessons, consolidateMemoryOnTaskClose } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '2 minutes',
+  retry: { initialInterval: '1 second', maximumInterval: '15 seconds', maximumAttempts: 5 },
+});
+
+const { closeMergedRun } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '90 seconds',
+  heartbeatTimeout: '2 seconds',
+  // Keep retries available after the ten-minute close reservation expires; earlier retries
+  // collide with that reservation while a timed-out Jira write may still be running.
+  retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes', maximumAttempts: 11 },
+});
+const { recordHumanDecisionRequest } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumInterval: '30 seconds' },
+});
+
 const { notifyIndependentReviewEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { notifyMergeProtectionEscalation, notifyDeploymentIntervention } = proxyActivities<ReturnType<typeof createSlackActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
@@ -174,9 +214,11 @@ async function resolveHumanDecision(
   request: DecisionRequest,
   supervisor: string,
   registry: ReturnType<typeof installDecisionHandler>,
+  recordRequest = false,
 ) {
   const gate = createDecisionGate(run, request, supervisor, Date.now);
   registry.register(request, gate);
+  if (recordRequest) await recordHumanDecisionRequest(run, request);
   const outcome = await waitForDecision(gate, (reminder) => {
     void notifyHumanDecision({ run, request, supervisor, reminder }).catch(() => {
       log.warn('Could not deliver human decision notification; the decision remains pending', { reminder });
@@ -193,9 +235,11 @@ async function resolveNativePrApprovalDecision(
   request: DecisionRequest,
   supervisor: string,
   registry: ReturnType<typeof installDecisionHandler>,
+  recordRequest = false,
 ): Promise<{ status: 'decided'; outcome: DecisionOutcome } | { status: 'stale'; detail: string }> {
   const gate = createDecisionGate(run, request, supervisor, Date.now);
   registry.register(request, gate);
+  if (recordRequest) await recordHumanDecisionRequest(run, request);
   const dayMs = 24 * 60 * 60 * 1000;
   let reminder = 0;
   let nextReminderAt = Date.now();
@@ -277,6 +321,7 @@ async function reserveWithBudgetApproval(
   step: Step,
   supervisor: string | undefined,
   registry: ReturnType<typeof installDecisionHandler>,
+  recordDecisionRequests = false,
 ): Promise<{ reservedCostMicros: number }> {
   for (;;) {
     const reservation = await reserveStepBudget(identity, index, step, input.budget);
@@ -320,7 +365,7 @@ async function reserveWithBudgetApproval(
       reason: `Task budget limit reached before ${step}; approve an exact increase of ${increaseMicros} micro-USD or refuse it`,
       evidenceUrl,
       actions: ['approve', 'reject'],
-    }, supervisor, registry);
+    }, supervisor, registry, recordDecisionRequests);
     await recordTaskBudgetDecision(identity, index, decision, increaseMicros, input.budget);
     if (decision.action === 'reject') {
       return await failUnstartedStep(
@@ -427,6 +472,7 @@ type StepExecution = {
     agentTaskProposals?: NativeImplementationResult['agentTaskProposals'];
   };
   independentReview?: Parameters<typeof reviewFollowUpProposals>[0];
+  runOutcome?: 'merged' | 'failed';
 };
 
 function decisionEvidenceBase(evidenceBaseUrl: string | undefined): string {
@@ -546,6 +592,7 @@ async function runNativePrApprovalLoop(
   registry: ReturnType<typeof installDecisionHandler>,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
+  recordDecisionRequests = false,
 ): Promise<{ status: 'approved' | 'rejected'; detail: string; approvedRevision?: string | null; approvedBy?: string | null }> {
   if (!supervisor) {
     throw ApplicationFailure.nonRetryable('A supervisor is required for native PR approval', 'PrApprovalSupervisorUnavailable');
@@ -565,7 +612,7 @@ async function runNativePrApprovalLoop(
       continue;
     }
 
-    const decisionWait = await resolveNativePrApprovalDecision(identity, prepared.request, supervisor, registry);
+    const decisionWait = await resolveNativePrApprovalDecision(identity, prepared.request, supervisor, registry, recordDecisionRequests);
     if (decisionWait.status === 'stale') continue;
     const decision = decisionWait.outcome;
     const recorded = await recordNativePrApprovalDecision(identity, decision);
@@ -609,9 +656,13 @@ async function runBudgetedStep(
   subagentChildWorkflowsEnabled: boolean,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
+  postMergeCloseEnabled: boolean,
+  retroMemoryProposalsEnabled: boolean,
+  memoryConsolidationEnabled: boolean,
+  deployEnabled: boolean,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
-  const budgetReservation = await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry);
+  const budgetReservation = await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry, postMergeCloseEnabled);
   try {
     if (prApprovalEnabled && step === 'human-approval' && planning.implementation?.pullRequest) {
       const approval = await runNativePrApprovalLoop(
@@ -622,6 +673,7 @@ async function runBudgetedStep(
         registry,
         planning,
         evidenceBaseUrl,
+        postMergeCloseEnabled,
       );
       await finishNativePrApproval(identity, index, approval.status, approval.detail);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
@@ -630,7 +682,7 @@ async function runBudgetedStep(
 
     if (step === 'human-approval' && input.decision && supervisor) {
       await startSimulatedDecision(identity, index);
-      const decision = await resolveHumanDecision(identity, input.decision, supervisor, registry);
+      const decision = await resolveHumanDecision(identity, input.decision, supervisor, registry, postMergeCloseEnabled);
       await finishSimulatedDecision(identity, index, decision);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
       return { status: decision.action === 'reject' ? 'rejected' : 'continue' };
@@ -648,7 +700,7 @@ async function runBudgetedStep(
         throw ApplicationFailure.nonRetryable(detail, 'ClaritySupervisorUnavailable');
       }
       const decision = await resolveHumanDecision(
-        identity, clarityDecisionRequest(identity, evaluated.assessment, evidenceBaseUrl), supervisor, registry,
+        identity, clarityDecisionRequest(identity, evaluated.assessment, evidenceBaseUrl), supervisor, registry, postMergeCloseEnabled,
       );
       const clarity = await finishClarity(identity, index, evaluated.assessment, decision);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
@@ -669,7 +721,7 @@ async function runBudgetedStep(
           await failTaskPlan(identity, index, detail);
           throw ApplicationFailure.nonRetryable(detail, 'PlanApprovalSupervisorUnavailable');
         }
-        approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced, evidenceBaseUrl), supervisor, registry);
+        approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced, evidenceBaseUrl), supervisor, registry, postMergeCloseEnabled);
       }
       await finishTaskPlan(identity, index, produced, approval);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
@@ -736,6 +788,7 @@ async function runBudgetedStep(
             dependencyApprovalRequest(identity, fingerprint, implementation.dependency.newDependencies ?? [], evidenceBaseUrl),
             supervisor,
             registry,
+            postMergeCloseEnabled,
           );
           const resumedImplementation = await implementNativeChange(identity, index, input.task, planning.plan, approval);
           if (resumedImplementation.status !== 'unavailable' && initialAgentTaskProposals.length) {
@@ -827,6 +880,7 @@ async function runBudgetedStep(
           registry,
           planning,
           evidenceBaseUrl,
+          postMergeCloseEnabled,
         ),
       });
       if (readiness.status === 'rejected') {
@@ -850,9 +904,10 @@ async function runBudgetedStep(
           // Histories written before the branch field can derive the deterministic implementation branch.
           branch: planning.implementation.branch ?? implementationBranch(identity.jiraKey, identity.run),
         };
-        const mergeResult = await runNativeMergeQueueLoop({
+        const runMergeLoop = (approvedRevision = readiness.approvedRevision, conflictRound = 0) => runNativeMergeQueueLoop({
           target,
-          approvedRevision: readiness.approvedRevision,
+          approvedRevision,
+          initialConflictRound: conflictRound,
           mergeApprovedRevision: async ({ revision, conflictRound }): Promise<MergeQueueMergeResult> => {
             const result = await mergeNativeApprovedPr(identity, index, revision, conflictRound);
             if (result.status === 'merged') {
@@ -863,7 +918,12 @@ async function runBudgetedStep(
                 mergedAt: result.mergedAt,
               };
             }
-            return { status: result.status, detail: result.detail };
+            return {
+              status: result.status,
+              detail: result.detail,
+              ...(result.handoff ? { handoff: result.handoff } : {}),
+              ...(result.protectionBlocked ? { protectionBlocked: true } : {}),
+            };
           },
           correctConflict: async (request) => correctMergeQueueConflict(
             identity,
@@ -882,6 +942,7 @@ async function runBudgetedStep(
               registry,
               planning,
               evidenceBaseUrl,
+              postMergeCloseEnabled,
             );
             if (renewed.status === 'rejected') return { status: 'rejected' as const, detail: renewed.detail };
             if (!renewed.approvedRevision) {
@@ -895,7 +956,106 @@ async function runBudgetedStep(
             };
           },
         });
+        let mergeResult = await runMergeLoop();
+        let mergeLoopConflictRound = mergeResult.conflictRounds ?? 0;
+        let protectionEscalated = false;
+        while (mergeResult.status === 'blocked' && mergeResult.protectionBlocked && supervisor) {
+          if (!protectionEscalated) {
+            try {
+              await notifyMergeProtectionEscalation({ run: identity, target, detail: mergeResult.detail, supervisor });
+            } catch {
+              log.warn('Merge protection escalation notification failed; continuing to poll for restored protection');
+            }
+            protectionEscalated = true;
+          }
+          await sleep('5 minutes');
+          mergeResult = await runMergeLoop(mergeResult.approvedRevision ?? readiness.approvedRevision, mergeLoopConflictRound);
+          mergeLoopConflictRound = mergeResult.conflictRounds ?? mergeLoopConflictRound;
+        }
         if (mergeResult.status === 'merged') {
+          if (deployEnabled) {
+            let activeTarget = 'configured deployment target';
+            let activeEvidenceUrl = `${decisionEvidenceBase(evidenceBaseUrl)}/runs/${encodeURIComponent(identity.jiraKey)}/${identity.run}/deployment`;
+            try {
+              const deployed = await deployConfirmedMerge(identity, index, input.task, mergeResult.mergeCommitSha ?? null);
+              if ('record' in deployed && deployed.record.target) activeTarget = deployed.record.target;
+              if (deployed.status === 'rollback-proposed' && deployed.record.rollbackProposal) {
+                const proposal = deployed.record.rollbackProposal;
+                activeTarget = proposal.target;
+                activeEvidenceUrl = proposal.evidenceUrl;
+                if (!supervisor) {
+                  await recordDeploymentIntervention(
+                    identity,
+                    index,
+                    `Rollback proposed for ${proposal.target} after failure (${proposal.reason}), but no supervisor is configured; operator intervention required`,
+                  );
+                } else {
+                  const decision = await resolveHumanDecision(identity, {
+                    gate: 'rollback-approval',
+                    revision: proposal.revision,
+                    decisionRound: 1,
+                    reason: `Deployment or smoke check failed on ${proposal.target} (${proposal.reason}). Approve rollback to ${proposal.rollbackToRevision ?? 'previous healthy revision'} or reject for manual intervention.`,
+                    evidenceUrl: proposal.evidenceUrl,
+                    actions: ['approve', 'reject'],
+                  }, supervisor, registry, true);
+                  if (decision.action === 'approve') {
+                    const rolledBack = await executeApprovedRollback(identity, index, decision);
+                    if (rolledBack.status === 'rollback-failed') {
+                      try {
+                        await notifyDeploymentIntervention({
+                          run: identity,
+                          target: proposal.target,
+                          detail: rolledBack.detail,
+                          evidenceUrl: proposal.evidenceUrl,
+                          supervisor,
+                        });
+                      } catch {
+                        log.warn('Deployment intervention notification failed; intervention remains recorded');
+                      }
+                    }
+                  } else {
+                    const rejected = await recordRollbackRejection(identity, index, decision);
+                    try {
+                      await notifyDeploymentIntervention({
+                        run: identity,
+                        target: proposal.target,
+                        detail: rejected.detail,
+                        evidenceUrl: proposal.evidenceUrl,
+                        supervisor,
+                      });
+                    } catch {
+                      log.warn('Deployment intervention notification failed; intervention remains recorded');
+                    }
+                  }
+                }
+              }
+            } catch (error) {
+              const interventionReason = isCancellation(error)
+                ? `Run was cancelled while deployment or rollback approval was pending on ${activeTarget}; operator intervention required`
+                : `Deployment or rollback failed after exhausting retries on ${activeTarget}: ${error instanceof Error ? error.message : String(error)}; operator intervention required`;
+              await CancellationScope.nonCancellable(async () => {
+                try {
+                  await recordDeploymentIntervention(identity, index, interventionReason);
+                } catch {
+                  log.warn('Failed to persist deployment intervention record after deployment error/cancellation');
+                }
+                if (supervisor) {
+                  try {
+                    await notifyDeploymentIntervention({
+                      run: identity,
+                      target: activeTarget,
+                      detail: interventionReason,
+                      evidenceUrl: activeEvidenceUrl,
+                      supervisor,
+                    });
+                  } catch {
+                    log.warn('Deployment intervention notification failed; intervention remains recorded');
+                  }
+                }
+              });
+              throw error;
+            }
+          }
           await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
           return { status: 'continue' };
         }
@@ -920,6 +1080,37 @@ async function runBudgetedStep(
         ]
       : undefined;
     if (proposals?.length) await processAgentTaskProposals(identity, proposals, supervisor);
+    if (postMergeCloseEnabled && step === 'post-merge' && planning.implementation?.pullRequest) {
+      const projectedPostCloseSpendMicros = costForStep(input.budget, 'post-merge', 'actual', scenario, 'succeeded')
+        + costForStep(input.budget, 'close', 'actual', scenario, 'succeeded');
+      const postMerge = await completePostMerge(identity, index, input.task, { projectedPostCloseSpendMicros });
+      if (postMerge.status === 'summarized') {
+        if (retroMemoryProposalsEnabled) {
+          try {
+            await captureRetroLessons(identity, { projectKey: input.jiraKey.split('-')[0] });
+          } catch {
+            // Retro failure is recorded in retro_runs and can be retried via POST /runs/:jiraKey/:run/retro
+            // without blocking Jira close or delaying unrelated Tasks.
+          }
+        }
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        return { status: 'continue', runOutcome: postMerge.record.metrics.outcome };
+      }
+    }
+    if (postMergeCloseEnabled && step === 'close' && planning.implementation?.pullRequest) {
+      const close = await closeMergedRun(identity, index);
+      if (close.status === 'closed') {
+        if (memoryConsolidationEnabled) {
+          try {
+            await consolidateMemoryOnTaskClose(identity, { projectKey: input.jiraKey.split('-')[0] });
+          } catch {
+            // Consolidation failure is recorded in memory_consolidation_runs and retried on weekly schedule or via API.
+          }
+        }
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        return { status: 'continue' };
+      }
+    }
     const output = subagentChildWorkflowsEnabled
       ? await simulateStep(identity, index, step, scenario, simulatedTask, input.plan, planning.plan?.reassessment.mode)
       : await simulateStep(identity, index, step, scenario, simulatedTask, input.plan);
@@ -961,6 +1152,10 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const planning: PlanningState = {};
   const prApprovalEnabled = patched('pr-approval-loop');
   const subagentChildWorkflowsEnabled = patched('subagent-child-workflows');
+  const postMergeCloseEnabled = patched('post-merge-close');
+  const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
+  const memoryConsolidationEnabled = patched('memory-consolidation');
+  const deployEnabled = patched('labelled-deploy-and-rollback');
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
@@ -974,7 +1169,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       currentStepNumber = stepNumber;
       currentStep = step;
       const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl)
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl, postMergeCloseEnabled, retroMemoryProposalsEnabled, memoryConsolidationEnabled, deployEnabled)
         : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
@@ -982,6 +1177,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (execution.planApproval) planning.planApproval = execution.planApproval;
       if (execution.implementation) planning.implementation = execution.implementation;
       if (execution.independentReview) planning.independentReview = execution.independentReview;
+      if (execution.runOutcome === 'failed') schedulerOutcome = 'failed';
       if (execution.status === 'rejected') {
         schedulerOutcome = 'failed';
         return;
@@ -1014,11 +1210,18 @@ const { admitJiraRun, projectJiraIntake, releaseJiraRun } = proxyActivities<Retu
   retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes' },
 });
 
-export async function jiraLead(input: RunKey): Promise<void> {
+export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseUrl?: string): Promise<void> {
   const { workflowId, runId, namespace } = workflowInfo();
   const identity = { ...input, workflowId, executionId: runId };
+  const registry = installDecisionHandler(identity);
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
+  const fullDeliveryEnabled = patched('jira-lead-full-delivery');
+  const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
+  const memoryConsolidationEnabled = patched('memory-consolidation');
+  const deployEnabled = patched('labelled-deploy-and-rollback');
   let deliveries = 0;
+  let currentStepNumber = 1;
+  let currentStep: Step = 'intake';
   setHandler(defineSignal(jiraDeliverySignal), () => { deliveries++; });
   try {
     for (;;) {
@@ -1027,13 +1230,63 @@ export async function jiraLead(input: RunKey): Promise<void> {
       if (pilot) {
         if (assignmentPinsEnabled) {
           try {
-            await pinRunAssignments(identity);
+            await pinRunAssignments(identity, pilot.task);
           } catch (error) {
             await releaseJiraRun(identity);
             throw error;
           }
         }
         await projectJiraIntake(identity, pilot, namespace);
+        if (!fullDeliveryEnabled || !pilot.task) {
+          return;
+        }
+        await recordJiraIntakeStep(identity, `Jira Task ${identity.jiraKey} admitted and projected to In Progress`);
+        const simulation: Simulation = {
+          jiraKey: input.jiraKey,
+          run: input.run,
+          task: pilot.task,
+          budget: { projectAccountId: `project:${pilot.projectKey}` },
+        };
+        const planning: PlanningState = {};
+        for (const [offset, step] of steps.slice(1).entries()) {
+          const stepNumber = offset + 2;
+          currentStepNumber = stepNumber;
+          currentStep = step;
+          const execution = await runBudgetedStep(
+            simulation,
+            identity,
+            stepNumber,
+            step,
+            supervisor,
+            registry,
+            true,
+            true,
+            true,
+            true,
+            false,
+            planning,
+            evidenceBaseUrl,
+            true,
+            retroMemoryProposalsEnabled,
+            memoryConsolidationEnabled,
+            deployEnabled,
+          );
+          if (execution.clarity) planning.clarity = execution.clarity;
+          if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
+          if (execution.plan) planning.plan = execution.plan;
+          if (execution.planApproval) planning.planApproval = execution.planApproval;
+          if (execution.implementation) planning.implementation = execution.implementation;
+          if (execution.independentReview) planning.independentReview = execution.independentReview;
+          if (execution.status === 'rejected') {
+            return;
+          }
+          if (step === 'implement' && !planning.implementation?.pullRequest) {
+            throw ApplicationFailure.nonRetryable(
+              'Jira full delivery requires a native pull request before verification and merge',
+              'JiraDeliveryPullRequestRequired',
+            );
+          }
+        }
         return;
       }
       if (deliveries === checkedThrough) {
@@ -1043,7 +1296,11 @@ export async function jiraLead(input: RunKey): Promise<void> {
   } catch (error) {
     if (isCancellation(error)) {
       await CancellationScope.nonCancellable(async () => {
-        await cleanupCancelledRun(identity, 1, 'intake', undefined, 'success');
+        await cleanupCancelledRun(identity, currentStepNumber, currentStep, undefined, 'success');
+      });
+    } else if (currentStepNumber > 1) {
+      await CancellationScope.nonCancellable(async () => {
+        await cleanupFailedRunArtifacts(identity);
       });
     }
     throw error;

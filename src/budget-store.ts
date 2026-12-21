@@ -2,6 +2,15 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { BudgetInputError, budgetInput } from './budget';
 import type { RunIdentity, SimulationBudget, Step } from './contracts';
+import {
+  bufferReserveMicros,
+  isBufferReached,
+  isWarningReached,
+  newWorkLimitMicros,
+  validateBillingMode,
+  validateStoredBufferPercent,
+  type BudgetBillingMode,
+} from './shared-budget';
 
 type Scope = 'global' | 'project' | 'task';
 
@@ -13,9 +22,17 @@ interface AccountRow {
   account_id: string;
   scope: Scope;
   parent_account_id: string | null;
+  initial_ceiling_micros: string | number;
   ceiling_micros: string | number;
+  buffer_percent: number;
+  step_ceiling_micros: string | number | null;
+  current_period: string;
   reserved_micros: string | number;
   spent_micros: string | number;
+  subscription_spent_micros: string | number;
+  api_spent_micros: string | number;
+  peak_committed_micros: string | number;
+  last_reset_at: Date | null;
 }
 
 interface ReservationRow {
@@ -28,6 +45,12 @@ interface ReservationRow {
   estimated_cost_micros: string | number;
   reserved_cost_micros: string | number;
   actual_cost_micros: string | number | null;
+  billing_mode: BudgetBillingMode;
+  provider: string | null;
+  model: string | null;
+  input_tokens: string | number | null;
+  output_tokens: string | number | null;
+  period_month: string;
   status: 'reserved' | 'settled';
   terminal_outcome: 'succeeded' | 'failed' | null;
   created_at: Date;
@@ -38,14 +61,25 @@ export interface AccountBalance {
   accountId: string;
   scope: Scope;
   parentAccountId: string | null;
+  initialCeilingMicros: number;
   ceilingMicros: number;
   approvedIncreaseMicros: number;
   effectiveCeilingMicros: number;
+  bufferPercent: number;
+  bufferReserveMicros: number;
+  newWorkLimitMicros: number;
+  stepCeilingMicros: number | null;
+  currentPeriod: string;
   reservedMicros: number;
   spentMicros: number;
+  subscriptionSpentMicros: number;
+  apiSpentMicros: number;
   committedMicros: number;
   availableMicros: number;
+  peakCommittedMicros: number;
+  lastResetAt: string | null;
   warning: boolean;
+  bufferReached: boolean;
 }
 
 export interface BudgetReservation {
@@ -58,6 +92,12 @@ export interface BudgetReservation {
   estimatedCostMicros: number;
   reservedCostMicros: number;
   actualCostMicros: number | null;
+  billingMode: BudgetBillingMode;
+  provider: string | null;
+  model: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  periodMonth: string;
   status: 'reserved' | 'settled';
   terminalOutcome: 'succeeded' | 'failed' | null;
   createdAt: string;
@@ -88,7 +128,8 @@ export type ReserveStepResult =
     }
   | {
       status: 'blocked';
-      blockedScope: 'project' | 'global';
+      blockedScope: 'step' | 'project' | 'global';
+      reason?: 'step-ceiling-exceeded' | 'buffer-reached' | 'ceiling-exceeded';
       accountId: string;
       committedMicros: number;
       ceilingMicros: number;
@@ -160,6 +201,8 @@ export function taskAccountId(jiraKey: string) {
 
 function hierarchy(input: SimulationBudget | undefined, jiraKey: string) {
   const budget = budgetInput(input);
+  const bufferPercent = validateStoredBufferPercent(input?.bufferPercent);
+  const stepCeilingMicros = input?.stepCeilingMicros === undefined ? null : micros(input.stepCeilingMicros, 'stepCeilingMicros');
   const rows = [
     {
       scope: 'global' as const,
@@ -167,6 +210,8 @@ function hierarchy(input: SimulationBudget | undefined, jiraKey: string) {
       parentAccountId: null,
       ceilingMicros: micros(budget.globalCeilingMicros, 'globalCeilingMicros'),
       ceilingConfigured: input?.globalCeilingMicros !== undefined,
+      bufferPercent,
+      stepCeilingMicros,
     },
     {
       scope: 'project' as const,
@@ -174,6 +219,8 @@ function hierarchy(input: SimulationBudget | undefined, jiraKey: string) {
       parentAccountId: accountId(budget.globalAccountId, 'globalAccountId'),
       ceilingMicros: micros(budget.projectCeilingMicros, 'projectCeilingMicros'),
       ceilingConfigured: input?.projectCeilingMicros !== undefined,
+      bufferPercent,
+      stepCeilingMicros,
     },
     {
       scope: 'task' as const,
@@ -181,20 +228,22 @@ function hierarchy(input: SimulationBudget | undefined, jiraKey: string) {
       parentAccountId: accountId(budget.projectAccountId, 'projectAccountId'),
       ceilingMicros: micros(budget.taskCeilingMicros, 'taskCeilingMicros'),
       ceilingConfigured: input?.taskCeilingMicros !== undefined,
+      bufferPercent: 0,
+      stepCeilingMicros: null,
     },
   ];
   if (new Set(rows.map((row) => row.accountId)).size !== rows.length) throw new BudgetInputError('Budget account IDs must be distinct');
   return rows;
 }
 
-function atWarningThreshold(committedMicros: number, effectiveCeilingMicros: number) {
-  return BigInt(committedMicros) * 5n >= BigInt(effectiveCeilingMicros) * 4n;
-}
-
 function account(row: AccountRow, approvedIncreaseMicros = 0): AccountBalance {
+  const initialCeilingMicros = numberValue(row.initial_ceiling_micros);
   const ceilingMicros = numberValue(row.ceiling_micros);
   const approved = row.scope === 'task' ? approvedIncreaseMicros : 0;
   const effectiveCeilingMicros = ceilingMicros + approved;
+  const bufferPercent = Number(row.buffer_percent ?? 0);
+  const reserve = bufferReserveMicros(effectiveCeilingMicros, bufferPercent);
+  const newWorkLimit = newWorkLimitMicros(effectiveCeilingMicros, bufferPercent);
   const reservedMicros = numberValue(row.reserved_micros);
   const spentMicros = numberValue(row.spent_micros);
   const committedMicros = reservedMicros + spentMicros;
@@ -202,14 +251,25 @@ function account(row: AccountRow, approvedIncreaseMicros = 0): AccountBalance {
     accountId: row.account_id,
     scope: row.scope,
     parentAccountId: row.parent_account_id,
+    initialCeilingMicros,
     ceilingMicros,
     approvedIncreaseMicros: approved,
     effectiveCeilingMicros,
+    bufferPercent,
+    bufferReserveMicros: reserve,
+    newWorkLimitMicros: newWorkLimit,
+    stepCeilingMicros: row.step_ceiling_micros === null ? null : numberValue(row.step_ceiling_micros),
+    currentPeriod: row.current_period,
     reservedMicros,
     spentMicros,
+    subscriptionSpentMicros: numberValue(row.subscription_spent_micros),
+    apiSpentMicros: numberValue(row.api_spent_micros),
     committedMicros,
     availableMicros: Math.max(0, effectiveCeilingMicros - committedMicros),
-    warning: effectiveCeilingMicros > 0 && atWarningThreshold(committedMicros, effectiveCeilingMicros),
+    peakCommittedMicros: numberValue(row.peak_committed_micros),
+    lastResetAt: row.last_reset_at?.toISOString() ?? null,
+    warning: isWarningReached(committedMicros, effectiveCeilingMicros),
+    bufferReached: isBufferReached(committedMicros, effectiveCeilingMicros, bufferPercent),
   };
 }
 
@@ -224,6 +284,12 @@ function reservation(row: ReservationRow): BudgetReservation {
     estimatedCostMicros: numberValue(row.estimated_cost_micros),
     reservedCostMicros: numberValue(row.reserved_cost_micros),
     actualCostMicros: row.actual_cost_micros === null ? null : numberValue(row.actual_cost_micros),
+    billingMode: row.billing_mode,
+    provider: row.provider,
+    model: row.model,
+    inputTokens: row.input_tokens === null ? null : numberValue(row.input_tokens),
+    outputTokens: row.output_tokens === null ? null : numberValue(row.output_tokens),
+    periodMonth: row.period_month,
     status: row.status,
     terminalOutcome: row.terminal_outcome,
     createdAt: row.created_at.toISOString(),
@@ -252,17 +318,22 @@ async function ensureHierarchy(client: PoolClient, input: SimulationBudget | und
     // Child inserts take a key-share lock on their parent; lock parents root-to-leaf first so concurrent upgrades cannot deadlock.
     if (index > 0 && row.parentAccountId) await lockAccount(client, row.parentAccountId);
     await client.query(
-      `INSERT INTO budget_accounts (account_id, scope, parent_account_id, ceiling_micros)
-       VALUES ($1, $2, $3, $4) ON CONFLICT (account_id) DO NOTHING`,
-      [row.accountId, row.scope, row.parentAccountId, row.ceilingMicros],
+      `INSERT INTO budget_accounts
+         (account_id, scope, parent_account_id, initial_ceiling_micros, ceiling_micros, buffer_percent, step_ceiling_micros)
+       VALUES ($1, $2, $3, $4, $4, $5, $6) ON CONFLICT (account_id) DO NOTHING`,
+      [row.accountId, row.scope, row.parentAccountId, row.ceilingMicros, row.bufferPercent, row.stepCeilingMicros],
     );
   }
   return rows;
 }
 
+const accountSelectColumns = `account_id, scope, parent_account_id, initial_ceiling_micros, ceiling_micros,
+     buffer_percent, step_ceiling_micros, current_period, reserved_micros, spent_micros,
+     subscription_spent_micros, api_spent_micros, peak_committed_micros, last_reset_at`;
+
 async function lockAccount(client: PoolClient, accountIdValue: string): Promise<AccountRow> {
   const { rows } = await client.query<AccountRow>(
-    `SELECT account_id, scope, parent_account_id, ceiling_micros, reserved_micros, spent_micros
+    `SELECT ${accountSelectColumns}
      FROM budget_accounts WHERE account_id = $1 FOR UPDATE`,
     [accountIdValue],
   );
@@ -288,7 +359,8 @@ async function insertEvent(
     run?: number | null;
     stepNumber?: number | null;
     type: 'reservation' | 'settlement' | 'release' | 'warning' | 'approval-required' | 'parent-ceiling-blocked'
-      | 'increase-approved' | 'increase-refused';
+      | 'step-ceiling-blocked' | 'buffer-blocked' | 'increase-approved' | 'increase-refused'
+      | 'monthly-reset' | 'account-configured';
     amountMicros?: number | null;
     detail: Record<string, unknown>;
   },
@@ -303,7 +375,7 @@ async function insertEvent(
 }
 
 function warningFor(balance: AccountBalance, committedAfter: number): BudgetWarning | null {
-  return balance.effectiveCeilingMicros > 0 && atWarningThreshold(committedAfter, balance.effectiveCeilingMicros)
+  return isWarningReached(committedAfter, balance.effectiveCeilingMicros)
     ? {
         scope: balance.scope,
         accountId: balance.accountId,
@@ -314,14 +386,16 @@ function warningFor(balance: AccountBalance, committedAfter: number): BudgetWarn
 }
 
 const accountChainSql = `WITH RECURSIVE chain AS (
-       SELECT account_id, scope, parent_account_id, ceiling_micros, reserved_micros, spent_micros, 0 AS depth
+       SELECT ${accountSelectColumns}, 0 AS depth
        FROM budget_accounts WHERE account_id = $1
        UNION ALL
-       SELECT parent.account_id, parent.scope, parent.parent_account_id, parent.ceiling_micros,
-              parent.reserved_micros, parent.spent_micros, chain.depth + 1
+       SELECT parent.account_id, parent.scope, parent.parent_account_id, parent.initial_ceiling_micros,
+              parent.ceiling_micros, parent.buffer_percent, parent.step_ceiling_micros, parent.current_period,
+              parent.reserved_micros, parent.spent_micros, parent.subscription_spent_micros,
+              parent.api_spent_micros, parent.peak_committed_micros, parent.last_reset_at, chain.depth + 1
        FROM budget_accounts parent JOIN chain ON parent.account_id = chain.parent_account_id
      )
-     SELECT account_id, scope, parent_account_id, ceiling_micros, reserved_micros, spent_micros
+     SELECT ${accountSelectColumns}
      FROM chain ORDER BY depth DESC`;
 
 async function chainForTask(client: PoolClient, taskAccount: string) {
@@ -358,10 +432,21 @@ export function pgBudgetStore(pool: Pool) {
       step: Step;
       estimatedCostMicros: number;
       reservedCostMicros?: number;
+      billingMode?: BudgetBillingMode;
+      provider?: string;
+      model?: string;
+      inputTokens?: number;
+      outputTokens?: number;
+      inputPriceMicrosPerMillionTokens?: number;
+      outputPriceMicrosPerMillionTokens?: number;
+      stepCeilingMicros?: number;
       budget?: SimulationBudget;
     }): Promise<ReserveStepResult> {
       const estimatedCostMicros = micros(input.estimatedCostMicros, 'estimatedCostMicros');
       const reservedCostMicros = micros(input.reservedCostMicros ?? estimatedCostMicros, 'reservedCostMicros');
+      const billingMode = validateBillingMode(input.billingMode ?? input.budget?.billingMode);
+      const explicitStepCeiling = input.stepCeilingMicros ?? input.budget?.stepCeilingMicros;
+      if (explicitStepCeiling !== undefined) micros(explicitStepCeiling, 'stepCeilingMicros');
       if (reservedCostMicros < estimatedCostMicros) {
         throw new BudgetInputError('reservedCostMicros must cover estimatedCostMicros');
       }
@@ -377,6 +462,8 @@ export function pgBudgetStore(pool: Pool) {
         if (cancellation.rows[0]) return { status: 'cancelled' as const };
         const expected = await ensureHierarchy(client, input.budget, input.run.jiraKey);
         const lockedRows = await lockChain(client, expected);
+        const globalRow = lockedRows[0];
+        const projectRow = lockedRows[1];
         const taskRow = lockedRows[2];
         const existing = await client.query<ReservationRow>(
           `SELECT * FROM step_budget_reservations WHERE jira_key = $1 AND run = $2 AND step_number = $3`,
@@ -387,9 +474,37 @@ export function pgBudgetStore(pool: Pool) {
             status: 'reserved', duplicate: true, reservation: reservation(existing.rows[0]), warning: false, warnings: [],
           };
         }
+        const activePeriod = globalRow.current_period;
+        const priorRunActivity = await client.query<{ exists: number }>(
+          `SELECT 1 AS exists FROM step_budget_reservations
+           WHERE jira_key = $1 AND run = $2 LIMIT 1`,
+          [input.run.jiraKey, input.run.run],
+        );
+        const isNewRun = !priorRunActivity.rows[0];
         const increase = await approvedIncrease(client, taskRow.account_id);
         const balances = lockedRows.map((row) => account(row, row.scope === 'task' ? increase : 0));
         const warnings: BudgetWarning[] = [];
+
+        const stepCeilings = [
+          explicitStepCeiling,
+          projectRow.step_ceiling_micros === null ? undefined : numberValue(projectRow.step_ceiling_micros),
+          globalRow.step_ceiling_micros === null ? undefined : numberValue(globalRow.step_ceiling_micros),
+        ].filter((value): value is number => value !== undefined);
+        const effectiveStepCeiling = stepCeilings.length > 0 ? Math.min(...stepCeilings) : null;
+        if (effectiveStepCeiling !== null && reservedCostMicros > effectiveStepCeiling) {
+          await insertEvent(client, {
+            accountId: taskRow.account_id, jiraKey: input.run.jiraKey, run: input.run.run,
+            stepNumber: input.stepNumber, type: 'step-ceiling-blocked', amountMicros: reservedCostMicros,
+            detail: {
+              step: input.step, blockedScope: 'step', reason: 'step-ceiling-exceeded',
+              reservedCostMicros, stepCeilingMicros: effectiveStepCeiling,
+            },
+          });
+          return {
+            status: 'blocked', blockedScope: 'step', reason: 'step-ceiling-exceeded',
+            accountId: taskRow.account_id, committedMicros: reservedCostMicros, ceilingMicros: effectiveStepCeiling,
+          };
+        }
 
         for (const balance of balances) {
           const committedAfter = balance.committedMicros + reservedCostMicros;
@@ -413,13 +528,32 @@ export function pgBudgetStore(pool: Pool) {
               accountId: balance.accountId, jiraKey: input.run.jiraKey, run: input.run.run,
               stepNumber: input.stepNumber, type: 'parent-ceiling-blocked', amountMicros: reservedCostMicros,
               detail: {
-                step: input.step, blockedScope: balance.scope, committedMicros: committedAfter,
-                ceilingMicros: balance.effectiveCeilingMicros,
+                step: input.step, blockedScope: balance.scope, reason: 'ceiling-exceeded',
+                committedMicros: committedAfter, ceilingMicros: balance.effectiveCeilingMicros,
               },
             });
             return {
-              status: 'blocked', blockedScope: balance.scope, accountId: balance.accountId,
+              status: 'blocked', blockedScope: balance.scope, reason: 'ceiling-exceeded', accountId: balance.accountId,
               committedMicros: committedAfter, ceilingMicros: balance.effectiveCeilingMicros,
+            };
+          }
+          if (
+            balance.scope !== 'task'
+            && (balance.scope === 'global' || isNewRun)
+            && isBufferReached(committedAfter, balance.effectiveCeilingMicros, balance.bufferPercent)
+          ) {
+            await insertEvent(client, {
+              accountId: balance.accountId, jiraKey: input.run.jiraKey, run: input.run.run,
+              stepNumber: input.stepNumber, type: 'buffer-blocked', amountMicros: reservedCostMicros,
+              detail: {
+                step: input.step, blockedScope: balance.scope, reason: 'buffer-reached',
+                bufferPercent: balance.bufferPercent, committedMicros: committedAfter,
+                newWorkLimitMicros: balance.newWorkLimitMicros, ceilingMicros: balance.effectiveCeilingMicros,
+              },
+            });
+            return {
+              status: 'blocked', blockedScope: balance.scope, reason: 'buffer-reached', accountId: balance.accountId,
+              committedMicros: committedAfter, ceilingMicros: balance.newWorkLimitMicros,
             };
           }
           const warning = warningFor(balance, committedAfter);
@@ -429,12 +563,18 @@ export function pgBudgetStore(pool: Pool) {
         const reservationId = randomUUID();
         const inserted = await client.query<ReservationRow>(
           `INSERT INTO step_budget_reservations
-             (reservation_id, jira_key, run, step_number, step, task_account_id, estimated_cost_micros, reserved_cost_micros)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             (reservation_id, jira_key, run, step_number, step, task_account_id,
+              estimated_cost_micros, reserved_cost_micros, billing_mode, provider, model,
+              input_tokens, output_tokens, input_price_micros_per_million,
+              output_price_micros_per_million, period_month)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
            ON CONFLICT (jira_key, run, step_number) DO NOTHING
            RETURNING *`,
           [reservationId, input.run.jiraKey, input.run.run, input.stepNumber, input.step,
-            taskRow.account_id, estimatedCostMicros, reservedCostMicros],
+            taskRow.account_id, estimatedCostMicros, reservedCostMicros, billingMode,
+            input.provider ?? null, input.model ?? null, input.inputTokens ?? null,
+            input.outputTokens ?? null, input.inputPriceMicrosPerMillionTokens ?? null,
+            input.outputPriceMicrosPerMillionTokens ?? null, activePeriod],
         );
 
         if (!inserted.rows[0]) {
@@ -450,7 +590,10 @@ export function pgBudgetStore(pool: Pool) {
 
         for (const balance of balances) {
           await client.query(
-            `UPDATE budget_accounts SET reserved_micros = reserved_micros + $2 WHERE account_id = $1`,
+            `UPDATE budget_accounts
+             SET reserved_micros = reserved_micros + $2,
+                 peak_committed_micros = GREATEST(peak_committed_micros, reserved_micros + $2 + spent_micros)
+             WHERE account_id = $1`,
             [balance.accountId, reservedCostMicros],
           );
         }
@@ -458,14 +601,14 @@ export function pgBudgetStore(pool: Pool) {
         await insertEvent(client, {
           accountId: taskRow.account_id, reservationId: current.reservationId, jiraKey: input.run.jiraKey,
           run: input.run.run, stepNumber: input.stepNumber, type: 'reservation', amountMicros: reservedCostMicros,
-          detail: { step: input.step },
+          detail: { step: input.step, billingMode, periodMonth: activePeriod },
         });
         for (const warning of warnings) {
           await insertEvent(client, {
             accountId: warning.accountId, reservationId: current.reservationId, jiraKey: input.run.jiraKey,
             run: input.run.run, stepNumber: input.stepNumber, type: 'warning', amountMicros: reservedCostMicros,
             detail: { step: input.step, scope: warning.scope, committedMicros: warning.committedMicros,
-              effectiveCeilingMicros: warning.effectiveCeilingMicros },
+              effectiveCeilingMicros: warning.effectiveCeilingMicros, billingMode },
           });
         }
         return { status: 'reserved', duplicate: false, reservation: current, warning: warnings.length > 0, warnings };
@@ -478,6 +621,8 @@ export function pgBudgetStore(pool: Pool) {
       step: Step;
       actualCostMicros: number;
       terminalOutcome: 'succeeded' | 'failed';
+      inputTokens?: number;
+      outputTokens?: number;
     }): Promise<SettleStepResult> {
       const actualCostMicros = micros(input.actualCostMicros, 'actualCostMicros');
       return transact(pool, async (client) => {
@@ -502,31 +647,43 @@ export function pgBudgetStore(pool: Pool) {
 
         const settled = await client.query<ReservationRow>(
           `UPDATE step_budget_reservations
-           SET actual_cost_micros = $4, status = 'settled', terminal_outcome = $5, settled_at = clock_timestamp()
+           SET actual_cost_micros = $4,
+               status = 'settled',
+               terminal_outcome = $5,
+               settled_at = clock_timestamp(),
+               input_tokens = COALESCE($6, input_tokens),
+               output_tokens = COALESCE($7, output_tokens)
            WHERE jira_key = $1 AND run = $2 AND step_number = $3
            RETURNING *`,
-          [input.run.jiraKey, input.run.run, input.stepNumber, actualCostMicros, input.terminalOutcome],
+          [input.run.jiraKey, input.run.run, input.stepNumber, actualCostMicros, input.terminalOutcome,
+            input.inputTokens ?? null, input.outputTokens ?? null],
         );
+        const subscriptionDelta = row.billing_mode === 'subscription' ? actualCostMicros : 0;
+        const apiDelta = row.billing_mode === 'api' ? actualCostMicros : 0;
         for (const accountRow of chain) {
           await client.query(
             `UPDATE budget_accounts
-             SET reserved_micros = reserved_micros - $2, spent_micros = spent_micros + $3
+             SET reserved_micros = GREATEST(0, reserved_micros - $2),
+                 spent_micros = spent_micros + $3,
+                 subscription_spent_micros = subscription_spent_micros + $4,
+                 api_spent_micros = api_spent_micros + $5,
+                 peak_committed_micros = GREATEST(peak_committed_micros, GREATEST(0, reserved_micros - $2) + spent_micros + $3)
              WHERE account_id = $1`,
-            [accountRow.account_id, reserved, actualCostMicros],
+            [accountRow.account_id, reserved, actualCostMicros, subscriptionDelta, apiDelta],
           );
         }
         const current = reservation(settled.rows[0]);
         await insertEvent(client, {
           accountId: taskAccount, reservationId: current.reservationId, jiraKey: input.run.jiraKey,
           run: input.run.run, stepNumber: input.stepNumber, type: 'settlement', amountMicros: actualCostMicros,
-          detail: { step: input.step, terminalOutcome: input.terminalOutcome, estimatedCostMicros: estimate,
-            reservedCostMicros: reserved, releasedCostMicros: release },
+          detail: { step: input.step, terminalOutcome: input.terminalOutcome, billingMode: current.billingMode,
+            estimatedCostMicros: estimate, reservedCostMicros: reserved, releasedCostMicros: release },
         });
         if (release > 0) {
           await insertEvent(client, {
             accountId: taskAccount, reservationId: current.reservationId, jiraKey: input.run.jiraKey,
             run: input.run.run, stepNumber: input.stepNumber, type: 'release', amountMicros: release,
-            detail: { step: input.step, terminalOutcome: input.terminalOutcome },
+            detail: { step: input.step, terminalOutcome: input.terminalOutcome, billingMode: current.billingMode },
           });
         }
         return {

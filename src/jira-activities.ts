@@ -1,7 +1,8 @@
 import { ApplicationFailure } from '@temporalio/activity';
-import type { RunIdentity } from './contracts';
+import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import type { JiraRunStore } from './jira-runs';
 import { agentTaskIntakeEligible } from './agent-task-proposals';
+import { extractJiraTaskInput, isValidJiraPilotBaseUrl } from './jira-task-input';
 
 interface JiraConfig {
   runField: string;
@@ -15,6 +16,7 @@ interface JiraPilot {
   baseUrl: string;
   projectKey: string;
   cloudId?: string | null;
+  task?: SimulatedTaskInput;
 }
 
 interface Issue {
@@ -47,7 +49,7 @@ function readyPilot(value: unknown): JiraPilot | null {
   const validCloudId = jira?.cloudId === undefined || jira.cloudId === null
     || (typeof jira.cloudId === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(jira.cloudId));
   return record?.version === 1 && record.readiness?.canAcceptWork === true && jira && validCloudId
-    && typeof jira.baseUrl === 'string' && /^https:\/\/[a-z0-9-]+\.atlassian\.net$/i.test(jira.baseUrl)
+    && typeof jira.baseUrl === 'string' && isValidJiraPilotBaseUrl(jira.baseUrl)
     && typeof jira.projectKey === 'string' && /^[A-Z][A-Z0-9_]+$/.test(jira.projectKey) ? jira : null;
 }
 
@@ -118,7 +120,7 @@ export function createJiraActivities(
 
   type IssueApi = ReturnType<typeof issueApi>;
   const readIssue = (jira: IssueApi) =>
-    jira<Issue | null>(`?fields=project,status,labels,${config.runField},${config.stepField}`, 'GET', undefined, true);
+    jira<Issue | null>(`?fields=project,status,labels,summary,description,${config.runField},${config.stepField}`, 'GET', undefined, true);
 
   async function upsertComment(jira: IssueApi, run: RunIdentity, outputUrl: string) {
     const properties = [{ key: commentProperty, value: { workflowId: run.workflowId } }];
@@ -169,7 +171,8 @@ export function createJiraActivities(
           || !agentTaskIntakeEligible({ status: issue?.fields?.status?.name ?? '', labels })) {
           return null;
         }
-        return await store.claim(run) ? pilot : null;
+        const task = extractJiraTaskInput(issue);
+        return await store.claim(run) ? (task ? { ...pilot, task } : pilot) : null;
       } catch (error) {
         jiraFailure(error);
       }

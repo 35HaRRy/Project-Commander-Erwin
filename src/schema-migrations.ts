@@ -75,6 +75,28 @@ export const legacyMigrationMarkers: Readonly<Record<string, string>> = {
   '020-subagent-execution.sql': all(relation('subagent_execution_runs'), relation('subagent_child_runs')),
   '021-merge-queue.sql': relation('merge_queue_runs'),
   '022-agent-task-proposals.sql': relation('agent_task_proposals'),
+  '023-serialized-merge.sql': all(
+    relation('serialized_merge_lanes'), relation('serialized_merge_runs'), index('serialized_merge_lane_waiting_order'),
+  ),
+  '024-post-merge.sql': all(relation('post_merge_runs'), relation('human_decision_requests')),
+  '026-shared-budgets.sql': all(
+    column('budget_accounts', 'initial_ceiling_micros'),
+    relation('budget_monthly_resets'), relation('budget_period_usage_snapshots'),
+    index('step_budget_reservations_task_period'),
+  ),
+  '027-provider-capacity.sql': all(
+    relation('provider_capacity_policies'), relation('provider_capacity_steps'),
+    relation('provider_capacity_notifications'), relation('provider_pace_resets'),
+  ),
+  '029-retro-memory-proposals.sql': all(relation('retro_runs'), relation('memory_proposal_events')),
+  '030-provider-routing.sql': all(
+    relation('provider_routing_models'), relation('provider_routing_health'),
+    relation('provider_routing_sessions'), relation('provider_routing_interventions'),
+  ),
+  '031-memory-consolidation.sql': all(
+    relation('memory_consolidation_runs'), relation('memory_entries'), relation('run_memory_context_pins'),
+  ),
+  '032-deployments.sql': all(relation('deployment_runs'), index('deployment_runs_interventions_idx')),
 };
 
 export function migrationChecksum(contents: Buffer | string): string {

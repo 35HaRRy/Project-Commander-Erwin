@@ -13,7 +13,7 @@ interface WebhookOptions {
   secret: string;
   runField: string;
   routeRun: (run: RunKey) => Promise<void>;
-  recordStatus?: (jiraKey: string, status: JiraTaskStatus, occurredAt?: Date) => Promise<void>;
+  recordStatus?: (jiraKey: string, status: JiraTaskStatus, occurredAt: Date | undefined, transitionedTo: JiraTaskStatus | null) => Promise<void>;
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -50,7 +50,12 @@ export const registerJiraWebhook: FastifyPluginAsync<WebhookOptions> = async (ap
       return reply.code(401).send();
     }
 
-    let event: { webhookEvent?: unknown; timestamp?: unknown; issue?: { key?: unknown; fields?: Record<string, unknown> } } | null;
+    let event: {
+      webhookEvent?: unknown;
+      timestamp?: unknown;
+      issue?: { key?: unknown; fields?: Record<string, unknown> };
+      changelog?: { items?: unknown };
+    } | null;
     try {
       event = JSON.parse(request.body.toString('utf8'));
     } catch {
@@ -66,7 +71,11 @@ export const registerJiraWebhook: FastifyPluginAsync<WebhookOptions> = async (ap
     const status = jiraSchedulerStatus(event.issue?.fields?.status);
     const eventDate = typeof event.timestamp === 'number' ? new Date(event.timestamp) : null;
     const occurredAt = eventDate && Number.isFinite(eventDate.getTime()) ? eventDate : undefined;
-    if (status && options.recordStatus) await options.recordStatus(jiraKey, status, occurredAt);
+    const statusChanged = object(event?.changelog) && Array.isArray(event.changelog.items)
+      && event.changelog.items.some((item) => object(item) && item.field === 'status');
+    const transitionedTo = status === 'ready'
+      && (event.webhookEvent === 'jira:issue_created' || statusChanged) ? 'ready' : null;
+    if (status && options.recordStatus) await options.recordStatus(jiraKey, status, occurredAt, transitionedTo);
     const run = event.issue?.fields?.[options.runField];
     if (!isRunNumber(run)) {
       return reply.code(204).send();

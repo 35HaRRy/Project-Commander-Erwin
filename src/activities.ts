@@ -3,7 +3,7 @@ import type { AgentProvider } from './acp-validation';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, SimulationBudget, Step } from './contracts';
 import { recordCancellationOutcome, recordOutcome, recordStart, recordUnstartedFailure } from './events';
-import type { DecisionOutcome } from './human-decision';
+import type { DecisionOutcome, DecisionRequest } from './human-decision';
 import { BudgetInputError, costForStep, reservationCostForStep } from './budget';
 import { pgBudgetStore } from './budget-store';
 import { TriageRoutingError } from './triage';
@@ -14,6 +14,8 @@ import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, claudePlanner
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
 import { createPrApprovalActivities } from './pr-approval-activities';
+import { createRetroMemoryActivities } from './retro-memory-activities';
+import { createMemoryConsolidationActivities } from './memory-consolidation-activities';
 import { createMergeQueueActivities } from './merge-queue-activities';
 import {
   PlannerCancelledError,
@@ -41,6 +43,9 @@ import {
   pgAgentTaskProposalStore,
   processAgentTaskProposals as processAgentTaskProposalRecords,
 } from './agent-task-proposals';
+import { createPostMergeActivities, type PostMergeActivityConfig } from './post-merge-activities';
+import { createDeploymentActivities } from './deployment-activities';
+import type { DeploymentActivityConfig } from './deployment-config';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -112,6 +117,8 @@ export function createActivities(
   implementationConfig: ImplementationActivityConfig = {},
   testWriterConfig: TestWriterActivityConfig = {},
   agentTaskProposalConfig: AgentTaskProposalActivityConfig = {},
+  postMergeConfig: PostMergeActivityConfig = {},
+  deploymentConfig: DeploymentActivityConfig = {},
 ) {
   const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
   const budgetStore = pgBudgetStore(pool);
@@ -120,6 +127,7 @@ export function createActivities(
   const implementationStore = pgImplementationStore(pool);
   const subagentExecutionStore = pgSubagentExecutionStore(pool);
   const mergeQueueActivities = createMergeQueueActivities(pool, implementationConfig);
+  const memoryConsolidationActivities = createMemoryConsolidationActivities(pool);
   return {
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
@@ -130,12 +138,17 @@ export function createActivities(
     async pinRunAssignments(run: RunIdentity, task?: SimulatedTaskInput) {
       try {
         await pinRunAgentAssignments(pool, { jiraKey: run.jiraKey, run: run.run, task });
+        await memoryConsolidationActivities.pinRunMemoryContext(run);
       } catch (error) {
         if (error instanceof AgentAssignmentValidationError) {
           throw ApplicationFailure.nonRetryable(error.message, 'AgentAssignmentInvalid');
         }
         throw error;
       }
+    },
+    async recordJiraIntakeStep(run: RunIdentity, detail: string) {
+      await recordStart(pool, run, 1, 'intake', false);
+      await recordOutcome(pool, run, 1, 'succeeded', detail, false);
     },
     async cleanupCancelledRun(
       run: RunIdentity,
@@ -214,7 +227,7 @@ export function createActivities(
       await recordStart(pool, run, index, 'plan');
       const activity = currentActivityContext();
       const cancellationSignal = activity?.cancellationSignal;
-      const standards = clarity.assessment.standards;
+      const baseStandards = clarity.assessment.standards;
       const resolution: ClarityResolution = {
         action: clarity.decision?.action === 'grill' || clarity.decision?.action === 'start-as-is'
           ? clarity.decision.action
@@ -238,6 +251,18 @@ export function createActivities(
           throw ApplicationFailure.nonRetryable(detail, 'PlannerProviderNotPermitted');
         }
       }
+      const pinnedMemory = await memoryConsolidationActivities.readRunMemoryContextPin(run);
+      const memoryInstructions = pinnedMemory && pinnedMemory.effectiveEntries.length > 0
+        ? pinnedMemory.effectiveEntries.map(
+          (entry) => `[${entry.scope}/${entry.changeKind} ${entry.targetPath} v${entry.version}] ${entry.title}: ${entry.lesson}`,
+        )
+        : [];
+      const standards = memoryInstructions.length > 0
+        ? {
+          ...baseStandards,
+          plannerInstructions: [...baseStandards.plannerInstructions, ...memoryInstructions],
+        }
+        : baseStandards;
       const stored = await planStore.readPlan(run);
       if (stored) {
         if (stored.plannerMode === 'acp' && plannerConfig.cwd) {
@@ -385,6 +410,7 @@ export function createActivities(
               pullRequest: latest?.pullRequest ?? null,
             });
           },
+          ...(implementationConfig.verificationRunner ? { verificationRunner: implementationConfig.verificationRunner } : {}),
         });
         if (result.status === 'succeeded') {
           await cancellationStore.registerRunArtifact(run, 'branch', result.branch, { commitSha: result.commitSha });
@@ -463,10 +489,13 @@ export function createActivities(
       await recordOutcome(pool, run, index, approval?.action === 'reject' ? 'rejected' : 'succeeded', detail);
     },
     async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget) {
+      const configuredStep = budget?.steps?.find((item) => item.step === step);
       return runBudgetActivity(() => budgetStore.reserveStep({
         run, stepNumber: index, step, budget,
         estimatedCostMicros: costForStep(budget, step, 'estimate'),
         reservedCostMicros: reservationCostForStep(budget, step),
+        billingMode: configuredStep?.billingMode ?? budget?.billingMode,
+        stepCeilingMicros: budget?.stepCeilingMicros,
       }));
     },
     async settleStepBudget(
@@ -502,6 +531,20 @@ export function createActivities(
     },
     async finishScheduledRun(run: RunIdentity, leaseToken: string, outcome: SchedulerTerminalOutcome, reason?: string) {
       await pgTaskSchedulerStore(pool).finishLease(run, leaseToken, outcome, reason);
+    },
+    async recordHumanDecisionRequest(run: RunIdentity, request: DecisionRequest) {
+      const decisionRound = request.decisionRound ?? 1;
+      if (!request.gate.trim() || request.gate.length > 100 || !request.revision.trim() || request.revision.length > 300
+        || !Number.isInteger(decisionRound) || decisionRound < 1) {
+        throw ApplicationFailure.nonRetryable('Human decision request evidence is invalid', 'HumanDecisionRequestInvalid');
+      }
+      await pool.query(
+        `INSERT INTO human_decision_requests
+         (jira_key, run, execution_id, gate, revision, decision_round)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT DO NOTHING`,
+        [run.jiraKey, run.run, run.executionId, request.gate, request.revision, decisionRound],
+      );
     },
     async startSimulatedDecision(run: RunIdentity, index: number) {
       await recordStart(pool, run, index, 'human-approval');
@@ -611,5 +654,19 @@ export function createActivities(
     ...createPrApprovalActivities(pool, implementationConfig),
     ...createIndependentReviewActivities(pool, implementationConfig),
     ...createSubagentExecutionActivities(pool),
+    ...createPostMergeActivities(pool, {
+      github: implementationConfig.github,
+      evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
+      ...postMergeConfig,
+    }),
+    ...createDeploymentActivities(pool, {
+      github: implementationConfig.github,
+      evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
+      readPilot: postMergeConfig.readPilot,
+      ...deploymentConfig,
+    }),
+    ...createRetroMemoryActivities(pool),
+    consolidateMemoryOnTaskClose: memoryConsolidationActivities.consolidateMemoryOnTaskClose,
+    pinRunMemoryContext: memoryConsolidationActivities.pinRunMemoryContext,
   };
 }

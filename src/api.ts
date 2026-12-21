@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
 } from '@temporalio/client';
@@ -12,6 +13,9 @@ import { findJiraExecution } from './jira-runs';
 import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
 import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, slackUserId } from './slack-decision';
 import { pgBudgetStore } from './budget-store';
+import { registerSharedBudgetApi } from './shared-budget-api';
+import { registerProviderCapacityApi } from './provider-capacity-api';
+import { registerProviderRoutingApi } from './provider-routing-api';
 import { pgPrApprovalStore } from './pr-approval-store';
 import { pgMergeQueueStore } from './merge-queue-store';
 import { pgTriageStore } from './triage-store';
@@ -31,6 +35,12 @@ import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import { registerAgentAssignments } from './agent-assignment-api';
 import { validateRunAgentAssignments } from './agent-assignment-store';
+import { pgPostMergeStore } from './post-merge-store';
+import { registerPostMergeApi } from './post-merge-api';
+import { pgDeploymentStore } from './deployment-store';
+import { registerDeploymentApi } from './deployment-api';
+import { registerRetroMemoryApi } from './retro-memory-api';
+import { registerMemoryConsolidationApi } from './memory-consolidation-api';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -120,6 +130,9 @@ const budgetSchema = {
     projectAccountId: budgetAccountId,
     projectCeilingMicros: microUsd,
     taskCeilingMicros: microUsd,
+    stepCeilingMicros: microUsd,
+    bufferPercent: { type: 'integer', minimum: 10, maximum: 15 },
+    billingMode: { type: 'string', enum: ['subscription', 'api'] },
     price: {
       type: 'object',
       required: ['inputMicrosPerMillionTokens', 'outputMicrosPerMillionTokens'],
@@ -142,6 +155,7 @@ const budgetSchema = {
           estimatedOutputTokens: tokenCount,
           actualInputTokens: tokenCount,
           actualOutputTokens: tokenCount,
+          billingMode: { type: 'string', enum: ['subscription', 'api'] },
         },
       },
     },
@@ -213,6 +227,13 @@ async function main() {
   const agentTaskProposalStore = pgAgentTaskProposalStore(pool);
   const taskSchedulerStore = pgTaskSchedulerStore(pool);
   await app.register(registerAgentAssignments, { pool });
+  await app.register(registerPostMergeApi, { store: pgPostMergeStore(pool) });
+  await app.register(registerDeploymentApi, { store: pgDeploymentStore(pool) });
+  await app.register(registerRetroMemoryApi, { pool });
+  await app.register(registerMemoryConsolidationApi, { pool });
+
+  const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
+  const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
 
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
@@ -222,8 +243,8 @@ async function main() {
     await app.register(registerJiraWebhook, {
       secret: JIRA_WEBHOOK_SECRET,
       runField: JIRA_RUN_FIELD,
-      async recordStatus(jiraKey, status, occurredAt) {
-        await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook', occurredAt);
+      async recordStatus(jiraKey, status, occurredAt, transitionedTo) {
+        await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook', occurredAt, transitionedTo);
       },
       async routeRun(input) {
         if (await findJiraExecution(pool, input)) return;
@@ -233,7 +254,9 @@ async function main() {
         await cancellationStore.registerLeadDispatch({ jiraKey: input.jiraKey, run: input.run, workflowId });
         try {
           await temporal.workflow.signalWithStart<typeof jiraLead>('jiraLead', {
-            args: [input],
+            args: SLACK_SUPERVISOR_ID || decisionEvidenceBaseUrl
+              ? [input, SLACK_SUPERVISOR_ID, decisionEvidenceBaseUrl]
+              : [input],
             taskQueue,
             workflowId,
             workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
@@ -245,9 +268,6 @@ async function main() {
       },
     });
   }
-
-  const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
-  const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
   const taskSchedulerDispatch = createTaskSchedulerDispatcher({
     temporal,
     cancellationStore,
@@ -285,8 +305,16 @@ async function main() {
     const workflowId = recorded.rows[0]?.workflow_id ?? workflowIdFor(input);
     const handle = temporal.workflow.getHandle(workflowId, input.executionId);
     try {
-      return await connection.withDeadline(Date.now() + 2000,
+      const deadline = Date.now() + 2000;
+      const retryUntil = Math.min(Date.now() + 750, deadline);
+      let result = await connection.withDeadline(deadline,
         () => handle.executeUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName, { args: [input] }));
+      while (result.status === 'stale' && !result.current && Date.now() + 75 < retryUntil) {
+        await delay(75);
+        result = await connection.withDeadline(deadline,
+          () => handle.executeUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName, { args: [input] }));
+      }
+      return result;
     } catch (error) {
       if (!(error instanceof WorkflowNotFoundError)) throw error;
       const current = await readHumanDecision(input);
@@ -302,6 +330,9 @@ async function main() {
     decisionToken: randomBytes(32).toString('base64url'),
     ...(SLACK_SUPERVISOR_ID ? { supervisor: SLACK_SUPERVISOR_ID } : {}),
   });
+  await registerSharedBudgetApi(app, { pool });
+  await registerProviderCapacityApi(app, { pool });
+  await registerProviderRoutingApi(app, { pool });
   await registerDashboardStatic(app);
   if (SLACK_SIGNING_SECRET || SLACK_TEAM_ID || SLACK_SUPERVISOR_ID) {
     if (!SLACK_SIGNING_SECRET || !SLACK_TEAM_ID || !slackTeamId.test(SLACK_TEAM_ID)
@@ -323,12 +354,30 @@ async function main() {
       pool.query('SELECT 1 FROM triage_decisions LIMIT 0'),
       pool.query('SELECT 1 FROM task_plans LIMIT 0'),
       pool.query('SELECT 1 FROM budget_accounts LIMIT 0'),
+      pool.query('SELECT 1 FROM budget_monthly_resets LIMIT 0'),
+      pool.query('SELECT 1 FROM budget_period_usage_snapshots LIMIT 0'),
+      pool.query('SELECT 1 FROM provider_capacity_policies LIMIT 0'),
+      pool.query('SELECT 1 FROM provider_capacity_steps LIMIT 0'),
+      pool.query('SELECT 1 FROM provider_capacity_notifications LIMIT 0'),
+      pool.query('SELECT 1 FROM provider_pace_resets LIMIT 0'),
       pool.query('SELECT 1 FROM run_cancellations LIMIT 0'),
       pool.query('SELECT 1 FROM run_artifacts LIMIT 0'),
       pool.query('SELECT 1 FROM lead_dispatches LIMIT 0'),
       pool.query('SELECT 1 FROM control_actions LIMIT 0'),
       pool.query('SELECT 1 FROM pr_approval_runs LIMIT 0'),
       pool.query('SELECT 1 FROM merge_queue_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM serialized_merge_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM post_merge_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM deployment_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM retro_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM memory_proposal_events LIMIT 0'),
+      pool.query('SELECT 1 FROM memory_consolidation_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM memory_entries LIMIT 0'),
+      pool.query('SELECT 1 FROM memory_entry_revisions LIMIT 0'),
+      pool.query('SELECT 1 FROM memory_consolidation_pr_batches LIMIT 0'),
+      pool.query('SELECT 1 FROM memory_consolidation_conflicts LIMIT 0'),
+      pool.query('SELECT 1 FROM run_memory_context_pins LIMIT 0'),
+      pool.query('SELECT 1 FROM human_decision_requests LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),
       pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),

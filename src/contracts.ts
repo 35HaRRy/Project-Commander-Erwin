@@ -73,6 +73,7 @@ export interface StepBudgetUsage {
   estimatedOutputTokens: number;
   actualInputTokens?: number;
   actualOutputTokens?: number;
+  billingMode?: 'subscription' | 'api';
 }
 
 export interface SimulationBudget {
@@ -81,6 +82,9 @@ export interface SimulationBudget {
   projectAccountId?: string;
   projectCeilingMicros?: number;
   taskCeilingMicros?: number;
+  stepCeilingMicros?: number;
+  bufferPercent?: number;
+  billingMode?: 'subscription' | 'api';
   price?: TokenPrice;
   steps?: StepBudgetUsage[];
   approvalEvidenceUrl?: string;

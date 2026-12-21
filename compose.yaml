@@ -91,6 +91,10 @@ services:
       N8N_DECISION_TOKEN: ${N8N_DECISION_TOKEN:-}
       GH_TOKEN: ${GH_TOKEN:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      DEPLOY_PROVIDER_URL: ${DEPLOY_PROVIDER_URL:-}
+      DEPLOY_SMOKE_URL: ${DEPLOY_SMOKE_URL:-}
+      DEPLOY_ROLLBACK_URL: ${DEPLOY_ROLLBACK_URL:-}
+      DEPLOY_PROVIDER_TOKEN: ${DEPLOY_PROVIDER_TOKEN:-}
     depends_on:
       migrate:
         condition: service_completed_successfully

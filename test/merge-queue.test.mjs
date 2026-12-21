@@ -8,6 +8,7 @@ const followupHeadSha = 'cccccccccccccccccccccccccccccccccccccccc';
 const baseSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const mergeCommitSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const mergeGroupSha = 'dddddddddddddddddddddddddddddddddddddddd';
+const combinedSerializedHeadSha = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 const target = {
   number: 42,
   url: 'https://github.example.test/example/project/pull/42',
@@ -225,6 +226,7 @@ test('conflict recovery goes through implementation, CI, independent review and 
   const { mergeConflictHandoff, runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
   const order = [];
   const mergeRevisions = [];
+  const serializedHandoff = 'serialized conflict handoff requiring implementation, CI, independent review and renewed human approval';
   const result = await runNativeMergeQueueLoop({
     target,
     approvedRevision: headSha,
@@ -232,12 +234,12 @@ test('conflict recovery goes through implementation, CI, independent review and 
       mergeRevisions.push(revision);
       order.push(`merge:${revision.slice(0, 4)}`);
       return revision === headSha
-        ? { status: 'conflict', detail: 'The merge group cannot be combined with main', entry: entry({ state: 'UNMERGEABLE' }) }
+        ? { status: 'conflict', detail: 'The merge group cannot be combined with main', entry: entry({ state: 'UNMERGEABLE' }), handoff: serializedHandoff }
         : { status: 'merged', detail: 'merged', mergeCommitSha };
     },
     correctConflict: async (request) => {
       order.push(`implement:${request.round}`);
-      assert.match(request.handoff, /same branch\/PR/i);
+      assert.equal(request.handoff, serializedHandoff);
       assert.match(request.handoff, /CI/i);
       assert.match(request.handoff, /independent review/i);
       assert.match(request.handoff, /renewed human approval/i);
@@ -269,6 +271,59 @@ test('conflict recovery goes through implementation, CI, independent review and 
   assert.match(handoff, /do not create a replacement Task or PR/i);
 });
 
+test('a protection block after conflict correction exposes the renewed revision for resume', async () => {
+  const { runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
+  const result = await runNativeMergeQueueLoop({
+    target,
+    approvedRevision: headSha,
+    mergeApprovedRevision: async ({ revision }) => (revision === headSha
+      ? { status: 'conflict', detail: 'conflict' }
+      : { status: 'blocked', detail: 'required protection is unavailable', protectionBlocked: true }),
+    correctConflict: async () => ({ status: 'corrected', headSha: correctedHeadSha, detail: 'corrected' }),
+    verifyAndReview: async () => ({ status: 'approved', detail: 'approved evidence' }),
+    renewApproval: async () => ({ status: 'approved', approvedRevision: followupHeadSha, approvedBy: 'U123456', detail: 'renewed' }),
+  });
+
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.protectionBlocked, true);
+  assert.equal(result.approvedRevision, followupHeadSha);
+});
+
+test('resuming a protection-blocked loop preserves already consumed correction rounds', async () => {
+  const { runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
+  const first = await runNativeMergeQueueLoop({
+    target,
+    approvedRevision: headSha,
+    mergeApprovedRevision: async ({ revision }) => (revision === headSha
+      ? { status: 'conflict', detail: 'conflict' }
+      : { status: 'blocked', detail: 'protection unavailable', protectionBlocked: true }),
+    correctConflict: async () => ({ status: 'corrected', headSha: correctedHeadSha, detail: 'corrected' }),
+    verifyAndReview: async () => ({ status: 'approved', detail: 'approved evidence' }),
+    renewApproval: async () => ({ status: 'approved', approvedRevision: followupHeadSha, approvedBy: 'U123456', detail: 'renewed' }),
+    maxConflictRounds: 2,
+  });
+  assert.equal(first.conflictRounds, 1);
+
+  let corrections = 0;
+  const resumed = await runNativeMergeQueueLoop({
+    target,
+    approvedRevision: followupHeadSha,
+    initialConflictRound: first.conflictRounds,
+    mergeApprovedRevision: async () => ({ status: 'conflict', detail: 'still conflicting' }),
+    correctConflict: async () => {
+      corrections += 1;
+      return { status: 'corrected', headSha: correctedHeadSha, detail: 'corrected' };
+    },
+    verifyAndReview: async () => ({ status: 'approved', detail: 'approved evidence' }),
+    renewApproval: async () => ({ status: 'approved', approvedRevision: correctedHeadSha, approvedBy: 'U123456', detail: 'renewed' }),
+    maxConflictRounds: 2,
+  });
+
+  assert.equal(resumed.status, 'blocked');
+  assert.equal(corrections, 1);
+  assert.equal(resumed.conflictRounds, 2);
+});
+
 test('conflict recovery stops when renewed approval rejects the correction and bounds repeated conflicts', async () => {
   const { runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
   let mergeCalls = 0;
@@ -283,7 +338,8 @@ test('conflict recovery stops when renewed approval rejects the correction and b
     verifyAndReview: async () => ({ status: 'approved', detail: 'approved evidence' }),
     renewApproval: async () => ({ status: 'rejected', detail: 'supervisor rejected the correction' }),
   });
-  assert.deepEqual(rejected, { status: 'rejected', detail: 'supervisor rejected the correction' });
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(rejected.detail, 'supervisor rejected the correction');
   assert.equal(mergeCalls, 1);
 
   let corrections = 0;
@@ -357,6 +413,7 @@ test('the merge activity prioritizes unsupported and service classifications ove
     async inspectTarget() {
       const inspection = nativeInspection();
       inspection.path = null;
+      inspection.protection.protected = false;
       inspection.issues = [
         { code: 'branch-unprotected', category: 'configuration', detail: 'branch is not protected' },
         { code: 'merge-queue-unsupported', category: 'unsupported', detail: 'merge queue is unavailable for this repository' },
@@ -368,9 +425,11 @@ test('the merge activity prioritizes unsupported and service classifications ove
   };
   const unsupportedHarness = await mergeActivityHarness(t, unsupportedProvider);
   const unsupported = await unsupportedHarness.activities.mergeNativeApprovedPr(run, 9);
-  assert.equal(unsupported.status, 'unsupported');
+  assert.equal(unsupported.status, 'blocked');
+  assert.match(unsupported.detail, /protections are unavailable|not protected/);
   await unsupportedHarness.activities.finishNativeMergeQueue(run, 9, 'failed', unsupported.detail);
-  assert.equal((await unsupportedHarness.mergeQueueStore.read(run)).status, 'blocked');
+  assert.equal(await unsupportedHarness.mergeQueueStore.read(run), null);
+  assert.equal((await unsupportedHarness.serializedMergeStore.read(run)).status, 'blocked');
 
   const serviceProvider = {
     ...unsupportedProvider,
@@ -390,6 +449,61 @@ test('the merge activity prioritizes unsupported and service classifications ove
     /Temporary GitHub Merge Queue outcome requires retry/,
   );
   assert.equal((await serviceHarness.mergeQueueStore.read(run)).status, 'failed');
+  assert.equal(await serviceHarness.serializedMergeStore.read(run), null);
+});
+
+test('a confirmed unsupported merge queue uses the serialized fallback instead of direct native queueing', async (t) => {
+  const unsupportedProvider = {
+    async inspectTarget() {
+      const inspection = nativeInspection();
+      inspection.path = null;
+      inspection.eligibility = 'ineligible';
+      inspection.protection.mergeQueueConfigured = false;
+      inspection.issues = [{ code: 'merge-queue-unsupported', category: 'unsupported', detail: 'merge queue is unavailable for this repository' }];
+      return inspection;
+    },
+    async readPullRequest() { return snapshot(); },
+    async enqueuePullRequest() { throw new Error('native queue must not be used for an unsupported repository'); },
+  };
+  const state = { merged: false };
+  const calls = { updateBranch: 0, merge: [], checks: [] };
+  const serializedProvider = {
+    async inspectTarget() { return unsupportedProvider.inspectTarget(); },
+    async readPullRequest() {
+      return {
+        pullRequest: {
+          number: target.number,
+          state: state.merged ? 'MERGED' : 'OPEN',
+          merged: state.merged,
+          mergedAt: state.merged ? '2026-12-16T00:05:00.000Z' : null,
+          mergeCommitSha: state.merged ? mergeCommitSha : null,
+          headSha,
+          baseSha: baseSha,
+          baseBranch: target.baseBranch ?? 'main',
+        },
+      };
+    },
+    async readTargetBranch() { return { name: 'main', sha: baseSha, protected: true }; },
+    async readCommitParents() { return []; },
+    async mergeTargetIntoPullRequestBranch() { calls.updateBranch += 1; return { status: 'up-to-date' }; },
+    async listChecks(head) {
+      calls.checks.push(head);
+      return [{ name: 'test', appId: 1, headSha: head, status: 'completed', conclusion: 'success', detail: 'passed' }];
+    },
+    async mergePullRequest(input) {
+      calls.merge.push(input.headSha);
+      state.merged = true;
+      return { status: 'merged', mergeCommitSha };
+    },
+  };
+  const harness = await mergeActivityHarness(t, unsupportedProvider, approvalRecord(), serializedProvider);
+  const result = await harness.activities.mergeNativeApprovedPr(run, 9);
+
+  assert.equal(result.status, 'merged');
+  assert.deepEqual(calls.merge, [headSha]);
+  assert.deepEqual(calls.checks, [headSha]);
+  assert.equal(await harness.mergeQueueStore.read(run), null);
+  assert.equal((await harness.serializedMergeStore.read(run)).status, 'merged');
 });
 
 test('enqueuePullRequest pins the approved head and never calls a direct merge endpoint', async () => {
@@ -494,24 +608,38 @@ function mergeQueueTestHarness({ snapshots, enqueueError = null } = {}) {
   return { calls, provider };
 }
 
-async function mergeActivityHarness(t, provider, approval = approvalRecord()) {
+async function mergeActivityHarness(t, provider, approval = approvalRecord(), serializedOverride = null) {
   const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
   const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
   const approvalStore = inMemoryPrApprovalStore();
   await approvalStore.save(run, approval);
   const mergeQueueStore = inMemoryMergeQueueStore();
+  const { inMemorySerializedMergeStore } = await import('../dist/serialized-merge-store.js');
+  const serializedMergeStore = inMemorySerializedMergeStore();
+  const defaultSerializedProvider = {
+    async inspectTarget() { throw new Error('serialized inspection should be reused'); },
+    async readPullRequest() { throw new Error('serialized provider was not configured for this test'); },
+    async readTargetBranch() { throw new Error('serialized provider was not configured for this test'); },
+    async readCommitParents() { return []; },
+    async mergeTargetIntoPullRequestBranch() { throw new Error('serialized provider was not configured for this test'); },
+    async listChecks() { return []; },
+    async mergePullRequest() { throw new Error('serialized provider was not configured for this test'); },
+  };
+  const serializedProvider = serializedOverride ?? defaultSerializedProvider;
   const activities = createMergeQueueActivities(null, {
     github: githubConfig,
   }, {
     provider,
+    serializedProvider,
     approvalStore,
     mergeQueueStore,
+    serializedMergeStore,
     sleep: async () => {},
     maxPolls: 8,
   });
   t.after(() => activities.close?.());
-  return { activities, mergeQueueStore };
+  return { activities, mergeQueueStore, serializedMergeStore };
 }
 
 test('the merge activity verifies and records the retargeted PR base branch', async (t) => {
@@ -677,8 +805,10 @@ test('conflict correction merges the retargeted PR base branch', async (t) => {
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
   const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
   const { inMemoryImplementationStore } = await import('../dist/implementation-store.js');
+  const { inMemorySerializedMergeStore } = await import('../dist/serialized-merge-store.js');
   const approvalStore = inMemoryPrApprovalStore();
   const mergeQueueStore = inMemoryMergeQueueStore();
+  const serializedMergeStore = inMemorySerializedMergeStore();
   const implementationStore = inMemoryImplementationStore();
   await implementationStore.save(run, {
     status: 'succeeded',
@@ -713,6 +843,7 @@ test('conflict correction merges the retargeted PR base branch', async (t) => {
     provider: mergeQueueTestHarness({ snapshots: [() => snapshot()] }).provider,
     approvalStore,
     mergeQueueStore,
+    serializedMergeStore,
     implementationStore,
     resolveImplementer: async () => ({
       role: 'implementer',
@@ -758,6 +889,35 @@ test('conflict correction merges the retargeted PR base branch', async (t) => {
   assert.equal(inputs[0].acp.model, 'claude-sonnet-test');
   assert.equal(inputs[0].acp.modelConfigId, 'model-config-1');
   assert.equal(inputs[0].acp.modelProvider, 'anthropic');
+
+  await serializedMergeStore.enqueue(run, {
+    laneKey: 'example/project#release',
+    repository: 'example/project',
+    targetBranch: 'release',
+    laneStatus: 'released',
+    queuePosition: 1,
+    status: 'conflict',
+    currentRound: 1,
+    target: { ...target, baseBranch: 'release' },
+    protection: nativeInspection().protection,
+    attempts: [],
+    approvedRevision: headSha,
+    approvedBy: 'U123456',
+    targetSha: null,
+    mergeHeadSha: combinedSerializedHeadSha,
+    mergedRevision: null,
+    mergeCommitSha: null,
+    detail: 'combined CI failed',
+  });
+  const serializedCorrection = await activities.correctMergeQueueConflict(
+    run,
+    undefined,
+    { record: { planSha256: 'plan-sha', plan: { subtasks: [{ id: 'DEMO-21-1' }] } } },
+    { round: 1, revision: headSha, detail: 'combined CI failed', handoff: 'correct the combined result' },
+    'medium',
+  );
+  assert.equal(serializedCorrection.status, 'corrected');
+  assert.equal(inputs[1].correctionHeadSha, combinedSerializedHeadSha);
 });
 
 test('Run cancellation dequeues the approved PR and reconciles uncertain dequeue responses', async (t) => {

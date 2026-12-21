@@ -79,7 +79,7 @@ export const registerJiraWebhook: FastifyPluginAsync<WebhookOptions> = async (ap
       return reply.code(hasEdit ? 202 : 204).send();
     }
 
-    if (hasEdit) {
+    if (hasEdit && !edit?.reopened) {
       return reply.code(202).send();
     }
 

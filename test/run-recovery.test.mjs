@@ -307,15 +307,15 @@ test('signed Jira webhook routes description edits, cancellations, reopens, and 
       webhookEvent: 'jira:issue_updated',
       timestamp: 1766000011000,
       user: { emailAddress: 'owner@example.com' },
-      issue: { key: 'PILOT-22', fields: { status: { name: 'Ready', statusCategory: { key: 'new' } }, customfield_10001: 1 } },
+      issue: { key: 'PILOT-22', fields: { status: { name: 'Ready', statusCategory: { key: 'new' } }, customfield_10001: 2 } },
       changelog: { id: 'e-2', items: [{ field: 'status', fromString: 'Done', toString: 'Ready' }] },
     });
     assert.equal(reopenRes.statusCode, 202);
 
     assert.equal(edits.length, 2);
     assert.equal(edits[0].descriptionChanged?.description, 'Updated requirement');
-    assert.equal(edits[1].reopened?.previousRun, 1);
-    assert.equal(routed.length, 0);
+    assert.equal(edits[1].reopened?.previousRun, 2);
+    assert.deepEqual(routed, [{ jiraKey: 'PILOT-22', run: 2 }]);
   } finally {
     await app.close();
   }

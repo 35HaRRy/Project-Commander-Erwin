@@ -427,6 +427,16 @@ function proposalFromRow(row: Record<string, unknown>): MemoryProposalEvent {
   };
 }
 
+export class ConsolidationStaleBaseError extends Error {
+  readonly code = 'stale-base-revision';
+  readonly statusCode = 409;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConsolidationStaleBaseError';
+  }
+}
+
 async function activateChangeInTx(
   client: PoolClient,
   batch: ConsolidationPrBatchRecord,
@@ -438,6 +448,17 @@ async function activateChangeInTx(
     [change.entryId],
   );
   const existing = existingRows[0] ? entryFromRow(existingRows[0]) : null;
+  if (change.existingRevisionId) {
+    if (!existing || existing.currentRevisionId !== change.existingRevisionId) {
+      throw new ConsolidationStaleBaseError(
+        `Memory entry ${change.entryId} changed since batch ${batch.batchId} was planned (expected revision ${change.existingRevisionId}, found ${existing?.currentRevisionId ?? 'none'}).`,
+      );
+    }
+  } else if (existing) {
+    throw new ConsolidationStaleBaseError(
+      `Memory entry ${change.entryId} was already created while batch ${batch.batchId} was pending approval.`,
+    );
+  }
   const nextVersion = existing ? existing.currentVersion + 1 : 1;
   const revisionId = randomUUID();
   const revisionAction: MemoryEntryRevisionRecord['action'] = change.action === 'invalidate'
@@ -536,24 +557,48 @@ async function activateChangeInTx(
 }
 
 export function pgMemoryConsolidationStore(pool: Pool): MemoryConsolidationStore {
+  let processLockChain: Promise<unknown> = Promise.resolve();
+
   return {
     async withSerialLock<T>(fn: () => Promise<T>): Promise<T> {
-      const client = await pool.connect();
+      const previous = processLockChain;
+      let releaseProcessLock!: () => void;
+      processLockChain = new Promise<void>((resolve) => {
+        releaseProcessLock = resolve;
+      });
+      await previous;
       try {
-        await client.query('SELECT pg_advisory_lock($1, $2)', [
-          CONSOLIDATION_ADVISORY_LOCK_KEY_1,
-          CONSOLIDATION_ADVISORY_LOCK_KEY_2,
-        ]);
+        let lockClient: PoolClient | null = null;
         try {
-          return await fn();
+          for (let attempt = 0; attempt < 600; attempt += 1) {
+            const candidate = await pool.connect();
+            const { rows } = await candidate.query<{ locked: boolean }>(
+              'SELECT pg_try_advisory_lock($1, $2) AS locked',
+              [CONSOLIDATION_ADVISORY_LOCK_KEY_1, CONSOLIDATION_ADVISORY_LOCK_KEY_2],
+            );
+            if (rows[0]?.locked) {
+              lockClient = candidate;
+              break;
+            }
+            candidate.release();
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+          if (!lockClient) {
+            throw new Error('Timed out waiting for single-writer memory consolidation lock.');
+          }
+          try {
+            return await fn();
+          } finally {
+            await lockClient.query('SELECT pg_advisory_unlock($1, $2)', [
+              CONSOLIDATION_ADVISORY_LOCK_KEY_1,
+              CONSOLIDATION_ADVISORY_LOCK_KEY_2,
+            ]);
+          }
         } finally {
-          await client.query('SELECT pg_advisory_unlock($1, $2)', [
-            CONSOLIDATION_ADVISORY_LOCK_KEY_1,
-            CONSOLIDATION_ADVISORY_LOCK_KEY_2,
-          ]);
+          lockClient?.release();
         }
       } finally {
-        client.release();
+        releaseProcessLock();
       }
     },
 
@@ -824,19 +869,43 @@ export function pgMemoryConsolidationStore(pool: Pool): MemoryConsolidationStore
     },
 
     async rejectPrBatch(batchId, rejection) {
-      const { rows } = await pool.query<Record<string, unknown>>(
-        `UPDATE memory_consolidation_pr_batches
-         SET status = 'rejected',
-             rejected_by = $2,
-             rejected_at = $3,
-             rejection_reason = $4,
-             updated_at = clock_timestamp()
-         WHERE batch_id = $1 AND status = 'pending-approval'
-         RETURNING *`,
-        [batchId, rejection.rejectedBy, rejection.rejectedAt, rejection.reason],
-      );
-      if (!rows[0]) throw new Error(`Pending PR batch ${batchId} not found.`);
-      return prBatchFromRow(rows[0]);
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const { rows } = await client.query<Record<string, unknown>>(
+          `UPDATE memory_consolidation_pr_batches
+           SET status = 'rejected',
+               rejected_by = $2,
+               rejected_at = $3,
+               rejection_reason = $4,
+               updated_at = clock_timestamp()
+           WHERE batch_id = $1 AND status = 'pending-approval'
+           RETURNING *`,
+          [batchId, rejection.rejectedBy, rejection.rejectedAt, rejection.reason],
+        );
+        if (!rows[0]) throw new Error(`Pending PR batch ${batchId} not found.`);
+        await client.query(
+          `UPDATE memory_consolidation_conflicts
+           SET status = 'open',
+               resolution = NULL,
+               winning_proposal_event_id = NULL,
+               custom_lesson = NULL,
+               resolution_note = NULL,
+               resolved_by = NULL,
+               resolved_at = NULL,
+               resolution_pr_batch_id = NULL,
+               updated_at = clock_timestamp()
+           WHERE resolution_pr_batch_id = $1 AND status = 'resolved'`,
+          [batchId],
+        );
+        await client.query('COMMIT');
+        return prBatchFromRow(rows[0]);
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
     },
 
     async createConflict(input) {
@@ -1127,6 +1196,21 @@ export function inMemoryConsolidationStore(): MemoryConsolidationStore {
       if (existingBatch.status !== 'pending-approval') {
         throw new Error(`PR batch ${batchId} is already ${existingBatch.status}.`);
       }
+      for (const change of existingBatch.changes) {
+        const existingEntry = entries.get(change.entryId) ?? null;
+        if (change.existingRevisionId) {
+          if (!existingEntry || existingEntry.currentRevisionId !== change.existingRevisionId) {
+            throw new ConsolidationStaleBaseError(
+              `Memory entry ${change.entryId} changed since batch ${batchId} was planned (expected revision ${change.existingRevisionId}, found ${existingEntry?.currentRevisionId ?? 'none'}).`,
+            );
+          }
+        } else if (existingEntry) {
+          throw new ConsolidationStaleBaseError(
+            `Memory entry ${change.entryId} was already created while batch ${batchId} was pending approval.`,
+          );
+        }
+      }
+
       const updatedBatch: ConsolidationPrBatchRecord = {
         ...existingBatch,
         status: 'approved',
@@ -1213,6 +1297,22 @@ export function inMemoryConsolidationStore(): MemoryConsolidationStore {
         updatedAt: now(),
       };
       prBatches.set(batchId, updated);
+      for (const [conflictId, conflict] of conflicts.entries()) {
+        if (conflict.resolutionPrBatchId === batchId && conflict.status === 'resolved') {
+          conflicts.set(conflictId, {
+            ...conflict,
+            status: 'open',
+            resolution: null,
+            winningProposalEventId: null,
+            customLesson: null,
+            resolutionNote: null,
+            resolvedBy: null,
+            resolvedAt: null,
+            resolutionPrBatchId: null,
+            updatedAt: now(),
+          });
+        }
+      }
       return structuredClone(updated);
     },
 

@@ -14,6 +14,7 @@ import {
   type ConsolidationPrSubmitter,
 } from './memory-consolidation-activities';
 import {
+  ConsolidationStaleBaseError,
   pgMemoryConsolidationStore,
   type ConsolidationPrBatchRecord,
   type MemoryConsolidationStore,
@@ -177,7 +178,7 @@ export const registerMemoryConsolidationApi: FastifyPluginAsync<MemoryConsolidat
     try {
       return await activities.approvePrBatch(request.params.batchId, request.body);
     } catch (error) {
-      if (error instanceof ConsolidationApprovalError) {
+      if (error instanceof ConsolidationApprovalError || error instanceof ConsolidationStaleBaseError) {
         return reply.code(error.statusCode).send({ code: error.code, message: error.message });
       }
       throw error;

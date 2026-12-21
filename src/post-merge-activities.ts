@@ -173,7 +173,10 @@ export function createPostMergeActivities(
   function closeFencePool(): Pool | null {
     if (!pool || typeof pool.connect !== 'function') return null;
     if (!(pool instanceof Pool)) return pool;
-    dedicatedCloseFencePool ??= new Pool({ ...pool.options, max: 2 });
+    if (!dedicatedCloseFencePool) {
+      dedicatedCloseFencePool = new Pool({ ...pool.options, max: 2 });
+      dedicatedCloseFencePool.on('error', (error: Error) => console.error('Idle post-merge close fence connection lost', error));
+    }
     return dedicatedCloseFencePool;
   }
 

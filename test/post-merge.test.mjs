@@ -888,6 +888,8 @@ test('post-merge tables are covered by health checks and existing-volume migrati
   const documentation = await readFile('docs/post-merge-close.md', 'utf8');
   assert.match(documentation, /db\/024-post-merge\.sql/);
   assert.match(documentation, /existing (?:local )?(?:PostgreSQL|Compose) volume/i);
+  const activities = await readFile('src/post-merge-activities.ts', 'utf8');
+  assert.match(activities, /dedicatedCloseFencePool[\s\S]{0,160}\.on\('error'/);
 });
 
 test('human decision requests are recorded once with their exact request time', async () => {

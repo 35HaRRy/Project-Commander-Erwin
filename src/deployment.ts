@@ -291,7 +291,11 @@ export function httpDeploymentProvider(
         body = null;
       }
       const data = isObject(body) ? body : {};
-      const succeeded = response.ok && data.status !== 'failed';
+      const statusText = typeof data.status === 'string' ? data.status.trim().toLowerCase() : null;
+      if (response.status === 202 || (statusText && ['queued', 'pending', 'in_progress', 'running', 'accepted'].includes(statusText))) {
+        throw new Error(`Deployment to ${input.target} is still in progress (HTTP ${response.status}${statusText ? `, status=${statusText}` : ''})`);
+      }
+      const succeeded = response.ok && statusText !== 'failed';
       return {
         deploymentId: text(data.deploymentId) ?? `deploy-${input.idempotencyKey}`,
         status: succeeded ? 'succeeded' : 'failed',
@@ -407,7 +411,11 @@ export function httpDeploymentProvider(
         body = null;
       }
       const data = isObject(body) ? body : {};
-      const succeeded = response.ok && data.status !== 'failed';
+      const statusText = typeof data.status === 'string' ? data.status.trim().toLowerCase() : null;
+      if (response.status === 202 || (statusText && ['queued', 'pending', 'in_progress', 'running', 'accepted'].includes(statusText))) {
+        throw new Error(`Rollback on ${input.target} is still in progress (HTTP ${response.status}${statusText ? `, status=${statusText}` : ''})`);
+      }
+      const succeeded = response.ok && statusText !== 'failed';
       return {
         rollbackId: text(data.rollbackId) ?? `rollback-${input.idempotencyKey}`,
         idempotencyKey: input.idempotencyKey,

@@ -326,6 +326,40 @@ function activityFixture({
   return { store, calls, provider, activities, run };
 }
 
+test('httpDeploymentProvider does not treat HTTP 202 or queued deploy/rollback responses as completed', async () => {
+  const provider202 = httpDeploymentProvider(
+    {
+      deployUrl: 'https://deploy.example.test/deploy',
+      smokeUrl: 'https://deploy.example.test/health',
+      rollbackUrl: 'https://deploy.example.test/rollback',
+    },
+    async () => new Response(JSON.stringify({ status: 'queued' }), {
+      status: 202,
+      headers: { 'content-type': 'application/json' },
+    }),
+  );
+  await assert.rejects(
+    () => provider202.deploy({
+      run: { jiraKey: 'ERW-42', run: 1 },
+      target: 'staging',
+      revision: sha,
+      idempotencyKey: 'deploy-key',
+    }),
+    /still in progress/i,
+  );
+  await assert.rejects(
+    () => provider202.rollback({
+      run: { jiraKey: 'ERW-42', run: 1 },
+      target: 'staging',
+      failedRevision: sha,
+      rollbackToRevision: previousSha,
+      idempotencyKey: 'rollback-key',
+      approvedBy: 'U_SUPERVISOR',
+    }),
+    /still in progress/i,
+  );
+});
+
 test('httpDeploymentProvider fails smoke checks when response body disconnects or contains malformed JSON', async () => {
   const provider = httpDeploymentProvider(
     {

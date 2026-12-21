@@ -14,6 +14,7 @@ import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, claudePlanner
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
 import { createPrApprovalActivities } from './pr-approval-activities';
+import { createRetroMemoryActivities } from './retro-memory-activities';
 import { createMergeQueueActivities } from './merge-queue-activities';
 import {
   PlannerCancelledError,
@@ -635,5 +636,6 @@ export function createActivities(
       evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
       ...postMergeConfig,
     }),
+    ...createRetroMemoryActivities(pool),
   };
 }

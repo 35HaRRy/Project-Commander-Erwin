@@ -10,6 +10,7 @@ import { invokeCredentialBroker } from './credential-broker';
 import { stableJson, type TaskPlan } from './planner';
 import type { TaskPlanRecord } from './planner-store';
 import { implementationBranch } from './implementation-branch';
+import { assertWorkerCannotWriteSharedMemory } from './shared-memory-guard';
 import type {
   DependencyChange,
   ImplementationCheckpoint,
@@ -429,8 +430,11 @@ async function changedProjectPaths(workspace: string, comparisonRef?: string): P
 }
 
 async function assertWriteScope(workspace: string, plan: TaskPlan, comparisonRef?: string): Promise<string[]> {
-  const allowed = new Set(plan.intendedFiles.map(normalizeProjectPath));
+  const planned = plan.intendedFiles.map(normalizeProjectPath);
+  assertWorkerCannotWriteSharedMemory(planned, 'implementer');
+  const allowed = new Set(planned);
   const changed = await changedProjectPaths(workspace, comparisonRef);
+  assertWorkerCannotWriteSharedMemory(changed, 'implementer');
   const outside = changed.filter((path) => !allowed.has(path));
   if (outside.length) {
     throw new ImplementationError(

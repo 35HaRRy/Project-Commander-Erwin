@@ -320,3 +320,37 @@ test('signed Jira webhook routes description edits, cancellations, reopens, and 
     await app.close();
   }
 });
+
+test('registerRunRecoveryRoutes rejects unsigned Jira edits unless explicitly enabled', async () => {
+  const { registerRunRecoveryRoutes } = await import('../dist/run-recovery-api.js');
+
+  const app = Fastify();
+  let handled = 0;
+  await app.register(registerRunRecoveryRoutes, {
+    controller: {
+      store: {},
+      async submitRecoveryCommand() {
+        throw new Error('unexpected');
+      },
+      async handleJiraEdit() {
+        handled++;
+      },
+    },
+    allowUnsignedJiraEdits: false,
+  });
+
+  try {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/tasks/PILOT-22/jira-edits',
+      payload: {
+        issue: { key: 'PILOT-22', fields: { description: 'Spoofed' } },
+        changelog: { id: 'spoof-1', items: [{ field: 'description', fromString: 'Old', toString: 'Spoofed' }] },
+      },
+    });
+    assert.equal(res.statusCode, 401);
+    assert.equal(handled, 0);
+  } finally {
+    await app.close();
+  }
+});

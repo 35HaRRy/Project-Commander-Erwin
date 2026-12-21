@@ -463,10 +463,13 @@ export function createActivities(
       await recordOutcome(pool, run, index, approval?.action === 'reject' ? 'rejected' : 'succeeded', detail);
     },
     async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget) {
+      const configuredStep = budget?.steps?.find((item) => item.step === step);
       return runBudgetActivity(() => budgetStore.reserveStep({
         run, stepNumber: index, step, budget,
         estimatedCostMicros: costForStep(budget, step, 'estimate'),
         reservedCostMicros: reservationCostForStep(budget, step),
+        billingMode: configuredStep?.billingMode ?? budget?.billingMode,
+        stepCeilingMicros: budget?.stepCeilingMicros,
       }));
     },
     async settleStepBudget(

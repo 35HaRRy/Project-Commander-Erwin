@@ -214,6 +214,7 @@ export interface RecordLimitErrorInput {
   provider: string;
   scope?: 'five-hour' | 'weekly';
   resetAt: string;
+  stepCheckId?: string;
   reason?: string;
   now?: string;
 }

@@ -33,9 +33,10 @@ async function waitForHealth(timeoutMs = 30_000) {
   throw new Error('Timed out waiting for API health check after restart');
 }
 
-async function createApprovedBudgetReservation(suffix, stepNumber, jiraSuffix = 'CAP') {
+async function createBudgetScope(suffix, jiraSuffix = 'CAP') {
   const globalAccountId = `global:pcap-${suffix}`;
   const projectAccountId = `project:pcap-${suffix}`;
+  const jiraKey = `${jiraSuffix}-${suffix}`;
   await api(`/budgets/accounts/${globalAccountId}`, {
     method: 'PUT',
     body: JSON.stringify({ scope: 'global', ceilingMicros: 100_000_000, bufferPercent: 10, currentPeriod: '2026-12' }),
@@ -50,22 +51,27 @@ async function createApprovedBudgetReservation(suffix, stepNumber, jiraSuffix = 
       currentPeriod: '2026-12',
     }),
   });
-  const reservation = await api('/budgets/reservations', {
-    method: 'POST',
-    body: JSON.stringify({
-      jiraKey: `${jiraSuffix}-${suffix}`,
-      run: 1,
-      stepNumber,
-      step: 'implement',
-      globalAccountId,
-      projectAccountId,
-      taskCeilingMicros: 10_000_000,
-      estimatedCostMicros: 10_000,
-      billingMode: 'subscription',
-    }),
-  });
-  assert.equal(reservation.status, 201);
-  return { reservationId: reservation.body.reservation.reservationId, jiraKey: `${jiraSuffix}-${suffix}` };
+  return {
+    jiraKey,
+    async reserve(stepNumber, run = 1) {
+      const reservation = await api('/budgets/reservations', {
+        method: 'POST',
+        body: JSON.stringify({
+          jiraKey,
+          run,
+          stepNumber,
+          step: 'implement',
+          globalAccountId,
+          projectAccountId,
+          taskCeilingMicros: 10_000_000,
+          estimatedCostMicros: 10_000,
+          billingMode: 'subscription',
+        }),
+      });
+      assert.equal(reservation.status, 201);
+      return reservation.body.reservation.reservationId;
+    },
+  };
 }
 
 test('enforces budget approval first, quota readings vs token estimates, five-hour resets, limit errors, and billing-preserving fallback', async () => {
@@ -124,8 +130,26 @@ test('enforces budget approval first, quota readings vs token estimates, five-ho
   assert.equal(unapproved.status, 409);
   assert.equal(unapproved.body.status, 'budget-not-approved');
 
-  // Create real approved budget reservation
-  const { reservationId, jiraKey } = await createApprovedBudgetReservation(suffix, 1);
+  // Create real approved budget scope and step 1 reservation
+  const budget = await createBudgetScope(suffix);
+  const { jiraKey } = budget;
+  const step1ResId = await budget.reserve(1);
+
+  // Mismatched stepNumber for step 1 reservation must be rejected
+  const mismatchedStep = await api('/provider-capacity/check', {
+    method: 'POST',
+    body: JSON.stringify({
+      budgetReservationId: step1ResId,
+      jiraKey,
+      run: 1,
+      stepNumber: 2,
+      provider: primary,
+      estimatedTokens: 10_000,
+      now: midWindow,
+    }),
+  });
+  assert.equal(mismatchedStep.status, 409);
+  assert.equal(mismatchedStep.body.status, 'budget-not-approved');
 
   // 2. Supported quota reading reports five-hour window nearly full (only 5,000 remaining)
   const reading = await api(`/provider-capacity/providers/${primary}/quota-reading`, {
@@ -146,7 +170,7 @@ test('enforces budget approval first, quota readings vs token estimates, five-ho
   const waitRes = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step1ResId,
       jiraKey,
       run: 1,
       stepNumber: 1,
@@ -172,7 +196,7 @@ test('enforces budget approval first, quota readings vs token estimates, five-ho
   const fallbackRes = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step1ResId,
       jiraKey,
       run: 1,
       stepNumber: 1,
@@ -208,15 +232,32 @@ test('enforces budget approval first, quota readings vs token estimates, five-ho
   assert.equal(completed.body.provider.fiveHourUsedTokens, 18_000);
   assert.equal(completed.body.provider.weeklyUsedTokens, 18_000);
 
-  // 5. After five-hour reset time, primary window resets and allows work again
-  const afterFiveHour = '2026-12-18T05:00:05.000Z';
-  const afterResetCheck = await api('/provider-capacity/check', {
+  // Reusing step 1's already-consumed budget reservation must be rejected
+  const reusedReservation = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step1ResId,
       jiraKey,
       run: 1,
       stepNumber: 1,
+      provider: fallbackSub,
+      estimatedTokens: 1_000,
+      now: midWindow,
+    }),
+  });
+  assert.equal(reusedReservation.status, 409);
+  assert.equal(reusedReservation.body.status, 'budget-not-approved');
+
+  // 5. After five-hour reset time, primary window resets and allows work again
+  const afterFiveHour = '2026-12-18T05:00:05.000Z';
+  const step2ResId = await budget.reserve(2);
+  const afterResetCheck = await api('/provider-capacity/check', {
+    method: 'POST',
+    body: JSON.stringify({
+      budgetReservationId: step2ResId,
+      jiraKey,
+      run: 1,
+      stepNumber: 2,
       provider: primary,
       estimatedTokens: 20_000,
       now: afterFiveHour,
@@ -240,13 +281,14 @@ test('enforces budget approval first, quota readings vs token estimates, five-ho
   assert.equal(limitErr.body.notification.eventType, 'provider-limit-error');
   assert.equal(limitErr.body.provider.remainingFiveHourTokens, 0);
 
+  const step3ResId = await budget.reserve(3);
   const blockedByErr = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step3ResId,
       jiraKey,
       run: 1,
-      stepNumber: 1,
+      stepNumber: 3,
       provider: fallbackSub,
       estimatedTokens: 1_000,
       now: afterFiveHour,
@@ -305,13 +347,20 @@ test('enforces all four weekly pace decisions, paused starts, ongoing work, 20% 
     }),
   });
 
-  const { reservationId, jiraKey } = await createApprovedBudgetReservation(suffix, 1, 'PAC');
+  const budget = await createBudgetScope(suffix, 'PAC');
+  const { jiraKey } = budget;
+  const step1ResId = await budget.reserve(1);
+  const step2ResId = await budget.reserve(2);
+  const step3ResId = await budget.reserve(3);
+  const step4ResId = await budget.reserve(4);
+  const step5ResId = await budget.reserve(5);
+  const step6ResId = await budget.reserve(6);
 
   // Start an ongoing step while still within pace (180k + 20k = 200k <= ~211k)
   const ongoingStart = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step1ResId,
       jiraKey,
       run: 1,
       stepNumber: 1,
@@ -329,7 +378,7 @@ test('enforces all four weekly pace decisions, paused starts, ongoing work, 20% 
   const paceExceeded = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step2ResId,
       jiraKey,
       run: 1,
       stepNumber: 2,
@@ -353,7 +402,7 @@ test('enforces all four weekly pace decisions, paused starts, ongoing work, 20% 
   const pausedAgain = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step2ResId,
       jiraKey,
       run: 1,
       stepNumber: 2,
@@ -384,7 +433,7 @@ test('enforces all four weekly pace decisions, paused starts, ongoing work, 20% 
   const movedStep = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step2ResId,
       jiraKey,
       run: 1,
       stepNumber: 2,
@@ -411,7 +460,7 @@ test('enforces all four weekly pace decisions, paused starts, ongoing work, 20% 
   const lowStep = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step3ResId,
       jiraKey,
       run: 1,
       stepNumber: 3,
@@ -427,7 +476,7 @@ test('enforces all four weekly pace decisions, paused starts, ongoing work, 20% 
   const highStep = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step3ResId,
       jiraKey,
       run: 1,
       stepNumber: 3,
@@ -449,7 +498,7 @@ test('enforces all four weekly pace decisions, paused starts, ongoing work, 20% 
   const lowPastPace = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step4ResId,
       jiraKey,
       run: 1,
       stepNumber: 4,
@@ -467,11 +516,11 @@ test('enforces all four weekly pace decisions, paused starts, ongoing work, 20% 
     body: JSON.stringify({ actualTokens: 590_000, now: dayOneHalf }),
   });
 
-  // Attempting 15,000 more tokens crosses the 20% interactive reserve (790k + 15k > 800k) => blocked even under continue-past-pace!
+  // Attempting 15,000 more tokens crosses the 20% interactive reserve (790k + 10k running + 15k > 800k) => blocked even under continue-past-pace!
   const reserveBlocked = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step5ResId,
       jiraKey,
       run: 1,
       stepNumber: 5,
@@ -495,7 +544,7 @@ test('enforces all four weekly pace decisions, paused starts, ongoing work, 20% 
   const stoppedStep = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step5ResId,
       jiraKey,
       run: 1,
       stepNumber: 5,
@@ -541,7 +590,7 @@ test('enforces all four weekly pace decisions, paused starts, ongoing work, 20% 
   const newWeekStep = await api('/provider-capacity/check', {
     method: 'POST',
     body: JSON.stringify({
-      budgetReservationId: reservationId,
+      budgetReservationId: step6ResId,
       jiraKey,
       run: 1,
       stepNumber: 6,
@@ -583,4 +632,163 @@ test('enforces all four weekly pace decisions, paused starts, ongoing work, 20% 
   assert.equal(overview.body.providers[0].weeklyUsedTokens, 9_000);
   assert.equal(overview.body.paceResets.length, 1);
   assert.ok(overview.body.notifications.length >= 4);
+});
+
+test('reserves running-step estimates, handles mid-step snapshots, preserves state on config edits, and rolls over weeks automatically', async () => {
+  const suffix = randomInt(1, 1_000_000_000);
+  const provider = `anthropic-edge-${suffix}`;
+  const weekStart = '2026-12-14T00:00:00.000Z';
+  const weekReset = '2026-12-21T00:00:00.000Z';
+  const fiveHourStart = '2026-12-18T00:00:00.000Z';
+  const fiveHourReset = '2026-12-18T05:00:00.000Z';
+  const t0 = '2026-12-18T01:00:00.000Z';
+  const t1 = '2026-12-18T01:05:00.000Z';
+  const t2 = '2026-12-18T01:10:00.000Z';
+
+  await api(`/provider-capacity/providers/${provider}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      billingChoice: 'subscription',
+      quotaSource: 'provider-reading',
+      fiveHourLimitTokens: 100_000,
+      weeklyLimitTokens: 1_000_000,
+      fiveHourWindowStartedAt: fiveHourStart,
+      fiveHourResetAt: fiveHourReset,
+      weekStartedAt: weekStart,
+      weeklyResetAt: weekReset,
+      paceBufferPercent: 5,
+      now: t0,
+    }),
+  });
+
+  const budget = await createBudgetScope(suffix, 'EDG');
+  const { jiraKey } = budget;
+  const s1 = await budget.reserve(1);
+  const s2 = await budget.reserve(2);
+  const s3 = await budget.reserve(3);
+
+  // 1. Running step reserves its estimated tokens so overlapping admissions cannot exceed the five-hour limit
+  const firstRun = await api('/provider-capacity/check', {
+    method: 'POST',
+    body: JSON.stringify({
+      budgetReservationId: s1,
+      jiraKey,
+      run: 1,
+      stepNumber: 1,
+      provider,
+      estimatedTokens: 70_000,
+      now: t0,
+    }),
+  });
+  assert.equal(firstRun.status, 200);
+
+  const overlappingRun = await api('/provider-capacity/check', {
+    method: 'POST',
+    body: JSON.stringify({
+      budgetReservationId: s2,
+      jiraKey,
+      run: 1,
+      stepNumber: 2,
+      provider,
+      estimatedTokens: 40_000,
+      now: t0,
+    }),
+  });
+  assert.equal(overlappingRun.status, 409);
+  assert.equal(overlappingRun.body.status, 'wait');
+  assert.equal(overlappingRun.body.reason, 'five-hour-window-full');
+
+  // 2. Mid-step quota snapshot (at t1) must NOT cause step completion (at t2) to drop its tokens
+  await api(`/provider-capacity/providers/${provider}/quota-reading`, {
+    method: 'POST',
+    body: JSON.stringify({
+      fiveHourUsedTokens: 10_000,
+      fiveHourResetAt: fiveHourReset,
+      weeklyUsedTokens: 10_000,
+      weeklyResetAt: weekReset,
+      recordedAt: t1,
+    }),
+  });
+  const completedAfterSnapshot = await api(`/provider-capacity/steps/${firstRun.body.stepCheckId}/complete`, {
+    method: 'POST',
+    body: JSON.stringify({ actualTokens: 30_000, now: t2 }),
+  });
+  assert.equal(completedAfterSnapshot.status, 200);
+  assert.equal(completedAfterSnapshot.body.provider.fiveHourUsedTokens, 40_000);
+  assert.equal(completedAfterSnapshot.body.provider.weeklyUsedTokens, 40_000);
+
+  // 3. Updating provider limits via PUT must preserve usage counters and active pace decisions
+  await api(`/provider-capacity/providers/${provider}/pace-decision`, {
+    method: 'POST',
+    body: JSON.stringify({ decision: 'stop-all-new-work', actor: 'operator-1', now: t2 }),
+  });
+  const editedConfig = await api(`/provider-capacity/providers/${provider}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      billingChoice: 'subscription',
+      quotaSource: 'provider-reading',
+      fiveHourLimitTokens: 120_000,
+      weeklyLimitTokens: 1_200_000,
+      now: t2,
+    }),
+  });
+  assert.equal(editedConfig.status, 200);
+  assert.equal(editedConfig.body.fiveHourUsedTokens, 40_000);
+  assert.equal(editedConfig.body.weeklyUsedTokens, 40_000);
+  assert.equal(editedConfig.body.activePaceDecision, 'stop-all-new-work');
+
+  // 4. New-week quota reading clears prior-week stop-all-new-work decision
+  const nextWeekReset = '2026-12-28T00:00:00.000Z';
+  const nextWeekReading = await api(`/provider-capacity/providers/${provider}/quota-reading`, {
+    method: 'POST',
+    body: JSON.stringify({
+      fiveHourUsedTokens: 0,
+      fiveHourResetAt: '2026-12-21T06:00:00.000Z',
+      weeklyUsedTokens: 0,
+      weeklyResetAt: nextWeekReset,
+      recordedAt: '2026-12-21T01:00:00.000Z',
+    }),
+  });
+  assert.equal(nextWeekReading.status, 200);
+  assert.equal(nextWeekReading.body.paceStatus, 'within-pace');
+  assert.equal(nextWeekReading.body.activePaceDecision, null);
+
+  // 5. Token-estimate provider automatically rolls over expired week and counts new-week usage without manual reset
+  const estProvider = `codex-rollover-${suffix}`;
+  await api(`/provider-capacity/providers/${estProvider}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      billingChoice: 'subscription',
+      quotaSource: 'token-estimate',
+      fiveHourLimitTokens: 100_000,
+      weeklyLimitTokens: 1_000_000,
+      weeklyUsedTokens: 400_000,
+      fiveHourWindowStartedAt: fiveHourStart,
+      fiveHourResetAt: fiveHourReset,
+      weekStartedAt: weekStart,
+      weeklyResetAt: weekReset,
+      now: t0,
+    }),
+  });
+  const afterWeekRollover = '2026-12-22T01:00:00.000Z';
+  const postRolloverCheck = await api('/provider-capacity/check', {
+    method: 'POST',
+    body: JSON.stringify({
+      budgetReservationId: s3,
+      jiraKey,
+      run: 1,
+      stepNumber: 3,
+      provider: estProvider,
+      estimatedTokens: 15_000,
+      now: afterWeekRollover,
+    }),
+  });
+  assert.equal(postRolloverCheck.status, 200);
+  assert.equal(postRolloverCheck.body.provider.weeklyUsedTokens, 0);
+  const postRolloverDone = await api(`/provider-capacity/steps/${postRolloverCheck.body.stepCheckId}/complete`, {
+    method: 'POST',
+    body: JSON.stringify({ actualTokens: 14_000, now: '2026-12-22T01:05:00.000Z' }),
+  });
+  assert.equal(postRolloverDone.status, 200);
+  assert.equal(postRolloverDone.body.provider.weeklyUsedTokens, 14_000);
 });

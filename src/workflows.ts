@@ -1532,8 +1532,10 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
               afterStep: step,
             },
           });
-          stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
-          continue;
+          if (stepIdx >= steps.indexOf('plan')) {
+            stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
+            continue;
+          }
         }
       }
 

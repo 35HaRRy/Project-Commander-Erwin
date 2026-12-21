@@ -590,6 +590,28 @@ async function rollOverExpiredWeeklyWindow(
   const nextFullUntil = row.weekly_full_until && now.getTime() < row.weekly_full_until.getTime()
     ? row.weekly_full_until
     : null;
+  const preservedRunningSteps = await runningStepsCountFor(client, row.provider);
+  await client.query(
+    `INSERT INTO provider_pace_resets (
+       reset_id, provider, closed_week_started_at, next_week_started_at, next_weekly_reset_at,
+       closed_weekly_used_tokens, cleared_pace_decision, preserved_running_steps,
+       trigger, actor, reset_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     ON CONFLICT (provider, next_week_started_at) DO NOTHING`,
+    [
+      `pcap-reset-${randomUUID()}`,
+      row.provider,
+      row.week_started_at,
+      nextWeekStart,
+      nextWeekReset,
+      Number(row.weekly_used_tokens),
+      row.active_pace_decision,
+      preservedRunningSteps,
+      'automatic-window-rollover',
+      'system',
+      now,
+    ],
+  );
   const updated = await client.query<PolicyRow>(
     `UPDATE provider_capacity_policies
      SET weekly_used_tokens = 0,

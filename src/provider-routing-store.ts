@@ -486,6 +486,9 @@ export function pgProviderRoutingStore(pool: Pool) {
         throw new ProviderRoutingInputError('billingChoices must contain at least one choice');
       }
       const modelKey = (input.modelKey?.trim() || `${provider}:${model}`);
+      if (modelKey.length === 0 || modelKey.length > 200) {
+        throw new ProviderRoutingInputError('modelKey must be between 1 and 200 characters');
+      }
       const actor = input.actor?.trim() || 'operator';
 
       try {

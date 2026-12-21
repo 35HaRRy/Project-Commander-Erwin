@@ -94,9 +94,9 @@ export function createDeploymentActivities(
   async function mergeCommitShaForRun(run: RunKey): Promise<string | null> {
     if (options.readMergeCommitSha) return options.readMergeCommitSha(run);
     const queued = await mergeQueueStore?.read(run);
-    if (queued?.status === 'merged') return queued.mergeCommitSha ?? queued.mergedRevision ?? null;
+    if (queued?.status === 'merged') return queued.mergeCommitSha ?? null;
     const serialized = await serializedMergeStore?.read(run);
-    if (serialized?.status === 'merged') return serialized.mergeCommitSha ?? serialized.mergedRevision ?? null;
+    if (serialized?.status === 'merged') return serialized.mergeCommitSha ?? null;
     return null;
   }
 

@@ -326,6 +326,15 @@ function activityFixture({
   return { store, calls, provider, activities, run };
 }
 
+test('deployConfirmedMerge refuses to deploy when confirmed merge commit SHA is not yet available', async () => {
+  const { calls, activities, run } = activityFixture({ mergeCommitSha: null });
+  await assert.rejects(
+    () => activities.deployConfirmedMerge(run, 9, { labels: ['deploy'] }),
+    /confirmed merge commit SHA is not yet available/i,
+  );
+  assert.equal(calls.deploy.length, 0);
+});
+
 test('deployConfirmedMerge skips unlabelled tasks and records skipped outcome durably', async () => {
   const { store, calls, activities, run } = activityFixture();
   const result = await activities.deployConfirmedMerge(run, 9, { labels: ['feature'] });

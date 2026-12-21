@@ -261,7 +261,7 @@ async function activityFixture({
   labels = [], deploymentStates = [], nows = [], maxDeploymentPolls = 2_880, pool = null,
   confirmedHeadSha = headSha, confirmedMergeCommitSha = mergeCommitSha, queuedMergeCommitSha = mergeCommitSha,
   readyAt = null, humanWaits = undefined,
-  deployTarget = undefined, useDefaultReadyAt = true, useSerializedMergeEvidence = false,
+  deployTarget = undefined, useDefaultReadyAt = true, useSerializedMergeEvidence = false, includeJira = true,
 } = {}) {
   const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
   const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
@@ -345,7 +345,7 @@ async function activityFixture({
     mergeQueueStore,
     serializedMergeStore,
     provider,
-    jira,
+    ...(includeJira ? { jira } : {}),
     readTimeline: async () => timelineFixture(),
     readBudgetReservations: async () => [{ actualCostMicros: 125_000 }, { actualCostMicros: 250_000 }],
     ...(useDefaultReadyAt ? { readReadyAt: async () => readyAt } : {}),
@@ -365,6 +365,16 @@ async function activityFixture({
     setConfirmedMergeCommitSha(value) { currentConfirmedMergeCommitSha = value; },
   };
 }
+
+test('a standalone merged Run without Jira close configuration falls back instead of failing after merge', async () => {
+  const fixture = await activityFixture({ useSerializedMergeEvidence: true, includeJira: false });
+  const summary = await fixture.activities.completePostMerge(run, 10, { labels: [] });
+  assert.equal(summary.status, 'summarized');
+  const close = await fixture.activities.closeMergedRun(run, 11);
+  assert.equal(close.status, 'unavailable');
+  assert.equal((await fixture.postMergeStore.read(run)).jiraSync.status, 'pending');
+  assert.equal((await fixture.postMergeStore.read(run)).jiraSync.attempts, 0);
+});
 
 test('the post-merge activity accepts serialized merge evidence when no merge queue record exists', async () => {
   const fixture = await activityFixture({ useSerializedMergeEvidence: true });

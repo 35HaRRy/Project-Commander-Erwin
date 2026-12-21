@@ -474,15 +474,18 @@ export function createPostMergeActivities(
       if (!existing || !['summarized', 'closing', 'closed'].includes(existing.status)) {
         return { status: 'unavailable', detail: 'No durable post-merge Run summary exists for Jira close' };
       }
-      if (pool && recordEvents) await recordStart(pool, run, index, 'close', false);
       if (existing.status === 'closed' && existing.jiraSync.status === 'done') {
-        if (pool && recordEvents) await recordOutcome(pool, run, index, 'succeeded', 'Duplicate close reused the confirmed Jira synchronization', false);
+        if (pool && recordEvents) {
+          await recordStart(pool, run, index, 'close', false);
+          await recordOutcome(pool, run, index, 'succeeded', 'Duplicate close reused the confirmed Jira synchronization', false);
+        }
         return { status: 'closed', duplicate: true, detail: 'Duplicate close reused the confirmed Jira synchronization', record: existing };
       }
       const closeJira = jira ?? await jiraForRun(run);
       if (!closeJira) {
-        throw ApplicationFailure.nonRetryable('Jira post-merge close is not configured', 'PostMergeJiraUnavailable');
+        return { status: 'unavailable', detail: 'Jira post-merge close is not configured' };
       }
+      if (pool && recordEvents) await recordStart(pool, run, index, 'close', false);
       const attempt = existing.jiraSync.attempts + 1;
       const fence = await acquireCloseFence(run);
       const closeStore = fence && !options.postMergeStore ? pgPostMergeStore(fence.client) : postMergeStore;

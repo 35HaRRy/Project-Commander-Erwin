@@ -798,7 +798,7 @@ test('review round 2 hardening: mergeManagedEntrySection preserves shared files,
   assert.match(updatedEntry1, /Pin Node 22\./);
   assert.doesNotMatch(updatedEntry1, /Use deterministic clocks\./);
 
-  // 2. Proposals from a rejected PR batch are re-admitted on the next consolidation run
+  // 2. Rejected PR batches do not spam duplicate PRs on subsequent consolidation runs
   const retroStore = inMemoryRetroMemoryStore();
   const consolidationStore = inMemoryConsolidationStore();
   const activities = createMemoryConsolidationActivities(null, {
@@ -832,21 +832,32 @@ test('review round 2 hardening: mergeManagedEntrySection preserves shared files,
       jiraKey: 'READM-1',
       run: 1,
       projectKey: 'READM',
+      targetPath: 'memory/rejected-once.md',
+      title: 'Rejected once',
+      lesson: 'Do not re-open duplicate PRs after human rejection.',
+      proposalFingerprint: '9'.repeat(64),
+    }),
+  ]);
+  const rejectedRun = await activities.runConsolidation({ triggerKind: 'task-close', projectKey: 'READM' });
+  assert.equal(rejectedRun.prBatches.length, 1);
+  await activities.rejectPrBatch(rejectedRun.prBatches[0].batchId, 'erwin-owner', 'Human rejected');
+  const nextWeekly = await activities.runConsolidation({ triggerKind: 'weekly', projectKey: 'READM' });
+  assert.equal(nextWeekly.prBatches.length, 0);
+
+  // 3. Reopened conflict refreshes existingRevisionId when active entry changed in the meantime
+  await retroStore.appendProposals(r1, [
+    makeProposalEvent({
+      jiraKey: 'READM-1',
+      run: 1,
+      projectKey: 'READM',
       targetPath: 'memory/readmit.md',
       title: 'Re-admit check',
-      lesson: 'Keep proposals available after batch rejection.',
+      lesson: 'Initial approved guidance.',
       proposalFingerprint: '1'.repeat(64),
     }),
   ]);
-  const run1 = await activities.runConsolidation({ triggerKind: 'task-close', projectKey: 'READM' });
-  assert.equal(run1.prBatches.length, 1);
-  await activities.rejectPrBatch(run1.prBatches[0].batchId, 'erwin-owner', 'Needs re-batching');
-
   const run2 = await activities.runConsolidation({ triggerKind: 'weekly', projectKey: 'READM' });
   assert.equal(run2.prBatches.length, 1);
-  assert.notEqual(run2.prBatches[0].batchId, run1.prBatches[0].batchId);
-
-  // 3. Reopened conflict refreshes existingRevisionId when active entry changed in the meantime
   const approvedRun2 = await activities.approvePrBatch(run2.prBatches[0].batchId, {
     actor: 'erwin-owner',
     approvedBy: 'erwin-owner',

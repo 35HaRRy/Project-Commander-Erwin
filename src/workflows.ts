@@ -934,8 +934,10 @@ async function runBudgetedStep(
             throw ApplicationFailure.nonRetryable(detail, 'PlanApprovalSupervisorUnavailable');
           }
           approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced, evidenceBaseUrl), supervisor, registry);
-          planning.approvedPlanSha256 = produced.record.planSha256;
-          planning.lastPlanApproval = approval;
+          if (approval.action === 'approve') {
+            planning.approvedPlanSha256 = produced.record.planSha256;
+            planning.lastPlanApproval = approval;
+          }
         }
       }
       await finishTaskPlan(identity, index, produced, approval);

@@ -158,6 +158,7 @@ export async function registerProviderCapacityApi(
       scope?: 'five-hour' | 'weekly';
       resetAt: string;
       stepCheckId?: string;
+      spentTokens?: number;
       reason?: string;
       now?: string;
     };
@@ -176,6 +177,7 @@ export async function registerProviderCapacityApi(
           scope: { type: 'string', enum: ['five-hour', 'weekly'] },
           resetAt: { type: 'string', minLength: 1, maxLength: 64 },
           stepCheckId: { type: 'string', minLength: 1, maxLength: 120 },
+          spentTokens: { type: 'integer', minimum: 0 },
           reason: { type: 'string', minLength: 1, maxLength: 500 },
           now: { type: 'string', minLength: 1, maxLength: 64 },
         },

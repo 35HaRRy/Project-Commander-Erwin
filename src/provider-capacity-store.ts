@@ -215,6 +215,7 @@ export interface RecordLimitErrorInput {
   scope?: 'five-hour' | 'weekly';
   resetAt: string;
   stepCheckId?: string;
+  spentTokens?: number;
   reason?: string;
   now?: string;
 }
@@ -915,15 +916,46 @@ export function pgProviderCapacityStore(pool: Pool) {
           [provider, resetAt, now],
         );
 
+        let latestPolicy = updated.rows[0];
         if (input.stepCheckId) {
-          await client.query(
+          const spentTokens = input.spentTokens !== undefined
+            ? validateNonNegativeTokens(input.spentTokens, 'spentTokens')
+            : 0;
+          const blockedStepRes = await client.query<StepRow>(
             `UPDATE provider_capacity_steps
-             SET lifecycle_status = 'blocked'
+             SET lifecycle_status = 'blocked',
+                 actual_tokens = CASE WHEN $3 > 0 THEN $3 ELSE actual_tokens END
              WHERE step_check_id = $1
                AND assigned_provider = $2
-               AND lifecycle_status = 'running'`,
-            [input.stepCheckId, provider],
+               AND lifecycle_status = 'running'
+             RETURNING *`,
+            [input.stepCheckId, provider, spentTokens],
           );
+          if (blockedStepRes.rows.length > 0 && spentTokens > 0) {
+            const blockedStep = blockedStepRes.rows[0];
+            const addToFiveHour =
+              blockedStep.started_at.getTime() >= latestPolicy.five_hour_window_started_at.getTime()
+              && now.getTime() < latestPolicy.five_hour_reset_at.getTime()
+                ? spentTokens
+                : 0;
+            const addToWeekly =
+              blockedStep.started_at.getTime() >= latestPolicy.week_started_at.getTime()
+              && now.getTime() < latestPolicy.weekly_reset_at.getTime()
+                ? spentTokens
+                : 0;
+            if (addToFiveHour > 0 || addToWeekly > 0) {
+              const usageUpdated = await client.query<PolicyRow>(
+                `UPDATE provider_capacity_policies
+                 SET five_hour_used_tokens = five_hour_used_tokens + $2,
+                     weekly_used_tokens = weekly_used_tokens + $3,
+                     updated_at = $4
+                 WHERE provider = $1
+                 RETURNING *`,
+                [provider, addToFiveHour, addToWeekly, now],
+              );
+              latestPolicy = usageUpdated.rows[0];
+            }
+          }
         }
 
         const notification = await insertNotification(client, {
@@ -938,7 +970,7 @@ export function pgProviderCapacityStore(pool: Pool) {
 
         const running = await runningStepsCountFor(client, provider);
         return {
-          provider: toSummary(updated.rows[0], now, running),
+          provider: toSummary(latestPolicy, now, running),
           notification,
         };
       });

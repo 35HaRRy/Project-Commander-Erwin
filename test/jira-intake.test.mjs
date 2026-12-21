@@ -248,3 +248,45 @@ test('managed project Jira routing uses its own cloud ID or direct site instead 
     assert.ok(!requests[0].pathname.includes('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'));
   }
 });
+
+test('the Jira webhook distinguishes an actual Ready transition from a current-state observation', async (t) => {
+  const { registerJiraWebhook } = await import('../dist/jira-webhook.js');
+  const app = Fastify();
+  t.after(() => app.close());
+  const statuses = [];
+  await app.register(registerJiraWebhook, {
+    secret,
+    runField: 'customfield_10001',
+    async routeRun() {},
+    async recordStatus(jiraKey, status, occurredAt, transitionedTo) {
+      statuses.push([jiraKey, status, occurredAt?.toISOString(), transitionedTo]);
+    },
+  });
+  const send = async (payload) => app.inject({
+    method: 'POST', url: '/webhooks/jira', payload,
+    headers: { 'content-type': 'application/json', 'x-hub-signature': signature(payload) },
+  });
+
+  const observation = JSON.stringify({
+    webhookEvent: 'jira:issue_updated', timestamp: 1766000000000,
+    issue: { key: 'PILOT-3', fields: { status: { name: 'Ready' } } },
+  });
+  assert.equal((await send(observation)).statusCode, 204);
+  const transition = JSON.stringify({
+    webhookEvent: 'jira:issue_updated', timestamp: 1766000060000,
+    issue: { key: 'PILOT-3', fields: { status: { name: 'Ready' } } },
+    changelog: { items: [{ field: 'status', fromString: 'Open', toString: 'Ready' }] },
+  });
+  assert.equal((await send(transition)).statusCode, 204);
+  const createdReady = JSON.stringify({
+    webhookEvent: 'jira:issue_created', timestamp: 1766000120000,
+    issue: { key: 'PILOT-4', fields: { status: { name: 'Ready' } } },
+  });
+  assert.equal((await send(createdReady)).statusCode, 204);
+
+  assert.deepEqual(statuses, [
+    ['PILOT-3', 'ready', new Date(1766000000000).toISOString(), null],
+    ['PILOT-3', 'ready', new Date(1766000060000).toISOString(), 'ready'],
+    ['PILOT-4', 'ready', new Date(1766000120000).toISOString(), 'ready'],
+  ]);
+});

@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
 } from '@temporalio/client';
@@ -32,6 +33,8 @@ import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import { registerAgentAssignments } from './agent-assignment-api';
 import { validateRunAgentAssignments } from './agent-assignment-store';
+import { pgPostMergeStore } from './post-merge-store';
+import { registerPostMergeApi } from './post-merge-api';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -218,6 +221,7 @@ async function main() {
   const agentTaskProposalStore = pgAgentTaskProposalStore(pool);
   const taskSchedulerStore = pgTaskSchedulerStore(pool);
   await app.register(registerAgentAssignments, { pool });
+  await app.register(registerPostMergeApi, { store: pgPostMergeStore(pool) });
 
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
@@ -227,8 +231,8 @@ async function main() {
     await app.register(registerJiraWebhook, {
       secret: JIRA_WEBHOOK_SECRET,
       runField: JIRA_RUN_FIELD,
-      async recordStatus(jiraKey, status, occurredAt) {
-        await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook', occurredAt);
+      async recordStatus(jiraKey, status, occurredAt, transitionedTo) {
+        await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook', occurredAt, transitionedTo);
       },
       async routeRun(input) {
         if (await findJiraExecution(pool, input)) return;
@@ -290,8 +294,16 @@ async function main() {
     const workflowId = recorded.rows[0]?.workflow_id ?? workflowIdFor(input);
     const handle = temporal.workflow.getHandle(workflowId, input.executionId);
     try {
-      return await connection.withDeadline(Date.now() + 2000,
+      const deadline = Date.now() + 2000;
+      const retryUntil = Math.min(Date.now() + 750, deadline);
+      let result = await connection.withDeadline(deadline,
         () => handle.executeUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName, { args: [input] }));
+      while (result.status === 'stale' && !result.current && Date.now() + 75 < retryUntil) {
+        await delay(75);
+        result = await connection.withDeadline(deadline,
+          () => handle.executeUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName, { args: [input] }));
+      }
+      return result;
     } catch (error) {
       if (!(error instanceof WorkflowNotFoundError)) throw error;
       const current = await readHumanDecision(input);
@@ -338,6 +350,8 @@ async function main() {
       pool.query('SELECT 1 FROM pr_approval_runs LIMIT 0'),
       pool.query('SELECT 1 FROM merge_queue_runs LIMIT 0'),
       pool.query('SELECT 1 FROM serialized_merge_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM post_merge_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM human_decision_requests LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),
       pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),

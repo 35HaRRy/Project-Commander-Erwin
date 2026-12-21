@@ -23,6 +23,7 @@ import { reviewFollowUpProposals } from './agent-task-proposal-review';
 import { groupSubtasks, subagentActivityMaximumAttempts, subagentWorkflowId, type SubagentScheduleItem } from './subagent-execution';
 import { mergeConflictHandoff, runNativeMergeQueueLoop, type MergeQueueMergeResult } from './merge-queue';
 import { implementationBranch } from './implementation-branch';
+import { costForStep } from './budget';
 
 const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -114,6 +115,24 @@ const { correctMergeQueueConflict } = proxyActivities<ReturnType<typeof createAc
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
+const { completePostMerge } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '1 day',
+  heartbeatTimeout: '2 minutes',
+  retry: { initialInterval: '5 seconds', maximumInterval: '5 minutes', maximumAttempts: 5 },
+});
+
+const { closeMergedRun } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '90 seconds',
+  heartbeatTimeout: '2 seconds',
+  // Keep retries available after the ten-minute close reservation expires; earlier retries
+  // collide with that reservation while a timed-out Jira write may still be running.
+  retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes', maximumAttempts: 11 },
+});
+const { recordHumanDecisionRequest } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumInterval: '30 seconds' },
+});
+
 const { notifyIndependentReviewEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -179,9 +198,11 @@ async function resolveHumanDecision(
   request: DecisionRequest,
   supervisor: string,
   registry: ReturnType<typeof installDecisionHandler>,
+  recordRequest = false,
 ) {
   const gate = createDecisionGate(run, request, supervisor, Date.now);
   registry.register(request, gate);
+  if (recordRequest) await recordHumanDecisionRequest(run, request);
   const outcome = await waitForDecision(gate, (reminder) => {
     void notifyHumanDecision({ run, request, supervisor, reminder }).catch(() => {
       log.warn('Could not deliver human decision notification; the decision remains pending', { reminder });
@@ -198,9 +219,11 @@ async function resolveNativePrApprovalDecision(
   request: DecisionRequest,
   supervisor: string,
   registry: ReturnType<typeof installDecisionHandler>,
+  recordRequest = false,
 ): Promise<{ status: 'decided'; outcome: DecisionOutcome } | { status: 'stale'; detail: string }> {
   const gate = createDecisionGate(run, request, supervisor, Date.now);
   registry.register(request, gate);
+  if (recordRequest) await recordHumanDecisionRequest(run, request);
   const dayMs = 24 * 60 * 60 * 1000;
   let reminder = 0;
   let nextReminderAt = Date.now();
@@ -282,6 +305,7 @@ async function reserveWithBudgetApproval(
   step: Step,
   supervisor: string | undefined,
   registry: ReturnType<typeof installDecisionHandler>,
+  recordDecisionRequests = false,
 ): Promise<{ reservedCostMicros: number }> {
   for (;;) {
     const reservation = await reserveStepBudget(identity, index, step, input.budget);
@@ -325,7 +349,7 @@ async function reserveWithBudgetApproval(
       reason: `Task budget limit reached before ${step}; approve an exact increase of ${increaseMicros} micro-USD or refuse it`,
       evidenceUrl,
       actions: ['approve', 'reject'],
-    }, supervisor, registry);
+    }, supervisor, registry, recordDecisionRequests);
     await recordTaskBudgetDecision(identity, index, decision, increaseMicros, input.budget);
     if (decision.action === 'reject') {
       return await failUnstartedStep(
@@ -432,6 +456,7 @@ type StepExecution = {
     agentTaskProposals?: NativeImplementationResult['agentTaskProposals'];
   };
   independentReview?: Parameters<typeof reviewFollowUpProposals>[0];
+  runOutcome?: 'merged' | 'failed';
 };
 
 function decisionEvidenceBase(evidenceBaseUrl: string | undefined): string {
@@ -551,6 +576,7 @@ async function runNativePrApprovalLoop(
   registry: ReturnType<typeof installDecisionHandler>,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
+  recordDecisionRequests = false,
 ): Promise<{ status: 'approved' | 'rejected'; detail: string; approvedRevision?: string | null; approvedBy?: string | null }> {
   if (!supervisor) {
     throw ApplicationFailure.nonRetryable('A supervisor is required for native PR approval', 'PrApprovalSupervisorUnavailable');
@@ -570,7 +596,7 @@ async function runNativePrApprovalLoop(
       continue;
     }
 
-    const decisionWait = await resolveNativePrApprovalDecision(identity, prepared.request, supervisor, registry);
+    const decisionWait = await resolveNativePrApprovalDecision(identity, prepared.request, supervisor, registry, recordDecisionRequests);
     if (decisionWait.status === 'stale') continue;
     const decision = decisionWait.outcome;
     const recorded = await recordNativePrApprovalDecision(identity, decision);
@@ -614,9 +640,10 @@ async function runBudgetedStep(
   subagentChildWorkflowsEnabled: boolean,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
+  postMergeCloseEnabled: boolean,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
-  const budgetReservation = await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry);
+  const budgetReservation = await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry, postMergeCloseEnabled);
   try {
     if (prApprovalEnabled && step === 'human-approval' && planning.implementation?.pullRequest) {
       const approval = await runNativePrApprovalLoop(
@@ -627,6 +654,7 @@ async function runBudgetedStep(
         registry,
         planning,
         evidenceBaseUrl,
+        postMergeCloseEnabled,
       );
       await finishNativePrApproval(identity, index, approval.status, approval.detail);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
@@ -635,7 +663,7 @@ async function runBudgetedStep(
 
     if (step === 'human-approval' && input.decision && supervisor) {
       await startSimulatedDecision(identity, index);
-      const decision = await resolveHumanDecision(identity, input.decision, supervisor, registry);
+      const decision = await resolveHumanDecision(identity, input.decision, supervisor, registry, postMergeCloseEnabled);
       await finishSimulatedDecision(identity, index, decision);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
       return { status: decision.action === 'reject' ? 'rejected' : 'continue' };
@@ -653,7 +681,7 @@ async function runBudgetedStep(
         throw ApplicationFailure.nonRetryable(detail, 'ClaritySupervisorUnavailable');
       }
       const decision = await resolveHumanDecision(
-        identity, clarityDecisionRequest(identity, evaluated.assessment, evidenceBaseUrl), supervisor, registry,
+        identity, clarityDecisionRequest(identity, evaluated.assessment, evidenceBaseUrl), supervisor, registry, postMergeCloseEnabled,
       );
       const clarity = await finishClarity(identity, index, evaluated.assessment, decision);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
@@ -674,7 +702,7 @@ async function runBudgetedStep(
           await failTaskPlan(identity, index, detail);
           throw ApplicationFailure.nonRetryable(detail, 'PlanApprovalSupervisorUnavailable');
         }
-        approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced, evidenceBaseUrl), supervisor, registry);
+        approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced, evidenceBaseUrl), supervisor, registry, postMergeCloseEnabled);
       }
       await finishTaskPlan(identity, index, produced, approval);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
@@ -741,6 +769,7 @@ async function runBudgetedStep(
             dependencyApprovalRequest(identity, fingerprint, implementation.dependency.newDependencies ?? [], evidenceBaseUrl),
             supervisor,
             registry,
+            postMergeCloseEnabled,
           );
           const resumedImplementation = await implementNativeChange(identity, index, input.task, planning.plan, approval);
           if (resumedImplementation.status !== 'unavailable' && initialAgentTaskProposals.length) {
@@ -832,6 +861,7 @@ async function runBudgetedStep(
           registry,
           planning,
           evidenceBaseUrl,
+          postMergeCloseEnabled,
         ),
       });
       if (readiness.status === 'rejected') {
@@ -893,6 +923,7 @@ async function runBudgetedStep(
               registry,
               planning,
               evidenceBaseUrl,
+              postMergeCloseEnabled,
             );
             if (renewed.status === 'rejected') return { status: 'rejected' as const, detail: renewed.detail };
             if (!renewed.approvedRevision) {
@@ -947,6 +978,22 @@ async function runBudgetedStep(
         ]
       : undefined;
     if (proposals?.length) await processAgentTaskProposals(identity, proposals, supervisor);
+    if (postMergeCloseEnabled && step === 'post-merge' && planning.implementation?.pullRequest) {
+      const projectedPostCloseSpendMicros = costForStep(input.budget, 'post-merge', 'actual', scenario, 'succeeded')
+        + costForStep(input.budget, 'close', 'actual', scenario, 'succeeded');
+      const postMerge = await completePostMerge(identity, index, input.task, { projectedPostCloseSpendMicros });
+      if (postMerge.status === 'summarized') {
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        return { status: 'continue', runOutcome: postMerge.record.metrics.outcome };
+      }
+    }
+    if (postMergeCloseEnabled && step === 'close' && planning.implementation?.pullRequest) {
+      const close = await closeMergedRun(identity, index);
+      if (close.status === 'closed') {
+        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        return { status: 'continue' };
+      }
+    }
     const output = subagentChildWorkflowsEnabled
       ? await simulateStep(identity, index, step, scenario, simulatedTask, input.plan, planning.plan?.reassessment.mode)
       : await simulateStep(identity, index, step, scenario, simulatedTask, input.plan);
@@ -988,6 +1035,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const planning: PlanningState = {};
   const prApprovalEnabled = patched('pr-approval-loop');
   const subagentChildWorkflowsEnabled = patched('subagent-child-workflows');
+  const postMergeCloseEnabled = patched('post-merge-close');
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
@@ -1001,7 +1049,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       currentStepNumber = stepNumber;
       currentStep = step;
       const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl)
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl, postMergeCloseEnabled)
         : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
@@ -1009,6 +1057,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (execution.planApproval) planning.planApproval = execution.planApproval;
       if (execution.implementation) planning.implementation = execution.implementation;
       if (execution.independentReview) planning.independentReview = execution.independentReview;
+      if (execution.runOutcome === 'failed') schedulerOutcome = 'failed';
       if (execution.status === 'rejected') {
         schedulerOutcome = 'failed';
         return;

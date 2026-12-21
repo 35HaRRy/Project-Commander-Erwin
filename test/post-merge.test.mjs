@@ -1362,6 +1362,8 @@ test('a close reservation uses the fence connection instead of waiting for a sec
   const fenceWait = activitiesSource.indexOf('await acquireCloseFence(run)');
   assert.ok(firstHeartbeat >= 0);
   assert.ok(fenceWait > firstHeartbeat, 'close heartbeats must start before waiting for the isolated fence pool');
+  assert.match(activitiesSource, /Promise\.race\(\[connectPromise, cancellation\]\)/);
+  assert.match(activitiesSource, /cancellationSignal\.aborted[\s\S]{0,500}pg_try_advisory_lock/);
 });
 
 test('project admission carries the configured deployment target to post-merge evidence', async () => {

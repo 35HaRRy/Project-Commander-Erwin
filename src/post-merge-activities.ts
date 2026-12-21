@@ -107,6 +107,27 @@ function includesDeployLabel(task?: SimulatedTaskInput): boolean {
   return task?.labels?.some((label) => label.trim().toLowerCase() === 'deploy') === true;
 }
 
+async function connectCloseFenceClient(fencePool: Pick<Pool, 'connect'>): Promise<PoolClient> {
+  const context = currentActivityContext();
+  if (context?.cancellationSignal.aborted) throw new CancelledFailure('Jira post-merge close was cancelled');
+  const connectPromise = fencePool.connect();
+  if (!context) return connectPromise;
+  const signal = context.cancellationSignal;
+  let onCancel: (() => void) | undefined;
+  const cancellation = new Promise<never>((_resolve, reject) => {
+    onCancel = () => reject(new CancelledFailure('Jira post-merge close was cancelled'));
+    signal.addEventListener('abort', onCancel, { once: true });
+  });
+  try {
+    return await Promise.race([connectPromise, cancellation]);
+  } catch (error) {
+    if (signal.aborted) void connectPromise.then((client) => client.release(), () => undefined);
+    throw error;
+  } finally {
+    if (onCancel) signal.removeEventListener('abort', onCancel);
+  }
+}
+
 function summaryUrl(config: PostMergeActivityConfig, run: RunKey): string {
   const base = config.evidenceBaseUrl?.trim().replace(/\/+$/, '');
   if (!base) return `urn:pc-erwin:run-summary:${encodeURIComponent(run.jiraKey)}:${run.run}`;
@@ -181,9 +202,12 @@ export function createPostMergeActivities(
 
   async function acquireCloseFence(run: RunKey): Promise<{ client: PoolClient; release: () => Promise<void> } | null> {
     if (!fencePool || typeof fencePool.connect !== 'function') return null;
-    const client = await fencePool.connect();
+    const client = await connectCloseFenceClient(fencePool);
     const key = closeFenceKey(run);
     try {
+      if (currentActivityContext()?.cancellationSignal.aborted) {
+        throw new CancelledFailure('Jira post-merge close was cancelled');
+      }
       const { rows } = await client.query<{ acquired: boolean }>(
         'SELECT pg_try_advisory_lock($1, $2) AS acquired',
         key,

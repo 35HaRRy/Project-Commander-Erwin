@@ -683,7 +683,8 @@ export function createSerializedMergeCoordinator(options: {
       } catch (error) {
         if (!(error instanceof MechanicalMergeValidationConfigurationError)) throw error;
         const detail = `Serialized merge cannot validate the mechanical target merge in this environment: ${error.message}`;
-        const stored = await finish(run, record, {
+        const latestRecord = await options.store.read(run) ?? record;
+        const stored = await finish(run, latestRecord, {
           status: 'failed', laneStatus: 'released', detail, outcome: 'configuration-error',
         });
         return { status: 'configuration-error', detail, record: stored };

@@ -397,7 +397,9 @@ test('a branch update whose content is not the exact mechanical target merge is 
   assert.match(result.detail, /mechanical target merge|approved implementation/i);
   assert.equal(provider.calls.updateBranch, 1);
   assert.equal(provider.calls.merge, 0);
-  assert.equal((await store.read(run)).laneStatus, 'released');
+  const failedRecord = await store.read(run);
+  assert.equal(failedRecord.laneStatus, 'released');
+  assert.equal(failedRecord.targetSha, movedTargetSha);
 });
 
 test('retargeting after CI but before the direct merge is never merged through the old lane', async (t) => {

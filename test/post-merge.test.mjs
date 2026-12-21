@@ -978,8 +978,6 @@ test('post-merge tables are covered by health checks and existing-volume migrati
   const documentation = await readFile('docs/post-merge-close.md', 'utf8');
   assert.match(documentation, /db\/024-post-merge\.sql/);
   assert.match(documentation, /existing (?:local )?(?:PostgreSQL|Compose) volume/i);
-  const activities = await readFile('src/post-merge-activities.ts', 'utf8');
-  assert.match(activities, /dedicatedCloseFencePool[\s\S]{0,160}\.on\('error'/);
 });
 
 test('human decision requests are recorded once with their exact request time', async () => {
@@ -1239,6 +1237,7 @@ test('post-merge close fences external Jira writes with a PostgreSQL advisory lo
 
 test('a close reservation uses the fence connection instead of waiting for a second pooled connection', async () => {
   const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
+  const { Pool } = await import('pg');
   const merge = mergeEvent();
   const record = (status, jiraSync = { status: 'pending', attempts: 0, commentId: null, transitionedAt: null, lastError: null }) => ({
     jira_key: run.jiraKey,
@@ -1282,13 +1281,12 @@ test('a close reservation uses the fence connection instead of waiting for a sec
     },
     release() {},
   };
-  const pool = {
-    connect: async () => client,
-    async query(sql, values = []) {
-      poolQueries.push({ sql, values });
-      if (sql.includes('SELECT * FROM post_merge_runs')) return { rows: [current] };
-      return { rows: [], rowCount: 1 };
-    },
+  const pool = new Pool({ connectionString: 'postgresql://erwin:unused@127.0.0.1:1/erwin', connectionTimeoutMillis: 100 });
+  pool.connect = async () => client;
+  pool.query = async (sql, values = []) => {
+    poolQueries.push({ sql, values });
+    if (sql.includes('SELECT * FROM post_merge_runs')) return { rows: [current] };
+    return { rows: [], rowCount: 1 };
   };
   const activities = createPostMergeActivities(pool, {}, { recordEvents: false }).withJira({
     async closeRun() {

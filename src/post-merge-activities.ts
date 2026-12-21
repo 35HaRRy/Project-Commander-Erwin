@@ -132,7 +132,6 @@ export function createPostMergeActivities(
     ? jiraPostMergeClient({ ...config.jira, baseUrl: config.jira.baseUrl }, options.jiraFetch ?? config.jiraFetch, jiraActivityHooks())
     : null);
   const recordEvents = options.recordEvents ?? pool !== null;
-  let dedicatedCloseFencePool: Pool | null = null;
   const now = options.now ?? (() => new Date());
   const maxDeploymentPolls = options.maxDeploymentPolls ?? 2_880;
   const deploymentPollMs = options.deploymentPollMs ?? 30_000;
@@ -173,20 +172,9 @@ export function createPostMergeActivities(
     return [digest.readInt32BE(0), digest.readInt32BE(4)];
   }
 
-  function closeFencePool(): Pool | null {
-    if (!pool || typeof pool.connect !== 'function') return null;
-    if (!(pool instanceof Pool)) return pool;
-    if (!dedicatedCloseFencePool) {
-      dedicatedCloseFencePool = new Pool({ ...pool.options, max: 2 });
-      dedicatedCloseFencePool.on('error', (error: Error) => console.error('Idle post-merge close fence connection lost', error));
-    }
-    return dedicatedCloseFencePool;
-  }
-
   async function acquireCloseFence(run: RunKey): Promise<{ client: PoolClient; release: () => Promise<void> } | null> {
-    const fencePool = closeFencePool();
-    if (!fencePool) return null;
-    const client = await fencePool.connect();
+    if (!pool || typeof pool.connect !== 'function') return null;
+    const client = await pool.connect();
     const key = closeFenceKey(run);
     try {
       const { rows } = await client.query<{ acquired: boolean }>(

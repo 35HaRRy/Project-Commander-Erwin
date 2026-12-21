@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import {
   classifyChangeKind,
   deriveTopicKey,
+  mergeManagedEntrySection,
   planConsolidation,
   resolveEffectiveMemory,
   buildConsolidationApprovalArtifact,
@@ -783,4 +784,160 @@ test('review hardening: manifest includes full guidance, mismatched invalidation
     }),
     /already created/i,
   );
+});
+
+test('review round 2 hardening: mergeManagedEntrySection preserves shared files, rejected batches re-admit proposals, and reopened conflicts refresh base revision', async () => {
+  // 1. mergeManagedEntrySection preserves unrelated content and multiple entries in one file
+  const existingAgents = '# Existing Team Rules\n\nNever drop tables in prod.\n';
+  const withEntry1 = mergeManagedEntrySection(existingAgents, 'global:rule:entry-1', '## Entry 1\nUse deterministic clocks.');
+  const withEntry2 = mergeManagedEntrySection(withEntry1, 'global:rule:entry-2', '## Entry 2\nPin Node 22.');
+  const updatedEntry1 = mergeManagedEntrySection(withEntry2, 'global:rule:entry-1', '## Entry 1\nUse deterministic UTC clocks.');
+  assert.match(updatedEntry1, /# Existing Team Rules/);
+  assert.match(updatedEntry1, /Never drop tables in prod\./);
+  assert.match(updatedEntry1, /Use deterministic UTC clocks\./);
+  assert.match(updatedEntry1, /Pin Node 22\./);
+  assert.doesNotMatch(updatedEntry1, /Use deterministic clocks\./);
+
+  // 2. Proposals from a rejected PR batch are re-admitted on the next consolidation run
+  const retroStore = inMemoryRetroMemoryStore();
+  const consolidationStore = inMemoryConsolidationStore();
+  const activities = createMemoryConsolidationActivities(null, {
+    store: consolidationStore,
+    retroStore,
+    approvalVerifier: {
+      async verify(input) {
+        return {
+          status: 'verified',
+          evidence: {
+            verifiedAt: '2026-12-21T16:00:00.000Z',
+            repository: '35HaRRy/Project-Commander-Erwin',
+            number: input.pullRequest.number,
+            headSha: input.pullRequest.headSha ?? 'a'.repeat(40),
+            reviewId: 900700,
+            reviewUrl: `${input.pullRequest.url}#pullrequestreview-900700`,
+            reviewerLogin: input.approvedBy,
+            submittedAt: input.approvedAt,
+            state: 'APPROVED',
+            commitId: input.pullRequest.headSha ?? 'a'.repeat(40),
+          },
+        };
+      },
+    },
+  });
+
+  const r1 = { jiraKey: 'READM-1', run: 1, workflowId: 'wf-readm-1', executionId: randomUUID() };
+  const r2 = { jiraKey: 'READM-2', run: 1, workflowId: 'wf-readm-2', executionId: randomUUID() };
+  await retroStore.appendProposals(r1, [
+    makeProposalEvent({
+      jiraKey: 'READM-1',
+      run: 1,
+      projectKey: 'READM',
+      targetPath: 'memory/readmit.md',
+      title: 'Re-admit check',
+      lesson: 'Keep proposals available after batch rejection.',
+      proposalFingerprint: '1'.repeat(64),
+    }),
+  ]);
+  const run1 = await activities.runConsolidation({ triggerKind: 'task-close', projectKey: 'READM' });
+  assert.equal(run1.prBatches.length, 1);
+  await activities.rejectPrBatch(run1.prBatches[0].batchId, 'erwin-owner', 'Needs re-batching');
+
+  const run2 = await activities.runConsolidation({ triggerKind: 'weekly', projectKey: 'READM' });
+  assert.equal(run2.prBatches.length, 1);
+  assert.notEqual(run2.prBatches[0].batchId, run1.prBatches[0].batchId);
+
+  // 3. Reopened conflict refreshes existingRevisionId when active entry changed in the meantime
+  const approvedRun2 = await activities.approvePrBatch(run2.prBatches[0].batchId, {
+    actor: 'erwin-owner',
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-21T16:00:00.000Z',
+    pullRequest: { url: run2.prBatches[0].prUrl, number: run2.prBatches[0].prNumber },
+  });
+  const entryId = approvedRun2.activatedEntries[0].entryId;
+
+  // Create a conflicting proposal against v1
+  const conflictProposal = await retroStore.appendProposals(r2, [
+    makeProposalEvent({
+      jiraKey: 'READM-2',
+      run: 1,
+      projectKey: 'READM',
+      targetPath: 'memory/readmit.md',
+      title: 'Re-admit check',
+      lesson: 'Competing guidance that conflicts with v1.',
+      proposalFingerprint: '2'.repeat(64),
+    }),
+  ]);
+  const run3 = await activities.runConsolidation({ triggerKind: 'weekly', projectKey: 'READM' });
+  assert.equal(run3.conflicts.length, 1);
+  const conflictId = run3.conflicts[0].conflictId;
+
+  // Meanwhile, advance the active entry to v2 via another resolution / direct update
+  const firstRes = await activities.resolveConflict(conflictId, {
+    actor: 'erwin-owner',
+    resolution: 'merge-custom',
+    customLesson: 'First custom resolution.',
+    note: 'First try',
+  });
+  // Reject first resolution -> reopens conflict
+  await activities.rejectPrBatch(firstRes.prBatch.batchId, 'erwin-owner', 'Will supersede');
+  // Advance entry to v2 directly via a new batch so conflict's stored existingRevisionId is now stale
+  const currentBefore = await consolidationStore.readEntry(entryId);
+  const v2Batch = await consolidationStore.createPrBatch({
+    batchId: randomUUID(),
+    consolidationRunId: run3.run.consolidationRunId,
+    scope: 'project',
+    projectKey: 'READM',
+    repository: '35HaRRy/Project-Commander-Erwin',
+    branchName: 'erwin/v2-advance',
+    title: 'Advance to v2',
+    body: 'Advance to v2',
+    prNumber: 777,
+    prUrl: 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/777',
+    prHeadSha: 'b'.repeat(40),
+    approvalMarker: `memory-consolidation-sha256:${'b'.repeat(64)}`,
+    approvalArtifactPath: '.pc-erwin/memory-consolidation/v2.json',
+    approvalArtifactContent: '{}',
+    changes: [{
+      action: 'update',
+      entryId,
+      existingEntryId: entryId,
+      existingRevisionId: currentBefore.currentRevisionId,
+      scope: 'project',
+      projectKey: 'READM',
+      changeKind: 'memory',
+      memoryType: 'semantic',
+      topicKey: currentBefore.topicKey,
+      targetPath: currentBefore.targetPath,
+      title: currentBefore.title,
+      lesson: 'Intermediate v2 lesson.',
+      lessonHash: 'c'.repeat(64),
+      evidence: [],
+      sourceProposalEventIds: [conflictProposal.events[0].eventId],
+      invalidatesEntryId: null,
+    }],
+    renderedFiles: [],
+    conflictIds: [],
+  });
+  await activities.approvePrBatch(v2Batch.batchId, {
+    actor: 'erwin-owner',
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-21T16:05:00.000Z',
+    pullRequest: { url: v2Batch.prUrl, number: v2Batch.prNumber },
+  });
+
+  // Now resolve the reopened conflict — should refresh base revision to v2 and approve cleanly!
+  const secondRes = await activities.resolveConflict(conflictId, {
+    actor: 'erwin-owner',
+    resolution: 'merge-custom',
+    customLesson: 'Final v3 guidance after v2.',
+    note: 'Re-resolved against v2',
+  });
+  const approvedV3 = await activities.approvePrBatch(secondRes.prBatch.batchId, {
+    actor: 'erwin-owner',
+    approvedBy: 'erwin-owner',
+    approvedAt: '2026-12-21T16:10:00.000Z',
+    pullRequest: { url: secondRes.prBatch.prUrl, number: secondRes.prBatch.prNumber },
+  });
+  assert.equal(approvedV3.activatedEntries[0].currentVersion, 3);
+  assert.equal(approvedV3.activatedEntries[0].lesson, 'Final v3 guidance after v2.');
 });

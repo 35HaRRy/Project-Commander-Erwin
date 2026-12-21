@@ -128,7 +128,7 @@ export function createPostMergeActivities(
     const pilot = record?.project?.jira;
     const projectKey = run.jiraKey.split('-')[0];
     if (record?.version !== 1 || typeof pilot?.baseUrl !== 'string' || pilot.projectKey !== projectKey) return null;
-    const pilotCloudId = pilot.cloudId ?? record.readiness?.jiraCloudId;
+    const pilotCloudId = pilot.cloudId !== undefined ? pilot.cloudId : record.readiness?.jiraCloudId;
     const cloudId = pilotCloudId === null ? undefined : pilotCloudId ?? config.jira.cloudId;
     if (cloudId !== undefined && (typeof cloudId !== 'string'
       || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(cloudId))) {
@@ -139,6 +139,36 @@ export function createPostMergeActivities(
       authorization: config.jira.authorization,
       ...(cloudId ? { cloudId } : {}),
     }, options.jiraFetch ?? config.jiraFetch);
+  }
+
+  function closeFenceKey(run: RunKey): [number, number] {
+    const digest = createHash('sha256').update(`post-merge-close:${run.jiraKey}:${run.run}`).digest();
+    return [digest.readInt32BE(0), digest.readInt32BE(4)];
+  }
+
+  async function acquireCloseFence(run: RunKey): Promise<{ release: () => Promise<void> } | null> {
+    if (!pool || typeof pool.connect !== 'function') return null;
+    const client = await pool.connect();
+    const key = closeFenceKey(run);
+    try {
+      const { rows } = await client.query<{ acquired: boolean }>(
+        'SELECT pg_try_advisory_lock($1, $2) AS acquired',
+        key,
+      );
+      if (rows[0]?.acquired !== true) throw new Error('The PostgreSQL advisory close fence is held by another post-merge execution');
+    } catch (error) {
+      client.release();
+      throw error;
+    }
+    return {
+      async release() {
+        try {
+          await client.query('SELECT pg_advisory_unlock($1, $2)', key);
+        } finally {
+          client.release();
+        }
+      },
+    };
   }
 
   async function timeline(run: RunKey): Promise<TimelineMetricEvent[]> {
@@ -170,6 +200,7 @@ export function createPostMergeActivities(
          WHERE event = 'jira-blocker-updated'
            AND detail->>'jiraKey' = $1
            AND detail->>'status' = 'ready'
+           AND detail->>'transitionedTo' = 'ready'
            AND (detail->>'occurredAt')::timestamptz <= $2::timestamptz
          ORDER BY (detail->>'occurredAt')::timestamptz DESC
          LIMIT 1`,
@@ -177,12 +208,21 @@ export function createPostMergeActivities(
       );
       const value = readyEvents.rows[0]?.ready_at;
       if (value) return new Date(value).toISOString();
+      const observedReady = await pool.query<{ ready_at: string }>(
+        `SELECT detail->>'occurredAt' AS ready_at
+         FROM task_scheduler_events
+         WHERE event = 'jira-blocker-updated'
+           AND detail->>'jiraKey' = $1
+           AND detail->>'status' = 'ready'
+           AND (detail->>'occurredAt')::timestamptz <= $2::timestamptz
+         ORDER BY (detail->>'occurredAt')::timestamptz ASC
+         LIMIT 1`,
+        [run.jiraKey, intakeStartedAt],
+      );
+      const observed = observedReady.rows[0]?.ready_at;
+      if (observed) return new Date(observed).toISOString();
     }
-    const scheduled = await pool.query<{ ready_at: Date | string }>(
-      `SELECT ready_at FROM task_scheduler_tasks WHERE jira_key = $1 AND run = $2`,
-      [run.jiraKey, run.run],
-    );
-    return scheduled.rows[0]?.ready_at ? new Date(scheduled.rows[0].ready_at).toISOString() : null;
+    return null;
   }
 
   async function humanWaits(run: RunIdentity): Promise<HumanWaitMetricRecord[]> {
@@ -390,50 +430,55 @@ export function createPostMergeActivities(
         throw ApplicationFailure.nonRetryable('Jira post-merge close is not configured', 'PostMergeJiraUnavailable');
       }
       const attempt = existing.jiraSync.attempts + 1;
-      const closing = await postMergeStore.beginClose(run, {
-        jiraSync: { ...existing.jiraSync, status: 'in-progress', attempts: attempt },
-        detail: `Jira close synchronization attempt ${attempt} started`,
-      }, 600_000);
-      if (!closing) {
-        throw new Error('Jira close is already reserved by an overlapping post-merge execution');
-      }
+      const fence = await acquireCloseFence(run);
       try {
-        const result = await closeJira.closeRun({
-          run,
-          outcome: closing.metrics.outcome,
-          summary: closing.summary,
-          summaryUrl: closing.links.summaryUrl,
-          reportSha256: closing.reportSha256,
-        });
-        const closed = await postMergeStore.update(run, (record) => ({
-          ...record,
-          status: 'closed',
-          jiraSync: {
-            ...record.jiraSync,
-            status: 'done',
-            attempts: attempt,
-            commentId: result.commentId,
-            transitionedAt: result.transitioned ? now().toISOString() : record.jiraSync.transitionedAt,
-            lastError: null,
-          },
-          detail: result.transitioned
-            ? `Jira close completed with report comment ${result.commentId}`
-            : `Jira was already closed; report comment ${result.commentId} reconciled`,
-        }));
-        if (pool && recordEvents) await recordOutcome(pool, run, index, 'succeeded', closed.detail, false);
-        return { status: 'closed', duplicate: false, detail: closed.detail, record: closed };
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        await postMergeStore.update(run, (record) => ({
-          ...record,
-          status: 'summarized',
-          jiraSync: { ...record.jiraSync, status: 'failed', attempts: attempt, lastError: message.slice(0, 1_000) },
-          detail: `Jira close synchronization attempt ${attempt} failed; durable report ${record.reportSha256} remains stored`,
-        }));
-        if (pool && recordEvents && error instanceof ApplicationFailure && error.nonRetryable) {
-          await recordOutcome(pool, run, index, 'failed', message.slice(0, 500), false);
+        const closing = await postMergeStore.beginClose(run, {
+          jiraSync: { ...existing.jiraSync, status: 'in-progress', attempts: attempt },
+          detail: `Jira close synchronization attempt ${attempt} started`,
+        }, 600_000);
+        if (!closing) {
+          throw new Error('Jira close is already reserved by an overlapping post-merge execution');
         }
-        throw error;
+        try {
+          const result = await closeJira.closeRun({
+            run,
+            outcome: closing.metrics.outcome,
+            summary: closing.summary,
+            summaryUrl: closing.links.summaryUrl,
+            reportSha256: closing.reportSha256,
+          });
+          const closed = await postMergeStore.update(run, (record) => ({
+            ...record,
+            status: 'closed',
+            jiraSync: {
+              ...record.jiraSync,
+              status: 'done',
+              attempts: attempt,
+              commentId: result.commentId,
+              transitionedAt: result.transitioned ? now().toISOString() : record.jiraSync.transitionedAt,
+              lastError: null,
+            },
+            detail: result.transitioned
+              ? `Jira close completed with report comment ${result.commentId}`
+              : `Jira was already closed; report comment ${result.commentId} reconciled`,
+          }));
+          if (pool && recordEvents) await recordOutcome(pool, run, index, 'succeeded', closed.detail, false);
+          return { status: 'closed', duplicate: false, detail: closed.detail, record: closed };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          await postMergeStore.update(run, (record) => ({
+            ...record,
+            status: 'summarized',
+            jiraSync: { ...record.jiraSync, status: 'failed', attempts: attempt, lastError: message.slice(0, 1_000) },
+            detail: `Jira close synchronization attempt ${attempt} failed; durable report ${record.reportSha256} remains stored`,
+          }));
+          if (pool && recordEvents && error instanceof ApplicationFailure && error.nonRetryable) {
+            await recordOutcome(pool, run, index, 'failed', message.slice(0, 500), false);
+          }
+          throw error;
+        }
+      } finally {
+        await fence?.release();
       }
     }
 

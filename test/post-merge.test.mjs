@@ -119,10 +119,25 @@ test('post-merge metrics record timing, rounds, files, spend and outcome in the 
   const retroLinks = retroProposalLinks({
     run,
     apiBaseUrl: 'https://erwin.example.test',
-    agentTaskProposals: [],
+    agentTaskProposals: [{
+      fingerprint: 'proposal-fingerprint',
+      title: 'Persisted agent proposal',
+      summary: 'A stored follow-up proposal',
+      status: 'created',
+      createdTaskKey: 'DEMO-99',
+    }],
     metrics,
   });
   assert.equal(retroLinks[0].url, 'https://erwin.example.test/runs/DEMO-23/1/agent-task-proposals');
+
+  const generatedRetroLinks = retroProposalLinks({
+    run,
+    apiBaseUrl: 'https://erwin.example.test',
+    agentTaskProposals: [],
+    metrics: { ...metrics, ciFailures: 1, reviewRounds: 2 },
+  });
+  assert.ok(generatedRetroLinks.some(({ id }) => id === 'retro:ci-rework'));
+  assert.ok(generatedRetroLinks.every(({ url }) => url === 'https://erwin.example.test/runs/DEMO-23/1/post-merge'));
 });
 
 test('post-merge metrics use the recorded Ready time and every durable human decision wait', async () => {
@@ -343,7 +358,7 @@ test('the post-merge activity prefers the actual Ready webhook over scheduler el
         return { rows: [{ ready_at: '2026-01-01T11:00:00.000Z' }] };
       }
       if (sql.includes('FROM task_scheduler_events')) {
-        return { rows: [{ ready_at: '2026-01-01T00:30:00.000Z' }] };
+        return { rows: sql.includes("transitionedTo") ? [{ ready_at: '2026-01-01T00:30:00.000Z' }] : [] };
       }
       return { rows: [] };
     },
@@ -374,6 +389,22 @@ test('the post-merge activity records the confirmed merge once and reuses it for
   assert.equal(fixture.calls.files, 1);
   assert.equal(fixture.calls.deployments, 0);
 });
+
+test('post-merge lead time falls back to the earliest observed Ready evidence rather than scheduler eligibility', async () => {
+  const pool = {
+    async query(sql) {
+      if (sql.includes('FROM task_scheduler_events') && sql.includes('transitionedTo')) return { rows: [] };
+      if (sql.includes('FROM task_scheduler_events')) return { rows: [{ ready_at: '2026-01-01T00:30:00.000Z' }] };
+      if (sql.includes('FROM task_scheduler_tasks')) return { rows: [{ ready_at: '2026-01-01T11:00:00.000Z' }] };
+      return { rows: [] };
+    },
+  };
+  const fixture = await activityFixture({ pool, useDefaultReadyAt: false });
+  const result = await fixture.activities.completePostMerge(run, 10, { labels: [] });
+  assert.equal(result.status, 'summarized');
+  assert.equal(result.record.metrics.leadTimeMs, 41_400_000);
+});
+
 
 test('post-merge evidence uses the confirmed merge commit when GitHub omits it later', async () => {
   const fixture = await activityFixture({ confirmedMergeCommitSha: null });
@@ -727,6 +758,16 @@ test('simulated fallback does not mark post-merge or close timeline events as re
   assert.equal(writes.length, 0);
 });
 
+test('post-merge tables are covered by health checks and existing-volume migration instructions', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const api = await readFile('src/api.ts', 'utf8');
+  assert.match(api, /SELECT 1 FROM post_merge_runs LIMIT 0/);
+  assert.match(api, /SELECT 1 FROM human_decision_requests LIMIT 0/);
+  const documentation = await readFile('docs/post-merge-close.md', 'utf8');
+  assert.match(documentation, /db\/024-post-merge\.sql/);
+  assert.match(documentation, /existing (?:local )?(?:PostgreSQL|Compose) volume/i);
+});
+
 test('human decision requests are recorded once with their exact request time', async () => {
   const { createActivities } = await import('../dist/activities.js');
   const writes = [];
@@ -758,12 +799,13 @@ test('post-merge Jira close resolves the admitted project site when no static JI
   const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
   const pilot = {
     version: 1,
-    project: { jira: { baseUrl: 'https://project-site.atlassian.net', projectKey: 'DEMO' } },
-    readiness: { canAcceptWork: false, jiraCloudId: '123e4567-e89b-42d3-a456-426614174000' },
+    project: { jira: { baseUrl: 'https://project-site.atlassian.net', projectKey: 'DEMO', cloudId: '123e4567-e89b-42d3-a456-426614174000' } },
+    readiness: { canAcceptWork: false },
   };
   const config = postMergeActivityConfig({
     JIRA_EMAIL: 'ops@example.test',
     JIRA_API_TOKEN: 'synthetic-token',
+    JIRA_CLOUD_ID: '999e4567-e89b-42d3-a456-426614174000',
     JIRA_PILOT_RECORD: '/fixtures/pilot.json',
   }, {}, { readPilot: async () => pilot });
   assert.equal(config.jira.baseUrl, undefined);
@@ -814,6 +856,13 @@ test('post-merge Jira close resolves the admitted project site when no static JI
   assert.equal(closed.status, 'closed');
   assert.deepEqual([...new Set(origins)], ['https://api.atlassian.com']);
   assert.equal((await store.read(run)).summary, saved.summary);
+
+  pilot.project.jira.cloudId = null;
+  await store.update(run, (record) => ({ ...record, status: 'summarized', detail: 'ready for direct-auth close' }));
+  origins.length = 0;
+  const directClose = await activities.closeMergedRun(run, 11);
+  assert.equal(directClose.status, 'closed');
+  assert.deepEqual([...new Set(origins)], ['https://project-site.atlassian.net']);
 });
 
 test('permanent GitHub and Jira configuration failures are non-retryable', async () => {
@@ -911,6 +960,65 @@ test('overlapping close retries cannot both enter the Jira write path', async ()
   release();
   assert.equal((await first).status, 'closed');
   assert.equal(jiraCalls, 1);
+});
+
+test('post-merge close fences external Jira writes with a PostgreSQL advisory lock', async () => {
+  const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
+  const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
+  async function closeWithFence(acquired, identity = run) {
+    const store = inMemoryPostMergeStore();
+    await store.save(identity, {
+      status: 'summarized',
+      mergeEvent: mergeEvent(),
+      deployment: { required: false, status: 'skipped', detail: 'No deploy label', url: null },
+      metrics: {
+        leadTimeMs: 1, humanWaitMs: 0, ciRounds: 1, ciFailures: 0, reviewRounds: 1,
+        changedFiles: [], spendMicros: 0, outcome: 'merged',
+      },
+      documentationChanges: [],
+      retroProposals: [],
+      links: { summaryUrl: 'https://erwin.example.test/runs/DEMO-23/1/post-merge' },
+      summary: 'Run summary evidence',
+      reportSha256: 'a'.repeat(64),
+      jiraSync: { status: 'pending', attempts: 0, detail: '' },
+      detail: 'ready',
+    });
+    const queries = [];
+    let releases = 0;
+    const client = {
+      async query(sql, values = []) {
+        queries.push({ sql, values });
+        if (sql.includes('pg_try_advisory_lock')) return { rows: [{ acquired }] };
+        return { rows: [] };
+      },
+      release() { releases += 1; },
+    };
+    let jiraCalls = 0;
+    const activities = createPostMergeActivities({ connect: async () => client, query: async () => ({ rows: [] }) }, {}, {
+      postMergeStore: store,
+      mergeQueueStore: { async read() { return null; }, async save() { throw new Error('unused'); } },
+      recordEvents: false,
+    }).withJira({
+      async closeRun() {
+        jiraCalls += 1;
+        return { status: 'closed', transitioned: true, commentId: '88' };
+      },
+    });
+    const result = await activities.closeMergedRun(identity, 11).catch((caught) => caught);
+    return { result, queries, releases, jiraCalls };
+  }
+
+  const closed = await closeWithFence(true);
+  assert.equal(closed.result.status, 'closed');
+  assert.equal(closed.jiraCalls, 1);
+  assert.equal(closed.queries[0].sql.includes('pg_try_advisory_lock'), true);
+  assert.equal(closed.queries.at(-1).sql.includes('pg_advisory_unlock'), true);
+  assert.equal(closed.releases, 1);
+
+  const busy = await closeWithFence(false, { ...run, run: 2, workflowId: 'lead/DEMO-23/2' });
+  assert.match(busy.result.message, /advisory close fence/i);
+  assert.equal(busy.jiraCalls, 0);
+  assert.equal(busy.releases, 1);
 });
 
 test('project admission carries the configured deployment target to post-merge evidence', async () => {

@@ -237,9 +237,9 @@ export function retroProposalLinks(input: {
   metrics: PostMergeMetrics;
 }): RetroProposalLink[] {
   const base = input.apiBaseUrl?.trim().replace(/\/+$/, '');
-  const proposalsUrl = base
-    ? `${base}/runs/${encodeURIComponent(input.run.jiraKey)}/${input.run.run}/agent-task-proposals`
-    : null;
+  const runBase = base ? `${base}/runs/${encodeURIComponent(input.run.jiraKey)}/${input.run.run}` : null;
+  const proposalsUrl = runBase ? `${runBase}/agent-task-proposals` : null;
+  const postMergeUrl = runBase ? `${runBase}/post-merge` : null;
   const proposals: RetroProposalLink[] = (input.agentTaskProposals ?? []).map((proposal) => ({
     id: `agent-task-proposal:${proposal.fingerprint}`,
     title: proposal.title,
@@ -251,7 +251,7 @@ export function retroProposalLinks(input: {
       id: 'retro:ci-rework',
       title: 'Reduce CI correction rounds',
       detail: `The Run needed ${input.metrics.ciFailures} failed CI round${input.metrics.ciFailures === 1 ? '' : 's'} before merge.`,
-      url: proposalsUrl,
+      url: postMergeUrl,
     });
   }
   if (input.metrics.reviewRounds > 1) {
@@ -259,7 +259,7 @@ export function retroProposalLinks(input: {
       id: 'retro:review-rework',
       title: 'Reduce independent review rework',
       detail: `The Run needed ${input.metrics.reviewRounds} independent review rounds before merge.`,
-      url: proposalsUrl,
+      url: postMergeUrl,
     });
   }
   return proposals;

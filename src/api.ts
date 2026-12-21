@@ -230,8 +230,8 @@ async function main() {
     await app.register(registerJiraWebhook, {
       secret: JIRA_WEBHOOK_SECRET,
       runField: JIRA_RUN_FIELD,
-      async recordStatus(jiraKey, status, occurredAt) {
-        await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook', occurredAt);
+      async recordStatus(jiraKey, status, occurredAt, transitionedTo) {
+        await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook', occurredAt, transitionedTo);
       },
       async routeRun(input) {
         if (await findJiraExecution(pool, input)) return;
@@ -341,6 +341,8 @@ async function main() {
       pool.query('SELECT 1 FROM pr_approval_runs LIMIT 0'),
       pool.query('SELECT 1 FROM merge_queue_runs LIMIT 0'),
       pool.query('SELECT 1 FROM serialized_merge_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM post_merge_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM human_decision_requests LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),
       pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),

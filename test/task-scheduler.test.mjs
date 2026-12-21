@@ -144,6 +144,18 @@ test('stale Jira blocker updates do not overwrite a newer status', async () => {
   assert.deepEqual(await store.leaseEligible(), []);
 });
 
+test('a stale Ready transition is preserved as transition evidence without overwriting the newer blocker state', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-15T12:00:00.000Z') });
+  await store.recordJiraBlocker('BETA-1', 'ready', 'jira-webhook', new Date('2026-12-15T12:05:00.000Z'));
+  await store.recordJiraBlocker('BETA-1', 'ready', 'jira-webhook', new Date('2026-12-15T12:04:00.000Z'), 'ready');
+  const blockerEvents = (await store.events()).filter(({ event }) => event === 'jira-blocker-updated');
+  assert.equal(blockerEvents.length, 2);
+  assert.equal(blockerEvents[1].detail.transitionedTo, 'ready');
+  assert.equal(blockerEvents[1].detail.occurredAt, '2026-12-15T12:04:00.000Z');
+});
+
+
 test('failure and cancellation release capacity exactly once and expose queue-time calibration metrics', async () => {
   const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
   const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-15T12:00:00.000Z') });

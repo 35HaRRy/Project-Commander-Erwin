@@ -11,6 +11,7 @@ import {
   buildConsolidationApprovalArtifact,
   buildEntryId,
   computeLessonHash,
+  mergeManagedEntrySection,
   planConsolidation,
   renderConsolidationFiles,
   renderConsolidationPrBody,
@@ -145,12 +146,22 @@ export function githubConsolidationPrSubmitterFromEnv(
     });
     const base = await client.defaultBranch();
     await client.createBranch(input.branchName, base.sha);
+    const filesByPath = new Map<string, RenderedConsolidationFile[]>();
     for (const file of input.renderedFiles) {
+      const list = filesByPath.get(file.path) ?? [];
+      list.push(file);
+      filesByPath.set(file.path, list);
+    }
+    for (const [path, entries] of filesByPath.entries()) {
+      let merged = await client.getFile(path, input.branchName);
+      for (const entry of entries) {
+        merged = mergeManagedEntrySection(merged, entry.entryId, entry.content);
+      }
       await client.upsertFile(
-        file.path,
-        file.content,
+        path,
+        merged ?? '',
         input.branchName,
-        `Consolidate ${file.changeKind} ${file.path} (batch ${input.batchId.slice(0, 8)})`,
+        `Consolidate ${entries[0].changeKind} ${path} (batch ${input.batchId.slice(0, 8)})`,
       );
     }
     await client.upsertFile(

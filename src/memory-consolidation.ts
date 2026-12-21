@@ -760,3 +760,27 @@ export function renderConsolidationPrBody(input: {
   const suffix = '\n\n... (truncated to fit PR body limit; inspect GET /memory/consolidation/conflicts for full details)\n';
   return rendered.slice(0, MAX_BODY_CHARS - suffix.length) + suffix;
 }
+
+export function mergeManagedEntrySection(
+  existingContent: string | null,
+  entryId: string,
+  entryContent: string,
+): string {
+  const startMarker = `<!-- pc-erwin:memory-entry:${entryId}:start -->`;
+  const endMarker = `<!-- pc-erwin:memory-entry:${entryId}:end -->`;
+  const wrapped = `${startMarker}\n${entryContent.trimEnd()}\n${endMarker}\n`;
+  if (!existingContent || !existingContent.trim()) {
+    return wrapped;
+  }
+  const startIdx = existingContent.indexOf(startMarker);
+  const endIdx = existingContent.indexOf(endMarker);
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    const before = existingContent.slice(0, startIdx);
+    const after = existingContent.slice(endIdx + endMarker.length).replace(/^\n/, '');
+    return `${before}${wrapped}${after}`;
+  }
+  const separator = existingContent.endsWith('\n\n')
+    ? ''
+    : (existingContent.endsWith('\n') ? '\n' : '\n\n');
+  return `${existingContent}${separator}${wrapped}`;
+}

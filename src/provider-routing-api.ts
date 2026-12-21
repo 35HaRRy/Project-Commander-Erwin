@@ -439,7 +439,7 @@ export async function registerProviderRoutingApi(
           failureContext: { type: 'string', minLength: 1, maxLength: 2000 },
           completedWork: { type: 'string', maxLength: 2000 },
           nextInstructions: { type: 'string', maxLength: 2000 },
-          maxRounds: { type: 'integer', minimum: 1, maximum: 20 },
+          maxRounds: { type: 'integer', minimum: 1, maximum: 3 },
           actor: { type: 'string', minLength: 1, maxLength: 120 },
           now: { type: 'string', minLength: 1, maxLength: 64 },
         },

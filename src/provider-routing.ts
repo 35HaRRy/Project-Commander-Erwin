@@ -924,6 +924,11 @@ export function planEscalation(input: EscalationInput): EscalationPlanResult {
 
   const now = input.now ?? new Date();
   const maxRounds = input.maxRounds ?? DEFAULT_MAX_ESCALATION_ROUNDS;
+  if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > DEFAULT_MAX_ESCALATION_ROUNDS) {
+    throw new ProviderRoutingInputError(
+      `maxRounds must be an integer between 1 and ${DEFAULT_MAX_ESCALATION_ROUNDS}`,
+    );
+  }
   const completedWork = (input.completedWork ?? '').trim() || 'Prior session state captured before handoff.';
   const failureContext = input.failureContext.trim();
   if (!failureContext) {

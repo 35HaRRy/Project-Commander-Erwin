@@ -524,4 +524,27 @@ test('resolveStepRoute rejects invalid inputs with ProviderRoutingInputError', (
       }),
     ProviderRoutingInputError,
   );
+
+  assert.throws(
+    () =>
+      planEscalation({
+        catalog: defaultRoutingModelCatalog(),
+        trigger: 'ci-failure',
+        currentSession: {
+          sessionId: 'sess-cap',
+          role: 'implementer',
+          tier: 'mid',
+          effort: 'medium',
+          modelKey: 'anthropic:Sonnet',
+          model: 'Sonnet',
+          provider: 'anthropic',
+          adapter: 'claude-code',
+          attemptNumber: 1,
+          round: 3,
+        },
+        failureContext: 'Still failing CI after 3 rounds',
+        maxRounds: 4,
+      }),
+    ProviderRoutingInputError,
+  );
 });

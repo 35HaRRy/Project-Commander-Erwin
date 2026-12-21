@@ -642,6 +642,13 @@ export function pgProviderCapacityStore(pool: Pool) {
         throw new ProviderCapacityInputError('weeklyResetAt must be after weekStartedAt');
       }
 
+      const hasExplicitFiveHourUsed = input.fiveHourUsedTokens !== undefined;
+      const hasExplicitWeeklyUsed = input.weeklyUsedTokens !== undefined;
+      const hasExplicitFiveHourWindow =
+        input.fiveHourWindowStartedAt !== undefined || input.fiveHourResetAt !== undefined;
+      const hasExplicitWeeklyWindow =
+        input.weekStartedAt !== undefined || input.weeklyResetAt !== undefined;
+
       return withTransaction(pool, async (client) => {
         const result = await client.query<PolicyRow>(
           `INSERT INTO provider_capacity_policies (
@@ -661,21 +668,32 @@ export function pgProviderCapacityStore(pool: Pool) {
              billing_choice = EXCLUDED.billing_choice,
              quota_source = EXCLUDED.quota_source,
              five_hour_limit_tokens = EXCLUDED.five_hour_limit_tokens,
-             five_hour_used_tokens = EXCLUDED.five_hour_used_tokens,
-             five_hour_window_started_at = EXCLUDED.five_hour_window_started_at,
-             five_hour_reset_at = EXCLUDED.five_hour_reset_at,
-             five_hour_full_until = NULL,
+             five_hour_used_tokens = CASE
+               WHEN $14 THEN EXCLUDED.five_hour_used_tokens
+               ELSE provider_capacity_policies.five_hour_used_tokens
+             END,
+             five_hour_window_started_at = CASE
+               WHEN $16 THEN EXCLUDED.five_hour_window_started_at
+               ELSE provider_capacity_policies.five_hour_window_started_at
+             END,
+             five_hour_reset_at = CASE
+               WHEN $16 THEN EXCLUDED.five_hour_reset_at
+               ELSE provider_capacity_policies.five_hour_reset_at
+             END,
              weekly_limit_tokens = EXCLUDED.weekly_limit_tokens,
-             weekly_used_tokens = EXCLUDED.weekly_used_tokens,
-             week_started_at = EXCLUDED.week_started_at,
-             weekly_reset_at = EXCLUDED.weekly_reset_at,
-             weekly_full_until = NULL,
+             weekly_used_tokens = CASE
+               WHEN $15 THEN EXCLUDED.weekly_used_tokens
+               ELSE provider_capacity_policies.weekly_used_tokens
+             END,
+             week_started_at = CASE
+               WHEN $17 THEN EXCLUDED.week_started_at
+               ELSE provider_capacity_policies.week_started_at
+             END,
+             weekly_reset_at = CASE
+               WHEN $17 THEN EXCLUDED.weekly_reset_at
+               ELSE provider_capacity_policies.weekly_reset_at
+             END,
              pace_buffer_percent = EXCLUDED.pace_buffer_percent,
-             pace_status = 'within-pace',
-             active_pace_decision = NULL,
-             pace_decision_actor = NULL,
-             pace_decision_reason = NULL,
-             pace_decided_at = NULL,
              updated_at = EXCLUDED.updated_at
            RETURNING *`,
           [
@@ -692,6 +710,10 @@ export function pgProviderCapacityStore(pool: Pool) {
             weekReset,
             paceBufferPercent,
             now,
+            hasExplicitFiveHourUsed,
+            hasExplicitWeeklyUsed,
+            hasExplicitFiveHourWindow,
+            hasExplicitWeeklyWindow,
           ],
         );
         const running = await runningStepsCountFor(client, provider);

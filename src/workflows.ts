@@ -1151,7 +1151,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
             true,
             true,
             true,
-            true,
+            false,
             planning,
             evidenceBaseUrl,
             true,
@@ -1165,6 +1165,12 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           if (execution.independentReview) planning.independentReview = execution.independentReview;
           if (execution.status === 'rejected') {
             return;
+          }
+          if (step === 'implement' && !planning.implementation?.pullRequest) {
+            throw ApplicationFailure.nonRetryable(
+              'Jira full delivery requires a native pull request before verification and merge',
+              'JiraDeliveryPullRequestRequired',
+            );
           }
         }
         return;

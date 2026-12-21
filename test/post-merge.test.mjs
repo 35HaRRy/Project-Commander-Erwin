@@ -259,7 +259,8 @@ function timelineFixture() {
 
 async function activityFixture({
   labels = [], deploymentStates = [], nows = [], maxDeploymentPolls = 2_880, pool = null,
-  confirmedHeadSha = headSha, confirmedMergeCommitSha = mergeCommitSha, readyAt = null, humanWaits = undefined,
+  confirmedHeadSha = headSha, confirmedMergeCommitSha = mergeCommitSha, queuedMergeCommitSha = mergeCommitSha,
+  readyAt = null, humanWaits = undefined,
   deployTarget = undefined, useDefaultReadyAt = true,
 } = {}) {
   const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
@@ -267,8 +268,9 @@ async function activityFixture({
   const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
   const postMergeStore = inMemoryPostMergeStore();
   const mergeQueueStore = inMemoryMergeQueueStore();
-  await mergeQueueStore.save(run, mergedQueueInput());
+  await mergeQueueStore.save(run, { ...mergedQueueInput(), mergeCommitSha: queuedMergeCommitSha });
   const calls = { confirm: 0, files: 0, deployments: 0, deploymentTargets: [], closes: [] };
+  let currentConfirmedMergeCommitSha = confirmedMergeCommitSha;
   const provider = {
     async confirmMerge(requested) {
       calls.confirm += 1;
@@ -276,7 +278,7 @@ async function activityFixture({
       return {
         merged: true,
         mergedAt: '2026-01-01T12:00:00.000Z',
-        mergeCommitSha: confirmedMergeCommitSha,
+        mergeCommitSha: currentConfirmedMergeCommitSha,
         headSha: confirmedHeadSha,
         url: target.url,
         title: target.title,
@@ -291,7 +293,7 @@ async function activityFixture({
     async deploymentForSha(sha, deploymentTarget) {
       calls.deployments += 1;
       calls.deploymentTargets.push(deploymentTarget);
-      assert.equal(sha, confirmedMergeCommitSha);
+      assert.equal(sha, currentConfirmedMergeCommitSha);
       return deploymentStates.shift() ?? { state: 'success', detail: 'Production deployment succeeded', url: 'https://deploy.example.test/1' };
     },
   };
@@ -333,7 +335,10 @@ async function activityFixture({
     deploymentPollMs: 25,
     maxDeploymentPolls,
   });
-  return { activities, postMergeStore, calls, sleeps, labels };
+  return {
+    activities, postMergeStore, calls, sleeps, labels,
+    setConfirmedMergeCommitSha(value) { currentConfirmedMergeCommitSha = value; },
+  };
 }
 
 test('the post-merge activity records Ready queue time and all durable human waits', async () => {
@@ -405,6 +410,17 @@ test('post-merge lead time falls back to the earliest observed Ready evidence ra
   assert.equal(result.record.metrics.leadTimeMs, 41_400_000);
 });
 
+
+test('post-merge reconciles a merge commit SHA backfilled after the first summary', async () => {
+  const fixture = await activityFixture({ confirmedMergeCommitSha: null, queuedMergeCommitSha: null });
+  const first = await fixture.activities.completePostMerge(run, 10, { labels: [] });
+  assert.equal(first.status, 'summarized');
+  assert.equal(first.record.mergeEvent.mergeCommitSha, null);
+  fixture.setConfirmedMergeCommitSha(mergeCommitSha);
+  const duplicate = await fixture.activities.completePostMerge(run, 10, { labels: [] });
+  assert.equal(duplicate.status, 'summarized');
+  assert.equal(duplicate.duplicate, true);
+});
 
 test('post-merge evidence uses the confirmed merge commit when GitHub omits it later', async () => {
   const fixture = await activityFixture({ confirmedMergeCommitSha: null });

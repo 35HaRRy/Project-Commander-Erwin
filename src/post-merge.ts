@@ -100,12 +100,10 @@ function validateMergeEvent(event: ConfirmedMergeEvent): void {
 
 function mergeIdentity(event: ConfirmedMergeEvent): string {
   return [
-    event.eventId,
     event.repository,
     event.pullRequest.number,
     event.pullRequest.headSha.toLowerCase(),
     event.mergedRevision.toLowerCase(),
-    event.mergeCommitSha?.toLowerCase() ?? '',
     event.mergedAt,
   ].join('|');
 }
@@ -116,7 +114,10 @@ export function ingestConfirmedMerge(
 ): { status: 'accepted' | 'duplicate'; mergeEvent: ConfirmedMergeEvent } {
   validateMergeEvent(event);
   if (!existing) return { status: 'accepted', mergeEvent: structuredClone(event) };
-  if (mergeIdentity(existing.mergeEvent) === mergeIdentity(event)) {
+  const sameMerge = mergeIdentity(existing.mergeEvent) === mergeIdentity(event);
+  const bothCommitShas = existing.mergeEvent.mergeCommitSha && event.mergeCommitSha;
+  if (sameMerge && (!bothCommitShas
+    || existing.mergeEvent.mergeCommitSha!.toLowerCase() === event.mergeCommitSha!.toLowerCase())) {
     return { status: 'duplicate', mergeEvent: structuredClone(existing.mergeEvent) };
   }
   throw new Error(`Run already has a different confirmed merge event ${existing.mergeEvent.eventId}; refusing ${event.eventId}`);

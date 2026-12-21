@@ -254,7 +254,7 @@ export function createPostMergeActivities(
       throw new Error(`GitHub has not confirmed the merge of PR #${target.number}; retrying post-merge reconciliation`);
     }
     const mergeCommitSha = confirmation.mergeCommitSha ?? storedMergeCommitSha;
-    const mergeSha = mergeCommitSha ?? confirmation.headSha;
+    const mergeSha = confirmation.headSha;
     return {
       eventId: `github:${config.github?.repository ?? 'fixture/repository'}:${target.number}:${mergeSha}`,
       repository: config.github?.repository ?? 'fixture/repository',

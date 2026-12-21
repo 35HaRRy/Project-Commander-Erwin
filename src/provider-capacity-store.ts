@@ -469,6 +469,54 @@ async function runningStepsCountFor(client: PoolClient, provider: string): Promi
   return Number(result.rows[0]?.count ?? 0);
 }
 
+interface RunningReservedTokens {
+  fiveHourReserved: number;
+  weeklyReserved: number;
+}
+
+async function runningReservedTokensFor(
+  client: PoolClient,
+  policies: Map<string, PolicyRow>,
+): Promise<Map<string, RunningReservedTokens>> {
+  const reserved = new Map<string, RunningReservedTokens>();
+  const providers = Array.from(policies.keys());
+  if (providers.length === 0) return reserved;
+  const rows = await client.query<{
+    assigned_provider: string;
+    estimated_tokens: string;
+    started_at: Date;
+  }>(
+    `SELECT assigned_provider, estimated_tokens::text, started_at
+     FROM provider_capacity_steps
+     WHERE assigned_provider = ANY($1::text[]) AND lifecycle_status = 'running'`,
+    [providers],
+  );
+  for (const row of rows.rows) {
+    const policy = policies.get(row.assigned_provider);
+    if (!policy) continue;
+    const tokens = Number(row.estimated_tokens);
+    const current = reserved.get(row.assigned_provider) ?? { fiveHourReserved: 0, weeklyReserved: 0 };
+    if (row.started_at.getTime() >= policy.five_hour_window_started_at.getTime()) {
+      current.fiveHourReserved += tokens;
+    }
+    if (row.started_at.getTime() >= policy.week_started_at.getTime()) {
+      current.weeklyReserved += tokens;
+    }
+    reserved.set(row.assigned_provider, current);
+  }
+  return reserved;
+}
+
+function toPolicyWithReserved(row: PolicyRow, reserved?: RunningReservedTokens): ProviderCapacityPolicy {
+  const base = toPolicy(row);
+  if (!reserved) return base;
+  return {
+    ...base,
+    fiveHourUsedTokens: base.fiveHourUsedTokens + reserved.fiveHourReserved,
+    weeklyUsedTokens: base.weeklyUsedTokens + reserved.weeklyReserved,
+  };
+}
+
 async function insertNotification(
   client: PoolClient,
   input: {
@@ -840,8 +888,10 @@ export function pgProviderCapacityStore(pool: Pool) {
           ? validateCapacityBillingChoice(input.billingChoice)
           : primaryRow.billing_choice;
 
+        const runningReserved = await runningReservedTokensFor(client, policies);
+
         const evaluation = evaluateProviderCapacity({
-          policy: toPolicy(primaryRow),
+          policy: toPolicyWithReserved(primaryRow, runningReserved.get(primaryProvider)),
           estimatedTokens,
           priority,
           now,
@@ -924,7 +974,7 @@ export function pgProviderCapacityStore(pool: Pool) {
               if (!candidatePolicyRow) return false;
               if (candidatePolicyRow.billing_choice !== requestedBillingChoice) return false;
               const candidateEval = evaluateProviderCapacity({
-                policy: toPolicy(candidatePolicyRow),
+                policy: toPolicyWithReserved(candidatePolicyRow, runningReserved.get(candidatePolicyRow.provider)),
                 estimatedTokens,
                 priority,
                 now,

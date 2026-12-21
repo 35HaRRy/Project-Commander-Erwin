@@ -692,7 +692,8 @@ export function pgProviderCapacityStore(pool: Pool) {
              quota_source = EXCLUDED.quota_source,
              five_hour_limit_tokens = EXCLUDED.five_hour_limit_tokens,
              five_hour_used_tokens = CASE
-               WHEN $14 THEN EXCLUDED.five_hour_used_tokens
+               WHEN $14 OR ($16 AND EXCLUDED.five_hour_window_started_at > provider_capacity_policies.five_hour_window_started_at)
+                 THEN EXCLUDED.five_hour_used_tokens
                ELSE provider_capacity_policies.five_hour_used_tokens
              END,
              five_hour_window_started_at = CASE
@@ -703,9 +704,15 @@ export function pgProviderCapacityStore(pool: Pool) {
                WHEN $16 THEN EXCLUDED.five_hour_reset_at
                ELSE provider_capacity_policies.five_hour_reset_at
              END,
+             five_hour_full_until = CASE
+               WHEN $16 AND EXCLUDED.five_hour_window_started_at > provider_capacity_policies.five_hour_window_started_at
+                 THEN NULL
+               ELSE provider_capacity_policies.five_hour_full_until
+             END,
              weekly_limit_tokens = EXCLUDED.weekly_limit_tokens,
              weekly_used_tokens = CASE
-               WHEN $15 THEN EXCLUDED.weekly_used_tokens
+               WHEN $15 OR ($17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at)
+                 THEN EXCLUDED.weekly_used_tokens
                ELSE provider_capacity_policies.weekly_used_tokens
              END,
              week_started_at = CASE
@@ -715,6 +722,36 @@ export function pgProviderCapacityStore(pool: Pool) {
              weekly_reset_at = CASE
                WHEN $17 THEN EXCLUDED.weekly_reset_at
                ELSE provider_capacity_policies.weekly_reset_at
+             END,
+             weekly_full_until = CASE
+               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+                 THEN NULL
+               ELSE provider_capacity_policies.weekly_full_until
+             END,
+             pace_status = CASE
+               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+                 THEN 'within-pace'
+               ELSE provider_capacity_policies.pace_status
+             END,
+             active_pace_decision = CASE
+               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+                 THEN NULL
+               ELSE provider_capacity_policies.active_pace_decision
+             END,
+             pace_decision_actor = CASE
+               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+                 THEN NULL
+               ELSE provider_capacity_policies.pace_decision_actor
+             END,
+             pace_decision_reason = CASE
+               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+                 THEN NULL
+               ELSE provider_capacity_policies.pace_decision_reason
+             END,
+             pace_decided_at = CASE
+               WHEN $17 AND EXCLUDED.week_started_at > provider_capacity_policies.week_started_at
+                 THEN NULL
+               ELSE provider_capacity_policies.pace_decided_at
              END,
              pace_buffer_percent = EXCLUDED.pace_buffer_percent,
              updated_at = EXCLUDED.updated_at

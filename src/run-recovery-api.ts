@@ -39,14 +39,30 @@ export function createRunRecoveryController({ pool, client, cancellationStore }:
   const store = pgRunRecoveryStore(pool);
 
   async function cancelRunWorkflow(run: RunKey, actor: string, reason: string) {
-    const workflowId = workflowIdFor(run);
-    const handle = client.workflow.getHandle(workflowId);
+    let workflowId = workflowIdFor(run);
+    let handle = client.workflow.getHandle(workflowId);
     let executionId: string | null = null;
     try {
       const description = await handle.describe();
-      executionId = description.runId;
+      if (description.status.name === 'RUNNING') {
+        executionId = description.runId;
+      }
     } catch (error) {
       if (!isWorkflowClosedError(error)) throw error;
+    }
+    if (!executionId) {
+      const jiraWorkflowId = `jira-lead/${run.jiraKey}/${run.run}`;
+      const jiraHandle = client.workflow.getHandle(jiraWorkflowId);
+      try {
+        const description = await jiraHandle.describe();
+        if (description.status.name === 'RUNNING') {
+          workflowId = jiraWorkflowId;
+          handle = jiraHandle;
+          executionId = description.runId;
+        }
+      } catch (error) {
+        if (!isWorkflowClosedError(error)) throw error;
+      }
     }
     if (executionId) {
       await cancellationStore.requestCancellation({

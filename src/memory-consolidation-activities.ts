@@ -3,8 +3,10 @@ import type { Pool } from 'pg';
 import type { RunIdentity } from './contracts';
 import {
   githubApprovalVerifierFromEnv,
+  githubPullRequestApprovalVerifier,
   type PullRequestApprovalVerifier,
 } from './github-approval';
+import { createGitHubScaffoldingClient } from './github-scaffolding';
 import {
   buildConsolidationApprovalArtifact,
   buildEntryId,
@@ -128,6 +130,49 @@ export interface MemoryConsolidationActivityOptions {
   resolveRepository?: (scope: MemoryScope, projectKey: string | null) => Promise<string>;
 }
 
+export function githubConsolidationPrSubmitterFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): ConsolidationPrSubmitter | undefined {
+  const token = env.MEMORY_CONSOLIDATION_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim();
+  const apiUrl = env.MEMORY_CONSOLIDATION_GITHUB_API_URL?.trim() || env.GITHUB_API_URL?.trim();
+  if (!token) return undefined;
+  if (apiUrl && !apiUrl.startsWith('https://')) return undefined;
+  return async (input) => {
+    const client = createGitHubScaffoldingClient({
+      repository: input.repository,
+      token,
+      apiUrl,
+    });
+    const base = await client.defaultBranch();
+    await client.createBranch(input.branchName, base.sha);
+    for (const file of input.renderedFiles) {
+      await client.upsertFile(
+        file.path,
+        file.content,
+        input.branchName,
+        `Consolidate ${file.changeKind} ${file.path} (batch ${input.batchId.slice(0, 8)})`,
+      );
+    }
+    await client.upsertFile(
+      input.approvalArtifact.path,
+      input.approvalArtifact.content,
+      input.branchName,
+      `Record memory consolidation approval artifact for batch ${input.batchId.slice(0, 8)}`,
+    );
+    const pr = await client.createPullRequest({
+      title: input.title,
+      body: input.body,
+      branch: input.branchName,
+      base: base.name,
+    });
+    return {
+      prNumber: pr.number,
+      prUrl: pr.url,
+      prHeadSha: null,
+    };
+  };
+}
+
 export function createMemoryConsolidationActivities(
   pool: Pool | null,
   options: MemoryConsolidationActivityOptions = {},
@@ -137,24 +182,38 @@ export function createMemoryConsolidationActivities(
   }
   const store = options.store ?? pgMemoryConsolidationStore(pool!);
   const retroStore = options.retroStore ?? (pool ? pgRetroMemoryStore(pool) : undefined);
-  const approvalVerifier = options.approvalVerifier ?? githubApprovalVerifierFromEnv();
+  const prSubmitter = options.prSubmitter ?? githubConsolidationPrSubmitterFromEnv();
   const defaultRepository = options.defaultRepository
     ?? process.env.MEMORY_CONSOLIDATION_GITHUB_REPOSITORY
     ?? process.env.AGENT_ASSIGNMENT_GITHUB_REPOSITORY
     ?? process.env.GITHUB_REPOSITORY
     ?? '35HaRRy/Project-Commander-Erwin';
 
+  function approvalVerifierForRepository(repository: string): PullRequestApprovalVerifier {
+    if (options.approvalVerifier) return options.approvalVerifier;
+    const token = process.env.MEMORY_CONSOLIDATION_GITHUB_TOKEN
+      ?? process.env.AGENT_ASSIGNMENT_GITHUB_TOKEN
+      ?? process.env.GITHUB_TOKEN;
+    const apiUrl = process.env.MEMORY_CONSOLIDATION_GITHUB_API_URL
+      ?? process.env.AGENT_ASSIGNMENT_GITHUB_API_URL
+      ?? process.env.GITHUB_API_URL;
+    if (token || apiUrl) {
+      return githubPullRequestApprovalVerifier({ apiUrl, token, repository });
+    }
+    return githubApprovalVerifierFromEnv();
+  }
+
   async function resolveRepository(scope: MemoryScope, projectKey: string | null): Promise<string> {
     if (options.resolveRepository) return options.resolveRepository(scope, projectKey);
     if (scope === 'project' && projectKey && pool) {
       try {
         const { rows } = await pool.query<{ repository: string }>(
-          `SELECT repository FROM projects WHERE project_key = $1 LIMIT 1`,
+          `SELECT repository FROM project_lifecycle WHERE project_key = $1 LIMIT 1`,
           [projectKey],
         );
         if (rows[0]?.repository) return rows[0].repository;
       } catch {
-        // Fallback when projects table is not populated in unit/minimal setups
+        // Fallback when project_lifecycle is not populated in unit/minimal setups
       }
     }
     return defaultRepository;
@@ -210,8 +269,8 @@ export function createMemoryConsolidationActivities(
       approvalMarker: approvalArtifact.approvalMarker,
     });
 
-    const submission = options.prSubmitter
-      ? await options.prSubmitter({
+    const submission = prSubmitter
+      ? await prSubmitter({
         batchId,
         triggerKind: params.triggerKind,
         scope: params.scope,
@@ -427,7 +486,7 @@ export function createMemoryConsolidationActivities(
       throw new ConsolidationApprovalError('pull-request-mismatch', 'Submitted pull request number does not match the consolidation PR batch.', 409);
     }
 
-    const verification = await approvalVerifier.verify({
+    const verification = await approvalVerifierForRepository(batch.repository).verify({
       pullRequest: {
         url: input.pullRequest.url,
         number: input.pullRequest.number,

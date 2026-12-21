@@ -23,6 +23,14 @@ import { reviewFollowUpProposals } from './agent-task-proposal-review';
 import { groupSubtasks, subagentActivityMaximumAttempts, subagentWorkflowId, type SubagentScheduleItem } from './subagent-execution';
 import { mergeConflictHandoff, runNativeMergeQueueLoop, type MergeQueueMergeResult } from './merge-queue';
 import { implementationBranch } from './implementation-branch';
+import {
+  jiraEditSignalName,
+  recoveryUpdateName,
+  type JiraEditSignal,
+  type RecoveryCommandInput,
+  type RecoveryCommandResult,
+  type RunCheckpoint,
+} from './run-recovery';
 
 const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -33,6 +41,17 @@ const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processA
 const { cleanupCancelledRun, cleanupFailedRunArtifacts } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
   retry: { initialInterval: '1 second', maximumInterval: '1 minute' },
+});
+
+const {
+  approveBudgetViaRecoveryContinue,
+  openRecoveryCheckpoint,
+  recordRecoveryCommandOutcome,
+  recordRecoveryEvent,
+  resolveRecoveryCheckpoint,
+} = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '60 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
 const { failTaskPlan, finishTaskPlan, produceTaskPlan } = proxyActivities<ReturnType<typeof createActivities>>({
@@ -264,6 +283,147 @@ async function resolveNativePrApprovalDecision(
   }
 }
 
+function installRecoveryAndEditHandlers(identity: RunIdentity) {
+  let activeCheckpoint: RunCheckpoint | null = null;
+  let expectingCheckpointId: string | null = null;
+  let checkpointSequence = 0;
+  let pendingCommand: RecoveryCommandInput | null = null;
+  let pendingReplan: JiraEditSignal | null = null;
+  const seenJiraEditEventIds = new Set<string>();
+  const resolvedCheckpointIds = new Set<string>();
+  const acceptedCommands = new Map<string, RecoveryCommandResult>();
+  const processedCommands = new Map<string, RecoveryCommandResult>();
+
+  setHandler(defineSignal<[JiraEditSignal]>(jiraEditSignalName), (signal) => {
+    if (!signal?.eventId || seenJiraEditEventIds.has(signal.eventId)) return;
+    seenJiraEditEventIds.add(signal.eventId);
+    pendingReplan = signal;
+  });
+
+  setHandler(defineUpdate<RecoveryCommandResult, [RecoveryCommandInput]>(recoveryUpdateName), async (cmd) => {
+    const existing = acceptedCommands.get(cmd.commandId);
+    if (existing) {
+      return { ...existing, status: 'duplicate' };
+    }
+    if (cmd.executionId && cmd.executionId !== identity.executionId) {
+      const detail = 'Execution ID does not match the active Run execution';
+      await recordRecoveryCommandOutcome({
+        commandId: cmd.commandId,
+        jiraKey: identity.jiraKey,
+        run: identity.run,
+        checkpointId: cmd.checkpointId ?? null,
+        command: cmd.command,
+        actor: cmd.actor,
+        channel: cmd.channel,
+        outcome: 'stale',
+        detail,
+      });
+      return { status: 'stale', command: cmd.command, checkpoint: activeCheckpoint, detail };
+    }
+    if (cmd.checkpointId && resolvedCheckpointIds.has(cmd.checkpointId)) {
+      const detail = `Checkpoint ${cmd.checkpointId} was already resolved`;
+      await recordRecoveryCommandOutcome({
+        commandId: cmd.commandId,
+        jiraKey: identity.jiraKey,
+        run: identity.run,
+        checkpointId: cmd.checkpointId,
+        command: cmd.command,
+        actor: cmd.actor,
+        channel: cmd.channel,
+        outcome: 'stale',
+        detail,
+      });
+      return { status: 'stale', command: cmd.command, checkpoint: activeCheckpoint, detail };
+    }
+    if (!activeCheckpoint && expectingCheckpointId && (!cmd.checkpointId || cmd.checkpointId === expectingCheckpointId)) {
+      await condition(() => activeCheckpoint !== null || expectingCheckpointId === null);
+    }
+    if (!activeCheckpoint || pendingCommand !== null) {
+      const detail = 'No recovery checkpoint is currently waiting for a command';
+      await recordRecoveryCommandOutcome({
+        commandId: cmd.commandId,
+        jiraKey: identity.jiraKey,
+        run: identity.run,
+        checkpointId: cmd.checkpointId ?? null,
+        command: cmd.command,
+        actor: cmd.actor,
+        channel: cmd.channel,
+        outcome: 'stale',
+        detail,
+      });
+      return { status: 'stale', command: cmd.command, checkpoint: activeCheckpoint, detail };
+    }
+    if (cmd.checkpointId && cmd.checkpointId !== activeCheckpoint.checkpointId) {
+      const detail = `Checkpoint ${cmd.checkpointId} does not match active checkpoint ${activeCheckpoint.checkpointId}`;
+      await recordRecoveryCommandOutcome({
+        commandId: cmd.commandId,
+        jiraKey: identity.jiraKey,
+        run: identity.run,
+        checkpointId: cmd.checkpointId,
+        command: cmd.command,
+        actor: cmd.actor,
+        channel: cmd.channel,
+        outcome: 'stale',
+        detail,
+      });
+      return { status: 'stale', command: cmd.command, checkpoint: activeCheckpoint, detail };
+    }
+
+    const targetCheckpoint = activeCheckpoint;
+    resolvedCheckpointIds.add(targetCheckpoint.checkpointId);
+    pendingCommand = { ...cmd, checkpointId: targetCheckpoint.checkpointId };
+    await condition(() => processedCommands.has(cmd.commandId));
+    const finalResult = processedCommands.get(cmd.commandId)!;
+    acceptedCommands.set(cmd.commandId, finalResult);
+    return finalResult;
+  });
+
+  return {
+    nextCheckpointId(prefix: string, stepNumber: number): string {
+      checkpointSequence++;
+      return `${prefix}:${stepNumber}:${checkpointSequence}`;
+    },
+    prepareCheckpoint(checkpointId: string) {
+      expectingCheckpointId = checkpointId;
+    },
+    async waitForCheckpoint(checkpoint: RunCheckpoint): Promise<RecoveryCommandInput> {
+      activeCheckpoint = checkpoint;
+      expectingCheckpointId = null;
+      pendingCommand = null;
+      await condition(() => pendingCommand !== null);
+      const command = pendingCommand!;
+      activeCheckpoint = null;
+      pendingCommand = null;
+      return command;
+    },
+    markProcessed(commandId: string, result: RecoveryCommandResult) {
+      processedCommands.set(commandId, result);
+      acceptedCommands.set(commandId, result);
+    },
+    hasPendingReplan() {
+      return pendingReplan !== null;
+    },
+    consumePendingReplan(): JiraEditSignal | null {
+      const next = pendingReplan;
+      pendingReplan = null;
+      return next;
+    },
+  };
+}
+
+function restartTargetIndex(stepIdx: number, planningEnabled: boolean, hasClarity: boolean): number {
+  const planIdx = steps.indexOf('plan');
+  if (stepIdx < planIdx) {
+    return stepIdx;
+  }
+  if (planningEnabled && !hasClarity) {
+    return steps.indexOf('clarity-gate');
+  }
+  return planIdx;
+}
+
+type RecoveryController = ReturnType<typeof installRecoveryAndEditHandlers>;
+
 async function failUnstartedStep(
   identity: RunIdentity,
   index: number,
@@ -282,7 +442,9 @@ async function reserveWithBudgetApproval(
   step: Step,
   supervisor: string | undefined,
   registry: ReturnType<typeof installDecisionHandler>,
-): Promise<{ reservedCostMicros: number }> {
+  recoveryController?: RecoveryController,
+  runRecoveryEnabled = false,
+): Promise<{ reservedCostMicros: number; action?: 'restart-from-plan' | 'cancel' }> {
   for (;;) {
     const reservation = await reserveStepBudget(identity, index, step, input.budget);
     if (reservation.status === 'cancelled') {
@@ -307,6 +469,78 @@ async function reserveWithBudgetApproval(
       );
     }
 
+    const increaseMicros = Math.max(
+      reservation.requiredIncreaseMicros,
+      input.budget?.approvalIncreaseMicros ?? 0,
+    );
+    if (runRecoveryEnabled && recoveryController && (input.recovery?.budgetBlockViaRecovery || input.recovery?.enabled)) {
+      const checkpointId = recoveryController.nextCheckpointId('budget', index);
+      recoveryController.prepareCheckpoint(checkpointId);
+      const checkpoint = await openRecoveryCheckpoint({
+        run: identity,
+        checkpointId,
+        kind: 'budget-block',
+        stepNumber: index,
+        step,
+        detail: `Task budget limit reached before ${step}; extra ${increaseMicros} micro-USD required`,
+        requiredBudgetIncreaseMicros: increaseMicros,
+        supervisor,
+      });
+      const command = await recoveryController.waitForCheckpoint(checkpoint);
+      if (command.command === 'continue') {
+        const effectiveIncrease = Math.max(increaseMicros, command.extraBudgetMicros ?? 0);
+        const approval = await approveBudgetViaRecoveryContinue({
+          run: identity,
+          stepNumber: index,
+          checkpointId,
+          actor: command.actor,
+          channel: command.channel,
+          commandId: command.commandId,
+          increaseMicros: effectiveIncrease,
+          budget: input.budget,
+        });
+        const resolved = await resolveRecoveryCheckpoint({
+          run: identity,
+          checkpointId,
+          command: 'continue',
+          actor: command.actor,
+          channel: command.channel,
+          commandId: command.commandId,
+          budgetDecisionId: approval.decisionId,
+          detail: `Approved extra budget of ${effectiveIncrease} micro-USD via continue`,
+        });
+        recoveryController.markProcessed(command.commandId, {
+          status: 'accepted',
+          command: 'continue',
+          checkpoint: resolved.checkpoint ?? checkpoint,
+          budgetDecisionId: approval.decisionId,
+          detail: `Extra budget of ${effectiveIncrease} micro-USD explicitly approved; continuing at ${step}`,
+        });
+        continue;
+      }
+      const resolved = await resolveRecoveryCheckpoint({
+        run: identity,
+        checkpointId,
+        command: command.command,
+        actor: command.actor,
+        channel: command.channel,
+        commandId: command.commandId,
+        detail: command.command === 'restart-from-plan'
+          ? `Restarting from plan after budget block at ${step}`
+          : `Cancelled Run from budget block at ${step}`,
+      });
+      recoveryController.markProcessed(command.commandId, {
+        status: 'accepted',
+        command: command.command,
+        checkpoint: resolved.checkpoint ?? checkpoint,
+        budgetDecisionId: null,
+        detail: command.command === 'restart-from-plan'
+          ? `Restarting Run from plan after budget block at ${step}`
+          : `Cancelling Run from budget block at ${step}`,
+      });
+      return { reservedCostMicros: 0, action: command.command };
+    }
+
     const evidenceUrl = input.budget?.approvalEvidenceUrl;
     if (!supervisor || !evidenceUrl) {
       return await failUnstartedStep(
@@ -315,10 +549,6 @@ async function reserveWithBudgetApproval(
         'TaskBudgetApprovalRequired',
       );
     }
-    const increaseMicros = Math.max(
-      reservation.requiredIncreaseMicros,
-      input.budget?.approvalIncreaseMicros ?? 0,
-    );
     const decision = await resolveHumanDecision(identity, {
       gate: 'task-budget',
       revision: `${index}-${increaseMicros}-${reservation.committedMicros}`,
@@ -412,6 +642,9 @@ interface PlanningState {
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
   planApproval?: DecisionOutcome;
+  approvedPlanSha256?: string;
+  lastPlanApproval?: DecisionOutcome;
+  forceReplan?: boolean;
   implementation?: {
     pullRequest: NativeImplementationResult['pullRequest'];
     branch?: string;
@@ -421,7 +654,7 @@ interface PlanningState {
 }
 
 type StepExecution = {
-  status: 'continue' | 'rejected';
+  status: 'continue' | 'rejected' | 'restart-from-plan' | 'cancelled';
   clarity?: PlanningState['clarity'];
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
@@ -614,9 +847,26 @@ async function runBudgetedStep(
   subagentChildWorkflowsEnabled: boolean,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
+  recoveryController?: RecoveryController,
+  runRecoveryEnabled = false,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
-  const budgetReservation = await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry);
+  const budgetReservation = await reserveWithBudgetApproval(
+    input,
+    identity,
+    index,
+    step,
+    supervisor,
+    registry,
+    recoveryController,
+    runRecoveryEnabled,
+  );
+  if (budgetReservation.action === 'restart-from-plan') {
+    return { status: 'restart-from-plan' };
+  }
+  if (budgetReservation.action === 'cancel') {
+    return { status: 'cancelled' };
+  }
   try {
     if (prApprovalEnabled && step === 'human-approval' && planning.implementation?.pullRequest) {
       const approval = await runNativePrApprovalLoop(
@@ -664,17 +914,31 @@ async function runBudgetedStep(
       if (!planning.clarity) {
         throw ApplicationFailure.nonRetryable('The clarity gate did not produce a planning context', 'PlanningContextMissing');
       }
-      const produced = input.schedulerCapacity?.plannedFiles
-        ? await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity.plannedFiles)
-        : await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity);
+      const forceReplan = planning.forceReplan === true;
+      const produced = forceReplan
+        ? await produceTaskPlan(
+            identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity?.plannedFiles, true,
+          )
+        : input.schedulerCapacity?.plannedFiles
+          ? await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity.plannedFiles)
+          : await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity);
+      planning.forceReplan = false;
       let approval: DecisionOutcome | undefined;
       if (planning.triageOutcome?.risk.requiresPlanApproval === true) {
-        if (!supervisor) {
-          const detail = 'Risk-labelled Task plan requires human approval, but no supervisor is configured';
-          await failTaskPlan(identity, index, detail);
-          throw ApplicationFailure.nonRetryable(detail, 'PlanApprovalSupervisorUnavailable');
+        if (planning.approvedPlanSha256 === produced.record.planSha256 && planning.lastPlanApproval) {
+          approval = planning.lastPlanApproval;
+        } else {
+          if (!supervisor) {
+            const detail = 'Risk-labelled Task plan requires human approval, but no supervisor is configured';
+            await failTaskPlan(identity, index, detail);
+            throw ApplicationFailure.nonRetryable(detail, 'PlanApprovalSupervisorUnavailable');
+          }
+          approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced, evidenceBaseUrl), supervisor, registry);
+          if (approval.action === 'approve') {
+            planning.approvedPlanSha256 = produced.record.planSha256;
+            planning.lastPlanApproval = approval;
+          }
         }
-        approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced, evidenceBaseUrl), supervisor, registry);
       }
       await finishTaskPlan(identity, index, produced, approval);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
@@ -980,6 +1244,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const { workflowId, runId } = workflowInfo();
   const identity = { jiraKey: input.jiraKey, run: input.run, workflowId, executionId: runId };
   const registry = installDecisionHandler(identity);
+  const recoveryController = installRecoveryAndEditHandlers(identity);
   const budgeted = patched('task-step-budget-reservations');
   const planningEnabled = patched('clarity-gate-and-task-planning');
   const nativeImplementationEnabled = patched('native-implementation-pilot');
@@ -988,21 +1253,195 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const planning: PlanningState = {};
   const prApprovalEnabled = patched('pr-approval-loop');
   const subagentChildWorkflowsEnabled = patched('subagent-child-workflows');
+  const runRecoveryEnabled = patched('run-recovery-and-jira-edits');
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
+  let effectiveInput = input;
+  let pauseAtStepConsumed = false;
   try {
-    if (input.schedulerCapacity) {
-      await startScheduledRun(identity, input.schedulerCapacity.leaseToken);
+    if (effectiveInput.schedulerCapacity) {
+      await startScheduledRun(identity, effectiveInput.schedulerCapacity.leaseToken);
     }
-    if (assignmentPinsEnabled) await pinRunAssignments(identity, input.task);
-    for (const [index, step] of steps.entries()) {
-      const stepNumber = index + 1;
+    if (assignmentPinsEnabled) await pinRunAssignments(identity, effectiveInput.task);
+    let stepIdx = 0;
+    while (stepIdx < steps.length) {
+      const step = steps[stepIdx];
+      const stepNumber = stepIdx + 1;
       currentStepNumber = stepNumber;
       currentStep = step;
-      const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl)
-        : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
+
+      if (runRecoveryEnabled && !pauseAtStepConsumed && effectiveInput.recovery?.pauseAtStep === step) {
+        pauseAtStepConsumed = true;
+        const checkpointId = recoveryController.nextCheckpointId('blocked', stepNumber);
+        recoveryController.prepareCheckpoint(checkpointId);
+        const checkpoint = await openRecoveryCheckpoint({
+          run: identity,
+          checkpointId,
+          kind: 'blocked-step',
+          stepNumber,
+          step,
+          detail: `Paused at ${step} awaiting supervisor recovery command`,
+          supervisor,
+        });
+        const command = await recoveryController.waitForCheckpoint(checkpoint);
+        const resolved = await resolveRecoveryCheckpoint({
+          run: identity,
+          checkpointId,
+          command: command.command,
+          actor: command.actor,
+          channel: command.channel,
+          commandId: command.commandId,
+          detail: `Supervisor issued ${command.command} at ${step}`,
+        });
+        recoveryController.markProcessed(command.commandId, {
+          status: 'accepted',
+          command: command.command,
+          checkpoint: resolved.checkpoint ?? checkpoint,
+          budgetDecisionId: null,
+          detail: `Executed ${command.command} at ${step}`,
+        });
+        if (command.command === 'restart-from-plan') {
+          planning.plan = undefined;
+          planning.planApproval = undefined;
+          planning.implementation = undefined;
+          planning.independentReview = undefined;
+          planning.forceReplan = true;
+          await recordRecoveryEvent({
+            run: identity,
+            eventType: 'replan-executed',
+            stepNumber,
+            step,
+            actor: command.actor,
+            channel: command.channel,
+            detail: { reason: 'restart-from-plan', fromStep: step },
+          });
+          stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
+          continue;
+        }
+        if (command.command === 'cancel') {
+          schedulerOutcome = 'cancelled';
+          await CancellationScope.nonCancellable(async () => {
+            await cleanupCancelledRun(identity, currentStepNumber, currentStep, effectiveInput.budget, effectiveInput.scenario ?? 'success');
+          });
+          throw ApplicationFailure.nonRetryable('Run cancelled by supervisor recovery command', 'RunCancelledByRecovery');
+        }
+      }
+
+      let execution: StepExecution;
+      try {
+        execution = budgeted
+          ? await runBudgetedStep(
+              effectiveInput,
+              identity,
+              stepNumber,
+              step,
+              supervisor,
+              registry,
+              planningEnabled,
+              nativeImplementationEnabled,
+              verificationLoopEnabled,
+              prApprovalEnabled,
+              subagentChildWorkflowsEnabled,
+              planning,
+              evidenceBaseUrl,
+              recoveryController,
+              runRecoveryEnabled,
+            )
+          : { status: await runUnbudgetedStep(effectiveInput, identity, stepNumber, step, supervisor, registry) } as StepExecution;
+      } catch (error) {
+        if (!isCancellation(error) && runRecoveryEnabled && (effectiveInput.recovery?.pauseOnFailure || effectiveInput.recovery?.enabled)) {
+          const checkpointId = recoveryController.nextCheckpointId('failed', stepNumber);
+          const message = error instanceof Error ? error.message : String(error);
+          recoveryController.prepareCheckpoint(checkpointId);
+          const checkpoint = await openRecoveryCheckpoint({
+            run: identity,
+            checkpointId,
+            kind: 'failed-step',
+            stepNumber,
+            step,
+            detail: message,
+            supervisor,
+          });
+          const command = await recoveryController.waitForCheckpoint(checkpoint);
+          const resolved = await resolveRecoveryCheckpoint({
+            run: identity,
+            checkpointId,
+            command: command.command,
+            actor: command.actor,
+            channel: command.channel,
+            commandId: command.commandId,
+            detail: `Supervisor issued ${command.command} after failure at ${step}`,
+          });
+          recoveryController.markProcessed(command.commandId, {
+            status: 'accepted',
+            command: command.command,
+            checkpoint: resolved.checkpoint ?? checkpoint,
+            budgetDecisionId: null,
+            detail: `Executed ${command.command} after failure at ${step}`,
+          });
+          if (command.command === 'continue') {
+            if (effectiveInput.scenario === 'fail') {
+              effectiveInput = { ...effectiveInput, scenario: 'success' };
+            }
+            continue;
+          }
+          if (command.command === 'restart-from-plan') {
+            planning.plan = undefined;
+            planning.planApproval = undefined;
+            planning.implementation = undefined;
+            planning.independentReview = undefined;
+            planning.forceReplan = true;
+            if (effectiveInput.scenario === 'fail') {
+              effectiveInput = { ...effectiveInput, scenario: 'success' };
+            }
+            await recordRecoveryEvent({
+              run: identity,
+              eventType: 'replan-executed',
+              stepNumber,
+              step,
+              actor: command.actor,
+              channel: command.channel,
+              detail: { reason: 'restart-from-plan', fromStep: step },
+            });
+            stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
+            continue;
+          }
+          schedulerOutcome = 'cancelled';
+          await CancellationScope.nonCancellable(async () => {
+            await cleanupCancelledRun(identity, currentStepNumber, currentStep, effectiveInput.budget, effectiveInput.scenario ?? 'success');
+          });
+          throw ApplicationFailure.nonRetryable('Run cancelled by supervisor recovery command', 'RunCancelledByRecovery');
+        }
+        throw error;
+      }
+
+      if (execution.status === 'restart-from-plan') {
+        planning.plan = undefined;
+        planning.planApproval = undefined;
+        planning.implementation = undefined;
+        planning.independentReview = undefined;
+        planning.forceReplan = true;
+        await recordRecoveryEvent({
+          run: identity,
+          eventType: 'replan-executed',
+          stepNumber,
+          step,
+          actor: supervisor ?? 'supervisor',
+          channel: 'workflow',
+          detail: { reason: 'restart-from-plan', fromStep: step },
+        });
+        stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
+        continue;
+      }
+      if (execution.status === 'cancelled') {
+        schedulerOutcome = 'cancelled';
+        await CancellationScope.nonCancellable(async () => {
+          await cleanupCancelledRun(identity, currentStepNumber, currentStep, effectiveInput.budget, effectiveInput.scenario ?? 'success');
+        });
+        throw ApplicationFailure.nonRetryable('Run cancelled by supervisor recovery command', 'RunCancelledByRecovery');
+      }
+
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
       if (execution.plan) planning.plan = execution.plan;
@@ -1010,26 +1449,120 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (execution.implementation) planning.implementation = execution.implementation;
       if (execution.independentReview) planning.independentReview = execution.independentReview;
       if (execution.status === 'rejected') {
+        const isRecoverableBlock = step === 'verify' || step === 'independent-review';
+        if (isRecoverableBlock && runRecoveryEnabled && (effectiveInput.recovery?.pauseOnFailure || effectiveInput.recovery?.enabled)) {
+          const checkpointId = recoveryController.nextCheckpointId('blocked', stepNumber);
+          recoveryController.prepareCheckpoint(checkpointId);
+          const checkpoint = await openRecoveryCheckpoint({
+            run: identity,
+            checkpointId,
+            kind: 'blocked-step',
+            stepNumber,
+            step,
+            detail: `Step ${step} is blocked and requires supervisor recovery`,
+            supervisor,
+          });
+          const command = await recoveryController.waitForCheckpoint(checkpoint);
+          const resolved = await resolveRecoveryCheckpoint({
+            run: identity,
+            checkpointId,
+            command: command.command,
+            actor: command.actor,
+            channel: command.channel,
+            commandId: command.commandId,
+            detail: `Supervisor issued ${command.command} after block at ${step}`,
+          });
+          recoveryController.markProcessed(command.commandId, {
+            status: 'accepted',
+            command: command.command,
+            checkpoint: resolved.checkpoint ?? checkpoint,
+            budgetDecisionId: null,
+            detail: `Executed ${command.command} after block at ${step}`,
+          });
+          if (command.command === 'continue') {
+            continue;
+          }
+          if (command.command === 'restart-from-plan') {
+            planning.plan = undefined;
+            planning.planApproval = undefined;
+            planning.implementation = undefined;
+            planning.independentReview = undefined;
+            planning.forceReplan = true;
+            await recordRecoveryEvent({
+              run: identity,
+              eventType: 'replan-executed',
+              stepNumber,
+              step,
+              actor: command.actor,
+              channel: command.channel,
+              detail: { reason: 'restart-from-plan', fromStep: step },
+            });
+            stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
+            continue;
+          }
+          schedulerOutcome = 'cancelled';
+          await CancellationScope.nonCancellable(async () => {
+            await cleanupCancelledRun(identity, currentStepNumber, currentStep, effectiveInput.budget, effectiveInput.scenario ?? 'success');
+          });
+          throw ApplicationFailure.nonRetryable('Run cancelled by supervisor recovery command', 'RunCancelledByRecovery');
+        }
         schedulerOutcome = 'failed';
         return;
       }
+
+      if (runRecoveryEnabled && recoveryController.hasPendingReplan() && stepIdx < steps.indexOf('merge-and-deploy')) {
+        const edit = recoveryController.consumePendingReplan();
+        if (edit) {
+          effectiveInput = {
+            ...effectiveInput,
+            task: { ...effectiveInput.task, description: edit.description },
+          };
+          planning.plan = undefined;
+          planning.planApproval = undefined;
+          planning.implementation = undefined;
+          planning.independentReview = undefined;
+          planning.forceReplan = true;
+          await recordRecoveryEvent({
+            run: identity,
+            eventType: 'replan-executed',
+            stepNumber,
+            step,
+            actor: edit.actor,
+            channel: 'jira',
+            detail: {
+              eventId: edit.eventId,
+              descriptionSha256: edit.descriptionSha256,
+              afterStep: step,
+            },
+          });
+          if (stepIdx >= steps.indexOf('plan')) {
+            stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
+            continue;
+          }
+        }
+      }
+
+      stepIdx++;
     }
+    await condition(allHandlersFinished);
   } catch (error) {
     schedulerOutcome = isCancellation(error) ? 'cancelled' : 'failed';
     if (isCancellation(error)) {
       await CancellationScope.nonCancellable(async () => {
-        await cleanupCancelledRun(identity, currentStepNumber, currentStep, input.budget, input.scenario ?? 'success');
+        await cleanupCancelledRun(identity, currentStepNumber, currentStep, effectiveInput.budget, effectiveInput.scenario ?? 'success');
       });
-    } else {
+    } else if (!(error instanceof ApplicationFailure && error.type === 'RunCancelledByRecovery')) {
       await CancellationScope.nonCancellable(async () => {
         await cleanupFailedRunArtifacts(identity);
       });
+    } else {
+      schedulerOutcome = 'cancelled';
     }
     throw error;
   } finally {
-    if (input.schedulerCapacity) {
+    if (effectiveInput.schedulerCapacity) {
       await CancellationScope.nonCancellable(async () => {
-        await finishScheduledRun(identity, input.schedulerCapacity!.leaseToken, schedulerOutcome, `Lead workflow finished as ${schedulerOutcome}`);
+        await finishScheduledRun(identity, effectiveInput.schedulerCapacity!.leaseToken, schedulerOutcome, `Lead workflow finished as ${schedulerOutcome}`);
       });
     }
   }

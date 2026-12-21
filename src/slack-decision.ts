@@ -5,6 +5,14 @@ import {
   type DecisionResult,
 } from './human-decision';
 import type { VerificationEscalation } from './verification';
+import {
+  formatRecoveryResultText,
+  parseRecoveryBinding,
+  recoveryActionPrefix,
+  recoveryCommands,
+  type RecoveryCommandInput,
+  type RecoveryCommandResult,
+} from './run-recovery';
 import type { IndependentReviewEscalation } from './independent-review';
 
 const actionPrefix = 'decision:';
@@ -212,7 +220,7 @@ interface SlackInteraction {
   user?: { id?: unknown };
   trigger_id?: unknown;
   response_url?: unknown;
-  actions?: { action_id?: unknown; value?: unknown }[];
+  actions?: { action_id?: unknown; value?: unknown; action_ts?: unknown }[];
   view?: {
     callback_id?: unknown;
     private_metadata?: unknown;
@@ -226,6 +234,7 @@ interface SlackDecisionOptions {
   supervisor: string;
   now?: () => number;
   submit: (reply: DecisionReply) => Promise<DecisionResult>;
+  submitRecovery?: (command: RecoveryCommandInput) => Promise<RecoveryCommandResult>;
 }
 
 export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = async (app, options) => {
@@ -243,6 +252,33 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
 
     if (payload.type === 'block_actions' && Array.isArray(payload.actions) && payload.actions.length === 1) {
       const actionItem = payload.actions[0];
+      const recoveryCommand = recoveryCommands.find((candidate) => actionItem?.action_id === recoveryActionPrefix + candidate);
+      if (recoveryCommand && options.submitRecovery) {
+        const binding = parseRecoveryBinding(actionItem?.value);
+        if (!binding) return reply.code(400).send();
+        const responseUrl = typeof payload.response_url === 'string' ? URL.parse(payload.response_url) : null;
+        if (!responseUrl || responseUrl.origin !== 'https://hooks.slack.com' || responseUrl.username
+          || responseUrl.password || !responseUrl.pathname.startsWith('/actions/')) return reply.code(400).send();
+        const actionKey = typeof actionItem?.action_ts === 'string' && actionItem.action_ts
+          ? actionItem.action_ts
+          : typeof payload.trigger_id === 'string' && payload.trigger_id
+            ? payload.trigger_id
+            : 'click';
+        const result = await options.submitRecovery({
+          jiraKey: binding.jiraKey,
+          run: binding.run,
+          executionId: binding.executionId,
+          checkpointId: binding.checkpointId,
+          command: recoveryCommand,
+          actor,
+          channel: 'slack',
+          commandId: `slack:${binding.jiraKey}:${binding.run}:${binding.checkpointId}:${recoveryCommand}:${actionKey}`,
+        });
+        return {
+          responseUrl: responseUrl.href,
+          response: { response_type: 'ephemeral', replace_original: false, text: formatRecoveryResultText(result) },
+        };
+      }
       const action = decisionActions.find((candidate) => actionItem?.action_id === actionPrefix + candidate);
       const binding = parseBinding(actionItem?.value);
       if (!action || !binding) return reply.code(400).send();

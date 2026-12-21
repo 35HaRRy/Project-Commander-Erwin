@@ -59,7 +59,7 @@ test('Compose API and Postgres expose durable deployment records, enforce idempo
       (${sqlLiteral(skippedKey)}, 1, ${sqlLiteral(`pc-erwin-${skippedKey.toLowerCase()}-run-1`)}, ${sqlLiteral(randomUUID())}, 'skipped', FALSE, NULL, ${sqlLiteral(sha)}, 'Task does not carry the deploy label');
 
     INSERT INTO deployment_runs
-      (jira_key, run, workflow_id, execution_id, status, deploy_required, target, merge_commit_sha, idempotency_key, deployment_result, smoke_check, detail)
+      (jira_key, run, workflow_id, execution_id, status, deploy_required, target, merge_commit_sha, idempotency_key, deployment, smoke_check, detail)
     VALUES
       (${sqlLiteral(okKey)}, 1, ${sqlLiteral(`pc-erwin-${okKey.toLowerCase()}-run-1`)}, ${sqlLiteral(randomUUID())}, 'succeeded', TRUE, 'staging', ${sqlLiteral(sha)}, ${sqlLiteral(okIdempotencyKey)},
        '{"status":"succeeded","deploymentId":"dep-1","previousRevision":"${prevSha}","detail":"Deployed"}'::jsonb,
@@ -67,7 +67,7 @@ test('Compose API and Postgres expose durable deployment records, enforce idempo
        'Deployment to staging succeeded and passed smoke checks');
 
     INSERT INTO deployment_runs
-      (jira_key, run, workflow_id, execution_id, status, deploy_required, target, merge_commit_sha, idempotency_key, smoke_check, rollback_proposal, rollback_decision, rollback_result, recovery_check, intervention_required, detail)
+      (jira_key, run, workflow_id, execution_id, status, deploy_required, target, merge_commit_sha, idempotency_key, smoke_check, rollback_proposal, rollback_decision, rollback_execution, recovery_check, intervention_required, detail)
     VALUES
       (${sqlLiteral(rolledBackKey)}, 1, ${sqlLiteral(`pc-erwin-${rolledBackKey.toLowerCase()}-run-1`)}, ${sqlLiteral(randomUUID())}, 'rolled-back', TRUE, 'staging', ${sqlLiteral(sha)}, ${sqlLiteral(`deploy:${rolledBackKey}:1:staging:${sha}`)},
        '{"status":"failed","httpStatus":503,"detail":"HTTP 503","checkedAt":"2026-12-21T15:01:00Z"}'::jsonb,
@@ -98,7 +98,7 @@ test('Compose API and Postgres expose durable deployment records, enforce idempo
       VALUES
         (${sqlLiteral(`DEP-${id + 5}`)}, 1, ${sqlLiteral(`pc-erwin-dep-${id + 5}-run-1`)}, ${sqlLiteral(randomUUID())}, 'deploying', TRUE, 'staging', ${sqlLiteral(sha)}, ${sqlLiteral(okIdempotencyKey)}, 'duplicate');
     `, 'event_writer'),
-    /deployment_runs_idempotency_key_idx|duplicate key/i,
+    /deployment_runs_idempotency_key_once|duplicate key/i,
   );
 
   // Verify event_reader role can read deployment_runs

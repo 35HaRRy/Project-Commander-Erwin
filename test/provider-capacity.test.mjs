@@ -195,6 +195,46 @@ test('evaluates weekly pace exceeded and all four weekly pace decisions', () => 
     now: dayTwo,
   });
   assert.equal(stopped.status, 'stopped-by-pace-decision');
+
+  // Quota exhaustion must not bypass active stop, pause, or low-priority postponement via fallback
+  const stoppedWhileFiveHourFull = evaluateProviderCapacity({
+    policy: basePolicy({
+      fiveHourUsedTokens: 100_000,
+      weeklyUsedTokens: 300_000,
+      paceStatus: 'decided',
+      activePaceDecision: 'stop-all-new-work',
+    }),
+    estimatedTokens: 10_000,
+    priority: 'critical',
+    now: dayTwo,
+  });
+  assert.equal(stoppedWhileFiveHourFull.status, 'stopped-by-pace-decision');
+
+  const pausedWhileFiveHourFull = evaluateProviderCapacity({
+    policy: basePolicy({
+      fiveHourUsedTokens: 100_000,
+      weeklyUsedTokens: 300_000,
+      paceStatus: 'awaiting-decision',
+      activePaceDecision: null,
+    }),
+    estimatedTokens: 10_000,
+    priority: 'high',
+    now: dayTwo,
+  });
+  assert.equal(pausedWhileFiveHourFull.status, 'paused-for-pace-decision');
+
+  const lowPostponedWhileFiveHourFull = evaluateProviderCapacity({
+    policy: basePolicy({
+      fiveHourUsedTokens: 100_000,
+      weeklyUsedTokens: 300_000,
+      paceStatus: 'decided',
+      activePaceDecision: 'postpone-low-priority',
+    }),
+    estimatedTokens: 10_000,
+    priority: 'low',
+    now: dayTwo,
+  });
+  assert.equal(lowPostponedWhileFiveHourFull.status, 'postponed-low-priority');
 });
 
 test('selects permitted fallback while keeping billing choices, confidentiality, allowlists, and reviewer independence intact', () => {

@@ -246,6 +246,34 @@ export function evaluateProviderCapacity(input: {
     paceExceeded,
   };
 
+  // 0. Operator pace blocks/pauses take precedence so quota exhaustion cannot bypass them via fallback
+  if (!weeklyResetElapsed && policy.paceStatus === 'awaiting-decision') {
+    return {
+      ...base,
+      status: 'paused-for-pace-decision',
+      reason: 'weekly-pace-exceeded',
+      resetAt: policy.weeklyResetAt,
+    };
+  }
+  if (!weeklyResetElapsed && policy.paceStatus === 'decided' && policy.activePaceDecision) {
+    if (policy.activePaceDecision === 'stop-all-new-work') {
+      return {
+        ...base,
+        status: 'stopped-by-pace-decision',
+        reason: 'pace-decision-stop-all-new-work',
+        resetAt: policy.weeklyResetAt,
+      };
+    }
+    if (policy.activePaceDecision === 'postpone-low-priority' && priority === 'low') {
+      return {
+        ...base,
+        status: 'postponed-low-priority',
+        reason: 'pace-decision-postpone-low-priority',
+        resetAt: policy.weeklyResetAt,
+      };
+    }
+  }
+
   // 1. Five-hour window limit error or capacity exhaustion
   if (activeFiveHourFullUntil) {
     return {
@@ -282,25 +310,9 @@ export function evaluateProviderCapacity(input: {
     };
   }
 
-  // 3. Weekly pace status & active pace decision
-  if (!weeklyResetElapsed && policy.paceStatus === 'awaiting-decision') {
-    return {
-      ...base,
-      status: 'paused-for-pace-decision',
-      reason: 'weekly-pace-exceeded',
-      resetAt: policy.weeklyResetAt,
-    };
-  }
-
+  // 3. Remaining active pace decisions (move-to-fallback, postpone-low-priority for higher priorities, continue-past-pace)
   if (!weeklyResetElapsed && policy.paceStatus === 'decided' && policy.activePaceDecision) {
     switch (policy.activePaceDecision) {
-      case 'stop-all-new-work':
-        return {
-          ...base,
-          status: 'stopped-by-pace-decision',
-          reason: 'pace-decision-stop-all-new-work',
-          resetAt: policy.weeklyResetAt,
-        };
       case 'move-to-fallback':
         return {
           ...base,
@@ -309,15 +321,6 @@ export function evaluateProviderCapacity(input: {
           resetAt: policy.weeklyResetAt,
         };
       case 'postpone-low-priority':
-        if (priority === 'low') {
-          return {
-            ...base,
-            status: 'postponed-low-priority',
-            reason: 'pace-decision-postpone-low-priority',
-            resetAt: policy.weeklyResetAt,
-          };
-        }
-        return { ...base, status: 'allowed' };
       case 'continue-past-pace':
         return { ...base, status: 'allowed' };
     }

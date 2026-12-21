@@ -1429,6 +1429,61 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (execution.implementation) planning.implementation = execution.implementation;
       if (execution.independentReview) planning.independentReview = execution.independentReview;
       if (execution.status === 'rejected') {
+        if (runRecoveryEnabled && (effectiveInput.recovery?.pauseOnFailure || effectiveInput.recovery?.enabled)) {
+          const checkpointId = recoveryController.nextCheckpointId('blocked', stepNumber);
+          recoveryController.prepareCheckpoint(checkpointId);
+          const checkpoint = await openRecoveryCheckpoint({
+            run: identity,
+            checkpointId,
+            kind: 'blocked-step',
+            stepNumber,
+            step,
+            detail: `Step ${step} is blocked and requires supervisor recovery`,
+            supervisor,
+          });
+          const command = await recoveryController.waitForCheckpoint(checkpoint);
+          const resolved = await resolveRecoveryCheckpoint({
+            run: identity,
+            checkpointId,
+            command: command.command,
+            actor: command.actor,
+            channel: command.channel,
+            commandId: command.commandId,
+            detail: `Supervisor issued ${command.command} after block at ${step}`,
+          });
+          recoveryController.markProcessed(command.commandId, {
+            status: 'accepted',
+            command: command.command,
+            checkpoint: resolved.checkpoint ?? checkpoint,
+            budgetDecisionId: null,
+            detail: `Executed ${command.command} after block at ${step}`,
+          });
+          if (command.command === 'continue') {
+            continue;
+          }
+          if (command.command === 'restart-from-plan') {
+            planning.plan = undefined;
+            planning.planApproval = undefined;
+            planning.implementation = undefined;
+            planning.independentReview = undefined;
+            await recordRecoveryEvent({
+              run: identity,
+              eventType: 'replan-executed',
+              stepNumber,
+              step,
+              actor: command.actor,
+              channel: command.channel,
+              detail: { reason: 'restart-from-plan', fromStep: step },
+            });
+            stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
+            continue;
+          }
+          schedulerOutcome = 'cancelled';
+          await CancellationScope.nonCancellable(async () => {
+            await cleanupCancelledRun(identity, currentStepNumber, currentStep, effectiveInput.budget, effectiveInput.scenario ?? 'success');
+          });
+          throw ApplicationFailure.nonRetryable('Run cancelled by supervisor recovery command', 'RunCancelledByRecovery');
+        }
         schedulerOutcome = 'failed';
         return;
       }

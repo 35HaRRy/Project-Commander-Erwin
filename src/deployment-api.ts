@@ -19,19 +19,21 @@ export const registerDeploymentApi: FastifyPluginAsync<DeploymentApiOptions> = a
     return record;
   });
 
-  app.get<{ Querystring: { limit?: string } }>('/deployments/interventions', {
+  app.get<{ Querystring: { limit?: string; offset?: string } }>('/deployments/interventions', {
     schema: {
       querystring: {
         type: 'object',
         additionalProperties: false,
         properties: {
           limit: { type: 'string', pattern: '^[1-9][0-9]{0,2}$' },
+          offset: { type: 'string', pattern: '^[0-9]{1,9}$' },
         },
       },
     },
   }, async (request) => {
-    const limit = request.query.limit ? Number(request.query.limit) : 50;
-    const interventions = await options.store.listInterventions(limit);
-    return { interventions };
+    const limit = request.query.limit ? Math.min(200, Number(request.query.limit)) : 50;
+    const offset = request.query.offset ? Number(request.query.offset) : 0;
+    const interventions = await options.store.listInterventions(limit, offset);
+    return { interventions, limit, offset };
   });
 };

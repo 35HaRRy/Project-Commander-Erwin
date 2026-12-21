@@ -644,9 +644,18 @@ test('registerDeploymentApi serves durable deployment records and intervention l
   assert.equal(fetched.statusCode, 200);
   assert.equal(fetched.json().status, 'intervention-required');
 
-  const interventions = await app.inject({ method: 'GET', url: '/deployments/interventions?limit=10' });
-  assert.equal(interventions.statusCode, 200);
-  assert.equal(interventions.json().interventions.length, 1);
-  assert.equal(interventions.json().interventions[0].jiraKey, run.jiraKey);
+  const secondRun = { ...run, jiraKey: 'ERW-43', workflowId: 'lead/ERW-43/1' };
+  await activities.recordDeploymentIntervention(secondRun, 9, 'Second intervention');
+
+  const page1 = await app.inject({ method: 'GET', url: '/deployments/interventions?limit=1&offset=0' });
+  assert.equal(page1.statusCode, 200);
+  assert.equal(page1.json().interventions.length, 1);
+  assert.equal(page1.json().limit, 1);
+  assert.equal(page1.json().offset, 0);
+
+  const page2 = await app.inject({ method: 'GET', url: '/deployments/interventions?limit=1&offset=1' });
+  assert.equal(page2.statusCode, 200);
+  assert.equal(page2.json().interventions.length, 1);
+  assert.notEqual(page2.json().interventions[0].jiraKey, page1.json().interventions[0].jiraKey);
   await app.close();
 });

@@ -30,7 +30,7 @@ export interface SaveDeploymentInput {
 export interface DeploymentStore {
   read(run: RunKey): Promise<DeploymentRunRecord | null>;
   readByIdempotencyKey(idempotencyKey: string): Promise<DeploymentRunRecord | null>;
-  listInterventions(limit?: number): Promise<DeploymentRunRecord[]>;
+  listInterventions(limit?: number, offset?: number): Promise<DeploymentRunRecord[]>;
   save(run: RunIdentity, input: SaveDeploymentInput): Promise<DeploymentRunRecord>;
   update(run: RunKey, mutate: (record: DeploymentRunRecord) => DeploymentRunRecord): Promise<DeploymentRunRecord>;
 }
@@ -110,14 +110,15 @@ export function pgDeploymentStore(pool: Pick<Pool | PoolClient, 'query'>): Deplo
       return rows[0] ? mapRow(rows[0]) : null;
     },
 
-    async listInterventions(limit = 50) {
-      const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
+    async listInterventions(limit = 50, offset = 0) {
+      const boundedLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+      const boundedOffset = Math.max(0, Math.trunc(offset));
       const { rows } = await pool.query<DeploymentRow>(
         `SELECT * FROM deployment_runs
          WHERE intervention_required = true
-         ORDER BY updated_at DESC
-         LIMIT $1`,
-        [bounded],
+         ORDER BY updated_at DESC, jira_key ASC, run ASC
+         LIMIT $1 OFFSET $2`,
+        [boundedLimit, boundedOffset],
       );
       return rows.map(mapRow);
     },
@@ -228,11 +229,15 @@ export function inMemoryDeploymentStore(now: () => Date = () => new Date()): Dep
       return null;
     },
 
-    async listInterventions(limit = 50) {
+    async listInterventions(limit = 50, offset = 0) {
+      const boundedLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+      const boundedOffset = Math.max(0, Math.trunc(offset));
       return [...byRun.values()]
         .filter((record) => record.interventionRequired)
-        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-        .slice(0, limit)
+        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+          || a.jiraKey.localeCompare(b.jiraKey)
+          || a.run - b.run)
+        .slice(boundedOffset, boundedOffset + boundedLimit)
         .map((record) => structuredClone(record));
     },
 

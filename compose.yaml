@@ -33,6 +33,7 @@ services:
       - ./db/022-agent-task-proposals.sql:/docker-entrypoint-initdb.d/022-agent-task-proposals.sql:ro
       - ./db/024-post-merge.sql:/docker-entrypoint-initdb.d/024-post-merge.sql:ro
       - ./db/026-shared-budgets.sql:/docker-entrypoint-initdb.d/026-shared-budgets.sql:ro
+      - ./db/027-provider-capacity.sql:/docker-entrypoint-initdb.d/027-provider-capacity.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s

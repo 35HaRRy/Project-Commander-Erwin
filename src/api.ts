@@ -14,6 +14,7 @@ import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
 import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, slackUserId } from './slack-decision';
 import { pgBudgetStore } from './budget-store';
 import { registerSharedBudgetApi } from './shared-budget-api';
+import { registerProviderCapacityApi } from './provider-capacity-api';
 import { pgPrApprovalStore } from './pr-approval-store';
 import { pgMergeQueueStore } from './merge-queue-store';
 import { pgTriageStore } from './triage-store';
@@ -320,6 +321,7 @@ async function main() {
     ...(SLACK_SUPERVISOR_ID ? { supervisor: SLACK_SUPERVISOR_ID } : {}),
   });
   await registerSharedBudgetApi(app, { pool });
+  await registerProviderCapacityApi(app, { pool });
   await registerDashboardStatic(app);
   if (SLACK_SIGNING_SECRET || SLACK_TEAM_ID || SLACK_SUPERVISOR_ID) {
     if (!SLACK_SIGNING_SECRET || !SLACK_TEAM_ID || !slackTeamId.test(SLACK_TEAM_ID)
@@ -343,6 +345,10 @@ async function main() {
       pool.query('SELECT 1 FROM budget_accounts LIMIT 0'),
       pool.query('SELECT 1 FROM budget_monthly_resets LIMIT 0'),
       pool.query('SELECT 1 FROM budget_period_usage_snapshots LIMIT 0'),
+      pool.query('SELECT 1 FROM provider_capacity_policies LIMIT 0'),
+      pool.query('SELECT 1 FROM provider_capacity_steps LIMIT 0'),
+      pool.query('SELECT 1 FROM provider_capacity_notifications LIMIT 0'),
+      pool.query('SELECT 1 FROM provider_pace_resets LIMIT 0'),
       pool.query('SELECT 1 FROM run_cancellations LIMIT 0'),
       pool.query('SELECT 1 FROM run_artifacts LIMIT 0'),
       pool.query('SELECT 1 FROM lead_dispatches LIMIT 0'),

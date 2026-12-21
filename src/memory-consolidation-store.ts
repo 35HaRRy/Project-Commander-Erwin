@@ -679,7 +679,7 @@ export function pgMemoryConsolidationStore(pool: Pool): MemoryConsolidationStore
     },
 
     async listUnconsolidatedProposals(filter) {
-      const clauses = ['l.proposal_event_id IS NULL'];
+      const clauses = [`(l.proposal_event_id IS NULL OR (l.disposition = 'batched' AND b.status = 'rejected'))`];
       const params: unknown[] = [];
       if (filter.scope) {
         params.push(filter.scope);
@@ -693,6 +693,7 @@ export function pgMemoryConsolidationStore(pool: Pool): MemoryConsolidationStore
         `SELECT e.*
          FROM memory_proposal_events e
          LEFT JOIN memory_proposal_consolidation_links l ON l.proposal_event_id = e.event_id
+         LEFT JOIN memory_consolidation_pr_batches b ON b.batch_id = l.pr_batch_id
          WHERE ${clauses.join(' AND ')}
          ORDER BY e.occurred_at ASC, e.event_id ASC`,
         params,
@@ -706,7 +707,18 @@ export function pgMemoryConsolidationStore(pool: Pool): MemoryConsolidationStore
           `INSERT INTO memory_proposal_consolidation_links (
             proposal_event_id, consolidation_run_id, disposition, pr_batch_id, conflict_id, existing_entry_id
           ) VALUES ($1,$2,$3,$4,$5,$6)
-          ON CONFLICT (proposal_event_id) DO NOTHING`,
+          ON CONFLICT (proposal_event_id) DO UPDATE
+          SET consolidation_run_id = EXCLUDED.consolidation_run_id,
+              disposition = EXCLUDED.disposition,
+              pr_batch_id = EXCLUDED.pr_batch_id,
+              conflict_id = EXCLUDED.conflict_id,
+              existing_entry_id = EXCLUDED.existing_entry_id
+          WHERE memory_proposal_consolidation_links.disposition = 'batched'
+            AND EXISTS (
+              SELECT 1 FROM memory_consolidation_pr_batches b
+              WHERE b.batch_id = memory_proposal_consolidation_links.pr_batch_id
+                AND b.status = 'rejected'
+            )`,
           [
             link.proposalEventId,
             link.consolidationRunId,
@@ -1126,7 +1138,14 @@ export function inMemoryConsolidationStore(): MemoryConsolidationStore {
       if (!retroStore) return [];
       const all = await retroStore.listProposals({ limit: 1000 });
       return all
-        .filter((item) => !links.has(item.eventId))
+        .filter((item) => {
+          const link = links.get(item.eventId);
+          if (!link) return true;
+          if (link.disposition === 'batched' && link.prBatchId) {
+            return prBatches.get(link.prBatchId)?.status === 'rejected';
+          }
+          return false;
+        })
         .filter((item) => !filter.scope || item.scope === filter.scope)
         .filter((item) => !filter.projectKey || item.projectKey === filter.projectKey || item.scope === 'global')
         .sort((a, b) => a.occurredAt.localeCompare(b.occurredAt) || a.eventId.localeCompare(b.eventId))
@@ -1135,7 +1154,11 @@ export function inMemoryConsolidationStore(): MemoryConsolidationStore {
 
     async recordProposalLinks(items) {
       for (const item of items) {
-        if (!links.has(item.proposalEventId)) {
+        const existing = links.get(item.proposalEventId);
+        const existingBatchRejected = existing?.disposition === 'batched'
+          && existing.prBatchId
+          && prBatches.get(existing.prBatchId)?.status === 'rejected';
+        if (!existing || existingBatchRejected) {
           links.set(item.proposalEventId, structuredClone(item));
         }
       }

@@ -184,8 +184,8 @@ GRANT SELECT, INSERT, UPDATE ON memory_consolidation_conflicts TO event_writer;
 GRANT SELECT, INSERT, UPDATE ON memory_consolidation_conflicts TO control_writer;
 GRANT SELECT ON memory_consolidation_conflicts TO event_reader;
 
-GRANT SELECT, INSERT ON memory_proposal_consolidation_links TO event_writer;
-GRANT SELECT, INSERT ON memory_proposal_consolidation_links TO control_writer;
+GRANT SELECT, INSERT, UPDATE ON memory_proposal_consolidation_links TO event_writer;
+GRANT SELECT, INSERT, UPDATE ON memory_proposal_consolidation_links TO control_writer;
 GRANT SELECT ON memory_proposal_consolidation_links TO event_reader;
 
 GRANT SELECT, INSERT ON run_memory_context_pins TO event_writer;
@@ -201,8 +201,11 @@ BEGIN
     GRANT SELECT, INSERT ON memory_entry_revisions TO maintenance_writer;
     GRANT SELECT, INSERT, UPDATE ON memory_consolidation_pr_batches TO maintenance_writer;
     GRANT SELECT, INSERT, UPDATE ON memory_consolidation_conflicts TO maintenance_writer;
-    GRANT SELECT, INSERT ON memory_proposal_consolidation_links TO maintenance_writer;
+    GRANT SELECT, INSERT, UPDATE ON memory_proposal_consolidation_links TO maintenance_writer;
     GRANT SELECT, INSERT ON run_memory_context_pins TO maintenance_writer;
+    IF to_regclass('public.project_lifecycle') IS NOT NULL THEN
+      GRANT SELECT ON project_lifecycle TO maintenance_writer;
+    END IF;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'maintenance_reader') THEN
     GRANT SELECT ON memory_proposal_events TO maintenance_reader;

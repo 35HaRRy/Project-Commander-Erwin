@@ -778,15 +778,45 @@ export function pgProviderCapacityStore(pool: Pool) {
       ).sort();
 
       return withTransaction(pool, async (client) => {
-        // 1. Pre-step double check: budget reservation MUST be approved first
-        const budgetCheck = await client.query<{ status: string }>(
-          'SELECT status FROM step_budget_reservations WHERE reservation_id = $1',
+        // 1. Pre-step double check: budget reservation MUST be approved for this exact Task/Run/step and unused
+        const budgetCheck = await client.query<{
+          status: string;
+          jira_key: string;
+          run: number;
+          step_number: number;
+        }>(
+          'SELECT status, jira_key, run, step_number FROM step_budget_reservations WHERE reservation_id = $1 FOR UPDATE',
           [input.budgetReservationId],
         );
         if (budgetCheck.rows.length === 0 || budgetCheck.rows[0].status !== 'reserved') {
           return {
             status: 'budget-not-approved',
             reason: 'Step budget reservation must be approved (status=reserved) before checking provider capacity.',
+          };
+        }
+        const reservation = budgetCheck.rows[0];
+        if (
+          reservation.jira_key !== input.jiraKey
+          || Number(reservation.run) !== input.run
+          || Number(reservation.step_number) !== input.stepNumber
+        ) {
+          return {
+            status: 'budget-not-approved',
+            reason: 'Step budget reservation does not match the requested Task, Run, and step.',
+          };
+        }
+        const existingStepForReservation = await client.query<{ step_check_id: string }>(
+          `SELECT step_check_id
+           FROM provider_capacity_steps
+           WHERE budget_reservation_id = $1
+             AND lifecycle_status IN ('running', 'completed')
+           LIMIT 1`,
+          [input.budgetReservationId],
+        );
+        if (existingStepForReservation.rows.length > 0) {
+          return {
+            status: 'budget-not-approved',
+            reason: 'Step budget reservation has already been used for a capacity-approved step.',
           };
         }
 

@@ -88,3 +88,16 @@ GRANT SELECT, INSERT ON run_recovery_events TO control_writer;
 GRANT SELECT ON jira_task_reopens TO event_reader;
 GRANT SELECT ON jira_task_reopens TO event_writer;
 GRANT SELECT, INSERT ON jira_task_reopens TO control_writer;
+
+GRANT UPDATE (
+    workflow_id,
+    execution_id,
+    planner_agent,
+    planner_mode,
+    plan_sha256,
+    plan,
+    applied_standards,
+    clarity,
+    write_scope,
+    created_at
+) ON task_plans TO event_writer;

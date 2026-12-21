@@ -211,6 +211,7 @@ export function createActivities(
       planFixture: SimulatedPlanInput | undefined,
       clarity: { assessment: ReadinessAssessment; decision?: DecisionOutcome },
       requiredFiles?: string[],
+      forceReplan = false,
     ) {
       await recordStart(pool, run, index, 'plan');
       const activity = currentActivityContext();
@@ -239,7 +240,7 @@ export function createActivities(
           throw ApplicationFailure.nonRetryable(detail, 'PlannerProviderNotPermitted');
         }
       }
-      const stored = await planStore.readPlan(run);
+      const stored = forceReplan ? null : await planStore.readPlan(run);
       if (stored) {
         if (stored.plannerMode === 'acp' && plannerConfig.cwd) {
           await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, stored.plan, cancellationSignal);
@@ -299,7 +300,7 @@ export function createActivities(
           action: resolution.action,
           answer: resolution.answer,
         },
-      });
+      }, forceReplan ? { overwrite: true } : undefined);
       if (plannerMode === 'acp' && plannerConfig.cwd && record.planSha256 !== taskPlanSha256(plan)) {
         await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, record.plan, cancellationSignal);
       }

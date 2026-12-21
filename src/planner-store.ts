@@ -37,8 +37,12 @@ export interface TaskPlanRecord extends SaveTaskPlanInput {
   createdAt: string;
 }
 
+export interface SaveTaskPlanOptions {
+  overwrite?: boolean;
+}
+
 export interface TaskPlanStore {
-  savePlan(run: RunIdentity, input: SaveTaskPlanInput): Promise<TaskPlanRecord>;
+  savePlan(run: RunIdentity, input: SaveTaskPlanInput, options?: SaveTaskPlanOptions): Promise<TaskPlanRecord>;
   readPlan(run: RunKey): Promise<TaskPlanRecord | null>;
 }
 
@@ -101,14 +105,27 @@ export function pgTaskPlanStore(pool: Pool): TaskPlanStore {
     return rows[0] ? rowToRecord(rows[0], run) : null;
   }
   return {
-    async savePlan(run, input) {
+    async savePlan(run, input, options) {
       const record = normalizeInput(run, input);
+      const conflictClause = options?.overwrite
+        ? `ON CONFLICT (jira_key, run) DO UPDATE SET
+             workflow_id = EXCLUDED.workflow_id,
+             execution_id = EXCLUDED.execution_id,
+             planner_agent = EXCLUDED.planner_agent,
+             planner_mode = EXCLUDED.planner_mode,
+             plan_sha256 = EXCLUDED.plan_sha256,
+             plan = EXCLUDED.plan,
+             applied_standards = EXCLUDED.applied_standards,
+             clarity = EXCLUDED.clarity,
+             write_scope = EXCLUDED.write_scope,
+             created_at = EXCLUDED.created_at`
+        : 'ON CONFLICT (jira_key, run) DO NOTHING';
       await pool.query(
         `INSERT INTO task_plans
           (jira_key, run, workflow_id, execution_id, planner_agent, planner_mode,
            plan_sha256, plan, applied_standards, clarity, write_scope, created_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,clock_timestamp())
-         ON CONFLICT (jira_key, run) DO NOTHING`,
+         ${conflictClause}`,
         [run.jiraKey, run.run, run.workflowId, run.executionId, input.plannerAgent, input.plannerMode,
           record.planSha256, JSON.stringify(record.plan), JSON.stringify(input.appliedStandards),
           JSON.stringify(input.clarity), JSON.stringify(record.writeScope)],
@@ -124,9 +141,9 @@ export function pgTaskPlanStore(pool: Pool): TaskPlanStore {
 export function inMemoryTaskPlanStore(): TaskPlanStore {
   const records = new Map<string, TaskPlanRecord>();
   return {
-    async savePlan(run, input) {
+    async savePlan(run, input, options) {
       const key = `${run.jiraKey}/${run.run}`;
-      if (!records.has(key)) records.set(key, structuredClone(normalizeInput(run, input)));
+      if (options?.overwrite || !records.has(key)) records.set(key, structuredClone(normalizeInput(run, input)));
       const stored = records.get(key);
       if (!stored) throw new Error(`Failed to store Task plan for ${run.jiraKey} Run ${run.run}`);
       return structuredClone(stored);

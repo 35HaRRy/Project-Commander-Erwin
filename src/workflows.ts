@@ -642,6 +642,9 @@ interface PlanningState {
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
   planApproval?: DecisionOutcome;
+  approvedPlanSha256?: string;
+  lastPlanApproval?: DecisionOutcome;
+  forceReplan?: boolean;
   implementation?: {
     pullRequest: NativeImplementationResult['pullRequest'];
     branch?: string;
@@ -911,17 +914,29 @@ async function runBudgetedStep(
       if (!planning.clarity) {
         throw ApplicationFailure.nonRetryable('The clarity gate did not produce a planning context', 'PlanningContextMissing');
       }
-      const produced = input.schedulerCapacity?.plannedFiles
-        ? await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity.plannedFiles)
-        : await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity);
+      const forceReplan = planning.forceReplan === true;
+      const produced = forceReplan
+        ? await produceTaskPlan(
+            identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity?.plannedFiles, true,
+          )
+        : input.schedulerCapacity?.plannedFiles
+          ? await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity.plannedFiles)
+          : await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity);
+      planning.forceReplan = false;
       let approval: DecisionOutcome | undefined;
       if (planning.triageOutcome?.risk.requiresPlanApproval === true) {
-        if (!supervisor) {
-          const detail = 'Risk-labelled Task plan requires human approval, but no supervisor is configured';
-          await failTaskPlan(identity, index, detail);
-          throw ApplicationFailure.nonRetryable(detail, 'PlanApprovalSupervisorUnavailable');
+        if (planning.approvedPlanSha256 === produced.record.planSha256 && planning.lastPlanApproval) {
+          approval = planning.lastPlanApproval;
+        } else {
+          if (!supervisor) {
+            const detail = 'Risk-labelled Task plan requires human approval, but no supervisor is configured';
+            await failTaskPlan(identity, index, detail);
+            throw ApplicationFailure.nonRetryable(detail, 'PlanApprovalSupervisorUnavailable');
+          }
+          approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced, evidenceBaseUrl), supervisor, registry);
+          planning.approvedPlanSha256 = produced.record.planSha256;
+          planning.lastPlanApproval = approval;
         }
-        approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced, evidenceBaseUrl), supervisor, registry);
       }
       await finishTaskPlan(identity, index, produced, approval);
       await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
@@ -1289,6 +1304,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
           planning.planApproval = undefined;
           planning.implementation = undefined;
           planning.independentReview = undefined;
+          planning.forceReplan = true;
           await recordRecoveryEvent({
             run: identity,
             eventType: 'replan-executed',
@@ -1373,6 +1389,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             planning.planApproval = undefined;
             planning.implementation = undefined;
             planning.independentReview = undefined;
+            planning.forceReplan = true;
             if (effectiveInput.scenario === 'fail') {
               effectiveInput = { ...effectiveInput, scenario: 'success' };
             }
@@ -1402,6 +1419,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
         planning.planApproval = undefined;
         planning.implementation = undefined;
         planning.independentReview = undefined;
+        planning.forceReplan = true;
         await recordRecoveryEvent({
           run: identity,
           eventType: 'replan-executed',
@@ -1466,6 +1484,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             planning.planApproval = undefined;
             planning.implementation = undefined;
             planning.independentReview = undefined;
+            planning.forceReplan = true;
             await recordRecoveryEvent({
               run: identity,
               eventType: 'replan-executed',
@@ -1499,6 +1518,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
           planning.planApproval = undefined;
           planning.implementation = undefined;
           planning.independentReview = undefined;
+          planning.forceReplan = true;
           await recordRecoveryEvent({
             run: identity,
             eventType: 'replan-executed',

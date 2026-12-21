@@ -171,9 +171,10 @@ test('charges API-equivalent usage across subscription and API modes with config
   assert.equal(bufferBlocked.body.blockedScope, 'project');
   assert.equal(bufferBlocked.body.reason, 'buffer-reached');
 
+  // Omit price on settle to verify the reserved custom price is reused
   const apiSettle = await api(`/budgets/reservations/${apiReserve.body.reservation.reservationId}/settle`, {
     method: 'POST',
-    body: JSON.stringify({ usage: settleUsage, price, terminalOutcome: 'succeeded' }),
+    body: JSON.stringify({ usage: settleUsage, terminalOutcome: 'succeeded' }),
   });
   assert.equal(apiSettle.status, 200);
   assert.equal(apiSettle.body.actualCostMicros, 3_900);
@@ -277,8 +278,21 @@ test('exhausted project stops its new Tasks only, global limit stops new work, r
   });
   assert.equal(runningB.status, 201);
 
-  // Global is now at 10,800 / 12,000 (10% global buffer reached). New work in ANY project stops!
-  const [blockedB, blockedC] = await Promise.all([
+  // Global is now at 10,800 / 12,000 (10% global buffer reached). New work in ANY project (including a next step on an existing Task) stops!
+  const [blockedExistingNextStep, blockedB, blockedC] = await Promise.all([
+    api('/budgets/reservations', {
+      method: 'POST',
+      body: JSON.stringify({
+        jiraKey: `ISOB-${suffix}`,
+        run: 1,
+        stepNumber: 3,
+        step: 'independent-review',
+        globalAccountId,
+        projectAccountId: projectB,
+        taskCeilingMicros: 6_000,
+        estimatedCostMicros: 100,
+      }),
+    }),
     api('/budgets/reservations', {
       method: 'POST',
       body: JSON.stringify({
@@ -306,6 +320,9 @@ test('exhausted project stops its new Tasks only, global limit stops new work, r
       }),
     }),
   ]);
+  assert.equal(blockedExistingNextStep.status, 409);
+  assert.equal(blockedExistingNextStep.body.blockedScope, 'global');
+  assert.equal(blockedExistingNextStep.body.reason, 'buffer-reached');
   assert.equal(blockedB.status, 409);
   assert.equal(blockedB.body.blockedScope, 'global');
   assert.equal(blockedB.body.reason, 'buffer-reached');
@@ -334,6 +351,24 @@ test('exhausted project stops its new Tasks only, global limit stops new work, r
   assert.equal(settledB1.body.status, 'settled');
   assert.equal(settledB2.status, 200);
   assert.equal(settledB2.body.status, 'settled');
+
+  // Reopened Task (Run 2) in Project A is treated as a new Run and blocked by Project A's 10% buffer (5,000 + 500 > 5,400)
+  const reopenedTaskRun2 = await api('/budgets/reservations', {
+    method: 'POST',
+    body: JSON.stringify({
+      jiraKey: `ISOA-${suffix}`,
+      run: 2,
+      stepNumber: 1,
+      step: 'intake',
+      globalAccountId,
+      projectAccountId: projectA,
+      taskCeilingMicros: 6_000,
+      estimatedCostMicros: 500,
+    }),
+  });
+  assert.equal(reopenedTaskRun2.status, 409);
+  assert.equal(reopenedTaskRun2.body.blockedScope, 'project');
+  assert.equal(reopenedTaskRun2.body.reason, 'buffer-reached');
 
   // Concurrent race across Project B and Project C for the remaining 800 micro-USD under global new-work limit (10,800)
   const raceResults = await Promise.all([
@@ -472,6 +507,19 @@ test('verifies once-only release, observable monthly reset across restarts, and 
   assert.equal(duplicateReset.status, 200);
   assert.equal(duplicateReset.body.status, 'duplicate');
   assert.equal(duplicateReset.body.duplicate, true);
+
+  // Missing nextPeriod and past months are rejected so retries cannot clear another month or reopen old periods
+  const missingPeriodReset = await api('/budgets/resets', {
+    method: 'POST',
+    body: JSON.stringify({ globalAccountId, trigger: 'manual' }),
+  });
+  assert.equal(missingPeriodReset.status, 400);
+
+  const pastPeriodReset = await api('/budgets/resets', {
+    method: 'POST',
+    body: JSON.stringify({ globalAccountId, nextPeriod: '2026-11', trigger: 'manual' }),
+  });
+  assert.equal(pastPeriodReset.status, 400);
 
   // Running step 2 finishes after monthly reset and restart
   const settle2 = await api(`/budgets/reservations/${step2.body.reservation.reservationId}/settle`, {

@@ -1244,7 +1244,7 @@ export function pgProviderCapacityStore(pool: Pool) {
 
         const readingSupersedesStep = policy.quota_source === 'provider-reading'
           && policy.last_reading_at !== null
-          && policy.last_reading_at.getTime() >= step.started_at.getTime();
+          && policy.last_reading_at.getTime() >= now.getTime();
 
         const addToFiveHour = !readingSupersedesStep
           && step.started_at.getTime() >= policy.five_hour_window_started_at.getTime()

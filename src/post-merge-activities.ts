@@ -138,6 +138,7 @@ export function createPostMergeActivities(
     return jiraPostMergeClient({
       baseUrl: validJiraBaseUrl(pilot.baseUrl),
       authorization: config.jira.authorization,
+      runField: config.jira.runField,
       ...(cloudId ? { cloudId } : {}),
     }, options.jiraFetch ?? config.jiraFetch);
   }

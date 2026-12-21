@@ -31,14 +31,15 @@ export function postMergeActivityConfig(
   if (runtime.jiraFetch) config.jiraFetch = runtime.jiraFetch;
   const configured = ['JIRA_BASE_URL', 'JIRA_EMAIL', 'JIRA_API_TOKEN'].some((key) => env[key]?.trim());
   if (!configured) return config;
-  const { JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID } = env;
-  if (!JIRA_EMAIL || !JIRA_API_TOKEN
+  const { JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, JIRA_RUN_FIELD } = env;
+  if (!JIRA_EMAIL || !JIRA_API_TOKEN || !JIRA_RUN_FIELD || !/^customfield_[1-9][0-9]*$/.test(JIRA_RUN_FIELD)
     || (JIRA_CLOUD_ID && !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(JIRA_CLOUD_ID))) {
-    throw new Error('Jira post-merge close requires JIRA_EMAIL, JIRA_API_TOKEN and a valid optional JIRA_CLOUD_ID; JIRA_BASE_URL may be supplied statically or resolved from the admitted project.');
+    throw new Error('Jira post-merge close requires JIRA_EMAIL, JIRA_API_TOKEN, a valid JIRA_RUN_FIELD and a valid optional JIRA_CLOUD_ID; JIRA_BASE_URL may be supplied statically or resolved from the admitted project.');
   }
   config.jira = {
     ...(JIRA_BASE_URL ? { baseUrl: validJiraBaseUrl(JIRA_BASE_URL) } : {}),
     authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'),
+    runField: JIRA_RUN_FIELD,
     ...(JIRA_CLOUD_ID ? { cloudId: JIRA_CLOUD_ID } : {}),
   };
   return config;

@@ -482,7 +482,7 @@ test('ambiguous Jira comment and transition responses reconcile without a second
   const fixture = await activityFixture();
   const completed = await fixture.activities.completePostMerge(run, 10, { labels: [] });
   const state = {
-    issue: { key: run.jiraKey, fields: { status: { name: 'In Progress' } } },
+    issue: { key: run.jiraKey, fields: { status: { name: 'In Progress' }, customfield_10001: run.run } },
     comments: [],
     loseComment: true,
     loseTransition: true,
@@ -491,6 +491,7 @@ test('ambiguous Jira comment and transition responses reconcile without a second
   const client = jiraPostMergeClient({
     baseUrl: 'https://pilot.atlassian.net',
     authorization: 'Basic synthetic',
+    runField: 'customfield_10001',
   }, async (url, options = {}) => {
     const requestUrl = new URL(url);
     assert.equal(requestUrl.origin, 'https://pilot.atlassian.net');
@@ -652,6 +653,7 @@ test('worker configuration validates post-merge Jira settings without requiring 
     JIRA_EMAIL: 'erwin@example.test',
     JIRA_API_TOKEN: 'synthetic-token',
     JIRA_CLOUD_ID: '12345678-1234-1234-1234-123456789abc',
+    JIRA_RUN_FIELD: 'customfield_10001',
   }, {
     github: { repository: 'example/project', baseBranch: 'main', token: 'synthetic-github-token' },
     evidenceBaseUrl: 'https://erwin.example.test',
@@ -660,6 +662,7 @@ test('worker configuration validates post-merge Jira settings without requiring 
   assert.equal(configured.evidenceBaseUrl, 'https://erwin.example.test');
   assert.equal(configured.jira.baseUrl, 'https://pilot.atlassian.net');
   assert.equal(configured.jira.cloudId, '12345678-1234-1234-1234-123456789abc');
+  assert.equal(configured.jira.runField, 'customfield_10001');
   assert.match(configured.jira.authorization, /^Basic /);
 });
 
@@ -706,6 +709,33 @@ test('transient deployment and Jira failures do not consume the retryable step o
   assert.equal(writes.some((params) => params[4] === 'failed'), false);
 });
 
+test('an older Run never writes to or closes a reopened Jira Task owned by a newer Run', async () => {
+  const { jiraPostMergeClient } = await import('../dist/github-post-merge.js');
+  const requests = [];
+  const client = jiraPostMergeClient({
+    baseUrl: 'https://jira.example.test',
+    authorization: 'Basic fixture',
+    runField: 'customfield_10001',
+  }, async (url, options = {}) => {
+    requests.push([options.method ?? 'GET', new URL(url).pathname]);
+    return Response.json({
+      key: run.jiraKey,
+      fields: { status: { name: 'In Progress' }, customfield_10001: 2 },
+    });
+  });
+  const error = await client.closeRun({
+    run,
+    outcome: 'merged',
+    summary: 'summary',
+    summaryUrl: 'https://erwin.example.test/summary',
+    reportSha256: 'c'.repeat(64),
+  }).catch((caught) => caught);
+  assert.equal(error.nonRetryable, true);
+  assert.equal(error.type, 'JiraRunOwnershipMismatch');
+  assert.match(error.message, /Run 2/);
+  assert.equal(requests.some(([method]) => method !== 'GET'), false);
+});
+
 test('post-merge evidence rejects a confirmed PR merge that does not match the approved revision', async () => {
   const otherSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const fixture = await activityFixture({ confirmedHeadSha: otherSha });
@@ -722,6 +752,7 @@ test('the Jira post-merge client does not retry permanent HTTP rejections', asyn
   const client = jiraPostMergeClient({
     baseUrl: 'https://jira.example.test',
     authorization: 'Basic fixture',
+    runField: 'customfield_10001',
   }, async () => Response.json({ message: 'forbidden' }, { status: 403 }));
   const error = await client.closeRun({
     run,
@@ -740,11 +771,13 @@ test('post-merge Jira configuration refuses plaintext credential transport', asy
     JIRA_BASE_URL: 'http://jira.example.test',
     JIRA_EMAIL: 'owner@example.test',
     JIRA_API_TOKEN: 'synthetic-token',
+    JIRA_RUN_FIELD: 'customfield_10001',
   }), /https/i);
   const local = postMergeActivityConfig({
     JIRA_BASE_URL: 'http://127.0.0.1:3900',
     JIRA_EMAIL: 'owner@example.test',
     JIRA_API_TOKEN: 'synthetic-token',
+    JIRA_RUN_FIELD: 'customfield_10001',
   });
   assert.equal(local.jira.baseUrl, 'http://127.0.0.1:3900');
 });
@@ -822,6 +855,7 @@ test('post-merge Jira close resolves the admitted project site when no static JI
     JIRA_EMAIL: 'ops@example.test',
     JIRA_API_TOKEN: 'synthetic-token',
     JIRA_CLOUD_ID: '999e4567-e89b-42d3-a456-426614174000',
+    JIRA_RUN_FIELD: 'customfield_10001',
     JIRA_PILOT_RECORD: '/fixtures/pilot.json',
   }, {}, { readPilot: async () => pilot });
   assert.equal(config.jira.baseUrl, undefined);
@@ -863,7 +897,7 @@ test('post-merge Jira close resolves the admitted project site when no static JI
       }
       if (requestUrl.pathname.endsWith('/comment/44')) return Response.json({ id: '44' });
       if (requestUrl.pathname.endsWith(`/issue/${run.jiraKey}`)) {
-        return Response.json({ key: run.jiraKey, fields: { status: { name: 'Done' } } });
+        return Response.json({ key: run.jiraKey, fields: { status: { name: 'Done' }, customfield_10001: run.run } });
       }
       assert.fail(`Unexpected dynamic Jira URL ${url}`);
     },
@@ -895,6 +929,7 @@ test('permanent GitHub and Jira configuration failures are non-retryable', async
   const jira = jiraPostMergeClient({
     baseUrl: 'https://jira.example.test',
     authorization: 'Basic fixture',
+    runField: 'customfield_10001',
   }, async (url, options = {}) => {
     const path = new URL(url).pathname;
     if (path.endsWith('/comment')) {
@@ -905,7 +940,7 @@ test('permanent GitHub and Jira configuration failures are non-retryable', async
     }
     if (path.endsWith('/comment/44')) return Response.json({ id: '44' });
     if ((options.method ?? 'GET') === 'GET' && path.endsWith(`/issue/${run.jiraKey}`)) {
-      return Response.json({ key: run.jiraKey, fields: { status: { name: 'In Progress' } } });
+      return Response.json({ key: run.jiraKey, fields: { status: { name: 'In Progress' }, customfield_10001: run.run } });
     }
     if (path.endsWith('/transitions')) return Response.json({ transitions: [{ id: '31', to: { name: 'Failed' } }] });
     assert.fail(`Unexpected Jira fixture request ${url}`);

@@ -157,6 +157,7 @@ export function githubPostMergeProvider(
 export interface JiraPostMergeConfig {
   baseUrl: string;
   authorization: string;
+  runField: string;
   cloudId?: string | null;
 }
 
@@ -178,11 +179,17 @@ export interface JiraPostMergeClient {
   closeRun(input: JiraPostMergeCloseInput): Promise<JiraPostMergeCloseResult>;
 }
 
+export interface JiraPostMergeHooks {
+  progress?: () => void;
+  cancellationSignal?: () => AbortSignal | undefined;
+  throwIfCancelled?: () => void;
+}
+
 const closeCommentProperty = 'pc-erwin-post-merge-report';
 
 interface JiraIssueState {
   key?: string;
-  fields?: { status?: { name?: string } };
+  fields?: { status?: { name?: string } } & Record<string, unknown>;
 }
 
 interface JiraComment {
@@ -283,6 +290,14 @@ export function jiraPostMergeClient(
 
   return {
     async closeRun(input) {
+      const issue = await request(input.run.jiraKey, '') as JiraIssueState | null;
+      const owningRun = issue?.fields?.[config.runField];
+      if (owningRun !== input.run.run) {
+        throw ApplicationFailure.nonRetryable(
+          `Jira issue ${input.run.jiraKey} belongs to Run ${String(owningRun)}, not closing Run ${input.run.run}`,
+          'JiraRunOwnershipMismatch',
+        );
+      }
       const comment = reportComment(input);
       let existing = await findComment(input);
       let commentId: string;
@@ -299,7 +314,6 @@ export function jiraPostMergeClient(
         }
       }
 
-      const issue = await request(input.run.jiraKey, '') as JiraIssueState | null;
       const targetStatus = input.outcome === 'failed' ? 'Failed' : 'Done';
       const currentStatus = issue?.fields?.status?.name;
       let transitioned = false;

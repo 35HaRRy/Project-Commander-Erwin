@@ -11,7 +11,6 @@ import {
   isBufferReached,
   isWarningReached,
   newWorkLimitMicros,
-  nextPeriodMonth,
   validateBillingMode,
   validateBufferPercent,
   validatePeriodMonth,
@@ -440,11 +439,12 @@ export function pgSharedBudgetStore(pool: Pool) {
 
     async resetMonthlyBudget(input: {
       globalAccountId: string;
-      nextPeriod?: string;
+      nextPeriod: string;
       trigger?: string;
       actor?: string;
     }): Promise<MonthlyResetResult> {
       const globalAccountId = validateAccountId(input.globalAccountId, 'globalAccountId');
+      const targetPeriod = validatePeriodMonth(input.nextPeriod);
       const trigger = input.trigger?.trim() || 'manual';
       const actor = input.actor?.trim() || 'operator';
 
@@ -458,9 +458,6 @@ export function pgSharedBudgetStore(pool: Pool) {
           throw new BudgetInputError(`Global budget account not found: ${globalAccountId}`);
         }
         const closedPeriod = globalRow.current_period;
-        const targetPeriod = input.nextPeriod
-          ? validatePeriodMonth(input.nextPeriod)
-          : nextPeriodMonth(closedPeriod);
 
         const existingReset = await client.query<ResetRow>(
           `SELECT * FROM budget_monthly_resets WHERE global_account_id = $1 AND next_period = $2`,
@@ -477,6 +474,10 @@ export function pgSharedBudgetStore(pool: Pool) {
             reset: mapReset(existingReset.rows[0]),
             snapshots: existingSnapshots.rows.map(mapSnapshot),
           };
+        }
+
+        if (targetPeriod <= closedPeriod) {
+          throw new BudgetInputError(`nextPeriod (${targetPeriod}) must be later than current_period (${closedPeriod})`);
         }
 
         const projectQuery = await client.query<AccountRow>(

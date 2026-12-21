@@ -182,7 +182,7 @@ export async function registerSharedBudgetApi(
   app.post<{
     Body: {
       globalAccountId: string;
-      nextPeriod?: string;
+      nextPeriod: string;
       trigger?: string;
       actor?: string;
     };
@@ -190,7 +190,7 @@ export async function registerSharedBudgetApi(
     schema: {
       body: {
         type: 'object',
-        required: ['globalAccountId'],
+        required: ['globalAccountId', 'nextPeriod'],
         additionalProperties: false,
         properties: {
           globalAccountId: { type: 'string', pattern: accountIdPattern },

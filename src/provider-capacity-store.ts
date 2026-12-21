@@ -1386,6 +1386,7 @@ export function pgProviderCapacityStore(pool: Pool) {
           [provider],
         );
         if (existing.rows.length === 0) return null;
+        await rollOverExpiredWeeklyWindow(client, existing.rows[0], now);
 
         const updated = await client.query<PolicyRow>(
           `UPDATE provider_capacity_policies

@@ -828,9 +828,15 @@ export function resolveStepRoute(input: ResolveStepRouteInput): StepRouteResult 
         : candidateIdx === 0 && candidate.rank === 0
           ? 'primary'
           : 'fallback';
-      const effort = input.requestedEffort
+      const tierStartingEffort = startingEffortForTier(currentTier);
+      const requestedEffort = input.requestedEffort
         ? validateRoutingEffort(input.requestedEffort)
-        : startingEffortForTier(currentTier);
+        : null;
+      const effort = requestedEffort
+        ? (promoted && routingEfforts.indexOf(tierStartingEffort) > routingEfforts.indexOf(requestedEffort)
+          ? tierStartingEffort
+          : requestedEffort)
+        : tierStartingEffort;
 
       if (promoted) {
         const confidentialFreeSkipped = confidential

@@ -383,6 +383,38 @@ test('planEscalation escalates Tier on review rejection and requires human inter
   assert.equal(tierUp.route.effort, 'high');
   assert.equal(tierUp.handoffSummary.previousTier, 'mid');
 
+  const catalogWithoutMid = catalog.map((entry) =>
+    entry.tier === 'mid' ? { ...entry, enabled: false } : entry,
+  );
+  const cheapToTopPromotion = planEscalation({
+    catalog: catalogWithoutMid,
+    trigger: 'review-rejection',
+    currentSession: {
+      sessionId: 'sess-2b',
+      role: 'implementer',
+      tier: 'cheap',
+      effort: 'low',
+      modelKey: 'anthropic:Haiku',
+      model: 'Haiku',
+      provider: 'anthropic',
+      adapter: 'claude-code',
+      attemptNumber: 1,
+      round: 1,
+    },
+    failureContext: 'Reviewer rejected cheap-tier approach while mid tier is unavailable',
+    project: {
+      confidential: false,
+      permittedProviders: ['anthropic', 'openai'],
+    },
+    providerHealth: {
+      anthropic: { state: 'healthy' },
+      openai: { state: 'healthy' },
+    },
+  });
+  assert.equal(cheapToTopPromotion.status, 'escalated');
+  assert.equal(cheapToTopPromotion.route.tier, 'top');
+  assert.equal(cheapToTopPromotion.route.effort, 'high');
+
   const topFailed = planEscalation({
     catalog,
     trigger: 'review-rejection',

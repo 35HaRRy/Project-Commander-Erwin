@@ -578,6 +578,37 @@ async function rollOverExpiredFiveHourWindow(
   return updated.rows[0];
 }
 
+async function rollOverExpiredWeeklyWindow(
+  client: PoolClient,
+  row: PolicyRow,
+  now: Date,
+): Promise<PolicyRow> {
+  if (now.getTime() < row.weekly_reset_at.getTime()) return row;
+  const elapsedWeeks = Math.floor((now.getTime() - row.weekly_reset_at.getTime()) / WEEK_WINDOW_MS);
+  const nextWeekStart = new Date(row.weekly_reset_at.getTime() + elapsedWeeks * WEEK_WINDOW_MS);
+  const nextWeekReset = new Date(nextWeekStart.getTime() + WEEK_WINDOW_MS);
+  const nextFullUntil = row.weekly_full_until && now.getTime() < row.weekly_full_until.getTime()
+    ? row.weekly_full_until
+    : null;
+  const updated = await client.query<PolicyRow>(
+    `UPDATE provider_capacity_policies
+     SET weekly_used_tokens = 0,
+         week_started_at = $2,
+         weekly_reset_at = $3,
+         weekly_full_until = $4,
+         pace_status = 'within-pace',
+         active_pace_decision = NULL,
+         pace_decision_actor = NULL,
+         pace_decision_reason = NULL,
+         pace_decided_at = NULL,
+         updated_at = $5
+     WHERE provider = $1
+     RETURNING *`,
+    [row.provider, nextWeekStart, nextWeekReset, nextFullUntil, now],
+  );
+  return updated.rows[0];
+}
+
 export function pgProviderCapacityStore(pool: Pool) {
   return {
     async configureProvider(input: ConfigureProviderInput): Promise<ProviderCapacitySummary> {
@@ -875,7 +906,8 @@ export function pgProviderCapacityStore(pool: Pool) {
         );
         const policies = new Map<string, PolicyRow>();
         for (const rawRow of policyResult.rows) {
-          const rolled = await rollOverExpiredFiveHourWindow(client, rawRow, now);
+          const rolledFiveHour = await rollOverExpiredFiveHourWindow(client, rawRow, now);
+          const rolled = await rollOverExpiredWeeklyWindow(client, rolledFiveHour, now);
           policies.set(rolled.provider, rolled);
         }
 
@@ -1175,7 +1207,9 @@ export function pgProviderCapacityStore(pool: Pool) {
           'SELECT * FROM provider_capacity_policies WHERE provider = $1 FOR UPDATE',
           [step.assigned_provider],
         );
-        const policy = policyRes.rows[0];
+        const rawPolicy = policyRes.rows[0];
+        const rolledFiveHourPolicy = await rollOverExpiredFiveHourWindow(client, rawPolicy, now);
+        const policy = await rollOverExpiredWeeklyWindow(client, rolledFiveHourPolicy, now);
 
         if (step.lifecycle_status === 'completed') {
           const running = await runningStepsCountFor(client, step.assigned_provider);

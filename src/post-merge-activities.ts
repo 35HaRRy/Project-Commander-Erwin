@@ -24,6 +24,8 @@ import {
   type HumanWaitMetricRecord,
 } from './post-merge';
 import { pgPostMergeStore, type PostMergeStore } from './post-merge-store';
+import { toPostMergeDeployment } from './deployment';
+import { pgDeploymentStore, type DeploymentStore } from './deployment-store';
 import { validJiraBaseUrl } from './post-merge-config';
 import {
   githubPostMergeProvider,
@@ -58,6 +60,7 @@ export interface PostMergeSpendProjection {
 
 export interface PostMergeActivityOptions {
   postMergeStore?: PostMergeStore;
+  deploymentStore?: Pick<DeploymentStore, 'read'>;
   mergeQueueStore?: MergeQueueStore;
   serializedMergeStore?: Pick<SerializedMergeStore, 'read'>;
   verificationStore?: Pick<VerificationStore, 'read'>;
@@ -143,6 +146,7 @@ export function createPostMergeActivities(
     throw new Error('createPostMergeActivities requires a PostgreSQL pool or injected stores.');
   }
   const postMergeStore = options.postMergeStore ?? pgPostMergeStore(pool!);
+  const deploymentStore = options.deploymentStore ?? (pool ? pgDeploymentStore(pool) : null);
   const mergeQueueStore = options.mergeQueueStore ?? pgMergeQueueStore(pool!);
   const serializedMergeStore = options.serializedMergeStore ?? (pool ? pgSerializedMergeStore(pool) : null);
   const verificationStore = options.verificationStore ?? (pool ? pgVerificationStore(pool) : null);
@@ -408,9 +412,12 @@ export function createPostMergeActivities(
         return { status: 'summarized', duplicate: true, detail: 'Duplicate confirmed merge delivery reused the durable Run summary', record: existing };
       }
 
+      const recordedDeployment = await deploymentStore?.read(run) ?? null;
       const deployRequired = includesDeployLabel(task);
-      const deploymentTarget = deployRequired ? await configuredDeploymentTarget(run) : undefined;
-      const deployment = await terminalDeployment(deployRequired, ingestion.mergeEvent.mergeCommitSha, deploymentTarget);
+      const deploymentTarget = !recordedDeployment && deployRequired ? await configuredDeploymentTarget(run) : undefined;
+      const deployment = recordedDeployment
+        ? toPostMergeDeployment(recordedDeployment)
+        : await terminalDeployment(deployRequired, ingestion.mergeEvent.mergeCommitSha, deploymentTarget);
       const outcome = deployment.status === 'failed' ? 'failed' : 'merged';
       const changedFiles = await provider.listChangedFiles(mergeRecord.target);
       const timelineRows = await timeline(run);

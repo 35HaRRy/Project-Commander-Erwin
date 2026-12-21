@@ -121,6 +121,17 @@ const { completePostMerge } = proxyActivities<ReturnType<typeof createActivities
   retry: { initialInterval: '5 seconds', maximumInterval: '5 minutes', maximumAttempts: 5 },
 });
 
+const {
+  deployConfirmedMerge,
+  executeApprovedRollback,
+  recordRollbackRejection,
+  recordDeploymentIntervention,
+} = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '10 minutes',
+  heartbeatTimeout: '30 seconds',
+  retry: { initialInterval: '2 seconds', maximumInterval: '1 minute', maximumAttempts: 5 },
+});
+
 const { captureRetroLessons, consolidateMemoryOnTaskClose } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '2 minutes',
   retry: { initialInterval: '1 second', maximumInterval: '15 seconds', maximumAttempts: 5 },
@@ -143,7 +154,7 @@ const { notifyIndependentReviewEscalation } = proxyActivities<ReturnType<typeof 
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
-const { notifyMergeProtectionEscalation } = proxyActivities<ReturnType<typeof createSlackActivities>>({
+const { notifyMergeProtectionEscalation, notifyDeploymentIntervention } = proxyActivities<ReturnType<typeof createSlackActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
@@ -648,6 +659,7 @@ async function runBudgetedStep(
   postMergeCloseEnabled: boolean,
   retroMemoryProposalsEnabled: boolean,
   memoryConsolidationEnabled: boolean,
+  deployEnabled: boolean,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
   const budgetReservation = await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry, postMergeCloseEnabled);
@@ -961,6 +973,57 @@ async function runBudgetedStep(
           mergeLoopConflictRound = mergeResult.conflictRounds ?? mergeLoopConflictRound;
         }
         if (mergeResult.status === 'merged') {
+          if (deployEnabled) {
+            const deployed = await deployConfirmedMerge(identity, index, input.task, mergeResult.mergeCommitSha ?? null);
+            if (deployed.status === 'rollback-proposed' && deployed.record.rollbackProposal) {
+              const proposal = deployed.record.rollbackProposal;
+              if (!supervisor) {
+                await recordDeploymentIntervention(
+                  identity,
+                  index,
+                  `Rollback proposed for ${proposal.target} after failure (${proposal.reason}), but no supervisor is configured; operator intervention required`,
+                );
+              } else {
+                const decision = await resolveHumanDecision(identity, {
+                  gate: 'rollback-approval',
+                  revision: proposal.revision,
+                  decisionRound: 1,
+                  reason: `Deployment or smoke check failed on ${proposal.target} (${proposal.reason}). Approve rollback to ${proposal.rollbackToRevision ?? 'previous healthy revision'} or reject for manual intervention.`,
+                  evidenceUrl: proposal.evidenceUrl,
+                  actions: ['approve', 'reject'],
+                }, supervisor, registry, true);
+                if (decision.action === 'approve') {
+                  const rolledBack = await executeApprovedRollback(identity, index, decision);
+                  if (rolledBack.status === 'rollback-failed') {
+                    try {
+                      await notifyDeploymentIntervention({
+                        run: identity,
+                        target: proposal.target,
+                        detail: rolledBack.detail,
+                        evidenceUrl: proposal.evidenceUrl,
+                        supervisor,
+                      });
+                    } catch {
+                      log.warn('Deployment intervention notification failed; intervention remains recorded');
+                    }
+                  }
+                } else {
+                  const rejected = await recordRollbackRejection(identity, index, decision);
+                  try {
+                    await notifyDeploymentIntervention({
+                      run: identity,
+                      target: proposal.target,
+                      detail: rejected.detail,
+                      evidenceUrl: proposal.evidenceUrl,
+                      supervisor,
+                    });
+                  } catch {
+                    log.warn('Deployment intervention notification failed; intervention remains recorded');
+                  }
+                }
+              }
+            }
+          }
           await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
           return { status: 'continue' };
         }
@@ -1060,6 +1123,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const postMergeCloseEnabled = patched('post-merge-close');
   const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
   const memoryConsolidationEnabled = patched('memory-consolidation');
+  const deployEnabled = patched('labelled-deploy-and-rollback');
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
@@ -1073,7 +1137,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       currentStepNumber = stepNumber;
       currentStep = step;
       const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl, postMergeCloseEnabled, retroMemoryProposalsEnabled, memoryConsolidationEnabled)
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl, postMergeCloseEnabled, retroMemoryProposalsEnabled, memoryConsolidationEnabled, deployEnabled)
         : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
@@ -1122,6 +1186,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
   const fullDeliveryEnabled = patched('jira-lead-full-delivery');
   const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
   const memoryConsolidationEnabled = patched('memory-consolidation');
+  const deployEnabled = patched('labelled-deploy-and-rollback');
   let deliveries = 0;
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -1172,6 +1237,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
             true,
             retroMemoryProposalsEnabled,
             memoryConsolidationEnabled,
+            deployEnabled,
           );
           if (execution.clarity) planning.clarity = execution.clarity;
           if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;

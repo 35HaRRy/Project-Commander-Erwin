@@ -140,6 +140,10 @@ export function createActivities(
         throw error;
       }
     },
+    async recordJiraIntakeStep(run: RunIdentity, detail: string) {
+      await recordStart(pool, run, 1, 'intake', false);
+      await recordOutcome(pool, run, 1, 'succeeded', detail, false);
+    },
     async cleanupCancelledRun(
       run: RunIdentity,
       index: number,
@@ -388,6 +392,7 @@ export function createActivities(
               pullRequest: latest?.pullRequest ?? null,
             });
           },
+          ...(implementationConfig.verificationRunner ? { verificationRunner: implementationConfig.verificationRunner } : {}),
         });
         if (result.status === 'succeeded') {
           await cancellationStore.registerRunArtifact(run, 'branch', result.branch, { commitSha: result.commitSha });

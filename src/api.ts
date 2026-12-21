@@ -227,6 +227,9 @@ async function main() {
   await app.register(registerPostMergeApi, { store: pgPostMergeStore(pool) });
   await app.register(registerRetroMemoryApi, { pool });
 
+  const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
+  const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
+
   const { JIRA_WEBHOOK_SECRET, JIRA_RUN_FIELD } = process.env;
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
     if (!JIRA_WEBHOOK_SECRET || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
@@ -246,7 +249,9 @@ async function main() {
         await cancellationStore.registerLeadDispatch({ jiraKey: input.jiraKey, run: input.run, workflowId });
         try {
           await temporal.workflow.signalWithStart<typeof jiraLead>('jiraLead', {
-            args: [input],
+            args: SLACK_SUPERVISOR_ID || decisionEvidenceBaseUrl
+              ? [input, SLACK_SUPERVISOR_ID, decisionEvidenceBaseUrl]
+              : [input],
             taskQueue,
             workflowId,
             workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
@@ -258,9 +263,6 @@ async function main() {
       },
     });
   }
-
-  const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
-  const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
   const taskSchedulerDispatch = createTaskSchedulerDispatcher({
     temporal,
     cancellationStore,

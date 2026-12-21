@@ -25,7 +25,7 @@ import { mergeConflictHandoff, runNativeMergeQueueLoop, type MergeQueueMergeResu
 import { implementationBranch } from './implementation-branch';
 import { costForStep } from './budget';
 
-const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
+const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, recordJiraIntakeStep, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
   heartbeatTimeout: '20 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -1105,11 +1105,16 @@ const { admitJiraRun, projectJiraIntake, releaseJiraRun } = proxyActivities<Retu
   retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes' },
 });
 
-export async function jiraLead(input: RunKey): Promise<void> {
+export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseUrl?: string): Promise<void> {
   const { workflowId, runId, namespace } = workflowInfo();
   const identity = { ...input, workflowId, executionId: runId };
+  const registry = installDecisionHandler(identity);
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
+  const fullDeliveryEnabled = patched('jira-lead-full-delivery');
+  const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
   let deliveries = 0;
+  let currentStepNumber = 1;
+  let currentStep: Step = 'intake';
   setHandler(defineSignal(jiraDeliverySignal), () => { deliveries++; });
   try {
     for (;;) {
@@ -1118,13 +1123,61 @@ export async function jiraLead(input: RunKey): Promise<void> {
       if (pilot) {
         if (assignmentPinsEnabled) {
           try {
-            await pinRunAssignments(identity);
+            await pinRunAssignments(identity, pilot.task);
           } catch (error) {
             await releaseJiraRun(identity);
             throw error;
           }
         }
         await projectJiraIntake(identity, pilot, namespace);
+        if (!fullDeliveryEnabled || !pilot.task) {
+          return;
+        }
+        await recordJiraIntakeStep(identity, `Jira Task ${identity.jiraKey} admitted and projected to In Progress`);
+        const simulation: Simulation = {
+          jiraKey: input.jiraKey,
+          run: input.run,
+          task: pilot.task,
+          budget: { projectAccountId: `project:${pilot.projectKey}` },
+        };
+        const planning: PlanningState = {};
+        for (const [offset, step] of steps.slice(1).entries()) {
+          const stepNumber = offset + 2;
+          currentStepNumber = stepNumber;
+          currentStep = step;
+          const execution = await runBudgetedStep(
+            simulation,
+            identity,
+            stepNumber,
+            step,
+            supervisor,
+            registry,
+            true,
+            true,
+            true,
+            true,
+            false,
+            planning,
+            evidenceBaseUrl,
+            true,
+            retroMemoryProposalsEnabled,
+          );
+          if (execution.clarity) planning.clarity = execution.clarity;
+          if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
+          if (execution.plan) planning.plan = execution.plan;
+          if (execution.planApproval) planning.planApproval = execution.planApproval;
+          if (execution.implementation) planning.implementation = execution.implementation;
+          if (execution.independentReview) planning.independentReview = execution.independentReview;
+          if (execution.status === 'rejected') {
+            return;
+          }
+          if (step === 'implement' && !planning.implementation?.pullRequest) {
+            throw ApplicationFailure.nonRetryable(
+              'Jira full delivery requires a native pull request before verification and merge',
+              'JiraDeliveryPullRequestRequired',
+            );
+          }
+        }
         return;
       }
       if (deliveries === checkedThrough) {
@@ -1134,7 +1187,11 @@ export async function jiraLead(input: RunKey): Promise<void> {
   } catch (error) {
     if (isCancellation(error)) {
       await CancellationScope.nonCancellable(async () => {
-        await cleanupCancelledRun(identity, 1, 'intake', undefined, 'success');
+        await cleanupCancelledRun(identity, currentStepNumber, currentStep, undefined, 'success');
+      });
+    } else if (currentStepNumber > 1) {
+      await CancellationScope.nonCancellable(async () => {
+        await cleanupFailedRunArtifacts(identity);
       });
     }
     throw error;

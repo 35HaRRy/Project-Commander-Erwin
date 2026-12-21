@@ -7,7 +7,7 @@ import { recordOutcome, recordStart } from './events';
 import type { Tier, Effort } from './triage-rules';
 import type { TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
-import { runNativeImplementation } from './implementation';
+import { runNativeImplementation, type NativeImplementationOptions } from './implementation';
 import { ImplementerCancelledError } from './claude-implementer';
 import { pgImplementationStore } from './implementation-store';
 import { pgVerificationStore } from './verification-store';
@@ -28,6 +28,7 @@ export interface IndependentReviewActivityConfig extends VerificationActivityCon
   reviewerCommand?: string;
   reviewerArgs?: string[];
   reviewerEnv?: NodeJS.ProcessEnv;
+  verificationRunner?: NativeImplementationOptions['verificationRunner'];
 }
 
 export interface IndependentReviewProducedTaskPlan {
@@ -501,6 +502,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               pullRequest: current?.pullRequest ?? null,
             });
           },
+          ...(implementationConfig.verificationRunner ? { verificationRunner: implementationConfig.verificationRunner } : {}),
         });
         await implementationStore.save(run, {
           status: correction.status,

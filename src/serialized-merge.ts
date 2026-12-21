@@ -136,7 +136,9 @@ export function mechanicalMergeHeadAccepted(input: {
 }): boolean {
   if (!validMergeSha(input.currentHeadSha) || !validMergeSha(input.previousHeadSha) || !validMergeSha(input.targetSha)) return false;
   const parents = input.parents.map((parent) => parent.toLowerCase());
-  return parents[0] === input.previousHeadSha.toLowerCase() && parents.slice(1).includes(input.targetSha.toLowerCase());
+  return parents.length === 2
+    && parents[0] === input.previousHeadSha.toLowerCase()
+    && parents[1] === input.targetSha.toLowerCase();
 }
 
 export function serializedMergeConflictHandoff(input: {

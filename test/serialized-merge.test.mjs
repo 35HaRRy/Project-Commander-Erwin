@@ -781,6 +781,19 @@ test('a same-name cancellation from another app does not trigger correction whil
   assert.equal(provider.calls.merge, 0);
 });
 
+test('mechanical merge parent validation requires exactly the implementation and pinned target parents', async () => {
+  const { mechanicalMergeHeadAccepted } = await import('../dist/serialized-merge.js');
+  const input = {
+    currentHeadSha: updatedSha,
+    previousHeadSha: approvedSha,
+    targetSha,
+  };
+
+  assert.equal(mechanicalMergeHeadAccepted({ ...input, parents: [approvedSha, targetSha] }), true);
+  assert.equal(mechanicalMergeHeadAccepted({ ...input, parents: [approvedSha, targetSha, externalSha] }), false);
+  assert.equal(mechanicalMergeHeadAccepted({ ...input, parents: [approvedSha] }), false);
+});
+
 test('the git mechanical-merge validator accepts exact clean merge trees and rejects evil merges', async () => {
   const { execFileSync } = await import('node:child_process');
   const { mkdtempSync, writeFileSync } = await import('node:fs');

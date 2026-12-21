@@ -990,7 +990,12 @@ async function runBudgetedStep(
       const postMerge = await completePostMerge(identity, index, input.task, { projectedPostCloseSpendMicros });
       if (postMerge.status === 'summarized') {
         if (retroMemoryProposalsEnabled) {
-          await captureRetroLessons(identity, { projectKey: input.jiraKey.split('-')[0] });
+          try {
+            await captureRetroLessons(identity, { projectKey: input.jiraKey.split('-')[0] });
+          } catch {
+            // Retro failure is recorded in retro_runs and can be retried via POST /runs/:jiraKey/:run/retro
+            // without blocking Jira close or delaying unrelated Tasks.
+          }
         }
         await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
         return { status: 'continue', runOutcome: postMerge.record.metrics.outcome };

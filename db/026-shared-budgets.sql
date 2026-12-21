@@ -28,12 +28,16 @@ ALTER TABLE step_budget_reservations
     ADD COLUMN IF NOT EXISTS model text,
     ADD COLUMN IF NOT EXISTS input_tokens bigint,
     ADD COLUMN IF NOT EXISTS output_tokens bigint,
+    ADD COLUMN IF NOT EXISTS input_price_micros_per_million bigint,
+    ADD COLUMN IF NOT EXISTS output_price_micros_per_million bigint,
     ADD COLUMN IF NOT EXISTS period_month text NOT NULL DEFAULT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM');
 
 ALTER TABLE step_budget_reservations
     ADD CONSTRAINT step_budget_reservations_billing_mode_check CHECK (billing_mode IN ('subscription', 'api')),
     ADD CONSTRAINT step_budget_reservations_input_tokens_nonneg CHECK (input_tokens IS NULL OR input_tokens >= 0),
     ADD CONSTRAINT step_budget_reservations_output_tokens_nonneg CHECK (output_tokens IS NULL OR output_tokens >= 0),
+    ADD CONSTRAINT step_budget_reservations_input_price_nonneg CHECK (input_price_micros_per_million IS NULL OR input_price_micros_per_million >= 0),
+    ADD CONSTRAINT step_budget_reservations_output_price_nonneg CHECK (output_price_micros_per_million IS NULL OR output_price_micros_per_million >= 0),
     ADD CONSTRAINT step_budget_reservations_period_month_format CHECK (period_month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$');
 
 ALTER TABLE budget_events

@@ -351,11 +351,12 @@ export function pgSharedBudgetStore(pool: Pool) {
       price?: TokenPrice;
     }): Promise<ReserveStepResult> {
       const billingMode = validateBillingMode(input.billingMode);
+      const effectivePrice = input.price ?? simulationPrice;
       const charge = input.usage
         ? chargeApiEquivalentUsage({
             billingMode,
             usage: input.usage,
-            price: input.price ?? simulationPrice,
+            price: effectivePrice,
             provider: input.provider,
             model: input.model,
           })
@@ -386,6 +387,8 @@ export function pgSharedBudgetStore(pool: Pool) {
         model: input.model,
         inputTokens: charge?.inputTokens,
         outputTokens: charge?.outputTokens,
+        inputPriceMicrosPerMillionTokens: input.price ? effectivePrice.inputMicrosPerMillionTokens : undefined,
+        outputPriceMicrosPerMillionTokens: input.price ? effectivePrice.outputMicrosPerMillionTokens : undefined,
         stepCeilingMicros: input.stepCeilingMicros,
         budget,
       });
@@ -404,18 +407,28 @@ export function pgSharedBudgetStore(pool: Pool) {
         step_number: number;
         step: Step;
         billing_mode: BudgetBillingMode;
+        input_price_micros_per_million: string | number | null;
+        output_price_micros_per_million: string | number | null;
       }>(
-        `SELECT jira_key, run, step_number, step, billing_mode
+        `SELECT jira_key, run, step_number, step, billing_mode,
+                input_price_micros_per_million, output_price_micros_per_million
          FROM step_budget_reservations WHERE reservation_id = $1`,
         [input.reservationId],
       );
       const row = found.rows[0];
       if (!row) return null;
+      const storedPrice: TokenPrice | undefined =
+        row.input_price_micros_per_million !== null && row.output_price_micros_per_million !== null
+          ? {
+              inputMicrosPerMillionTokens: num(row.input_price_micros_per_million),
+              outputMicrosPerMillionTokens: num(row.output_price_micros_per_million),
+            }
+          : undefined;
       const charge = input.usage
         ? chargeApiEquivalentUsage({
             billingMode: row.billing_mode,
             usage: input.usage,
-            price: input.price ?? simulationPrice,
+            price: input.price ?? storedPrice ?? simulationPrice,
           })
         : null;
       const actualCostMicros = charge

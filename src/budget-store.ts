@@ -437,6 +437,8 @@ export function pgBudgetStore(pool: Pool) {
       model?: string;
       inputTokens?: number;
       outputTokens?: number;
+      inputPriceMicrosPerMillionTokens?: number;
+      outputPriceMicrosPerMillionTokens?: number;
       stepCeilingMicros?: number;
       budget?: SimulationBudget;
     }): Promise<ReserveStepResult> {
@@ -563,14 +565,16 @@ export function pgBudgetStore(pool: Pool) {
           `INSERT INTO step_budget_reservations
              (reservation_id, jira_key, run, step_number, step, task_account_id,
               estimated_cost_micros, reserved_cost_micros, billing_mode, provider, model,
-              input_tokens, output_tokens, period_month)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+              input_tokens, output_tokens, input_price_micros_per_million,
+              output_price_micros_per_million, period_month)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
            ON CONFLICT (jira_key, run, step_number) DO NOTHING
            RETURNING *`,
           [reservationId, input.run.jiraKey, input.run.run, input.stepNumber, input.step,
             taskRow.account_id, estimatedCostMicros, reservedCostMicros, billingMode,
             input.provider ?? null, input.model ?? null, input.inputTokens ?? null,
-            input.outputTokens ?? null, activePeriod],
+            input.outputTokens ?? null, input.inputPriceMicrosPerMillionTokens ?? null,
+            input.outputPriceMicrosPerMillionTokens ?? null, activePeriod],
         );
 
         if (!inserted.rows[0]) {

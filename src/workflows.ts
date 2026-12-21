@@ -1111,6 +1111,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
   const registry = installDecisionHandler(identity);
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
   const fullDeliveryEnabled = patched('jira-lead-full-delivery');
+  const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
   let deliveries = 0;
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -1154,6 +1155,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
             planning,
             evidenceBaseUrl,
             true,
+            retroMemoryProposalsEnabled,
           );
           if (execution.clarity) planning.clarity = execution.clarity;
           if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;

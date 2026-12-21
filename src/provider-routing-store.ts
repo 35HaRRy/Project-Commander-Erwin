@@ -859,12 +859,15 @@ export function pgProviderRoutingStore(pool: Pool) {
         const providerHealth = await readHealthMap(client);
 
         let implementerProvider = current.implementerActualProvider;
-        if (current.role === 'reviewer' && !implementerProvider) {
-          implementerProvider = await latestImplementerActualProvider(
+        if (current.role === 'reviewer') {
+          const latestProvider = await latestImplementerActualProvider(
             client,
             current.jiraKey,
             current.run,
           );
+          if (latestProvider) {
+            implementerProvider = latestProvider;
+          }
         }
 
         const plan = planEscalation({

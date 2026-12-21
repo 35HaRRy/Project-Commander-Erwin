@@ -1134,7 +1134,12 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           return;
         }
         await recordJiraIntakeStep(identity, `Jira Task ${identity.jiraKey} admitted and projected to In Progress`);
-        const simulation: Simulation = { jiraKey: input.jiraKey, run: input.run, task: pilot.task };
+        const simulation: Simulation = {
+          jiraKey: input.jiraKey,
+          run: input.run,
+          task: pilot.task,
+          budget: { projectAccountId: `project:${pilot.projectKey}` },
+        };
         const planning: PlanningState = {};
         for (const [offset, step] of steps.slice(1).entries()) {
           const stepNumber = offset + 2;

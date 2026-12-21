@@ -397,9 +397,7 @@ test('a branch update whose content is not the exact mechanical target merge is 
   assert.match(result.detail, /mechanical target merge|approved implementation/i);
   assert.equal(provider.calls.updateBranch, 1);
   assert.equal(provider.calls.merge, 0);
-  const failedRecord = await store.read(run);
-  assert.equal(failedRecord.laneStatus, 'released');
-  assert.equal(failedRecord.targetSha, movedTargetSha);
+  assert.equal((await store.read(run)).laneStatus, 'released');
 });
 
 test('retargeting after CI but before the direct merge is never merged through the old lane', async (t) => {
@@ -808,7 +806,9 @@ test('a permanent mechanical-validation failure releases the lane as a configura
 
   assert.equal(result.status, 'configuration-error');
   assert.match(result.detail, /mechanical merge validation|merge-tree/i);
-  assert.equal((await store.read(run)).laneStatus, 'released');
+  const failedRecord = await store.read(run);
+  assert.equal(failedRecord.laneStatus, 'released');
+  assert.equal(failedRecord.targetSha, movedTargetSha);
 
   const second = await coordinator.merge(competingRun, 9, await mergeInput({
     target: secondTarget,
@@ -832,7 +832,7 @@ test('mechanical merge parent validation requires exactly the implementation and
 });
 
 test('the git mechanical-merge validator accepts exact clean merge trees and rejects evil merges', async () => {
-  const { execFileSync } = await import('node:child_process');
+  const { execFileSync, spawn } = await import('node:child_process');
   const { mkdtempSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
@@ -881,6 +881,36 @@ test('the git mechanical-merge validator accepts exact clean merge trees and rej
     unreachable({ ...input, currentHeadSha: sha('9') }),
     /unable to fetch refs for mechanical merge validation/i,
   );
+
+  const runGit = (cwd, args) => new Promise((resolvePromise, reject) => {
+    const child = spawn('git', ['-c', `safe.directory=${cwd}`, '-C', cwd, ...args], {
+      cwd,
+      env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => resolvePromise({ code: code ?? 1, stdout, stderr }));
+  });
+  let failRevParseLaunch = true;
+  const flakyRunner = async (cwd, args) => {
+    if (failRevParseLaunch && args[0] === 'rev-parse') {
+      failRevParseLaunch = false;
+      const error = new Error('spawn git EAGAIN');
+      error.code = 'EAGAIN';
+      throw error;
+    }
+    return runGit(cwd, args);
+  };
+  const flaky = gitMechanicalMergeValidator({ repositoryPath: repo }, { gitRunner: flakyRunner });
+  await assert.rejects(
+    flaky({ ...input, currentHeadSha: cleanMergeSha }),
+    (error) => error?.code === 'EAGAIN' && error?.name !== 'MechanicalMergeValidationConfigurationError',
+  );
+  assert.equal(await flaky({ ...input, currentHeadSha: cleanMergeSha }), true);
 });
 
 test('the GitHub serialized merge provider pins the expected head and maps mutation outcomes', async () => {

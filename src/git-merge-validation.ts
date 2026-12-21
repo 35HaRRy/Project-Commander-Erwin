@@ -8,6 +8,15 @@ interface ProcessResult {
   stderr: string;
 }
 
+type GitRunner = (cwd: string, args: string[]) => Promise<ProcessResult>;
+
+class GitCommandError extends Error {
+  constructor(command: string, result: ProcessResult) {
+    super(result.stderr.trim() || `git ${command} failed with exit ${result.code}`);
+    this.name = 'GitCommandError';
+  }
+}
+
 function git(cwd: string, args: string[]): Promise<ProcessResult> {
   const directory = resolve(cwd);
   return new Promise((resolvePromise, reject) => {
@@ -20,44 +29,52 @@ function git(cwd: string, args: string[]): Promise<ProcessResult> {
     let stderr = '';
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('error', reject);
+    child.on('error', (error) => {
+      const code = (error as NodeJS.ErrnoException).code ?? '';
+      if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(code)) {
+        reject(new MechanicalMergeValidationConfigurationError(`Unable to launch git for mechanical merge validation: ${error.message}`));
+        return;
+      }
+      reject(error);
+    });
     child.on('close', (code) => resolvePromise({ code: code ?? 1, stdout, stderr }));
   });
 }
 
-async function gitOutput(cwd: string, args: string[]): Promise<string> {
-  const result = await git(cwd, args);
-  if (result.code !== 0) throw new Error(result.stderr.trim() || `git ${args[0]} failed`);
+async function gitOutput(runGit: GitRunner, cwd: string, args: string[]): Promise<string> {
+  const result = await runGit(cwd, args);
+  if (result.code !== 0) throw new GitCommandError(args[0] ?? 'command', result);
   return result.stdout.trim();
 }
 
-async function hasCommit(cwd: string, sha: string): Promise<boolean> {
-  const result = await git(cwd, ['cat-file', '-e', `${sha}^{commit}`]);
+async function hasCommit(runGit: GitRunner, cwd: string, sha: string): Promise<boolean> {
+  const result = await runGit(cwd, ['cat-file', '-e', `${sha}^{commit}`]);
   return result.code === 0;
 }
 
 export function gitMechanicalMergeValidator(input: {
   repositoryPath: string;
   remote?: string;
-}): MechanicalMergeValidator {
+}, options: { gitRunner?: GitRunner } = {}): MechanicalMergeValidator {
   const repositoryPath = resolve(input.repositoryPath);
   const remote = input.remote ?? 'origin';
+  const gitRunner = options.gitRunner ?? git;
   return async (merge) => {
     if (![merge.currentHeadSha, merge.previousHeadSha, merge.targetSha].every(validMergeSha)) return false;
     const missing = [];
     for (const sha of [merge.currentHeadSha, merge.previousHeadSha, merge.targetSha]) {
-      if (!await hasCommit(repositoryPath, sha)) missing.push(sha);
+      if (!await hasCommit(gitRunner, repositoryPath, sha)) missing.push(sha);
     }
     if (missing.length) {
-      const fetched = await git(repositoryPath, ['fetch', '--no-tags', remote, `refs/heads/${merge.targetBranch}`, `refs/heads/${merge.pullRequestBranch}`]);
+      const fetched = await gitRunner(repositoryPath, ['fetch', '--no-tags', remote, `refs/heads/${merge.targetBranch}`, `refs/heads/${merge.pullRequestBranch}`]);
       if (fetched.code !== 0) {
         throw new Error(`Unable to fetch refs for mechanical merge validation from ${remote}: ${fetched.stderr.trim() || `git exited ${fetched.code}`}`);
       }
     }
     for (const sha of [merge.currentHeadSha, merge.previousHeadSha, merge.targetSha]) {
-      if (!await hasCommit(repositoryPath, sha)) return false;
+      if (!await hasCommit(gitRunner, repositoryPath, sha)) return false;
     }
-    const mergeTree = await git(repositoryPath, ['merge-tree', '--write-tree', merge.previousHeadSha, merge.targetSha]);
+    const mergeTree = await gitRunner(repositoryPath, ['merge-tree', '--write-tree', merge.previousHeadSha, merge.targetSha]);
     if (mergeTree.code === 1) return false;
     if (mergeTree.code !== 0) {
       throw new MechanicalMergeValidationConfigurationError(`Unable to compare the mechanical merge tree: ${mergeTree.stderr.trim() || `git exited ${mergeTree.code}`}`);
@@ -66,9 +83,10 @@ export function gitMechanicalMergeValidator(input: {
     if (!expectedTree) throw new MechanicalMergeValidationConfigurationError('Unable to read the expected mechanical merge tree from git merge-tree output');
     let actualTree: string;
     try {
-      actualTree = await gitOutput(repositoryPath, ['rev-parse', `${merge.currentHeadSha}^{tree}`]);
+      actualTree = await gitOutput(gitRunner, repositoryPath, ['rev-parse', `${merge.currentHeadSha}^{tree}`]);
     } catch (error) {
-      throw new MechanicalMergeValidationConfigurationError(`Unable to read the updated merge head tree: ${error instanceof Error ? error.message : String(error)}`);
+      if (!(error instanceof GitCommandError)) throw error;
+      throw new MechanicalMergeValidationConfigurationError(`Unable to read the updated merge head tree: ${error.message}`);
     }
     return sameMergeSha(actualTree, expectedTree);
   };

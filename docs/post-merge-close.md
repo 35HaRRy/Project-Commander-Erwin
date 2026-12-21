@@ -10,28 +10,29 @@ Stage 1 closes a merged Task through two durable activities after the native mer
 - exact human wait across every durable human decision request, including PR approval, plan, clarity, dependency and budget approvals;
 - CI rounds and failed rounds from verification evidence;
 - independent review rounds;
-- changed files from the merged pull request;
-- settled budget spend in micro-USD;
+- changed files from the merged pull request, paginating through the GitHub API maximum of 3,000 file entries;
+- settled budget spend in micro-USD, including the deterministic final cost of the post-merge and close control steps projected from the same budget inputs later used for their settlements;
 - outcome (`merged`, or `failed` when a required deployment fails);
 - documentation changes under `docs/` or `README*`;
 - retro proposals, including stored agent Task proposals linked to their proposal collection and generated CI/rework observations linked to the durable post-merge record containing them.
 
-The rendered report is stored before any Jira write. Report evidence, merge identity, metrics and links are immutable after that first durable write; close retries may update only close status, Jira synchronization state and detail. `GET /runs/:jiraKey/:run/post-merge` exposes the durable record and report hash.
+The rendered report is stored before any Jira write. Report evidence, merge identity, metrics and links are immutable after that first durable write. Merge identity is anchored to the repository, pull request, approved head revision and merge timestamp, so a later GitHub backfill of a previously null merge commit SHA reconciles as the same merge while conflicting non-null commit evidence is refused; close retries may update only close status, Jira synchronization state and detail. `GET /runs/:jiraKey/:run/post-merge` exposes the durable record and report hash.
 
 ## Deployment rule
 
-A Task without the `deploy` label skips deployment evidence. A Task with `deploy` waits for the merge commit deployment to reach success or failure before the summary is completed. When the admitted project has `deploy.enabled` and a target alias, only the GitHub deployment whose environment matches that configured target decides the result. A failed deployment is preserved in the Run outcome instead of being hidden.
+A Task without the `deploy` label skips deployment evidence. A Task with `deploy` waits for the merge commit deployment to reach success or failure before the summary is completed. When the admitted project has `deploy.enabled` and a target alias, only the GitHub deployment whose environment matches that configured target decides the result. A failed deployment is preserved in the Run outcome instead of being hidden. The Lead still closes the Task as `Failed`, but the scheduler terminal outcome is `failed`, so dependent work is not released as though the deployment succeeded.
 
 ## Jira close idempotency
 
-`closeMergedRun` first atomically reserves the durable close state and holds a PostgreSQL advisory close fence across the external write path. An overlapping timed-out retry is refused before entering that path twice; even if the original activity outlives its Temporal timeout, it still holds the database fence, so a retry cannot concurrently post the report. Temporal retries remain available beyond the stale ten-minute reservation, which can be reclaimed after the original database fence is released. The activity then writes the report comment with the `pc-erwin-post-merge-report` comment property, then transitions the issue to `Done` (or `Failed` for a failed deployment outcome). Retries first reconcile existing Jira state:
+`closeMergedRun` first atomically reserves the durable close state and holds a PostgreSQL advisory close fence across the external write path. An overlapping timed-out retry is refused before entering that path twice; even if the original activity outlives its Temporal timeout, it still holds the database fence, so a retry cannot concurrently post the report. Temporal retries remain available beyond the stale ten-minute reservation, which can be reclaimed after the original database fence is released. The activity first verifies that the Jira Run number in `JIRA_RUN_FIELD` still belongs to the closing Run; an older Run neither comments on nor transitions a reopened Task owned by a newer Run. It then writes the report comment with the `pc-erwin-post-merge-report` comment property, then transitions the issue to `Done` (or `Failed` for a failed deployment outcome). Retries first reconcile existing Jira state:
 
 - an already-closed issue is not transitioned again;
 - an existing marked comment is updated instead of posted again;
 - ambiguous comment or transition responses are safe to retry because the next attempt inspects Jira before writing;
-- the PostgreSQL copy of the report is never replaced or deleted by close retries.
+- the PostgreSQL copy of the report is never replaced or deleted by close retries;
+- close heartbeats make workflow cancellation observable to in-flight Jira requests, and cancellation is checked again before the final transition write.
 
-The Jira site is either a static `JIRA_BASE_URL` or the project routing record already used for intake. Existing merged Runs keep that routing even when the project later stops admitting new intake. When the record supplies a scoped Jira Cloud ID, the close uses the Atlassian gateway for that project. Post-merge activity retries are bounded, while permanent GitHub/Jira rejection or missing transition configuration fails non-retryably for human attention.
+The Jira site is either a static `JIRA_BASE_URL` or the project routing record already used for intake. Existing merged Runs keep that routing even when the project later stops admitting new intake. When the record supplies a scoped Jira Cloud ID, the close uses the Atlassian gateway for that project. Post-merge activity retries are bounded, while permanent GitHub/Jira rejection, Run ownership mismatch or missing transition configuration fails non-retryably for human attention. `JIRA_RUN_FIELD` is required whenever post-merge Jira credentials are configured.
 
 Local simulation remains unchanged when no confirmed native merge record exists. Real GitHub/Jira writes require their existing environment credentials; tests use fixtures only.
 

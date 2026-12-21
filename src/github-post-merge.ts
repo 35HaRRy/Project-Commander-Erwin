@@ -209,6 +209,7 @@ function adfText(textValue: string) {
 export function jiraPostMergeClient(
   config: JiraPostMergeConfig,
   send: FetchLike = fetch,
+  hooks: JiraPostMergeHooks = {},
 ): JiraPostMergeClient {
   const root = config.cloudId
     ? `https://api.atlassian.com/ex/jira/${encodeURIComponent(config.cloudId)}`
@@ -217,11 +218,16 @@ export function jiraPostMergeClient(
   async function request(jiraKey: string, path: string, method = 'GET', body?: unknown): Promise<unknown> {
     const url = `${root}/rest/api/3/issue/${encodeURIComponent(jiraKey)}${path}`;
     let response: Response;
+    hooks.throwIfCancelled?.();
+    hooks.progress?.();
+    const timeout = AbortSignal.timeout(8_000);
+    const cancellation = hooks.cancellationSignal?.();
+    const signal = cancellation ? AbortSignal.any([timeout, cancellation]) : timeout;
     try {
       response = await send(url, {
         method,
         redirect: 'error',
-        signal: AbortSignal.timeout(8_000),
+        signal,
         headers: {
           Authorization: config.authorization,
           Accept: 'application/json',
@@ -230,6 +236,7 @@ export function jiraPostMergeClient(
         body: body === undefined ? undefined : JSON.stringify(body),
       });
     } catch (error) {
+      hooks.throwIfCancelled?.();
       throw new Error(`Jira request failed before a response was received: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (!response.ok) {
@@ -243,9 +250,14 @@ export function jiraPostMergeClient(
       }
       throw ApplicationFailure.nonRetryable(message, 'JiraRequestRejected');
     }
-    if (response.status === 204) return null;
+    if (response.status === 204) {
+      hooks.throwIfCancelled?.();
+      return null;
+    }
     const contentType = response.headers.get('content-type') ?? '';
-    return contentType.includes('json') ? response.json() : null;
+    const parsed = contentType.includes('json') ? await response.json() : null;
+    hooks.throwIfCancelled?.();
+    return parsed;
   }
 
   async function findComment(input: JiraPostMergeCloseInput): Promise<JiraComment | null> {
@@ -327,6 +339,7 @@ export function jiraPostMergeClient(
             'JiraTransitionUnavailable',
           );
         }
+        hooks.throwIfCancelled?.();
         await request(input.run.jiraKey, '/transitions', 'POST', { transition: { id: transition.id } });
         transitioned = true;
       }

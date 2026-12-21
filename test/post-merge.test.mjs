@@ -700,6 +700,7 @@ test('the workflow and activity registry expose the real post-merge and close pa
   assert.match(workflowSource, /completePostMerge[\s\S]{0,200}heartbeatTimeout: '2 minutes'/);
   assert.match(workflowSource, /completePostMerge[\s\S]{0,220}maximumAttempts: 5/);
   assert.match(workflowSource, /closeMergedRun[\s\S]{0,420}maximumAttempts: 11/);
+  assert.match(workflowSource, /closeMergedRun[\s\S]{0,420}heartbeatTimeout: '2 seconds'/);
 });
 
 test('transient deployment and Jira failures do not consume the retryable step outcome', async () => {
@@ -755,6 +756,47 @@ test('an older Run never writes to or closes a reopened Jira Task owned by a new
   assert.equal(error.type, 'JiraRunOwnershipMismatch');
   assert.match(error.message, /Run 2/);
   assert.equal(requests.some(([method]) => method !== 'GET'), false);
+});
+
+test('cancellation during Jira comment reconciliation stops before the issue transition', async () => {
+  const { jiraPostMergeClient } = await import('../dist/github-post-merge.js');
+  const controller = new AbortController();
+  const cancellation = new Error('close cancelled');
+  const requests = [];
+  const client = jiraPostMergeClient({
+    baseUrl: 'https://jira.example.test',
+    authorization: 'Basic fixture',
+    runField: 'customfield_10001',
+  }, async (url, options = {}) => {
+    const path = new URL(url).pathname;
+    const method = options.method ?? 'GET';
+    requests.push([method, path]);
+    if (method === 'GET' && path.endsWith(`/issue/${run.jiraKey}`)) {
+      return Response.json({ key: run.jiraKey, fields: { status: { name: 'In Progress' }, customfield_10001: run.run } });
+    }
+    if (method === 'GET' && path.endsWith('/comment')) return Response.json({ total: 0, comments: [] });
+    if (method === 'POST' && path.endsWith('/comment')) {
+      controller.abort();
+      return Response.json({ id: '91' }, { status: 201 });
+    }
+    if (method === 'GET' && path.endsWith('/transitions')) return Response.json({ transitions: [{ id: '31', to: { name: 'Done' } }] });
+    if (method === 'POST' && path.endsWith('/transitions')) return new Response(null, { status: 204 });
+    assert.fail(`Unexpected Jira request ${method} ${path}`);
+  }, {
+    cancellationSignal: () => controller.signal,
+    throwIfCancelled() {
+      if (controller.signal.aborted) throw cancellation;
+    },
+  });
+  const error = await client.closeRun({
+    run,
+    outcome: 'merged',
+    summary: 'summary',
+    summaryUrl: 'https://erwin.example.test/summary',
+    reportSha256: 'c'.repeat(64),
+  }).catch((caught) => caught);
+  assert.equal(error, cancellation);
+  assert.equal(requests.some(([method, path]) => method === 'POST' && path.endsWith('/transitions')), false);
 });
 
 test('post-merge evidence rejects a confirmed PR merge that does not match the approved revision', async () => {

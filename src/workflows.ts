@@ -122,6 +122,7 @@ const { completePostMerge } = proxyActivities<ReturnType<typeof createActivities
 
 const { closeMergedRun } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '90 seconds',
+  heartbeatTimeout: '2 seconds',
   // Keep retries available after the ten-minute close reservation expires; earlier retries
   // collide with that reservation while a timed-out Jira write may still be running.
   retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes', maximumAttempts: 11 },

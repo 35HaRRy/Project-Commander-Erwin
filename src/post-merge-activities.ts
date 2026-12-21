@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ApplicationFailure, Context, sleep as activitySleep } from '@temporalio/activity';
+import { ApplicationFailure, CancelledFailure, Context, sleep as activitySleep } from '@temporalio/activity';
 import { Pool, type PoolClient } from 'pg';
 import type { RunIdentity, RunKey, SimulatedTaskInput } from './contracts';
 import { readTimeline as readStoredTimeline, recordOutcome, recordStart } from './events';
@@ -31,6 +31,7 @@ import {
   type JiraPostMergeConfig,
   type PostMergeGitHubProvider,
   type FetchLike,
+  type JiraPostMergeHooks,
 } from './github-post-merge';
 
 export interface PostMergeActivityConfig {
@@ -78,6 +79,23 @@ function currentActivityContext(): Context | null {
   }
 }
 
+function jiraActivityHooks(): JiraPostMergeHooks {
+  return {
+    progress() {
+      currentActivityContext()?.heartbeat('Jira post-merge close request');
+    },
+    cancellationSignal() {
+      return currentActivityContext()?.cancellationSignal;
+    },
+    throwIfCancelled() {
+      const context = currentActivityContext();
+      if (context?.cancellationSignal.aborted) {
+        throw new CancelledFailure('Jira post-merge close was cancelled');
+      }
+    },
+  };
+}
+
 function includesDeployLabel(task?: SimulatedTaskInput): boolean {
   return task?.labels?.some((label) => label.trim().toLowerCase() === 'deploy') === true;
 }
@@ -104,7 +122,7 @@ export function createPostMergeActivities(
   const agentTaskProposalStore = options.agentTaskProposalStore ?? (pool ? pgAgentTaskProposalStore(pool) : null);
   const provider = options.provider ?? (config.github ? githubPostMergeProvider(config.github) : null);
   const staticJira = options.jira ?? (config.jira?.baseUrl
-    ? jiraPostMergeClient({ ...config.jira, baseUrl: config.jira.baseUrl }, options.jiraFetch ?? config.jiraFetch)
+    ? jiraPostMergeClient({ ...config.jira, baseUrl: config.jira.baseUrl }, options.jiraFetch ?? config.jiraFetch, jiraActivityHooks())
     : null);
   const recordEvents = options.recordEvents ?? pool !== null;
   let dedicatedCloseFencePool: Pool | null = null;
@@ -140,7 +158,7 @@ export function createPostMergeActivities(
       authorization: config.jira.authorization,
       runField: config.jira.runField,
       ...(cloudId ? { cloudId } : {}),
-    }, options.jiraFetch ?? config.jiraFetch);
+    }, options.jiraFetch ?? config.jiraFetch, jiraActivityHooks());
   }
 
   function closeFenceKey(run: RunKey): [number, number] {
@@ -444,6 +462,10 @@ export function createPostMergeActivities(
       const fence = await acquireCloseFence(run);
       const closeStore = fence && !options.postMergeStore ? pgPostMergeStore(fence.client) : postMergeStore;
       const eventPool = (fence ? fence.client as unknown as Pool : pool) as Pool;
+      const context = currentActivityContext();
+      context?.heartbeat('Jira post-merge close started');
+      const heartbeats = context ? setInterval(() => context.heartbeat('Jira post-merge close in progress'), 500) : null;
+      heartbeats?.unref();
       try {
         const closing = await closeStore.beginClose(run, {
           jiraSync: { ...existing.jiraSync, status: 'in-progress', attempts: attempt },
@@ -491,6 +513,7 @@ export function createPostMergeActivities(
           throw error;
         }
       } finally {
+        if (heartbeats) clearInterval(heartbeats);
         await fence?.release();
       }
     }

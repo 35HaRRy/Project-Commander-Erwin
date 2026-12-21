@@ -876,6 +876,17 @@ export function pgProviderCapacityStore(pool: Pool) {
           [provider, resetAt, now],
         );
 
+        if (input.stepCheckId) {
+          await client.query(
+            `UPDATE provider_capacity_steps
+             SET lifecycle_status = 'blocked'
+             WHERE step_check_id = $1
+               AND assigned_provider = $2
+               AND lifecycle_status = 'running'`,
+            [input.stepCheckId, provider],
+          );
+        }
+
         const notification = await insertNotification(client, {
           provider,
           eventType: 'provider-limit-error',

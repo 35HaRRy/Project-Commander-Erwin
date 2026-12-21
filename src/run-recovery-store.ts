@@ -494,13 +494,17 @@ export function pgRunRecoveryStore(pool: Pool) {
              COALESCE((SELECT MAX(run) FROM jira_runs WHERE jira_key = $1), 0),
              COALESCE((SELECT MAX(run) FROM lead_dispatches WHERE jira_key = $1), 0),
              COALESCE((SELECT MAX(run) FROM lead_events_with_archive WHERE jira_key = $1), 0),
-             COALESCE((SELECT MAX(allocated_run) FROM jira_task_reopens WHERE jira_key = $1), 0),
-             $2
+             COALESCE((SELECT MAX(allocated_run) FROM jira_task_reopens WHERE jira_key = $1), 0)
            )::integer AS max_run`,
-          [input.jiraKey, input.previousRun ?? 0],
+          [input.jiraKey],
         );
-        const maxObservedRun = latest.rows[0]?.max_run ?? 0;
-        const previousRun = input.previousRun ?? maxObservedRun;
+        const maxPersistedRun = latest.rows[0]?.max_run ?? 0;
+        const operatorPreIncremented = maxPersistedRun > 0
+          && input.previousRun !== undefined
+          && input.previousRun > maxPersistedRun;
+        const previousRun = operatorPreIncremented
+          ? maxPersistedRun
+          : Math.max(input.previousRun ?? 0, maxPersistedRun);
 
         const byPreviousRun = await client.query<ReopenRow>(
           'SELECT * FROM jira_task_reopens WHERE jira_key = $1 AND previous_run = $2',
@@ -510,7 +514,9 @@ export function pgRunRecoveryStore(pool: Pool) {
           return { record: mapReopen(byPreviousRun.rows[0]), duplicate: true };
         }
 
-        const allocatedRun = Math.max(maxObservedRun, previousRun) + 1;
+        const allocatedRun = operatorPreIncremented
+          ? input.previousRun!
+          : previousRun + 1;
         const inserted = await client.query<ReopenRow>(
           `INSERT INTO jira_task_reopens
              (reopen_event_id, jira_key, previous_run, allocated_run, from_status, to_status, actor)

@@ -353,7 +353,7 @@ export function httpDeploymentProvider(
       let body: unknown = null;
       const trimmed = rawText.trim();
       const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
-      if (trimmed && (contentType.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('['))) {
+      if (trimmed && contentType.includes('json')) {
         try {
           body = JSON.parse(trimmed);
         } catch {
@@ -367,6 +367,12 @@ export function httpDeploymentProvider(
             detail: `Smoke check returned malformed JSON body (HTTP ${response.status})`.slice(0, 1_000),
             checkedAt: now().toISOString(),
           };
+        }
+      } else if (trimmed && !contentType && trimmed.startsWith('{')) {
+        try {
+          body = JSON.parse(trimmed);
+        } catch {
+          body = null;
         }
       }
       const data = isObject(body) ? body : {};

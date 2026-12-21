@@ -404,6 +404,25 @@ test('httpDeploymentProvider fails smoke checks when response body disconnects o
   });
   assert.equal(malformed.status, 'failed');
   assert.match(malformed.detail, /malformed JSON/i);
+
+  const plainTextProvider = httpDeploymentProvider(
+    {
+      deployUrl: 'https://deploy.example.test/deploy',
+      smokeUrl: 'https://deploy.example.test/health',
+      rollbackUrl: 'https://deploy.example.test/rollback',
+    },
+    async () => new Response('[OK]', {
+      status: 200,
+      headers: { 'content-type': 'text/plain' },
+    }),
+  );
+  const plainText = await plainTextProvider.runSmokeCheck({
+    run: { jiraKey: 'ERW-42', run: 1 },
+    target: 'staging',
+    revision: sha,
+    phase: 'post-deploy',
+  });
+  assert.equal(plainText.status, 'passed');
 });
 
 test('deployConfirmedMerge refuses to deploy when confirmed merge commit SHA is not yet available', async () => {

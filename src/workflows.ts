@@ -200,9 +200,9 @@ async function resolveHumanDecision(
   registry: ReturnType<typeof installDecisionHandler>,
   recordRequest = false,
 ) {
-  if (recordRequest) await recordHumanDecisionRequest(run, request);
   const gate = createDecisionGate(run, request, supervisor, Date.now);
   registry.register(request, gate);
+  if (recordRequest) await recordHumanDecisionRequest(run, request);
   const outcome = await waitForDecision(gate, (reminder) => {
     void notifyHumanDecision({ run, request, supervisor, reminder }).catch(() => {
       log.warn('Could not deliver human decision notification; the decision remains pending', { reminder });
@@ -221,9 +221,9 @@ async function resolveNativePrApprovalDecision(
   registry: ReturnType<typeof installDecisionHandler>,
   recordRequest = false,
 ): Promise<{ status: 'decided'; outcome: DecisionOutcome } | { status: 'stale'; detail: string }> {
-  if (recordRequest) await recordHumanDecisionRequest(run, request);
   const gate = createDecisionGate(run, request, supervisor, Date.now);
   registry.register(request, gate);
+  if (recordRequest) await recordHumanDecisionRequest(run, request);
   const dayMs = 24 * 60 * 60 * 1000;
   let reminder = 0;
   let nextReminderAt = Date.now();

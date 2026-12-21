@@ -1418,3 +1418,18 @@ test('every native PR approval loop records decision waits for post-merge eviden
   assert.equal(calls.length, 3);
   assert.deepEqual(calls.map((call) => call.arguments.length), [8, 8, 8]);
 });
+
+test('pending human decision handlers accept replies before durable request publication', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const workflow = await readFile('src/workflows.ts', 'utf8');
+  for (const declaration of ['async function resolveHumanDecision', 'async function resolveNativePrApprovalDecision']) {
+    const start = workflow.indexOf(declaration);
+    const registered = workflow.indexOf('registry.register(request, gate);', start);
+    const published = workflow.indexOf('await recordHumanDecisionRequest(run, request);', registered);
+    assert.ok(start >= 0, `${declaration} must exist`);
+    assert.ok(registered > start, `${declaration} must register its update handler`);
+    assert.ok(published > registered, `${declaration} must register before publishing the durable pending request`);
+  }
+  const api = await readFile('src/api.ts', 'utf8');
+  assert.match(api, /while \(result\.status === 'stale' && !result\.current/);
+});

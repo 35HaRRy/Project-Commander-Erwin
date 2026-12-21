@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
 } from '@temporalio/client';
@@ -293,8 +294,16 @@ async function main() {
     const workflowId = recorded.rows[0]?.workflow_id ?? workflowIdFor(input);
     const handle = temporal.workflow.getHandle(workflowId, input.executionId);
     try {
-      return await connection.withDeadline(Date.now() + 2000,
+      const deadline = Date.now() + 2000;
+      const retryUntil = Math.min(Date.now() + 750, deadline);
+      let result = await connection.withDeadline(deadline,
         () => handle.executeUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName, { args: [input] }));
+      while (result.status === 'stale' && !result.current && Date.now() + 75 < retryUntil) {
+        await delay(75);
+        result = await connection.withDeadline(deadline,
+          () => handle.executeUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName, { args: [input] }));
+      }
+      return result;
     } catch (error) {
       if (!(error instanceof WorkflowNotFoundError)) throw error;
       const current = await readHumanDecision(input);

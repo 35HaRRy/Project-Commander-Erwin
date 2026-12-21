@@ -2,6 +2,7 @@ import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
 import { ensureAcpModelSelection } from './acp-model-selection.js';
+import { assertWorkerCannotWriteSharedMemory } from './shared-memory-guard.js';
 
 export class ImplementerCancelledError extends Error {
   constructor() {
@@ -106,11 +107,14 @@ function lineWindow(content: string, params: Record<string, unknown>): string {
 }
 
 function scopedWritePaths(paths: readonly string[]): Set<string> {
-  return new Set(paths.map((path) => normalizeProjectPath(path, 'Implementer write path')));
+  const normalized = paths.map((path) => normalizeProjectPath(path, 'Implementer write path'));
+  assertWorkerCannotWriteSharedMemory(normalized, 'implementer');
+  return new Set(normalized);
 }
 
 async function writeScopedImplementationFile(cwd: string, rel: string, content: string, allowed: ReadonlySet<string>): Promise<void> {
   const root = await realpath(cwd);
+  assertWorkerCannotWriteSharedMemory([rel], 'implementer');
   if (!allowed.has(rel)) throw new Error(`${rel} is outside the Implementer write scope.`);
   const path = resolve(cwd, rel);
   const parent = dirname(path);

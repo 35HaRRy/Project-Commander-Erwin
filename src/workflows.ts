@@ -121,6 +121,11 @@ const { completePostMerge } = proxyActivities<ReturnType<typeof createActivities
   retry: { initialInterval: '5 seconds', maximumInterval: '5 minutes', maximumAttempts: 5 },
 });
 
+const { captureRetroLessons } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '2 minutes',
+  retry: { initialInterval: '1 second', maximumInterval: '15 seconds', maximumAttempts: 5 },
+});
+
 const { closeMergedRun } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '90 seconds',
   heartbeatTimeout: '2 seconds',
@@ -641,6 +646,7 @@ async function runBudgetedStep(
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
   postMergeCloseEnabled: boolean,
+  retroMemoryProposalsEnabled: boolean,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
   const budgetReservation = await reserveWithBudgetApproval(input, identity, index, step, supervisor, registry, postMergeCloseEnabled);
@@ -983,6 +989,9 @@ async function runBudgetedStep(
         + costForStep(input.budget, 'close', 'actual', scenario, 'succeeded');
       const postMerge = await completePostMerge(identity, index, input.task, { projectedPostCloseSpendMicros });
       if (postMerge.status === 'summarized') {
+        if (retroMemoryProposalsEnabled) {
+          await captureRetroLessons(identity, { projectKey: input.jiraKey.split('-')[0] });
+        }
         await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
         return { status: 'continue', runOutcome: postMerge.record.metrics.outcome };
       }
@@ -1036,6 +1045,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const prApprovalEnabled = patched('pr-approval-loop');
   const subagentChildWorkflowsEnabled = patched('subagent-child-workflows');
   const postMergeCloseEnabled = patched('post-merge-close');
+  const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
@@ -1049,7 +1059,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       currentStepNumber = stepNumber;
       currentStep = step;
       const execution = budgeted
-        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl, postMergeCloseEnabled)
+        ? await runBudgetedStep(input, identity, stepNumber, step, supervisor, registry, planningEnabled, nativeImplementationEnabled, verificationLoopEnabled, prApprovalEnabled, subagentChildWorkflowsEnabled, planning, evidenceBaseUrl, postMergeCloseEnabled, retroMemoryProposalsEnabled)
         : { status: await runUnbudgetedStep(input, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       if (execution.clarity) planning.clarity = execution.clarity;
       if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;

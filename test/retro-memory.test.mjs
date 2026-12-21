@@ -275,6 +275,79 @@ test('retrying retro after transient failure does not duplicate proposals', asyn
   assert.equal(stored.length, firstSuccess.proposals.length);
 });
 
+test('buildRetroProposals preserves distinct lessons per file/check/gate, handles emoji truncation safely, and reads nested review headSha', () => {
+  const emojiSummary = `${'a'.repeat(999)}🚀 trailing detail`;
+  const proposals = buildRetroProposals({
+    run: { jiraKey: 'ERW-41', run: 1 },
+    projectKey: 'ERW',
+    verification: {
+      currentRound: 2,
+      rounds: [
+        {
+          round: 1,
+          assessment: {
+            headSha: 'a'.repeat(40),
+            status: 'failed',
+            failures: [
+              { name: 'unit-tests', kind: 'tests', cause: 'check-failed', detail: 'Missing null guard in parser', staleIgnored: 0 },
+            ],
+          },
+        },
+        {
+          round: 2,
+          assessment: {
+            headSha: 'b'.repeat(40),
+            status: 'failed',
+            failures: [
+              { name: 'unit-tests', kind: 'tests', cause: 'check-failed', detail: 'Timeout on connection pool cleanup', staleIgnored: 0 },
+            ],
+          },
+        },
+      ],
+    },
+    independentReview: {
+      currentRound: 1,
+      rounds: [
+        {
+          round: 1,
+          review: {
+            status: 'rejected',
+            summary: emojiSummary,
+            evidence: {
+              changeEvidence: { headSha: 'deadbeef1234567890abcdef1234567890abcdef' },
+            },
+            findings: [
+              { severity: 'major', location: { path: 'src/api.ts', line: 10 }, detail: 'Validate request payload length' },
+              { severity: 'major', location: { path: 'src/api.ts', line: 42 }, detail: 'Return 404 when run does not exist' },
+            ],
+          },
+        },
+      ],
+    },
+    operatorCorrections: [
+      { gate: 'pr-approval', revision: 'c'.repeat(40), actor: 'harry', reason: 'Add index on project_key', decidedAt: '2026-12-21T10:00:00Z' },
+      { gate: 'pr-approval', revision: 'd'.repeat(40), actor: 'harry', reason: 'Reject unverified invalidation sources', decidedAt: '2026-12-21T10:05:00Z' },
+    ],
+  });
+
+  const errorLessons = proposals.filter((p) => p.category === 'observed-error');
+  assert.equal(errorLessons.length, 2);
+
+  const reviewLessons = proposals.filter((p) => p.category === 'review-finding');
+  assert.equal(reviewLessons.length, 2);
+  assert.ok(reviewLessons.every((p) => p.evidence[0].ref.includes('@deadbeef1234')));
+
+  const operatorLessons = proposals.filter((p) => p.category === 'operator-correction');
+  assert.equal(operatorLessons.length, 2);
+
+  for (const p of proposals) {
+    assert.equal(p.lesson.isWellFormed(), true);
+    for (const ev of p.evidence) {
+      assert.equal(ev.summary.isWellFormed(), true);
+    }
+  }
+});
+
 test('implementer ACP handler rejects writing to memory/ even if listed in writeScope', async () => {
   const { runClaudeCodeImplementer } = await import('../dist/claude-implementer.js');
   const workspace = await mkdtemp(join(tmpdir(), 'erwin-mem-guard-'));

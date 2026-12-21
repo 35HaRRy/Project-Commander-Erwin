@@ -98,6 +98,10 @@ export interface RetroReviewInput {
       status?: string;
       summary?: string;
       findings?: ReviewFinding[] | null;
+      evidence?: {
+        changeEvidence?: { headSha?: string | null } | null;
+        ciEvidence?: { headSha?: string | null } | null;
+      } | null;
     } | null;
   }[];
 }
@@ -167,7 +171,20 @@ function slugify(value: string): string {
 
 function bounded(value: string, max: number): string {
   const clean = value.replace(/\s+/g, ' ').trim();
-  return clean.slice(0, max);
+  const codePoints = Array.from(clean);
+  const sliced = codePoints.length > max ? codePoints.slice(0, max).join('') : clean;
+  // Strip any lone UTF-16 surrogates so PostgreSQL JSONB never rejects invalid Unicode.
+  return sliced.replace(/[\uD800-\uDFFF]/g, (ch, offset, str) => {
+    const code = ch.charCodeAt(0);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = str.charCodeAt(offset + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) return ch;
+      return '';
+    }
+    const prev = str.charCodeAt(offset - 1);
+    if (prev >= 0xD800 && prev <= 0xDBFF) return ch;
+    return '';
+  });
 }
 
 export function computeProposalFingerprint(input: {
@@ -180,6 +197,7 @@ export function computeProposalFingerprint(input: {
   category: RetroCategory;
   title: string;
   invalidatesEntryId: string | null;
+  discriminator?: string;
 }): string {
   const payload = [
     input.jiraKey,
@@ -191,6 +209,7 @@ export function computeProposalFingerprint(input: {
     input.category,
     input.title.toLowerCase().trim(),
     (input.invalidatesEntryId ?? '').toLowerCase().trim(),
+    ...(input.discriminator ? [input.discriminator.toLowerCase().trim()] : []),
   ].join('|');
   return createHash('sha256').update(payload).digest('hex');
 }
@@ -208,6 +227,7 @@ function makeProposal(params: {
   evidence: ProposalEvidenceItem[];
   sourceKind: ProposalSourceKind;
   invalidatesEntryId?: string | null;
+  discriminator?: string;
 }): MemoryProposal {
   const invalidatesEntryId = params.invalidatesEntryId ?? null;
   const title = bounded(params.title, 200);
@@ -233,6 +253,7 @@ function makeProposal(params: {
     category: params.category,
     title,
     invalidatesEntryId,
+    discriminator: params.discriminator,
   });
   return {
     jiraKey: params.run.jiraKey,
@@ -328,6 +349,7 @@ export function buildRetroProposals(input: BuildRetroProposalsInput): MemoryProp
         lesson: `Observed ${failure.kind} check failure in ${checkName}: ${failure.detail}`,
         evidence: [evidenceItem],
         sourceKind: 'test-result',
+        discriminator: `${checkName}:${failure.kind}:${failure.cause}:${failure.detail}`,
       }));
     }
   }
@@ -357,7 +379,10 @@ export function buildRetroProposals(input: BuildRetroProposalsInput): MemoryProp
   const rejectedReviewEvidence: ProposalEvidenceItem[] = [];
   for (const round of reviewRounds) {
     const findings = round.review?.findings ?? [];
-    const headSha = round.headSha ?? 'unknown-revision';
+    const headSha = round.headSha
+      ?? round.review?.evidence?.changeEvidence?.headSha
+      ?? round.review?.evidence?.ciEvidence?.headSha
+      ?? 'unknown-revision';
     if (round.review?.status === 'rejected') {
       rejectedReviewEvidence.push({
         source: 'review',
@@ -384,6 +409,7 @@ export function buildRetroProposals(input: BuildRetroProposalsInput): MemoryProp
           summary: finding.detail,
         }],
         sourceKind: 'review',
+        discriminator: `${locationPath}${lineSuffix}:${finding.severity}:${finding.detail}`,
       }));
     }
   }
@@ -471,6 +497,7 @@ export function buildRetroProposals(input: BuildRetroProposalsInput): MemoryProp
         observedAt: correction.decidedAt,
       }],
       sourceKind: 'user',
+      discriminator: `${correction.gate}:${correction.actor}:${reason}`,
     }));
   }
 

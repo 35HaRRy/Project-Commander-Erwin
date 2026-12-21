@@ -23,6 +23,7 @@ import { reviewFollowUpProposals } from './agent-task-proposal-review';
 import { groupSubtasks, subagentActivityMaximumAttempts, subagentWorkflowId, type SubagentScheduleItem } from './subagent-execution';
 import { mergeConflictHandoff, runNativeMergeQueueLoop, type MergeQueueMergeResult } from './merge-queue';
 import { implementationBranch } from './implementation-branch';
+import { costForStep } from './budget';
 
 const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -978,7 +979,9 @@ async function runBudgetedStep(
       : undefined;
     if (proposals?.length) await processAgentTaskProposals(identity, proposals, supervisor);
     if (postMergeCloseEnabled && step === 'post-merge' && planning.implementation?.pullRequest) {
-      const postMerge = await completePostMerge(identity, index, input.task);
+      const projectedPostCloseSpendMicros = costForStep(input.budget, 'post-merge', 'actual', scenario, 'succeeded')
+        + costForStep(input.budget, 'close', 'actual', scenario, 'succeeded');
+      const postMerge = await completePostMerge(identity, index, input.task, { projectedPostCloseSpendMicros });
       if (postMerge.status === 'summarized') {
         await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
         return { status: 'continue', runOutcome: postMerge.record.metrics.outcome };

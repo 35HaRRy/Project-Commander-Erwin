@@ -50,6 +50,10 @@ export type CloseMergedRunResult =
   | { status: 'closed'; duplicate: boolean; detail: string; record: PostMergeRecord }
   | { status: 'unavailable'; detail: string };
 
+export interface PostMergeSpendProjection {
+  projectedPostCloseSpendMicros: number;
+}
+
 export interface PostMergeActivityOptions {
   postMergeStore?: PostMergeStore;
   mergeQueueStore?: MergeQueueStore;
@@ -341,7 +345,7 @@ export function createPostMergeActivities(
     throw new Error('The post-merge deployment did not reach a terminal result before the activity deadline; retrying continues reconciliation');
   }
 
-  async function complete(run: RunIdentity, index: number, task?: SimulatedTaskInput): Promise<CompletePostMergeResult> {
+  async function complete(run: RunIdentity, index: number, task?: SimulatedTaskInput, spendProjection?: PostMergeSpendProjection): Promise<CompletePostMergeResult> {
     try {
       if (!provider) return { status: 'unavailable', detail: 'GitHub post-merge evidence is not configured' };
       const mergeRecord = await mergeQueueStore.read(run);
@@ -387,6 +391,13 @@ export function createPostMergeActivities(
         prApprovalStore?.read(run) ?? Promise.resolve(null),
         agentTaskProposalStore?.list(run) ?? Promise.resolve([]),
       ]);
+      const projectedPostCloseSpendMicros = spendProjection?.projectedPostCloseSpendMicros ?? 0;
+      if (!Number.isSafeInteger(projectedPostCloseSpendMicros) || projectedPostCloseSpendMicros < 0) {
+        throw ApplicationFailure.nonRetryable('Projected post-merge close spend is invalid', 'PostMergeSpendProjectionInvalid');
+      }
+      const spendEvidence = projectedPostCloseSpendMicros
+        ? [...reservations, { actualCostMicros: projectedPostCloseSpendMicros }]
+        : reservations;
       const metrics = buildPostMergeMetrics({
         mergeEvent: ingestion.mergeEvent,
         readyAt: mergeReadyAt,
@@ -395,7 +406,7 @@ export function createPostMergeActivities(
         independentReview,
         prApproval,
         humanWaits: decisionWaits,
-        budgetReservations: reservations,
+        budgetReservations: spendEvidence,
         changedFiles,
         deployment,
         outcome,

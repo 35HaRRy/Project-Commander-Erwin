@@ -374,6 +374,13 @@ test('the post-merge activity prefers the actual Ready webhook over scheduler el
   assert.equal(result.record.metrics.leadTimeMs, 41_400_000);
 });
 
+test('the post-merge report includes the deterministic final post-merge and close spend', async () => {
+  const fixture = await activityFixture();
+  const result = await fixture.activities.completePostMerge(run, 10, { labels: [] }, { projectedPostCloseSpendMicros: 42_000 });
+  assert.equal(result.status, 'summarized');
+  assert.equal(result.record.metrics.spendMicros, 417_000);
+});
+
 test('the post-merge activity records the confirmed merge once and reuses it for delayed duplicate delivery', async () => {
   const fixture = await activityFixture({ nows: [
     new Date('2026-01-01T12:00:05.000Z'),
@@ -695,7 +702,8 @@ test('the workflow and activity registry expose the real post-merge and close pa
   assert.equal(typeof activities.completePostMerge, 'function');
   assert.equal(typeof activities.closeMergedRun, 'function');
   const workflowSource = await readFile(new URL('../src/workflows.ts', import.meta.url), 'utf8');
-  assert.match(workflowSource, /step === 'post-merge'[\s\S]{0,800}completePostMerge\(identity, index, input\.task\)/);
+  assert.match(workflowSource, /step === 'post-merge'[\s\S]{0,900}completePostMerge\(identity, index, input\.task, \{ projectedPostCloseSpendMicros \}\)/);
+  assert.match(workflowSource, /costForStep\(input\.budget, 'post-merge', 'actual', scenario, 'succeeded'\)[\s\S]{0,200}costForStep\(input\.budget, 'close', 'actual', scenario, 'succeeded'\)/);
   assert.match(workflowSource, /step === 'close'[\s\S]{0,800}closeMergedRun\(identity, index\)/);
   assert.match(workflowSource, /completePostMerge[\s\S]{0,200}heartbeatTimeout: '2 minutes'/);
   assert.match(workflowSource, /completePostMerge[\s\S]{0,220}maximumAttempts: 5/);

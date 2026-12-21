@@ -174,10 +174,9 @@ test('retro API distills stored Run evidence into code-written proposals, preser
 
   assert.ok([200, 201, 202].includes(unrelatedStart.status), `expected unrelated Task start to succeed, got ${unrelatedStart.status}`);
 
-  // Retry retro with empty body -> zero duplicate proposals and original executionId preserved
+  // Retry retro with no request body at all -> zero duplicate proposals and original executionId preserved
   const retryRetro = await api(`/runs/${encodeURIComponent(jiraKey)}/1/retro`, {
     method: 'POST',
-    body: JSON.stringify({}),
   });
   assert.equal(retryRetro.status, 200);
   assert.equal(retryRetro.body.retroRun.attempts, 2);

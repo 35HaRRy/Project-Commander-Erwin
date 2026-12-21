@@ -111,18 +111,34 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
 
   app.post<{
     Params: { jiraKey: string; run: string };
-    Body?: { projectKey?: string; workflowId?: string; executionId?: string };
+    Body?: { projectKey?: string; workflowId?: string; executionId?: string } | null;
   }>('/runs/:jiraKey/:run/retro', {
+    preValidation: async (request, reply) => {
+      if (request.body === undefined || request.body === null) return;
+      if (typeof request.body !== 'object' || Array.isArray(request.body)) {
+        return reply.code(400).send({ message: 'Retro request body must be a JSON object' });
+      }
+      const allowed = new Set(['projectKey', 'workflowId', 'executionId']);
+      const unknown = Object.keys(request.body as Record<string, unknown>).filter((key) => !allowed.has(key));
+      if (unknown.length > 0) {
+        return reply.code(400).send({ message: `Unexpected retro request field(s): ${unknown.join(', ')}` });
+      }
+    },
     schema: {
       params: { type: 'object', properties: { jiraKey, run: runNumber }, required: ['jiraKey', 'run'] },
       body: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          projectKey: projectKeySchema,
-          workflowId: { type: 'string', minLength: 1, maxLength: 300 },
-          executionId: { type: 'string', minLength: 1, maxLength: 100 },
-        },
+        anyOf: [
+          { type: 'null' },
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              projectKey: projectKeySchema,
+              workflowId: { type: 'string', minLength: 1, maxLength: 300 },
+              executionId: { type: 'string', minLength: 1, maxLength: 100 },
+            },
+          },
+        ],
       },
     },
   }, async (request, reply) => {

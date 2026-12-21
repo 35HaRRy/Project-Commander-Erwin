@@ -890,6 +890,12 @@ export function pgProviderCapacityStore(pool: Pool) {
       if (resetAt.getTime() <= now.getTime()) {
         throw new ProviderCapacityInputError('resetAt must be in the future relative to now');
       }
+      const spentTokens = input.spentTokens !== undefined
+        ? validateNonNegativeTokens(input.spentTokens, 'spentTokens')
+        : 0;
+      if (spentTokens > 0 && !input.stepCheckId) {
+        throw new ProviderCapacityInputError('spentTokens requires stepCheckId');
+      }
 
       return withTransaction(pool, async (client) => {
         const existing = await client.query<PolicyRow>(
@@ -897,7 +903,7 @@ export function pgProviderCapacityStore(pool: Pool) {
           [provider],
         );
         if (existing.rows.length === 0) return null;
-        const row = existing.rows[0];
+        const row = await rollOverExpiredWeeklyWindow(client, existing.rows[0], now);
 
         const updated = await client.query<PolicyRow>(
           scope === 'five-hour'
@@ -918,9 +924,6 @@ export function pgProviderCapacityStore(pool: Pool) {
 
         let latestPolicy = updated.rows[0];
         if (input.stepCheckId) {
-          const spentTokens = input.spentTokens !== undefined
-            ? validateNonNegativeTokens(input.spentTokens, 'spentTokens')
-            : 0;
           const blockedStepRes = await client.query<StepRow>(
             `UPDATE provider_capacity_steps
              SET lifecycle_status = 'blocked',
@@ -933,16 +936,18 @@ export function pgProviderCapacityStore(pool: Pool) {
           );
           if (blockedStepRes.rows.length > 0 && spentTokens > 0) {
             const blockedStep = blockedStepRes.rows[0];
-            const addToFiveHour =
-              blockedStep.started_at.getTime() >= latestPolicy.five_hour_window_started_at.getTime()
-              && now.getTime() < latestPolicy.five_hour_reset_at.getTime()
-                ? spentTokens
-                : 0;
-            const addToWeekly =
-              blockedStep.started_at.getTime() >= latestPolicy.week_started_at.getTime()
-              && now.getTime() < latestPolicy.weekly_reset_at.getTime()
-                ? spentTokens
-                : 0;
+            const coveredByQuotaReading =
+              row.last_reading_at !== null && row.last_reading_at.getTime() >= now.getTime();
+            const addToFiveHour = !coveredByQuotaReading
+              && blockedStep.started_at.getTime() >= row.five_hour_window_started_at.getTime()
+              && now.getTime() < row.five_hour_reset_at.getTime()
+              ? spentTokens
+              : 0;
+            const addToWeekly = !coveredByQuotaReading
+              && blockedStep.started_at.getTime() >= row.week_started_at.getTime()
+              && now.getTime() < row.weekly_reset_at.getTime()
+              ? spentTokens
+              : 0;
             if (addToFiveHour > 0 || addToWeekly > 0) {
               const usageUpdated = await client.query<PolicyRow>(
                 `UPDATE provider_capacity_policies

@@ -122,7 +122,9 @@ const { completePostMerge } = proxyActivities<ReturnType<typeof createActivities
 
 const { closeMergedRun } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '90 seconds',
-  retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes', maximumAttempts: 8 },
+  // Keep retries available after the ten-minute close reservation expires; earlier retries
+  // collide with that reservation while a timed-out Jira write may still be running.
+  retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes', maximumAttempts: 11 },
 });
 const { recordHumanDecisionRequest } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 seconds',
@@ -856,6 +858,7 @@ async function runBudgetedStep(
           registry,
           planning,
           evidenceBaseUrl,
+          postMergeCloseEnabled,
         ),
       });
       if (readiness.status === 'rejected') {
@@ -917,6 +920,7 @@ async function runBudgetedStep(
               registry,
               planning,
               evidenceBaseUrl,
+              postMergeCloseEnabled,
             );
             if (renewed.status === 'rejected') return { status: 'rejected' as const, detail: renewed.detail };
             if (!renewed.approvedRevision) {

@@ -245,7 +245,7 @@ function timelineFixture() {
 async function activityFixture({
   labels = [], deploymentStates = [], nows = [], maxDeploymentPolls = 2_880, pool = null,
   confirmedHeadSha = headSha, confirmedMergeCommitSha = mergeCommitSha, readyAt = null, humanWaits = undefined,
-  deployTarget = undefined,
+  deployTarget = undefined, useDefaultReadyAt = true,
 } = {}) {
   const { createPostMergeActivities } = await import('../dist/post-merge-activities.js');
   const { inMemoryPostMergeStore } = await import('../dist/post-merge-store.js');
@@ -306,7 +306,7 @@ async function activityFixture({
     jira,
     readTimeline: async () => timelineFixture(),
     readBudgetReservations: async () => [{ actualCostMicros: 125_000 }, { actualCostMicros: 250_000 }],
-    readReadyAt: async () => readyAt,
+    ...(useDefaultReadyAt ? { readReadyAt: async () => readyAt } : {}),
     ...(humanWaits !== undefined ? { readHumanWaits: async () => humanWaits } : {}),
     verificationStore: { async read() { return verificationRecord(); } },
     independentReviewStore: { async read() { return independentReviewRecord(); } },
@@ -314,6 +314,7 @@ async function activityFixture({
     agentTaskProposalStore: { async list() { return []; } },
     sleep: async (ms) => { sleeps.push(ms); },
     now: () => new Date(nows.shift() ?? '2026-01-01T12:00:05.000Z'),
+    recordEvents: false,
     deploymentPollMs: 25,
     maxDeploymentPolls,
   });
@@ -332,6 +333,25 @@ test('the post-merge activity records Ready queue time and all durable human wai
   assert.equal(result.status, 'summarized');
   assert.equal(result.record.metrics.leadTimeMs, 46_800_000);
   assert.equal(result.record.metrics.humanWaitMs, 3_000_000);
+});
+
+
+test('the post-merge activity prefers the actual Ready webhook over scheduler eligibility time', async () => {
+  const pool = {
+    async query(sql) {
+      if (sql.includes('FROM task_scheduler_tasks')) {
+        return { rows: [{ ready_at: '2026-01-01T11:00:00.000Z' }] };
+      }
+      if (sql.includes('FROM task_scheduler_events')) {
+        return { rows: [{ ready_at: '2026-01-01T00:30:00.000Z' }] };
+      }
+      return { rows: [] };
+    },
+  };
+  const fixture = await activityFixture({ pool, useDefaultReadyAt: false });
+  const result = await fixture.activities.completePostMerge(run, 10, { labels: [] });
+  assert.equal(result.status, 'summarized');
+  assert.equal(result.record.metrics.leadTimeMs, 41_400_000);
 });
 
 test('the post-merge activity records the confirmed merge once and reuses it for delayed duplicate delivery', async () => {
@@ -608,7 +628,7 @@ test('the workflow and activity registry expose the real post-merge and close pa
   assert.match(workflowSource, /step === 'close'[\s\S]{0,800}closeMergedRun\(identity, index\)/);
   assert.match(workflowSource, /completePostMerge[\s\S]{0,200}heartbeatTimeout: '2 minutes'/);
   assert.match(workflowSource, /completePostMerge[\s\S]{0,220}maximumAttempts: 5/);
-  assert.match(workflowSource, /closeMergedRun[\s\S]{0,180}maximumAttempts: 8/);
+  assert.match(workflowSource, /closeMergedRun[\s\S]{0,420}maximumAttempts: 11/);
 });
 
 test('transient deployment and Jira failures do not consume the retryable step outcome', async () => {
@@ -739,7 +759,7 @@ test('post-merge Jira close resolves the admitted project site when no static JI
   const pilot = {
     version: 1,
     project: { jira: { baseUrl: 'https://project-site.atlassian.net', projectKey: 'DEMO' } },
-    readiness: { canAcceptWork: true, jiraCloudId: '123e4567-e89b-42d3-a456-426614174000' },
+    readiness: { canAcceptWork: false, jiraCloudId: '123e4567-e89b-42d3-a456-426614174000' },
   };
   const config = postMergeActivityConfig({
     JIRA_EMAIL: 'ops@example.test',
@@ -910,4 +930,38 @@ test('project admission carries the configured deployment target to post-merge e
   }, async () => null);
   const record = await reader(run);
   assert.equal(record.project.deploy.target, 'production');
+});
+
+test('post-merge project routing survives blocked or draining projects after intake', async () => {
+  const { createProjectRoutingReader } = await import('../dist/project-intake.js');
+  const reader = createProjectRoutingReader({
+    query: async () => ({
+      rows: [{
+        lifecycle_status: 'offboarding',
+        intake_enabled: false,
+        readiness: { canAcceptWork: false, jiraCloudId: null },
+        settings: {
+          jira: { baseUrl: 'https://project-site.atlassian.net', projectKey: 'DEMO' },
+          deploy: { enabled: true, target: 'production' },
+        },
+      }],
+    }),
+  }, async () => null);
+  const record = await reader(run);
+  assert.equal(record.project.jira.baseUrl, 'https://project-site.atlassian.net');
+  assert.equal(record.project.deploy.target, 'production');
+});
+
+test('every native PR approval loop records decision waits for post-merge evidence', async () => {
+  const ts = await import('typescript');
+  const { readFile } = await import('node:fs/promises');
+  const source = ts.createSourceFile('workflows.ts', await readFile('src/workflows.ts', 'utf8'), ts.ScriptTarget.Latest, true);
+  const calls = [];
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && node.expression.getText(source) === 'runNativePrApprovalLoop') calls.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map((call) => call.arguments.length), [8, 8, 8]);
 });

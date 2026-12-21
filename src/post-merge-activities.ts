@@ -127,8 +127,7 @@ export function createPostMergeActivities(
     } | null;
     const pilot = record?.project?.jira;
     const projectKey = run.jiraKey.split('-')[0];
-    if (record?.version !== 1 || record.readiness?.canAcceptWork !== true
-      || typeof pilot?.baseUrl !== 'string' || pilot.projectKey !== projectKey) return null;
+    if (record?.version !== 1 || typeof pilot?.baseUrl !== 'string' || pilot.projectKey !== projectKey) return null;
     const pilotCloudId = pilot.cloudId ?? record.readiness?.jiraCloudId;
     const cloudId = pilotCloudId === null ? undefined : pilotCloudId ?? config.jira.cloudId;
     if (cloudId !== undefined && (typeof cloudId !== 'string'
@@ -164,25 +163,26 @@ export function createPostMergeActivities(
   async function readyAt(run: RunKey, intakeStartedAt?: string): Promise<string | null> {
     if (options.readReadyAt) return options.readReadyAt(run, intakeStartedAt);
     if (!pool) return null;
+    if (intakeStartedAt) {
+      const readyEvents = await pool.query<{ ready_at: string }>(
+        `SELECT detail->>'occurredAt' AS ready_at
+         FROM task_scheduler_events
+         WHERE event = 'jira-blocker-updated'
+           AND detail->>'jiraKey' = $1
+           AND detail->>'status' = 'ready'
+           AND (detail->>'occurredAt')::timestamptz <= $2::timestamptz
+         ORDER BY (detail->>'occurredAt')::timestamptz DESC
+         LIMIT 1`,
+        [run.jiraKey, intakeStartedAt],
+      );
+      const value = readyEvents.rows[0]?.ready_at;
+      if (value) return new Date(value).toISOString();
+    }
     const scheduled = await pool.query<{ ready_at: Date | string }>(
       `SELECT ready_at FROM task_scheduler_tasks WHERE jira_key = $1 AND run = $2`,
       [run.jiraKey, run.run],
     );
-    if (scheduled.rows[0]?.ready_at) return new Date(scheduled.rows[0].ready_at).toISOString();
-    if (!intakeStartedAt) return null;
-    const readyEvents = await pool.query<{ ready_at: string }>(
-      `SELECT detail->>'occurredAt' AS ready_at
-       FROM task_scheduler_events
-       WHERE event = 'jira-blocker-updated'
-         AND detail->>'jiraKey' = $1
-         AND detail->>'status' = 'ready'
-         AND (detail->>'occurredAt')::timestamptz <= $2::timestamptz
-       ORDER BY (detail->>'occurredAt')::timestamptz DESC
-       LIMIT 1`,
-      [run.jiraKey, intakeStartedAt],
-    );
-    const value = readyEvents.rows[0]?.ready_at;
-    return value ? new Date(value).toISOString() : null;
+    return scheduled.rows[0]?.ready_at ? new Date(scheduled.rows[0].ready_at).toISOString() : null;
   }
 
   async function humanWaits(run: RunIdentity): Promise<HumanWaitMetricRecord[]> {

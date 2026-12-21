@@ -6,7 +6,7 @@ import { taskQueue } from './contracts';
 import { decisionStore } from './decision-store';
 import { createJiraActivities } from './jira-activities';
 import { testWriterActivityConfig } from './test-writer-config';
-import { createProjectAdmissionReader } from './project-intake.js';
+import { createProjectAdmissionReader, createProjectRoutingReader } from './project-intake.js';
 import { jiraRunStore } from './jira-runs';
 import { jiraFieldPattern } from './jira-webhook';
 import { createSlackActivities } from './slack-decision';
@@ -217,13 +217,13 @@ async function main() {
     const { recordHumanDecision } = decisionStore(pool);
     const implementation = implementationConfig(process.env);
     const readLegacyPilot = legacyPilotReader(process.env);
-    const readAdmittedProject = createProjectAdmissionReader(pool, readLegacyPilot);
+    const readProjectRouting = createProjectRoutingReader(pool, readLegacyPilot);
     const worker = await Worker.create({
       connection,
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       activities: {
-        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMergeActivityConfig(process.env, implementation, { readPilot: readAdmittedProject })),
+        ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMergeActivityConfig(process.env, implementation, { readPilot: readProjectRouting })),
         ...jiraActivities(pool, process.env, readLegacyPilot), recordHumanDecision,
         ...slackActivities(process.env),
       },

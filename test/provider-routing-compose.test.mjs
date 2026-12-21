@@ -430,6 +430,22 @@ test('effort escalation, tier escalation, fresh-session handoff, human intervent
     assert.equal(interventions.status, 200);
     assert.equal(interventions.body.interventions.length, 1);
 
+    // Filtering interventions by run without jiraKey is rejected with 400
+    const runOnlyFilter = await api('/provider-routing/interventions?run=1');
+    assert.equal(runOnlyFilter.status, 400);
+
+    // Registering a model whose derived provider:model key exceeds 200 chars is rejected with 400
+    const longKeyRegister = await api('/provider-routing/models', {
+      method: 'POST',
+      body: JSON.stringify({
+        provider: 'p'.repeat(90),
+        model: 'm'.repeat(120),
+        tier: 'mid',
+        adapter: 'opencode',
+      }),
+    });
+    assert.equal(longKeyRegister.status, 400);
+
     // 7. Review rejection at top tier also escalates directly to human intervention (top-tier-exhausted)
     await setHealth('anthropic', 'healthy');
     await setHealth('openai', 'healthy');
@@ -460,6 +476,67 @@ test('effort escalation, tier escalation, fresh-session handoff, human intervent
     assert.equal(topExhausted.status, 200);
     assert.equal(topExhausted.body.status, 'human-intervention-required');
     assert.equal(topExhausted.body.intervention.reason, 'top-tier-exhausted');
+
+    // 8. Reviewer escalation re-reads latest Implementer actual provider after Implementer switches
+    const indKey = `IND-${suffix}`;
+    const implInitial = await api('/provider-routing/resolve', {
+      method: 'POST',
+      body: JSON.stringify({
+        jiraKey: indKey,
+        run: 1,
+        stepNumber: 5,
+        role: 'implementer',
+        workType: 'feature',
+        project: {
+          confidential: false,
+          permittedProviders: ['anthropic', 'openai'],
+        },
+      }),
+    });
+    assert.equal(implInitial.status, 200);
+    assert.equal(implInitial.body.session.provider, 'anthropic');
+
+    const revInitial = await api('/provider-routing/resolve', {
+      method: 'POST',
+      body: JSON.stringify({
+        jiraKey: indKey,
+        run: 1,
+        stepNumber: 7,
+        role: 'reviewer',
+        workType: 'feature',
+        project: {
+          confidential: false,
+          permittedProviders: ['anthropic', 'openai'],
+        },
+      }),
+    });
+    assert.equal(revInitial.status, 200);
+    assert.equal(revInitial.body.session.provider, 'openai');
+
+    // Implementer switches to openai after anthropic outage, then anthropic recovers
+    const implSwitched = await api(`/provider-routing/sessions/${implInitial.body.session.sessionId}/escalate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        trigger: 'provider-outage',
+        failureContext: 'Anthropic 503 during implementer retry',
+      }),
+    });
+    assert.equal(implSwitched.status, 200);
+    assert.equal(implSwitched.body.session.provider, 'openai');
+    await setHealth('anthropic', 'healthy');
+
+    // Escalating the reviewer now must refresh implementerActualProvider to openai (not stale anthropic) and pick anthropic
+    const revEscalated = await api(`/provider-routing/sessions/${revInitial.body.session.sessionId}/escalate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        trigger: 'connection-lost',
+        failureContext: 'Reviewer OpenAI connection dropped after implementer switched to OpenAI',
+      }),
+    });
+    assert.equal(revEscalated.status, 200);
+    assert.equal(revEscalated.body.status, 'escalated');
+    assert.equal(revEscalated.body.session.provider, 'anthropic');
+    assert.equal(revEscalated.body.session.implementerActualProvider, 'openai');
   } finally {
     await setHealth('anthropic', 'healthy');
     await setHealth('openai', 'healthy');

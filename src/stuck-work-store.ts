@@ -210,21 +210,33 @@ export function pgStuckWorkStore(pool: Pool): StuckWorkStore {
 export function pgStuckWorkWaitLookup(pool: Pool): StuckWorkWaitLookup {
   return async ({ jiraKey, run, executionId }) => {
     const humanWait = await pool.query<{ gate: string }>(
-      `SELECT request.gate
-       FROM human_decision_requests request
-       WHERE request.jira_key = $1
-         AND request.run = $2
-         AND request.execution_id::text = $3
-         AND NOT EXISTS (
-           SELECT 1
-           FROM human_decisions decision
-           WHERE decision.execution_id = request.execution_id
-             AND decision.gate = request.gate
-             AND decision.revision = request.revision
-             AND decision.decision_round = request.decision_round
-         )
-       ORDER BY request.requested_at DESC
-       LIMIT 1`,
+      `WITH latest_request AS (
+         SELECT execution_id, gate, revision, decision_round, requested_at
+         FROM human_decision_requests
+         WHERE jira_key = $1
+           AND run = $2
+           AND execution_id::text = $3
+         ORDER BY requested_at DESC
+         LIMIT 1
+       )
+       SELECT request.gate
+       FROM latest_request request
+       WHERE NOT EXISTS (
+         SELECT 1
+         FROM human_decisions decision
+         WHERE decision.execution_id = request.execution_id
+           AND decision.gate = request.gate
+           AND decision.revision = request.revision
+           AND decision.decision_round = request.decision_round
+       )
+       AND NOT EXISTS (
+         SELECT 1
+         FROM lead_events event
+         WHERE event.jira_key = $1
+           AND event.run = $2
+           AND event.execution_id = request.execution_id
+           AND event.occurred_at > request.requested_at
+       )`,
       [jiraKey, run, executionId],
     );
     if (humanWait.rows[0]) {
@@ -234,21 +246,33 @@ export function pgStuckWorkWaitLookup(pool: Pool): StuckWorkWaitLookup {
       };
     }
 
-    const quotaWait = await pool.query<{ decision_status: string; requested_provider: string }>(
-      `SELECT decision_status, requested_provider
+    const quotaWait = await pool.query<{
+      decision_status: string;
+      lifecycle_status: string;
+      requested_provider: string;
+    }>(
+      `SELECT decision_status, lifecycle_status, requested_provider
        FROM provider_capacity_steps
        WHERE jira_key = $1
          AND run = $2
-         AND lifecycle_status IN ('running', 'blocked')
-         AND decision_status IN ('wait', 'paused-for-pace-decision', 'postponed-low-priority', 'stopped-by-pace-decision')
        ORDER BY started_at DESC
        LIMIT 1`,
       [jiraKey, run],
     );
-    if (quotaWait.rows[0]) {
+    const latestQuota = quotaWait.rows[0];
+    if (
+      latestQuota
+      && (latestQuota.lifecycle_status === 'running' || latestQuota.lifecycle_status === 'blocked')
+      && (
+        latestQuota.decision_status === 'wait'
+        || latestQuota.decision_status === 'paused-for-pace-decision'
+        || latestQuota.decision_status === 'postponed-low-priority'
+        || latestQuota.decision_status === 'stopped-by-pace-decision'
+      )
+    ) {
       return {
         waitKind: 'waiting-quota',
-        waitReason: `Provider capacity ${quotaWait.rows[0].decision_status} (${quotaWait.rows[0].requested_provider}).`,
+        waitReason: `Provider capacity ${latestQuota.decision_status} (${latestQuota.requested_provider}).`,
       };
     }
 

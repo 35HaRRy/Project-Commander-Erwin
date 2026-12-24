@@ -10,6 +10,7 @@ import {
   type StuckWorkIncident,
   type StuckWorkIncidentKey,
   type StuckWorkReason,
+  type StuckWorkStatus,
   type StuckWorkWaitKind,
   type WorkHealthEvaluation,
   type WorkObservation,
@@ -44,7 +45,7 @@ export interface StuckWorkStore {
   markRecovered(incidentId: string, recoveredAt: string, recoveryDetail: string): Promise<StuckWorkIncident>;
   listByRun(runKey: { jiraKey: string; run: number }): Promise<StuckWorkIncident[]>;
   listActive(limit?: number, offset?: number): Promise<StuckWorkIncident[]>;
-  listRecent(limit?: number, offset?: number): Promise<StuckWorkIncident[]>;
+  listRecent(limit?: number, offset?: number, status?: StuckWorkStatus): Promise<StuckWorkIncident[]>;
 }
 
 export interface StuckWorkNotifier {

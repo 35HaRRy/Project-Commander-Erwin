@@ -185,7 +185,17 @@ export function pgStuckWorkStore(pool: Pool): StuckWorkStore {
       return rows.map(mapRow);
     },
 
-    async listRecent(limit = 50, offset = 0) {
+    async listRecent(limit = 50, offset = 0, status?: StuckWorkStatus) {
+      if (status) {
+        const { rows } = await pool.query<IncidentRow>(
+          `SELECT * FROM stuck_work_incidents
+           WHERE status = $1
+           ORDER BY updated_at DESC
+           LIMIT $2 OFFSET $3`,
+          [status, limit, offset],
+        );
+        return rows.map(mapRow);
+      }
       const { rows } = await pool.query<IncidentRow>(
         `SELECT * FROM stuck_work_incidents
          ORDER BY updated_at DESC

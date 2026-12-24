@@ -175,6 +175,30 @@ test('Compose API and Postgres expose stuck-work config, persist incidents, enfo
   assert.equal(runHistory.body.incidents.length, 1);
   assert.equal(runHistory.body.incidents[0].status, 'recovered');
 
+  // 5b. Pagination with status=recovered filters in SQL before applying LIMIT
+  const newerAlertKey = `STK-${id + 2}`;
+  const newerAlertRes = await api('/stuck-work/evaluate', {
+    method: 'POST',
+    body: JSON.stringify({
+      jiraKey: newerAlertKey,
+      run: 1,
+      workflowId: `lead/${newerAlertKey}/1`,
+      executionId: `exec-newer-${id}`,
+      step: 'implement',
+      activityId: 'act-newer-1',
+      activityType: 'implementNativeChange',
+      waitKind: 'none',
+      activityStartedAt: new Date(baseTime + 20 * MINUTE).toISOString(),
+      lastHeartbeatAt: new Date(baseTime + 20 * MINUTE).toISOString(),
+      evaluatedAt: new Date(baseTime + 26 * MINUTE).toISOString(),
+    }),
+  });
+  assert.equal(newerAlertRes.status, 200);
+  const recoveredPage = await api('/stuck-work/incidents?status=recovered&limit=1');
+  assert.equal(recoveredPage.status, 200);
+  assert.equal(recoveredPage.body.incidents.length, 1);
+  assert.equal(recoveredPage.body.incidents[0].status, 'recovered');
+
   // 6. Deliberate human wait and quota wait never open incidents
   const waitKey = `STK-${id + 1}`;
   for (const waitKind of ['awaiting-human', 'waiting-quota']) {

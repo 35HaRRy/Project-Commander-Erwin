@@ -80,8 +80,7 @@ export const registerStuckWorkApi: FastifyPluginAsync<StuckWorkApiOptions> = asy
       const offset = request.query.offset ? Number(request.query.offset) : 0;
       const incidents = status === 'alerting'
         ? await options.store.listActive(limit, offset)
-        : (await options.store.listRecent(limit, offset)).filter((item) =>
-          status === 'all' ? true : item.status === status);
+        : await options.store.listRecent(limit, offset, status === 'all' ? undefined : status);
       return { incidents, status, limit, offset };
     },
   );

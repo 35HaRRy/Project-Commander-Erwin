@@ -657,4 +657,53 @@ test('pollTemporalStuckWork detects stalled running workflows, skips deliberate 
   const byRun = await store.listByRun({ jiraKey: 'ERW-44', run: 1 });
   assert.equal(byRun[0].status, 'recovered');
   assert.match(byRun[0].recoveryDetail, /COMPLETED/);
+
+  // Slack delivery failure on one stalled workflow does not block recovering another completed workflow
+  await store.openOrUpdateAlertingIncident({
+    jiraKey: 'ERW-46',
+    run: 1,
+    workflowId: 'lead/ERW-46/1',
+    executionId: 'exec-46-poll-1',
+    step: 'verify',
+    activityId: 'act-46',
+    activityType: 'verifyNativeChange',
+    reason: 'delayed-heartbeat',
+    lastHeartbeatAt: new Date(0).toISOString(),
+    activityStartedAt: new Date(0).toISOString(),
+    heartbeatAgeMs: 10 * MINUTE,
+    elapsedMs: 10 * MINUTE,
+    evaluatedAt: new Date(clock).toISOString(),
+    alertedAt: new Date(clock).toISOString(),
+    diagnosticLinks: {},
+    detail: 'stalled',
+  });
+  closedStatuses.set('lead/ERW-46/1', 'COMPLETED');
+  running = [{
+    workflowId: 'lead/ERW-47/1',
+    runId: 'exec-47-poll-1',
+    pendingActivities: [{
+      activityId: 'act-47',
+      activityType: { name: 'implementNativeChange' },
+      lastStartedTime: { seconds: 0 },
+      lastHeartbeatTime: { seconds: 0 },
+    }],
+  }];
+  const errors = [];
+  const third = await pollTemporalStuckWork({
+    temporal,
+    store,
+    config: defaultStuckWorkConfig,
+    supervisor: 'U123456',
+    notifier: {
+      async notifyStuckWork() {
+        throw new Error('n8n 503');
+      },
+    },
+    now: () => clock + MINUTE,
+    lookupWaitKind: async () => ({ waitKind: 'none' }),
+    onError: (err) => errors.push(err),
+  });
+  assert.equal(errors.length, 1);
+  assert.equal(third.recovered, 1);
+  assert.equal((await store.listActive()).length, 0);
 });

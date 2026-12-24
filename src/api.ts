@@ -261,6 +261,9 @@ async function main() {
       lookupWaitKind: stuckWorkWaitLookup,
       supervisor: stuckWorkSupervisor,
       notifier: stuckWorkNotifier,
+      onError: (error) => {
+        app.log.error({ err: error }, 'Stuck-work workflow evaluation failed');
+      },
     })
       .catch((error: unknown) => {
         app.log.error({ err: error }, 'Stuck-work Temporal poll failed');

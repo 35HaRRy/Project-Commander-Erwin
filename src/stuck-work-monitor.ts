@@ -308,6 +308,7 @@ export async function pollTemporalStuckWork(options: {
   supervisor?: string;
   notifier?: StuckWorkNotifier;
   now?: () => number;
+  onError?: (error: unknown) => void;
 }): Promise<StuckWorkPollSummary> {
   const now = options.now ?? Date.now;
   const monitor = createStuckWorkMonitor({
@@ -331,35 +332,43 @@ export async function pollTemporalStuckWork(options: {
     workflowsChecked += 1;
     runningWorkflows.add(execution.workflowId);
 
-    const description = await options.temporal.workflow.getHandle(execution.workflowId, execution.runId).describe();
-    const pendingActivities = description.raw?.pendingActivities ?? [];
-    if (pendingActivities.length === 0) continue;
+    try {
+      const description = await options.temporal.workflow.getHandle(execution.workflowId, execution.runId).describe();
+      const pendingActivities = description.raw?.pendingActivities ?? [];
+      if (pendingActivities.length === 0) continue;
 
-    const { waitKind, waitReason } = await options.lookupWaitKind({
-      jiraKey: parsed.jiraKey,
-      run: parsed.run,
-      executionId: execution.runId,
-    });
-
-    for (const pendingActivity of pendingActivities) {
-      const activityType = typeof pendingActivity.activityType === 'string'
-        ? pendingActivity.activityType
-        : pendingActivity.activityType?.name ?? 'unknown';
-      const observation = observationFromTemporalPendingActivity({
+      const { waitKind, waitReason } = await options.lookupWaitKind({
         jiraKey: parsed.jiraKey,
         run: parsed.run,
-        workflowId: execution.workflowId,
         executionId: execution.runId,
-        step: activityType,
-        waitKind,
-        waitReason,
-        pendingActivity,
       });
-      seenActivities.add(`${observation.workflowId}::${observation.activityId}`);
-      const result = await monitor.evaluateObservation(observation);
-      activitiesEvaluated += 1;
-      if (result.alertSent) alertsSent += 1;
-      if (result.action === 'recover') recovered += 1;
+
+      for (const pendingActivity of pendingActivities) {
+        const activityType = typeof pendingActivity.activityType === 'string'
+          ? pendingActivity.activityType
+          : pendingActivity.activityType?.name ?? 'unknown';
+        const observation = observationFromTemporalPendingActivity({
+          jiraKey: parsed.jiraKey,
+          run: parsed.run,
+          workflowId: execution.workflowId,
+          executionId: execution.runId,
+          step: activityType,
+          waitKind,
+          waitReason,
+          pendingActivity,
+        });
+        seenActivities.add(`${observation.workflowId}::${observation.activityId}`);
+        try {
+          const result = await monitor.evaluateObservation(observation);
+          activitiesEvaluated += 1;
+          if (result.alertSent) alertsSent += 1;
+          if (result.action === 'recover') recovered += 1;
+        } catch (error) {
+          options.onError?.(error);
+        }
+      }
+    } catch (error) {
+      options.onError?.(error);
     }
   }
 

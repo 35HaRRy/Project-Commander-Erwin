@@ -346,6 +346,14 @@ export function pgAgentAssignmentStore(pool: Pool) {
           if (row.status !== 'pending-approval') {
             throw new AgentAssignmentStoreError(`Agent assignment change is ${row.status}, not pending approval`, 409, 'assignment-change-not-pending');
           }
+          const { rows: stale } = await client.query(
+            `SELECT 1 FROM routing_update_proposals WHERE proposal_id = $1 AND baseline_version_id IS DISTINCT FROM (
+               SELECT version_id FROM agent_assignment_versions WHERE scope_type = 'global' AND status = 'active')`,
+            [versionId],
+          );
+          if (stale.length) {
+            throw new AgentAssignmentStoreError('Global routing changed after this proposal was generated', 409, 'routing-baseline-changed');
+          }
           const validation = validate ? await validate(client) : undefined;
           if (validation?.status === 'invalid') return { change: null, validation };
           await client.query(

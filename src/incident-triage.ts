@@ -361,10 +361,12 @@ async function triageIncidentUnlocked(
         ? priorByFingerprint
         : null;
       if (notifiedElsewhere) {
-        return dependencies.store.save({
-          ...priorBySignal,
-          urgentSlackDetail: `Suppressed duplicate urgent Slack alert; fingerprint already notified in incident ${notifiedElsewhere.incidentId}`,
-        });
+        const detailText = `Suppressed duplicate urgent Slack alert; fingerprint already notified in incident ${notifiedElsewhere.incidentId}`;
+        if (dependencies.store.recordUrgentSlackResult) {
+          return dependencies.store.recordUrgentSlackResult(priorBySignal.incidentId, priorBySignal.urgentSlackNotifiedAt, detailText);
+        }
+        const latest = await dependencies.store.read(priorBySignal.incidentId) ?? priorBySignal;
+        return dependencies.store.save({ ...latest, urgentSlackDetail: detailText });
       }
       const supervisor = dependencies.supervisor ?? 'U_SUPERVISOR';
       await dependencies.urgentNotifier.notifyUrgent({
@@ -377,10 +379,16 @@ async function triageIncidentUnlocked(
         deniedWriteCount: priorBySignal.deniedWriteCount,
         supervisor,
       });
+      const notifiedAt = now().toISOString();
+      const deliveredDetail = `Urgent Slack incident notification delivered to ${supervisor}`;
+      if (dependencies.store.recordUrgentSlackResult) {
+        return dependencies.store.recordUrgentSlackResult(priorBySignal.incidentId, notifiedAt, deliveredDetail);
+      }
+      const latest = await dependencies.store.read(priorBySignal.incidentId) ?? priorBySignal;
       return dependencies.store.save({
-        ...priorBySignal,
-        urgentSlackNotifiedAt: now().toISOString(),
-        urgentSlackDetail: `Urgent Slack incident notification delivered to ${supervisor}`,
+        ...latest,
+        urgentSlackNotifiedAt: notifiedAt,
+        urgentSlackDetail: deliveredDetail,
       });
     }
     return priorBySignal;
@@ -557,10 +565,10 @@ async function triageIncidentUnlocked(
 
   if (urgent && dependencies.urgentNotifier && !record.urgentSlackNotifiedAt) {
     if (existingStoreProposal?.urgentSlackNotifiedAt) {
-      record = await dependencies.store.save({
-        ...record,
-        urgentSlackDetail: `Suppressed duplicate urgent Slack alert; fingerprint already notified in incident ${existingStoreProposal.incidentId}`,
-      });
+      const detailText = `Suppressed duplicate urgent Slack alert; fingerprint already notified in incident ${existingStoreProposal.incidentId}`;
+      record = dependencies.store.recordUrgentSlackResult
+        ? await dependencies.store.recordUrgentSlackResult(record.incidentId, record.urgentSlackNotifiedAt, detailText)
+        : await dependencies.store.save({ ...(await dependencies.store.read(record.incidentId) ?? record), urgentSlackDetail: detailText });
     } else {
       const supervisor = dependencies.supervisor ?? 'U_SUPERVISOR';
       await dependencies.urgentNotifier.notifyUrgent({
@@ -573,11 +581,15 @@ async function triageIncidentUnlocked(
         deniedWriteCount,
         supervisor,
       });
-      record = await dependencies.store.save({
-        ...record,
-        urgentSlackNotifiedAt: now().toISOString(),
-        urgentSlackDetail: `Urgent Slack incident notification delivered to ${supervisor}`,
-      });
+      const notifiedAt = now().toISOString();
+      const deliveredDetail = `Urgent Slack incident notification delivered to ${supervisor}`;
+      record = dependencies.store.recordUrgentSlackResult
+        ? await dependencies.store.recordUrgentSlackResult(record.incidentId, notifiedAt, deliveredDetail)
+        : await dependencies.store.save({
+            ...(await dependencies.store.read(record.incidentId) ?? record),
+            urgentSlackNotifiedAt: notifiedAt,
+            urgentSlackDetail: deliveredDetail,
+          });
     }
   }
 

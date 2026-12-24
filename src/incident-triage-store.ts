@@ -23,6 +23,11 @@ export interface IncidentTriageStore {
   findBySignalId(projectKey: string, signalId: string): Promise<IncidentTriageRecord | null>;
   findLatestByFingerprint(projectKey: string, fingerprint: string): Promise<IncidentTriageRecord | null>;
   save(record: IncidentTriageSaveInput): Promise<IncidentTriageRecord>;
+  recordUrgentSlackResult?(
+    incidentId: string,
+    urgentSlackNotifiedAt: string | null,
+    urgentSlackDetail: string,
+  ): Promise<IncidentTriageRecord>;
   list(filter?: IncidentTriageListFilter): Promise<IncidentTriageRecord[]>;
   withFingerprintLock?<T>(projectKey: string, fingerprint: string, run: () => Promise<T>): Promise<T>;
 }
@@ -78,6 +83,18 @@ export function inMemoryIncidentTriageStore(): IncidentTriageStore {
       };
       records.set(record.incidentId, copy(record));
       return copy(record);
+    },
+    async recordUrgentSlackResult(incidentId, urgentSlackNotifiedAt, urgentSlackDetail) {
+      const existing = records.get(incidentId);
+      if (!existing) throw new Error(`Incident triage record ${incidentId} not found`);
+      const updated: IncidentTriageRecord = {
+        ...copy(existing),
+        urgentSlackNotifiedAt,
+        urgentSlackDetail,
+        updatedAt: new Date().toISOString(),
+      };
+      records.set(incidentId, copy(updated));
+      return copy(updated);
     },
     async list(filter = {}) {
       const limit = Math.min(200, Math.max(1, filter.limit ?? 50));
@@ -271,6 +288,19 @@ export function pgIncidentTriageStore(pool: PgQueryable & {
           record.detail,
         ],
       );
+      return rowToRecord(rows[0]);
+    },
+    async recordUrgentSlackResult(incidentId, urgentSlackNotifiedAt, urgentSlackDetail) {
+      const { rows } = await activeDb().query<IncidentTriageRow>(
+        `UPDATE incident_triage_runs
+         SET urgent_slack_notified_at = $2,
+             urgent_slack_detail = $3,
+             updated_at = clock_timestamp()
+         WHERE incident_id = $1
+         RETURNING ${incidentColumns}`,
+        [incidentId, urgentSlackNotifiedAt, urgentSlackDetail],
+      );
+      if (!rows[0]) throw new Error(`Incident triage record ${incidentId} not found`);
       return rowToRecord(rows[0]);
     },
     async list(filter = {}) {

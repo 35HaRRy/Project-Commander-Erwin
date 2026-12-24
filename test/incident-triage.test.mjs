@@ -464,9 +464,19 @@ test('triageIncident recovers from uncertain Jira create without creating a dupl
       },
     },
     urgentNotifier: {
-      async notifyUrgent() {
+      async notifyUrgent(input) {
         retrySlackAttempts += 1;
         if (retrySlackAttempts === 1) throw new Error('n8n HTTP 503');
+        // Simulate a concurrent write denial persisted while Slack retry is in flight
+        const stored = await retryStore.read(input.incidentId);
+        await retryStore.save({
+          ...stored,
+          permissionAudit: [
+            ...stored.permissionAudit,
+            { action: 'write:db', target: 'prod/orders', allowed: false, reason: 'denied', occurredAt: new Date().toISOString() },
+          ],
+          deniedWriteCount: stored.deniedWriteCount + 1,
+        });
       },
     },
   };
@@ -482,6 +492,8 @@ test('triageIncident recovers from uncertain Jira create without creating a dupl
   assert.equal(retrySlackAttempts, 2);
   assert.equal(retried.proposedTaskKey, 'DEMO-901');
   assert.ok(retried.urgentSlackNotifiedAt);
+  assert.equal(retried.deniedWriteCount, 1);
+  assert.ok(retried.permissionAudit.some((entry) => entry.action === 'write:db' && entry.allowed === false));
 });
 
 test('Fastify API exercises HTTP Jira bug proposal, urgent n8n Slack delivery, and 403 Ops-triage write denial', async () => {

@@ -261,6 +261,7 @@ export function pgAgentAssignmentStore(pool: Pool) {
     },
 
     async createChange(input: {
+      versionId?: string;
       scopeType: AssignmentScopeType;
       projectKey?: string;
       assignments: RoleAssignmentOverrides;
@@ -269,7 +270,7 @@ export function pgAgentAssignmentStore(pool: Pool) {
       summary?: string;
       actor: string;
     }): Promise<AgentAssignmentChange> {
-      const versionId = randomUUID();
+      const versionId = input.versionId ?? randomUUID();
       const { rows } = await pool.query<VersionRow>(
         `INSERT INTO agent_assignment_versions
           (version_id, scope_type, project_key, status, assignments, project_policy, pull_request, summary, created_by)
@@ -482,6 +483,61 @@ export function pgAgentAssignmentStore(pool: Pool) {
       return rows.map(publicPin);
     },
   };
+}
+
+export async function validateExecutableAssignments(
+  store: AgentAssignmentStore,
+  assignments: EffectiveAssignmentMap,
+  options: { project?: ProjectPolicy; implementerActualProvider?: string } = {},
+  client?: PoolClient,
+) {
+  const [accounts, executableDecisions] = await Promise.all([
+    store.accountsEvidence(client),
+    store.executableDecisionAssignments(client),
+  ]);
+  return validateEffectiveAssignments(assignments, accounts, {
+    ...options,
+    executableAssignments: executableAssignmentKeySet(executableDecisions),
+  });
+}
+
+export async function validateAssignmentCandidate(
+  store: AgentAssignmentStore,
+  change: {
+    scopeType: AssignmentScopeType;
+    projectKey: string | null;
+    assignments: RoleAssignmentOverrides;
+    projectPolicy?: ProjectPolicy | null;
+  },
+  client?: PoolClient,
+): Promise<AssignmentValidationResult> {
+  if (change.scopeType === 'project') {
+    const versions = await store.activeVersionSnapshots(change.projectKey ?? undefined, client);
+    const effective = applyExecutableDefaultAccounts(
+      resolveEffectiveAssignments(versions.global, { versionId: 'preview', assignments: change.assignments }),
+      await store.executableDecisionAssignments(client),
+    );
+    return validateExecutableAssignments(store, effective, { project: change.projectPolicy ?? undefined }, client);
+  }
+
+  const candidateGlobal = { versionId: 'candidate', assignments: change.assignments };
+  const effective = resolveEffectiveAssignments(candidateGlobal, null);
+  const validation = await validateExecutableAssignments(store, effective, {}, client);
+  const issues = [...validation.issues];
+  for (const projectVersion of await store.activeProjectVersionSnapshots(client)) {
+    const projectEffective = resolveEffectiveAssignments(candidateGlobal, {
+      versionId: projectVersion.versionId,
+      assignments: projectVersion.assignments,
+    });
+    const projectValidation = await validateExecutableAssignments(store, projectEffective, {
+      project: projectVersion.projectPolicy ?? undefined,
+    }, client);
+    issues.push(...projectValidation.issues.map((issue) => ({
+      ...issue,
+      detail: `[${projectVersion.projectKey}] ${issue.detail}`,
+    })));
+  }
+  return { status: issues.length ? 'invalid' : 'valid', issues };
 }
 
 function projectKeyForRun(run: RunKey): string {

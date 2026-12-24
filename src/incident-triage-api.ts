@@ -35,16 +35,18 @@ function envJiraClient(env: NodeJS.ProcessEnv): IncidentJiraClient | undefined {
     JIRA_EMAIL,
     JIRA_API_TOKEN,
     JIRA_CLOUD_ID,
+    JIRA_INCIDENT_RUN_FIELD,
     JIRA_RUN_FIELD,
   } = env;
-  if (!JIRA_BASE_URL || !JIRA_PROPOSAL_PROJECT_KEY || !JIRA_EMAIL || !JIRA_API_TOKEN || !JIRA_RUN_FIELD) {
+  if (!JIRA_BASE_URL || !JIRA_PROPOSAL_PROJECT_KEY || !JIRA_EMAIL || !JIRA_API_TOKEN) {
     return undefined;
   }
+  const runField = JIRA_INCIDENT_RUN_FIELD || JIRA_RUN_FIELD;
   return createJiraIncidentBugClient({
     baseUrl: JIRA_BASE_URL,
     projectKey: JIRA_PROPOSAL_PROJECT_KEY,
     authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'),
-    runField: JIRA_RUN_FIELD,
+    ...(runField ? { runField } : {}),
     ...(JIRA_CLOUD_ID ? { cloudId: JIRA_CLOUD_ID } : {}),
   });
 }
@@ -65,7 +67,7 @@ export const registerIncidentTriageApi: FastifyPluginAsync<IncidentTriageApiOpti
   }
   const jira = options.jira ?? envJiraClient(process.env);
   const urgentNotifier = options.urgentNotifier ?? envUrgentNotifier(process.env);
-  const supervisor = options.supervisor ?? process.env.SLACK_SUPERVISOR_ID ?? 'U_SUPERVISOR';
+  const supervisor = options.supervisor ?? (process.env.INCIDENT_SLACK_SUPERVISOR_ID || process.env.SLACK_SUPERVISOR_ID || 'U_SUPERVISOR');
   const now = options.now ?? (() => new Date());
 
   app.post<{ Body: LiveErrorSignal }>('/incidents/triage', {

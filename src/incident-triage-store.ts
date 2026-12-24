@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   IncidentEvidence,
   IncidentProposalStatus,
@@ -156,45 +157,60 @@ function rowToRecord(row: IncidentTriageRow): IncidentTriageRecord {
   };
 }
 
-export function pgIncidentTriageStore(pool: {
+type PgQueryable = {
   query<T = unknown>(text: string, values?: unknown[]): Promise<{ rows: T[] }>;
-  connect?: () => Promise<{
-    query<T = unknown>(text: string, values?: unknown[]): Promise<{ rows: T[] }>;
-    release(): void;
-  }>;
+};
+
+export function pgIncidentTriageStore(pool: PgQueryable & {
+  connect?: () => Promise<PgQueryable & { release(): void }>;
 }): IncidentTriageStore {
+  const lockedClient = new AsyncLocalStorage<PgQueryable>();
+  const localLocks = new Map<string, Promise<void>>();
+  const activeDb = () => lockedClient.getStore() ?? pool;
+
   return {
     async withFingerprintLock<T>(projectKey: string, fingerprint: string, run: () => Promise<T>): Promise<T> {
-      if (!pool.connect) return run();
-      const client = await pool.connect();
       const lockKey = `incident-triage:${projectKey}:${fingerprint}`;
+      const previous = localLocks.get(lockKey) ?? Promise.resolve();
+      let releaseLocal!: () => void;
+      const current = new Promise<void>((resolve) => { releaseLocal = resolve; });
+      const chained = previous.then(() => current);
+      localLocks.set(lockKey, chained);
+      await previous;
       try {
-        await client.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [lockKey]);
-        return await run();
-      } finally {
+        if (!pool.connect) return await run();
+        const client = await pool.connect();
         try {
-          await client.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [lockKey]);
+          await client.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [lockKey]);
+          return await lockedClient.run(client, run);
         } finally {
-          client.release();
+          try {
+            await client.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [lockKey]);
+          } finally {
+            client.release();
+          }
         }
+      } finally {
+        releaseLocal();
+        if (localLocks.get(lockKey) === chained) localLocks.delete(lockKey);
       }
     },
     async read(incidentId) {
-      const { rows } = await pool.query<IncidentTriageRow>(
+      const { rows } = await activeDb().query<IncidentTriageRow>(
         `SELECT ${incidentColumns} FROM incident_triage_runs WHERE incident_id = $1`,
         [incidentId],
       );
       return rows[0] ? rowToRecord(rows[0]) : null;
     },
     async findBySignalId(projectKey, signalId) {
-      const { rows } = await pool.query<IncidentTriageRow>(
+      const { rows } = await activeDb().query<IncidentTriageRow>(
         `SELECT ${incidentColumns} FROM incident_triage_runs WHERE project_key = $1 AND signal_id = $2`,
         [projectKey, signalId],
       );
       return rows[0] ? rowToRecord(rows[0]) : null;
     },
     async findLatestByFingerprint(projectKey, fingerprint) {
-      const { rows } = await pool.query<IncidentTriageRow>(
+      const { rows } = await activeDb().query<IncidentTriageRow>(
         `SELECT ${incidentColumns}
          FROM incident_triage_runs
          WHERE project_key = $1 AND fingerprint = $2
@@ -205,7 +221,7 @@ export function pgIncidentTriageStore(pool: {
       return rows[0] ? rowToRecord(rows[0]) : null;
     },
     async save(record) {
-      const { rows } = await pool.query<IncidentTriageRow>(
+      const { rows } = await activeDb().query<IncidentTriageRow>(
         `INSERT INTO incident_triage_runs (
           incident_id, project_key, signal_id, fingerprint, service, environment, severity,
           urgent, status, signal, root_cause_summary, evidence, permission_audit, denied_write_count,
@@ -272,7 +288,7 @@ export function pgIncidentTriageStore(pool: {
       const offset = Math.max(0, filter.offset ?? 0);
       values.push(limit, offset);
       const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-      const { rows } = await pool.query<IncidentTriageRow>(
+      const { rows } = await activeDb().query<IncidentTriageRow>(
         `SELECT ${incidentColumns}
          FROM incident_triage_runs
          ${where}

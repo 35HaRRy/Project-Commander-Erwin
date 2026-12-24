@@ -38,6 +38,7 @@ services:
       - ./db/030-provider-routing.sql:/docker-entrypoint-initdb.d/030-provider-routing.sql:ro
       - ./db/031-memory-consolidation.sql:/docker-entrypoint-initdb.d/031-memory-consolidation.sql:ro
       - ./db/032-deployments.sql:/docker-entrypoint-initdb.d/032-deployments.sql:ro
+      - ./db/033-incident-triage.sql:/docker-entrypoint-initdb.d/033-incident-triage.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s

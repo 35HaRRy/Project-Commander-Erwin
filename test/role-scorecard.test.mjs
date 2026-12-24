@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildRunReport } from '../dist/task-pr-report.js';
+import { measuredCosts } from '../dist/role-scorecard-activities.js';
 import {
   buildRoleScorecard,
   monthPeriod,
@@ -175,6 +176,24 @@ test('settled budget estimates are not measured cost', () => {
   const sonnet = row(scorecard([estimated]), 'implementer', 'Sonnet');
   assert.equal(sonnet.costMeasuredRuns, 0);
   assert.equal(sonnet.costPerMergedPrMicros, null);
+});
+
+test('a partly reported cost stays unmeasured instead of understating the role', () => {
+  const costs = (evidence) => measuredCosts(evidence, buildRunReport(evidence));
+  const priced = { usageUpdates: [{ costUsd: 0.5, currency: 'USD' }] };
+  const unpriced = { usageUpdates: [{ usedTokens: 100 }] };
+  const usage = (...sessions) => ({
+    ...runEvidence('A-1', { sessions: [] }), budgetReservations: [],
+    implementation: { status: 'succeeded', modelUsage: { status: 'recorded', costUsd: 0.5, currency: 'USD', sessions } },
+  });
+  assert.deepEqual(costs(usage({ sessionId: 'a', ...priced }, { sessionId: 'a', ...unpriced })), [{ role: 'implementer', costMicros: 500_000 }]);
+  assert.deepEqual(costs(usage({ sessionId: 'a', ...priced }, { sessionId: 'b', ...unpriced })), []);
+
+  const base = runEvidence('A-1', { costMicros: 100 });
+  const reported = { ...base, budgetReservations: base.budgetReservations.map((item) => ({ ...item, inputTokens: 10, outputTokens: 1 })) };
+  assert.deepEqual(costs(reported), [{ role: 'implementer', costMicros: 100 }]);
+  const laterStep = { ...reported.routingSessions[0], sessionId: 'later', stepNumber: 6 };
+  assert.deepEqual(costs({ ...reported, routingSessions: [...reported.routingSessions, laterStep] }), []);
 });
 
 test('a pinned role that no model executed is not credited to the pinned model', () => {

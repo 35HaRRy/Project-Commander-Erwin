@@ -21,17 +21,33 @@ import { pgTaskPrReportStore } from './task-pr-report-store';
 
 export const MONTHLY_ROLE_SCORECARD_SCHEDULE_ID = 'pc-erwin-role-scorecard-monthly';
 
+function hasUsdCost(updates: unknown): boolean {
+  return Array.isArray(updates) && updates.some((update) => typeof update?.costUsd === 'number' && update.currency === 'USD');
+}
+
+function implementerSessionCostMicros(modelUsage: unknown): number | null {
+  const usage = modelUsage as { costUsd?: unknown; sessions?: unknown } | null | undefined;
+  if (typeof usage?.costUsd !== 'number' || usage.costUsd <= 0 || !Array.isArray(usage.sessions)) return null;
+  const entries = usage.sessions as ({ sessionId?: unknown; usageUpdates?: unknown } | null)[];
+  const priced = new Set(entries.filter((entry) => hasUsdCost(entry?.usageUpdates)).map((entry) => entry?.sessionId));
+  return entries.every((entry) => priced.has(entry?.sessionId)) ? Math.round(usage.costUsd * 1_000_000) : null;
+}
+
 // Step settlement also records configured estimates, so only settlements with reported tokens count as measured.
-function measuredCosts(evidence: RunEvidenceInput, report: RunReport): ScorecardRunRecord['measuredCosts'] {
-  const costs = report.stepUsage.flatMap((step) => {
-    const reported = evidence.budgetReservations.some((item) => item.stepNumber === step.stepNumber
-      && item.status === 'settled' && ((item.inputTokens ?? 0) > 0 || (item.outputTokens ?? 0) > 0));
-    return reported && step.role !== 'orchestrator' ? [{ role: step.role, costMicros: step.costMicros }] : [];
-  });
-  const usage = evidence.implementation?.modelUsage as { status?: string; costUsd?: number; currency?: string } | null | undefined;
-  if (!costs.some((cost) => cost.role === 'implementer')
-    && usage?.status === 'recorded' && usage.currency === 'USD' && typeof usage.costUsd === 'number' && usage.costUsd > 0) {
-    costs.push({ role: 'implementer', costMicros: Math.round(usage.costUsd * 1_000_000) });
+// A role with any unreported step or session stays unmeasured, because a partial total would understate its cost.
+export function measuredCosts(evidence: RunEvidenceInput, report: RunReport): ScorecardRunRecord['measuredCosts'] {
+  const reportedSteps = new Set(evidence.budgetReservations
+    .filter((item) => item.status === 'settled' && ((item.inputTokens ?? 0) > 0 || (item.outputTokens ?? 0) > 0))
+    .map((item) => item.stepNumber));
+  const incompleteRoles = new Set(evidence.routingSessions
+    .filter((session) => !reportedSteps.has(session.stepNumber))
+    .map((session) => session.role));
+  const costs = report.stepUsage.flatMap((step) => (
+    reportedSteps.has(step.stepNumber) && step.role !== 'orchestrator' && !incompleteRoles.has(step.role)
+      ? [{ role: step.role, costMicros: step.costMicros }] : []));
+  if (!costs.some((cost) => cost.role === 'implementer')) {
+    const costMicros = implementerSessionCostMicros(evidence.implementation?.modelUsage);
+    if (costMicros !== null) costs.push({ role: 'implementer', costMicros });
   }
   return costs;
 }

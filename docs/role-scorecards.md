@@ -10,7 +10,7 @@ The maintenance worker registers the Temporal schedule `pc-erwin-role-scorecard-
 
 Each row is one role, Tier and model. A Run counts in the month it ended, so a merged Run still waiting to close counts later. Unfinished Runs are left out, and so are fully simulated Runs and roles that no model executed.
 
-- **Cost per merged PR:** the role's cost across all its Runs, including failed ones, divided by merged PRs. It is `null` when nothing merged or any Run has no measured cost. A budget settlement counts as measured only when it carries reported tokens; for the Implementer, the USD cost reported by its sessions also counts. Configured estimates do not count.
+- **Cost per merged PR:** the role's cost across all its Runs, including failed ones, divided by merged PRs. It is `null` when nothing merged or any Run has no measured cost. A budget settlement counts as measured only when it carries reported tokens; for the Implementer, the USD cost reported by its sessions also counts. A role with any unreported step or session stays unmeasured, because a partial total would understate its cost. Configured estimates do not count.
 - **First-pass CI, rework, reviewer findings by severity, escalations:** outcomes of the whole Run, counted on every role that took part. Do not add rows together; use `totals`.
 - **Attribution:** a role's work belongs to the Tier and model that started it, even if the Run later escalated. `modelEscalations` counts those Runs. The Run's assignment pin is used when no routing session was recorded.
 

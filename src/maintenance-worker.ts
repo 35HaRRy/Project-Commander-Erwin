@@ -13,6 +13,7 @@ import {
   createMemoryConsolidationActivities,
   WEEKLY_MEMORY_CONSOLIDATION_SCHEDULE_ID,
 } from './memory-consolidation-activities';
+import { createRoleScorecardActivities, MONTHLY_ROLE_SCORECARD_SCHEDULE_ID } from './role-scorecard-activities';
 
 function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
   if (!env.MAINTENANCE_MEMORY_REPOSITORIES) return [];
@@ -97,6 +98,13 @@ function scheduleOptions(): ScheduleOptions[] {
       policies: { pauseOnFailure: false },
       memo: { purpose: 'Weekly single-writer memory consolidation', policy: 'docs/memory-consolidation.md', cron: '0 3 * * 0' },
     },
+    {
+      scheduleId: MONTHLY_ROLE_SCORECARD_SCHEDULE_ID,
+      spec: { cronExpressions: ['0 6 1 * *'] },
+      action: { type: 'startWorkflow', workflowType: 'roleScorecardMonthlyWorkflow', args: [{}], ...shared },
+      policies: { pauseOnFailure: false },
+      memo: { purpose: 'Monthly role scorecard and routing proposal', policy: 'docs/role-scorecards.md', cron: '0 6 1 * *' },
+    },
   ];
 }
 
@@ -136,6 +144,7 @@ async function main(): Promise<void> {
           temporal,
         }),
         consolidateMemoryWeekly: createMemoryConsolidationActivities(writerPool).consolidateMemoryWeekly,
+        generateRoleScorecard: createRoleScorecardActivities({ evidencePool: readerPool, writerPool }).generateRoleScorecard,
       },
     });
     await worker.run();

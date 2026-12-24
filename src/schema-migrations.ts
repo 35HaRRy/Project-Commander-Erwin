@@ -97,6 +97,12 @@ export const legacyMigrationMarkers: Readonly<Record<string, string>> = {
     relation('memory_consolidation_runs'), relation('memory_entries'), relation('run_memory_context_pins'),
   ),
   '032-deployments.sql': all(relation('deployment_runs'), index('deployment_runs_interventions_idx')),
+  '033-incident-triage.sql': all(relation('incident_triage_runs'), index('incident_triage_runs_project_fingerprint_idx')),
+  '034-stuck-work.sql': all(relation('stuck_work_incidents'), index('stuck_work_incidents_status_idx')),
+  '035-task-pr-reports.sql': all(relation('skill_invocation_events'), index('skill_invocation_events_project_skill_idx')),
+  '036-role-scorecards.sql': all(
+    relation('stage1_decision_comparisons'), relation('role_scorecards'), relation('routing_update_proposals'),
+  ),
 };
 
 export function migrationChecksum(contents: Buffer | string): string {

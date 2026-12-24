@@ -4,10 +4,8 @@ import { agentProviders, type AgentProvider } from './acp-validation.js';
 import {
   assignmentRoles,
   defaultRoleAssignments,
-  executableAssignmentKeySet,
   modelCatalog,
   resolveEffectiveAssignments,
-  validateEffectiveAssignments,
   type EffectiveAssignmentMap,
   type ProjectPolicy,
   type RoleAssignment,
@@ -17,7 +15,8 @@ import {
   AgentAssignmentStoreError,
   applyExecutableDefaultAccounts,
   pgAgentAssignmentStore,
-  type AgentAssignmentStore,
+  validateAssignmentCandidate,
+  validateExecutableAssignments,
   type AssignmentChangeStatus,
   type AssignmentScopeType,
   type PullRequestEvidence,
@@ -100,7 +99,7 @@ function parseAssignments(value: unknown, scopeType: AssignmentScopeType): RoleA
   return parsed;
 }
 
-function parsePullRequest(value: unknown): PullRequestEvidence {
+export function parsePullRequest(value: unknown): PullRequestEvidence {
   if (!isObject(value)) throw inputError('pullRequest must be an object.');
   const allowed = new Set(['url', 'number', 'title']);
   for (const key of Object.keys(value)) {
@@ -180,22 +179,6 @@ function errorReply(error: unknown, reply: FastifyReply) {
   throw error;
 }
 
-async function validationFor(
-  store: AgentAssignmentStore,
-  assignments: EffectiveAssignmentMap,
-  options: { project?: ProjectPolicy; implementerActualProvider?: string } = {},
-  client?: PoolClient,
-) {
-  const [accounts, executableDecisions] = await Promise.all([
-    store.accountsEvidence(client),
-    store.executableDecisionAssignments(client),
-  ]);
-  return validateEffectiveAssignments(assignments, accounts, {
-    ...options,
-    executableAssignments: executableAssignmentKeySet(executableDecisions),
-  });
-}
-
 export async function registerAgentAssignments(
   app: FastifyInstance,
   options: { pool: Pool; approvalVerifier?: PullRequestApprovalVerifier },
@@ -210,37 +193,6 @@ export async function registerAgentAssignments(
       : { versionId: 'preview', assignments: overrides };
     const effective = resolveEffectiveAssignments(versions.global, projectVersion);
     return applyExecutableDefaultAccounts(effective, await store.executableDecisionAssignments(client));
-  }
-
-  async function candidateValidation(change: {
-    scopeType: AssignmentScopeType;
-    projectKey: string | null;
-    assignments: RoleAssignmentOverrides;
-    projectPolicy?: ProjectPolicy | null;
-  }, client?: PoolClient) {
-    if (change.scopeType === 'project') {
-      const effective = await resolveStored(change.projectKey ?? undefined, change.assignments, client);
-      return validationFor(store, effective, { project: change.projectPolicy ?? undefined }, client);
-    }
-
-    const candidateGlobal = { versionId: 'candidate', assignments: change.assignments };
-    const effective = resolveEffectiveAssignments(candidateGlobal, null);
-    const validation = await validationFor(store, effective, {}, client);
-    const issues = [...validation.issues];
-    for (const projectVersion of await store.activeProjectVersionSnapshots(client)) {
-      const projectEffective = resolveEffectiveAssignments(candidateGlobal, {
-        versionId: projectVersion.versionId,
-        assignments: projectVersion.assignments,
-      });
-      const projectValidation = await validationFor(store, projectEffective, {
-        project: projectVersion.projectPolicy ?? undefined,
-      }, client);
-      issues.push(...projectValidation.issues.map((issue) => ({
-        ...issue,
-        detail: `[${projectVersion.projectKey}] ${issue.detail}`,
-      })));
-    }
-    return { status: issues.length ? 'invalid' as const : 'valid' as const, issues };
   }
 
   app.get('/agent-assignment-decision-table', async () => {
@@ -310,7 +262,7 @@ export async function registerAgentAssignments(
     try {
       const projectKey = request.query.projectKey ? parseProjectKey(request.query.projectKey) : undefined;
       const effective = await resolveStored(projectKey);
-      const validation = await validationFor(store, effective);
+      const validation = await validateExecutableAssignments(store, effective);
       return {
         projectKey: projectKey ?? null,
         assignments: publicAssignments(effective),
@@ -346,7 +298,7 @@ export async function registerAgentAssignments(
         ? undefined
         : requiredString(request.body.implementerActualProvider, 'implementerActualProvider', 100).toLowerCase();
       const effective = await resolveStored(projectKey, overrides);
-      const validation = await validationFor(store, effective, { project, implementerActualProvider });
+      const validation = await validateExecutableAssignments(store, effective, { project, implementerActualProvider });
       return {
         projectKey: projectKey ?? null,
         assignments: publicAssignments(effective),
@@ -395,7 +347,7 @@ export async function registerAgentAssignments(
       const pullRequest = parsePullRequest(request.body.pullRequest);
       const summary = optionalString(request.body.summary, 'summary', 1000) ?? '';
       const candidate = { scopeType, projectKey: projectKey ?? null, projectPolicy, assignments };
-      const validation = await candidateValidation(candidate);
+      const validation = await validateAssignmentCandidate(store, candidate);
       if (validation.status === 'invalid') {
         return reply.code(422).send({
           message: 'Agent assignment change is not executable from the assignment decision table',
@@ -496,7 +448,7 @@ export async function registerAgentAssignments(
         approvedBy,
         approvedAt,
         pullRequest: verifiedPullRequest,
-      }, (client) => candidateValidation(change, client));
+      }, (client) => validateAssignmentCandidate(store, change, client));
       if (!activation.change) {
         return reply.code(422).send({
           message: 'Agent assignment change failed validation and cannot be activated',

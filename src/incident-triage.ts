@@ -353,6 +353,36 @@ async function triageIncidentUnlocked(
 
   const priorBySignal = await dependencies.store.findBySignalId(signal.projectKey, signal.signalId);
   if (priorBySignal && priorBySignal.status !== 'create-uncertain') {
+    if (urgent && dependencies.urgentNotifier && !priorBySignal.urgentSlackNotifiedAt && !priorBySignal.urgentSlackDetail) {
+      const priorByFingerprint = await dependencies.store.findLatestByFingerprint(signal.projectKey, fingerprint);
+      const notifiedElsewhere = priorByFingerprint
+        && priorByFingerprint.incidentId !== priorBySignal.incidentId
+        && priorByFingerprint.urgentSlackNotifiedAt
+        ? priorByFingerprint
+        : null;
+      if (notifiedElsewhere) {
+        return dependencies.store.save({
+          ...priorBySignal,
+          urgentSlackDetail: `Suppressed duplicate urgent Slack alert; fingerprint already notified in incident ${notifiedElsewhere.incidentId}`,
+        });
+      }
+      const supervisor = dependencies.supervisor ?? 'U_SUPERVISOR';
+      await dependencies.urgentNotifier.notifyUrgent({
+        incidentId: priorBySignal.incidentId,
+        signal: priorBySignal.signal,
+        rootCauseSummary: priorBySignal.rootCauseSummary ?? '',
+        evidence: priorBySignal.evidence,
+        taskKey: priorBySignal.proposedTaskKey,
+        ...(priorBySignal.proposedTaskUrl ? { taskUrl: priorBySignal.proposedTaskUrl } : {}),
+        deniedWriteCount: priorBySignal.deniedWriteCount,
+        supervisor,
+      });
+      return dependencies.store.save({
+        ...priorBySignal,
+        urgentSlackNotifiedAt: now().toISOString(),
+        urgentSlackDetail: `Urgent Slack incident notification delivered to ${supervisor}`,
+      });
+    }
     return priorBySignal;
   }
 

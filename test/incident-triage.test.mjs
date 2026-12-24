@@ -445,6 +445,43 @@ test('triageIncident recovers from uncertain Jira create without creating a dupl
   assert.equal(burstA.proposedTaskKey, 'DEMO-801');
   assert.equal(burstB.proposedTaskKey, 'DEMO-801');
   assert.equal(burstB.status, 'duplicate');
+
+  // Failed urgent Slack delivery is retried on signal redelivery without duplicating the Jira Task
+  const retryStore = inMemoryIncidentTriageStore();
+  let retryJiraCreates = 0;
+  let retrySlackAttempts = 0;
+  const retryDeps = {
+    store: retryStore,
+    supervisor: 'U0SUPERVISOR',
+    jira: {
+      async searchSimilar() { return []; },
+      async createBugProposal() {
+        retryJiraCreates += 1;
+        return { key: `DEMO-${900 + retryJiraCreates}`, url: `https://jira.example.test/browse/DEMO-${900 + retryJiraCreates}` };
+      },
+      async ensureProposalState(key) {
+        return { status: 'Awaiting Human', labels: ['bug', 'disengaged'], url: `https://jira.example.test/browse/${key}` };
+      },
+    },
+    urgentNotifier: {
+      async notifyUrgent() {
+        retrySlackAttempts += 1;
+        if (retrySlackAttempts === 1) throw new Error('n8n HTTP 503');
+      },
+    },
+  };
+  await assert.rejects(
+    triageIncident(sampleSignal({ signalId: 'sig-slack-retry-1', urgent: true }), retryDeps),
+    /n8n HTTP 503/,
+  );
+  assert.equal(retryJiraCreates, 1);
+  assert.equal(retrySlackAttempts, 1);
+
+  const retried = await triageIncident(sampleSignal({ signalId: 'sig-slack-retry-1', urgent: true }), retryDeps);
+  assert.equal(retryJiraCreates, 1);
+  assert.equal(retrySlackAttempts, 2);
+  assert.equal(retried.proposedTaskKey, 'DEMO-901');
+  assert.ok(retried.urgentSlackNotifiedAt);
 });
 
 test('Fastify API exercises HTTP Jira bug proposal, urgent n8n Slack delivery, and 403 Ops-triage write denial', async () => {

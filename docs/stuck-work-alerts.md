@@ -24,7 +24,7 @@ Diagnostic link base URLs are configured with `PC_ERWIN_PUBLIC_API_URL`, `TEMPOR
 
 ## Alert lifecycle, repeat suppression, and recovery
 
-1. **Delayed heartbeat:** When heartbeat age reaches `STUCK_WORK_HEARTBEAT_THRESHOLD_MS`, PC Erwin opens an `alerting` incident in `stuck_work_incidents` and sends a Slack DM through n8n (`N8N_DECISION_URL` + `N8N_DECISION_TOKEN` to `SLACK_SUPERVISOR_ID`).
+1. **Delayed heartbeat:** When heartbeat age reaches `STUCK_WORK_HEARTBEAT_THRESHOLD_MS`, PC Erwin opens an `alerting` incident in `stuck_work_incidents` and sends a Slack DM through n8n (`N8N_DECISION_URL` + `N8N_DECISION_TOKEN` to `STUCK_WORK_SUPERVISOR_ID` or `SLACK_SUPERVISOR_ID`). Use `STUCK_WORK_SUPERVISOR_ID` for alert-only Compose setups without interactive Slack decision callbacks.
 2. **Repeat suppression:** Repeated checks for the same incident and severity within `STUCK_WORK_REPEAT_SUPPRESSION_MS` increment `suppressed_count` without sending duplicate Slack messages. Once the suppression window elapses, a single repeat alert is sent.
 3. **Timeout escalation:** If a `delayed-heartbeat` incident escalates to `heartbeat-timeout` or `elapsed-timeout`, PC Erwin alerts immediately even inside the suppression window, then suppresses duplicate timeout alerts for the next suppression window.
 4. **Delivery safety:** If Slack/n8n delivery fails, the incident is not marked as alerted, so the next check retries notification.

@@ -237,13 +237,14 @@ async function main() {
   await app.register(registerRetroMemoryApi, { pool });
   await app.register(registerMemoryConsolidationApi, { pool });
   await app.register(registerIncidentTriageApi, { pool });
+  const stuckWorkSupervisor = process.env.STUCK_WORK_SUPERVISOR_ID || process.env.SLACK_SUPERVISOR_ID;
   const stuckWorkNotifier = process.env.N8N_DECISION_URL && process.env.N8N_DECISION_TOKEN
     ? createStuckWorkSlackNotifier({ url: process.env.N8N_DECISION_URL, token: process.env.N8N_DECISION_TOKEN })
     : undefined;
   await app.register(registerStuckWorkApi, {
     store: pgStuckWorkStore(pool),
     config: stuckWorkConfigFromEnv(process.env),
-    supervisor: process.env.SLACK_SUPERVISOR_ID,
+    supervisor: stuckWorkSupervisor,
     notifier: stuckWorkNotifier,
   });
 

@@ -748,6 +748,21 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
 
       let readyAt: string | null = null;
       if (intakeStartedAt) {
+        const priorRunStart = key.run > 1
+          ? await pool.query<{ start_at: Date | string | null }>(
+              `SELECT MIN(occurred_at) AS start_at
+               FROM lead_events_with_archive
+               WHERE jira_key = $1
+                 AND run = (
+                   SELECT MAX(run)
+                   FROM lead_events_with_archive
+                   WHERE jira_key = $1 AND run < $2
+                 )`,
+              [key.jiraKey, key.run],
+            )
+          : null;
+        const lowerBound = priorRunStart?.rows[0]?.start_at ? iso(priorRunStart.rows[0].start_at) : null;
+
         const transitionedReady = await pool.query<{ ready_at: string }>(
           `SELECT detail->>'occurredAt' AS ready_at
            FROM task_scheduler_events
@@ -756,22 +771,14 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
              AND detail->>'status' = 'ready'
              AND detail->>'transitionedTo' = 'ready'
              AND (detail->>'occurredAt')::timestamptz <= $2::timestamptz
+             AND ($3::timestamptz IS NULL OR (detail->>'occurredAt')::timestamptz > $3::timestamptz)
            ORDER BY (detail->>'occurredAt')::timestamptz DESC
            LIMIT 1`,
-          [key.jiraKey, intakeStartedAt],
+          [key.jiraKey, intakeStartedAt, lowerBound],
         );
         if (transitionedReady.rows[0]?.ready_at) {
           readyAt = new Date(transitionedReady.rows[0].ready_at).toISOString();
         } else {
-          const priorRunStart = key.run > 1
-            ? await pool.query<{ start_at: Date | string | null }>(
-                `SELECT MIN(occurred_at) AS start_at
-                 FROM lead_events_with_archive
-                 WHERE jira_key = $1 AND run = $2`,
-                [key.jiraKey, key.run - 1],
-              )
-            : null;
-          const lowerBound = priorRunStart?.rows[0]?.start_at ? iso(priorRunStart.rows[0].start_at) : null;
           const observedReady = await pool.query<{ ready_at: string }>(
             `SELECT detail->>'occurredAt' AS ready_at
              FROM task_scheduler_events

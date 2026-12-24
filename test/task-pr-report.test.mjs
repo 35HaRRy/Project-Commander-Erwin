@@ -618,6 +618,43 @@ test('buildRunReport handles cancelled Run, rejected Run, and step-5 implementat
   assert.equal(fallback.taskStatistics.costMicros, 600_000);
   assert.deepEqual(fallback.reconciliation.trace.usageFallbackSteps, [5]);
   assert.equal(fallback.reconciliation.reconciled, true);
+
+  const unmeasuredLines = buildRunReport(makeSuccessfulRunEvidence({
+    jiraKey: 'GAMMA-3',
+    run: 1,
+    implementation: {
+      mode: 'native',
+      status: 'succeeded',
+      pullRequest: {
+        number: 55,
+        url: 'https://github.com/example/gamma/pull/55',
+        title: 'No diff counts',
+        branch: 'erwin/gamma-3',
+        headSha: 'f'.repeat(40),
+        repository: 'example/gamma',
+        changedFiles: ['src/only-files.ts'],
+      },
+      modelUsage: null,
+    },
+    postMerge: {
+      status: 'closed',
+      mergeEvent: {
+        repository: 'example/gamma',
+        mergedAt: '2026-12-20T10:30:00.000Z',
+        mergeCommitSha: 'e'.repeat(40),
+        pullRequest: {
+          number: 55,
+          url: 'https://github.com/example/gamma/pull/55',
+          title: 'No diff counts',
+          branch: 'erwin/gamma-3',
+          headSha: 'f'.repeat(40),
+        },
+      },
+      metrics: { changedFiles: ['src/only-files.ts'], outcome: 'merged' },
+    },
+  }));
+  assert.equal(unmeasuredLines.prReport.filesChanged, 1);
+  assert.deepEqual(unmeasuredLines.prReport.linesChanged, { added: null, deleted: null, total: null });
 });
 
 test('registerTaskPrReportApi exposes Run, Task, and cross-project endpoints and rejects token fields on skill invocations', async () => {

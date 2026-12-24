@@ -410,9 +410,9 @@ export interface PrReport {
   filesChanged: number;
   changedFiles: string[];
   linesChanged: {
-    added: number;
-    deleted: number;
-    total: number;
+    added: number | null;
+    deleted: number | null;
+    total: number | null;
   };
   reviewerFindingsBySeverity: ReviewerFindingsBySeverity;
   humanRejections: HumanRejectionEntry[];
@@ -1078,12 +1078,17 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
     ]),
   ].sort();
 
-  const linesAdded = nonNegativeInt(
-    evidence.postMerge?.metrics?.linesAdded ?? prFromImpl?.linesAdded ?? prFromImpl?.additions,
-  );
-  const linesDeleted = nonNegativeInt(
-    evidence.postMerge?.metrics?.linesDeleted ?? prFromImpl?.linesDeleted ?? prFromImpl?.deletions,
-  );
+  const rawLinesAdded = evidence.postMerge?.metrics?.linesAdded ?? prFromImpl?.linesAdded ?? prFromImpl?.additions;
+  const rawLinesDeleted = evidence.postMerge?.metrics?.linesDeleted ?? prFromImpl?.linesDeleted ?? prFromImpl?.deletions;
+  const linesAdded = typeof rawLinesAdded === 'number' && Number.isFinite(rawLinesAdded) && rawLinesAdded >= 0
+    ? Math.trunc(rawLinesAdded)
+    : null;
+  const linesDeleted = typeof rawLinesDeleted === 'number' && Number.isFinite(rawLinesDeleted) && rawLinesDeleted >= 0
+    ? Math.trunc(rawLinesDeleted)
+    : null;
+  const linesTotal = linesAdded !== null || linesDeleted !== null
+    ? (linesAdded ?? 0) + (linesDeleted ?? 0)
+    : null;
 
   // 10. Memory proposals (deduplicated by fingerprint) & skill invocations (deduplicated by idempotencyKey, NO tokens)
   const uniqueMemoryFingerprints = new Set(evidence.memoryProposals.map((p) => p.proposalFingerprint));
@@ -1144,7 +1149,7 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
     linesChanged: {
       added: linesAdded,
       deleted: linesDeleted,
-      total: linesAdded + linesDeleted,
+      total: linesTotal,
     },
     reviewerFindingsBySeverity,
     humanRejections,

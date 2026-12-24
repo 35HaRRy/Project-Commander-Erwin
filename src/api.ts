@@ -46,6 +46,7 @@ import { stuckWorkConfigFromEnv } from './stuck-work';
 import { registerStuckWorkApi } from './stuck-work-api';
 import { createStuckWorkSlackNotifier, pollTemporalStuckWork } from './stuck-work-monitor';
 import { pgStuckWorkStore, pgStuckWorkWaitLookup } from './stuck-work-store';
+import { registerTaskPrReportApi } from './task-pr-report-api';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -271,6 +272,7 @@ async function main() {
       .finally(() => { stuckWorkPollRunning = false; });
   }, stuckWorkConfig.checkIntervalMs);
   app.addHook('onClose', async () => clearInterval(stuckWorkTimer));
+  await app.register(registerTaskPrReportApi, { pool });
 
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
@@ -418,6 +420,7 @@ async function main() {
       pool.query('SELECT 1 FROM memory_consolidation_conflicts LIMIT 0'),
       pool.query('SELECT 1 FROM run_memory_context_pins LIMIT 0'),
       pool.query('SELECT 1 FROM incident_triage_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM skill_invocation_events LIMIT 0'),
       pool.query('SELECT 1 FROM human_decision_requests LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),

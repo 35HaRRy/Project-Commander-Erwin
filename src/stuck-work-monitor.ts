@@ -319,7 +319,8 @@ export async function pollTemporalStuckWork(options: {
     now,
   });
 
-  const runningWorkflows = new Set<string>();
+  const inspectedRunningWorkflows = new Set<string>();
+  const failedWorkflows = new Set<string>();
   const seenActivities = new Set<string>();
   let workflowsChecked = 0;
   let activitiesEvaluated = 0;
@@ -330,18 +331,21 @@ export async function pollTemporalStuckWork(options: {
     const parsed = parseLeadWorkflowId(execution.workflowId);
     if (!parsed) continue;
     workflowsChecked += 1;
-    runningWorkflows.add(execution.workflowId);
 
     try {
       const description = await options.temporal.workflow.getHandle(execution.workflowId, execution.runId).describe();
       const pendingActivities = description.raw?.pendingActivities ?? [];
-      if (pendingActivities.length === 0) continue;
+      if (pendingActivities.length === 0) {
+        inspectedRunningWorkflows.add(execution.workflowId);
+        continue;
+      }
 
       const { waitKind, waitReason } = await options.lookupWaitKind({
         jiraKey: parsed.jiraKey,
         run: parsed.run,
         executionId: execution.runId,
       });
+      inspectedRunningWorkflows.add(execution.workflowId);
 
       for (const pendingActivity of pendingActivities) {
         const activityType = typeof pendingActivity.activityType === 'string'
@@ -368,6 +372,7 @@ export async function pollTemporalStuckWork(options: {
         }
       }
     } catch (error) {
+      failedWorkflows.add(execution.workflowId);
       options.onError?.(error);
     }
   }
@@ -376,9 +381,10 @@ export async function pollTemporalStuckWork(options: {
   const nowIso = new Date(now()).toISOString();
   for (const incident of activeIncidents) {
     if (!parseLeadWorkflowId(incident.workflowId)) continue;
+    if (failedWorkflows.has(incident.workflowId)) continue;
     if (seenActivities.has(`${incident.workflowId}::${incident.activityId}`)) continue;
 
-    if (runningWorkflows.has(incident.workflowId)) {
+    if (inspectedRunningWorkflows.has(incident.workflowId)) {
       await options.store.markRecovered(
         incident.incidentId,
         nowIso,

@@ -335,8 +335,20 @@ export async function triageIncident(
   signal: LiveErrorSignal,
   dependencies: IncidentTriageDependencies,
 ): Promise<IncidentTriageRecord> {
-  const now = dependencies.now ?? (() => new Date());
   const fingerprint = incidentFingerprint(signal);
+  const runLocked = () => triageIncidentUnlocked(signal, fingerprint, dependencies);
+  if (dependencies.store.withFingerprintLock) {
+    return dependencies.store.withFingerprintLock(signal.projectKey, fingerprint, runLocked);
+  }
+  return runLocked();
+}
+
+async function triageIncidentUnlocked(
+  signal: LiveErrorSignal,
+  fingerprint: string,
+  dependencies: IncidentTriageDependencies,
+): Promise<IncidentTriageRecord> {
+  const now = dependencies.now ?? (() => new Date());
   const urgent = isUrgentSignal(signal);
 
   const priorBySignal = await dependencies.store.findBySignalId(signal.projectKey, signal.signalId);
@@ -389,16 +401,18 @@ export async function triageIncident(
       ? `Duplicate incident fingerprint matched existing proposed bug Task ${proposedTaskKey}; no duplicate Task was created`
       : `Duplicate incident fingerprint matched existing triage record ${existingStoreProposal.incidentId}; no duplicate Task was created`;
   } else if (dependencies.jira) {
+    const hasUncertainFingerprint = priorBySignal?.status === 'create-uncertain'
+      || (priorByFingerprint?.incidentId !== incidentId && priorByFingerprint?.status === 'create-uncertain');
     let similar: SimilarAgentTask[] = [];
     for (let attempt = 0;; attempt += 1) {
       similar = await dependencies.jira.searchSimilar({ fingerprint, title: investigation.proposedTitle });
       const indexed = similar.some((task) => task.labels.includes(incidentFingerprintLabel(fingerprint)));
-      if (priorBySignal?.status !== 'create-uncertain' || indexed || attempt === 3) break;
+      if (!hasUncertainFingerprint || indexed || attempt === 3) break;
       await (dependencies.sleep ?? defaultSleep)(500 * 2 ** attempt);
     }
 
     const fingerprintMatch = similar.find((task) => task.labels.includes(incidentFingerprintLabel(fingerprint)));
-    if (priorBySignal?.status === 'create-uncertain' && !fingerprintMatch) {
+    if (hasUncertainFingerprint && !fingerprintMatch) {
       throw new Error(`Jira has not indexed the uncertain incident bug proposal for ${investigation.proposedTitle}; retrying later avoids a duplicate Task`);
     }
     const titleMatch = similar.find((task) => matchesIncidentTitle(task.title, investigation.proposedTitle, signal));

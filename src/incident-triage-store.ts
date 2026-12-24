@@ -23,6 +23,7 @@ export interface IncidentTriageStore {
   findLatestByFingerprint(projectKey: string, fingerprint: string): Promise<IncidentTriageRecord | null>;
   save(record: IncidentTriageSaveInput): Promise<IncidentTriageRecord>;
   list(filter?: IncidentTriageListFilter): Promise<IncidentTriageRecord[]>;
+  withFingerprintLock?<T>(projectKey: string, fingerprint: string, run: () => Promise<T>): Promise<T>;
 }
 
 function copy<T>(value: T): T {
@@ -31,7 +32,23 @@ function copy<T>(value: T): T {
 
 export function inMemoryIncidentTriageStore(): IncidentTriageStore {
   const records = new Map<string, IncidentTriageRecord>();
+  const locks = new Map<string, Promise<void>>();
   return {
+    async withFingerprintLock<T>(projectKey: string, fingerprint: string, run: () => Promise<T>): Promise<T> {
+      const key = `${projectKey}:${fingerprint}`;
+      const previous = locks.get(key) ?? Promise.resolve();
+      let release!: () => void;
+      const current = new Promise<void>((resolve) => { release = resolve; });
+      const chained = previous.then(() => current);
+      locks.set(key, chained);
+      await previous;
+      try {
+        return await run();
+      } finally {
+        release();
+        if (locks.get(key) === chained) locks.delete(key);
+      }
+    },
     async read(incidentId) {
       const found = records.get(incidentId);
       return found ? copy(found) : null;
@@ -141,8 +158,27 @@ function rowToRecord(row: IncidentTriageRow): IncidentTriageRecord {
 
 export function pgIncidentTriageStore(pool: {
   query<T = unknown>(text: string, values?: unknown[]): Promise<{ rows: T[] }>;
+  connect?: () => Promise<{
+    query<T = unknown>(text: string, values?: unknown[]): Promise<{ rows: T[] }>;
+    release(): void;
+  }>;
 }): IncidentTriageStore {
   return {
+    async withFingerprintLock<T>(projectKey: string, fingerprint: string, run: () => Promise<T>): Promise<T> {
+      if (!pool.connect) return run();
+      const client = await pool.connect();
+      const lockKey = `incident-triage:${projectKey}:${fingerprint}`;
+      try {
+        await client.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [lockKey]);
+        return await run();
+      } finally {
+        try {
+          await client.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [lockKey]);
+        } finally {
+          client.release();
+        }
+      }
+    },
     async read(incidentId) {
       const { rows } = await pool.query<IncidentTriageRow>(
         `SELECT ${incidentColumns} FROM incident_triage_runs WHERE incident_id = $1`,

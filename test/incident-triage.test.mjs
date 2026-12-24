@@ -391,6 +391,60 @@ test('triageIncident recovers from uncertain Jira create without creating a dupl
   assert.equal(recovered.status, 'proposed');
   assert.equal(recovered.proposalStatus, 'created');
   assert.equal(recovered.proposedTaskKey, 'DEMO-610');
+
+  // New signalId arriving while an earlier create-uncertain is still unindexed in Jira must NOT create a duplicate
+  const unindexedStore = inMemoryIncidentTriageStore();
+  let unindexedCreates = 0;
+  const unindexedJira = {
+    async searchSimilar() { return []; },
+    async createBugProposal() {
+      unindexedCreates += 1;
+      throw new UncertainIncidentJiraError('Jira timeout after write');
+    },
+    async ensureProposalState() {
+      return { status: 'Awaiting Human', labels: ['bug', 'disengaged'] };
+    },
+  };
+  await assert.rejects(
+    triageIncident(sampleSignal({ signalId: 'sig-uncertain-a', urgent: false, severity: 'low' }), {
+      store: unindexedStore,
+      jira: unindexedJira,
+      sleep: async () => {},
+    }),
+    UncertainIncidentJiraError,
+  );
+  await assert.rejects(
+    triageIncident(sampleSignal({ signalId: 'sig-uncertain-b', urgent: false, severity: 'low' }), {
+      store: unindexedStore,
+      jira: unindexedJira,
+      sleep: async () => {},
+    }),
+    /not indexed/i,
+  );
+  assert.equal(unindexedCreates, 1);
+
+  // Overlapping concurrent alert burst with the same fingerprint creates only one Jira Task
+  const burstStore = inMemoryIncidentTriageStore();
+  let burstCreates = 0;
+  const burstJira = {
+    async searchSimilar() { return []; },
+    async createBugProposal() {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      burstCreates += 1;
+      return { key: `DEMO-${800 + burstCreates}`, url: `https://jira.example.test/browse/DEMO-${800 + burstCreates}` };
+    },
+    async ensureProposalState(key) {
+      return { status: 'Awaiting Human', labels: ['bug', 'disengaged'], url: `https://jira.example.test/browse/${key}` };
+    },
+  };
+  const [burstA, burstB] = await Promise.all([
+    triageIncident(sampleSignal({ signalId: 'sig-burst-1', urgent: false, severity: 'high' }), { store: burstStore, jira: burstJira }),
+    triageIncident(sampleSignal({ signalId: 'sig-burst-2', urgent: false, severity: 'high' }), { store: burstStore, jira: burstJira }),
+  ]);
+  assert.equal(burstCreates, 1);
+  assert.equal(burstA.proposedTaskKey, 'DEMO-801');
+  assert.equal(burstB.proposedTaskKey, 'DEMO-801');
+  assert.equal(burstB.status, 'duplicate');
 });
 
 test('Fastify API exercises HTTP Jira bug proposal, urgent n8n Slack delivery, and 403 Ops-triage write denial', async () => {

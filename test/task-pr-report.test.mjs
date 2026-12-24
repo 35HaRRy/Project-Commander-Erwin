@@ -692,6 +692,43 @@ test('buildRunReport handles cancelled Run, rejected Run, and step-5 implementat
   assert.equal(unmeasuredTokens.stepUsage.find((s) => s.stepNumber === 4).tokensMeasured, false);
   assert.equal(unmeasuredTokens.stepUsage.find((s) => s.stepNumber === 5).tokensMeasured, true);
   assert.equal(unmeasuredTokens.reconciliation.reconciled, true);
+
+  // Active PR approval rework stays in-progress until step 8 records a terminal outcome
+  const reworkInProgress = buildRunReport(makeSuccessfulRunEvidence({
+    jiraKey: 'GAMMA-5',
+    run: 1,
+    postMerge: null,
+    leadEvents: [
+      { stepNumber: 1, step: 'intake', outcome: 'started', occurredAt: '2026-12-20T10:00:00.000Z', durationMs: null, detail: 'Started' },
+      { stepNumber: 1, step: 'intake', outcome: 'succeeded', occurredAt: '2026-12-20T10:00:05.000Z', durationMs: 5_000, detail: 'Done' },
+      { stepNumber: 8, step: 'human-approval', outcome: 'started', occurredAt: '2026-12-20T10:15:00.000Z', durationMs: null, detail: 'Awaiting approval' },
+    ],
+    prApproval: {
+      status: 'rejected',
+      currentRound: 1,
+      approvedRevision: null,
+      approvedBy: null,
+      pullRequest: null,
+      rounds: [
+        {
+          round: 1,
+          revision: 'a'.repeat(40),
+          requestedAt: '2026-12-20T10:15:00.000Z',
+          status: 'rejected',
+          decision: { actor: 'U_SUP', action: 'reject', reason: 'Add edge case test', decidedAt: '2026-12-20T10:20:00.000Z' },
+        },
+      ],
+    },
+    humanDecisionRequests: [
+      { gate: 'pr-approval', revision: 'a'.repeat(40), decisionRound: 1, requestedAt: '2026-12-20T10:15:00.000Z' },
+    ],
+    humanDecisions: [
+      { gate: 'pr-approval', revision: 'a'.repeat(40), decisionRound: 1, actor: 'U_SUP', action: 'reject', reason: 'Add edge case test', decidedAt: '2026-12-20T10:20:00.000Z' },
+    ],
+  }));
+  assert.equal(reworkInProgress.taskStatistics.outcome, 'in-progress');
+  assert.equal(reworkInProgress.prReport.humanRejections.length, 1);
+  assert.equal(reworkInProgress.prReport.rework.humanRejectionRounds, 1);
 });
 
 test('registerTaskPrReportApi exposes Run, Task, and cross-project endpoints and rejects token fields on skill invocations', async () => {

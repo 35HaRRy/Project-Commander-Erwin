@@ -670,7 +670,10 @@ function determineOutcome(
     return { outcome: 'cancelled', failureCategory: 'cancelled' };
   }
   const rejectedEvent = terminalEvents.find((e) => e.outcome === 'rejected');
-  if (rejectedEvent || (humanRejections.length > 0 && evidence.prApproval?.status !== 'approved' && !terminalEvents.some((e) => e.outcome === 'failed'))) {
+  if (
+    rejectedEvent
+    || (dedupLeadEvents.length === 0 && humanRejections.length > 0 && evidence.prApproval?.status !== 'approved')
+  ) {
     return { outcome: 'rejected', failureCategory: 'human-rejection' };
   }
   const failedEvent = terminalEvents.find((e) => e.outcome === 'failed');

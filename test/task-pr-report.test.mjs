@@ -793,6 +793,23 @@ test('buildRunReport handles cancelled Run, rejected Run, and step-5 implementat
   }));
   assert.equal(failedDeploy.taskStatistics.outcome, 'failed');
   assert.equal(failedDeploy.prReport.leadTimeMs, 1_800_000);
+
+  // Budget refusal escalation uses the recorded step_number rather than hardcoding implement
+  const budgetRefused = buildRunReport(makeSuccessfulRunEvidence({
+    jiraKey: 'GAMMA-8',
+    run: 1,
+    postMerge: null,
+    leadEvents: [
+      { stepNumber: 7, step: 'independent-review', outcome: 'started', occurredAt: '2026-12-20T10:10:00.000Z', durationMs: null, detail: 'Started' },
+      { stepNumber: 7, step: 'independent-review', outcome: 'failed', occurredAt: '2026-12-20T10:12:00.000Z', durationMs: 120_000, detail: 'Budget ceiling reached' },
+    ],
+    budgetDecisions: [
+      { decisionId: 'dec-7', stepNumber: 7, action: 'refuse-increase', actor: 'U_SUP', reason: 'Too expensive', decidedAt: '2026-12-20T10:12:00.000Z' },
+    ],
+  }));
+  const budgetEsc = budgetRefused.prReport.escalations.find((e) => e.source === 'budget');
+  assert.equal(budgetEsc.step, 'independent-review');
+  assert.equal(budgetRefused.taskStatistics.failureCategory, 'budget');
 });
 
 test('registerTaskPrReportApi exposes Run, Task, and cross-project endpoints and rejects token fields on skill invocations', async () => {

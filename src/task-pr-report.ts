@@ -219,6 +219,7 @@ export interface HumanDecisionEvidence {
 
 export interface BudgetDecisionEvidence {
   decisionId: string;
+  stepNumber?: number | null;
   action: string;
   actor: string;
   reason: string | null;
@@ -908,7 +909,7 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
     if (item.action === 'refuse-increase') {
       escalations.push({
         source: 'budget',
-        step: 'implement',
+        step: item.stepNumber ? stepNameForNumber(item.stepNumber) : 'unknown',
         reason: 'budget-increase-refused',
         detail: item.reason ?? 'Supervisor refused budget increase',
         occurredAt: item.decidedAt,

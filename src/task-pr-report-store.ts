@@ -482,12 +482,13 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
         ),
         pool.query<{
           decision_id: string;
+          step_number: number | null;
           action: string;
           actor: string;
           reason: string | null;
           decided_at: Date | string;
         }>(
-          `SELECT decision_id, action, actor, reason, decided_at
+          `SELECT decision_id, step_number, action, actor, reason, decided_at
            FROM task_budget_decisions
            WHERE jira_key = $1 AND run = $2
            ORDER BY decided_at ASC`,
@@ -696,6 +697,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
 
       const budgetDecisions: BudgetDecisionEvidence[] = budgetDecRes.rows.map((r) => ({
         decisionId: r.decision_id,
+        stepNumber: r.step_number,
         action: r.action,
         actor: r.actor,
         reason: r.reason,

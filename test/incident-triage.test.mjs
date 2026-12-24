@@ -263,7 +263,7 @@ test('triageIncident avoids duplicate Jira proposals on redelivered signalId, re
   assert.equal(sameFingerprint.proposedTaskKey, 'DEMO-501');
   assert.equal(createCalls, 1);
 
-  // Fresh store where Jira already has a similar existing Task avoids creating a duplicate
+  // Fresh store where Jira already has a similar existing Task for the same environment avoids creating a duplicate
   let freshCreateCalls = 0;
   const similarResult = await triageIncident(sampleSignal({
     signalId: 'sig-similar-1',
@@ -276,7 +276,7 @@ test('triageIncident avoids duplicate Jira proposals on redelivered signalId, re
       async searchSimilar() {
         return [{
           key: 'DEMO-412',
-          title: '[Incident] checkout-api: DatabaseConnectionPoolExhausted',
+          title: '[Incident] checkout-api (production): DatabaseConnectionPoolExhausted',
           status: 'Awaiting Human',
           labels: ['bug', 'disengaged'],
           url: 'https://jira.example.test/browse/DEMO-412',
@@ -297,6 +297,40 @@ test('triageIncident avoids duplicate Jira proposals on redelivered signalId, re
   assert.equal(freshCreateCalls, 0);
   assert.equal(similarResult.status, 'duplicate');
   assert.equal(similarResult.proposalStatus, 'existing');
+  assert.equal(similarResult.proposedTaskKey, 'DEMO-412');
+
+  // A staging Jira Task must NOT suppress a production incident's proposal
+  let prodCreateCalls = 0;
+  const prodResult = await triageIncident(sampleSignal({
+    signalId: 'sig-prod-vs-staging',
+    environment: 'production',
+    urgent: false,
+    severity: 'high',
+  }), {
+    store: inMemoryIncidentTriageStore(),
+    supervisor: 'U0SUPERVISOR',
+    jira: {
+      async searchSimilar() {
+        return [{
+          key: 'DEMO-413',
+          title: '[Incident] checkout-api (staging): DatabaseConnectionPoolExhausted',
+          status: 'Awaiting Human',
+          labels: ['bug', 'disengaged'],
+          url: 'https://jira.example.test/browse/DEMO-413',
+        }];
+      },
+      async createBugProposal() {
+        prodCreateCalls += 1;
+        return { key: 'DEMO-414', url: 'https://jira.example.test/browse/DEMO-414' };
+      },
+      async ensureProposalState() {
+        return { status: 'Awaiting Human', labels: ['bug', 'disengaged'], url: 'https://jira.example.test/browse/DEMO-414' };
+      },
+    },
+  });
+  assert.equal(prodCreateCalls, 1);
+  assert.equal(prodResult.status, 'proposed');
+  assert.equal(prodResult.proposedTaskKey, 'DEMO-414');
   assert.equal(similarResult.proposedTaskKey, 'DEMO-412');
   assert.equal(similarResult.urgentSlackNotifiedAt, null);
 });

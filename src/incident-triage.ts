@@ -271,6 +271,27 @@ export function createOpsTriageToolbox(options: {
   };
 }
 
+function normalizeTitleSegment(value: string): string {
+  return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function defaultProposedTitle(signal: Pick<LiveErrorSignal, 'service' | 'environment' | 'errorType'>): string {
+  return `[Incident] ${signal.service} (${signal.environment}): ${signal.errorType}`;
+}
+
+function matchesIncidentTitle(
+  candidateTitle: string,
+  proposedTitle: string,
+  signal: Pick<LiveErrorSignal, 'service' | 'environment' | 'errorType'>,
+): boolean {
+  if (!similarTitle(candidateTitle, proposedTitle)) return false;
+  const normalizedCandidate = ` ${normalizeTitleSegment(candidateTitle)} `;
+  const requiredSegments = [signal.service, signal.environment, signal.errorType]
+    .map(normalizeTitleSegment)
+    .filter((segment) => segment.length > 0);
+  return requiredSegments.every((segment) => normalizedCandidate.includes(` ${segment} `));
+}
+
 async function defaultInvestigate(
   signal: LiveErrorSignal,
   toolbox: OpsTriageToolbox,
@@ -296,7 +317,7 @@ async function defaultInvestigate(
   return {
     rootCauseSummary,
     evidence,
-    proposedTitle: `[Incident] ${signal.service}: ${signal.errorType}`,
+    proposedTitle: defaultProposedTitle(signal),
   };
 }
 
@@ -334,7 +355,7 @@ export async function triageIncident(
     ? {
         rootCauseSummary: priorBySignal.rootCauseSummary,
         evidence: priorBySignal.evidence,
-        proposedTitle: `[Incident] ${signal.service}: ${signal.errorType}`,
+        proposedTitle: defaultProposedTitle(signal),
       }
     : await (dependencies.investigate ?? defaultInvestigate)(signal, toolbox);
 
@@ -380,7 +401,7 @@ export async function triageIncident(
     if (priorBySignal?.status === 'create-uncertain' && !fingerprintMatch) {
       throw new Error(`Jira has not indexed the uncertain incident bug proposal for ${investigation.proposedTitle}; retrying later avoids a duplicate Task`);
     }
-    const titleMatch = similar.find((task) => similarTitle(task.title, investigation.proposedTitle));
+    const titleMatch = similar.find((task) => matchesIncidentTitle(task.title, investigation.proposedTitle, signal));
 
     if (!fingerprintMatch && titleMatch) {
       status = 'duplicate';

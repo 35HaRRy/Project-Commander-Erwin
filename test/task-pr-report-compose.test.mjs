@@ -191,6 +191,11 @@ test('Task and PR outcome reporting API reconciles successful Run, failed Run, a
     );
 
     -- 3. Reopened Task (${reopenedKey} Run 1 failed + Run 2 merged)
+    INSERT INTO task_scheduler_events (jira_key, run, event, detail)
+    VALUES
+      (${sqlLiteral(reopenedKey)}, NULL, 'jira-blocker-updated', ${sqlJson({ jiraKey: reopenedKey, status: 'ready', occurredAt: '2026-12-22T08:50:00.000Z' })}),
+      (${sqlLiteral(reopenedKey)}, NULL, 'jira-blocker-updated', ${sqlJson({ jiraKey: reopenedKey, status: 'ready', occurredAt: '2026-12-22T09:50:00.000Z' })});
+
     INSERT INTO lead_events (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
     VALUES
       (${sqlLiteral(reopenedKey)}, 1, ${sqlLiteral(`lead/${reopenedKey}/1`)}, ${sqlLiteral(execReopen1)}, 5, 'implement', 'started', '2026-12-22T09:00:00.000Z', NULL, false, 'Started'),
@@ -298,6 +303,7 @@ test('Task and PR outcome reporting API reconciles successful Run, failed Run, a
   assert.equal(reopenedRes.body.latestOutcome, 'merged');
   assert.equal(reopenedRes.body.totals.tokens.totalTokens, 42_000); // 10k + 32k
   assert.equal(reopenedRes.body.totals.costMicros, 450_000); // 100k + 350k
+  assert.equal(reopenedRes.body.runs[1].prReport.leadTimeMs, 1_200_000); // 10:10:00 - 09:50:00 (does NOT inherit Run 1's 08:50 Ready)
   assert.equal(reopenedRes.body.reconciliation.reconciled, true);
 
   // Verify cross-project report for Project A

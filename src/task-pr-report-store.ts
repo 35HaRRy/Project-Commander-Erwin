@@ -748,6 +748,16 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
 
       let readyAt: string | null = null;
       if (intakeStartedAt) {
+        const priorRunEnd = key.run > 1
+          ? await pool.query<{ last_at: Date | string | null }>(
+              `SELECT MAX(occurred_at) AS last_at
+               FROM lead_events_with_archive
+               WHERE jira_key = $1 AND run < $2`,
+              [key.jiraKey, key.run],
+            )
+          : null;
+        const lowerBound = priorRunEnd?.rows[0]?.last_at ? iso(priorRunEnd.rows[0].last_at) : null;
+
         const transitionedReady = await pool.query<{ ready_at: string }>(
           `SELECT detail->>'occurredAt' AS ready_at
            FROM task_scheduler_events
@@ -756,9 +766,10 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
              AND detail->>'status' = 'ready'
              AND detail->>'transitionedTo' = 'ready'
              AND (detail->>'occurredAt')::timestamptz <= $2::timestamptz
+             AND ($3::timestamptz IS NULL OR (detail->>'occurredAt')::timestamptz > $3::timestamptz)
            ORDER BY (detail->>'occurredAt')::timestamptz DESC
            LIMIT 1`,
-          [key.jiraKey, intakeStartedAt],
+          [key.jiraKey, intakeStartedAt, lowerBound],
         );
         if (transitionedReady.rows[0]?.ready_at) {
           readyAt = new Date(transitionedReady.rows[0].ready_at).toISOString();
@@ -770,9 +781,10 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
                AND detail->>'jiraKey' = $1
                AND detail->>'status' = 'ready'
                AND (detail->>'occurredAt')::timestamptz <= $2::timestamptz
+               AND ($3::timestamptz IS NULL OR (detail->>'occurredAt')::timestamptz > $3::timestamptz)
              ORDER BY (detail->>'occurredAt')::timestamptz ASC
              LIMIT 1`,
-            [key.jiraKey, intakeStartedAt],
+            [key.jiraKey, intakeStartedAt, lowerBound],
           );
           if (observedReady.rows[0]?.ready_at) {
             readyAt = new Date(observedReady.rows[0].ready_at).toISOString();

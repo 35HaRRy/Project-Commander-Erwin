@@ -46,6 +46,7 @@ import { stuckWorkConfigFromEnv } from './stuck-work';
 import { registerStuckWorkApi } from './stuck-work-api';
 import { createStuckWorkSlackNotifier, pollTemporalStuckWork } from './stuck-work-monitor';
 import { pgStuckWorkStore, pgStuckWorkWaitLookup } from './stuck-work-store';
+import { registerRoleScorecardApi } from './role-scorecard-api';
 import { registerTaskPrReportApi } from './task-pr-report-api';
 import type { jiraLead, lead } from './workflows';
 
@@ -273,6 +274,7 @@ async function main() {
   }, stuckWorkConfig.checkIntervalMs);
   app.addHook('onClose', async () => clearInterval(stuckWorkTimer));
   await app.register(registerTaskPrReportApi, { pool });
+  await app.register(registerRoleScorecardApi, { pool });
 
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);

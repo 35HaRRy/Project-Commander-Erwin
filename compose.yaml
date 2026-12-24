@@ -41,6 +41,7 @@ services:
       - ./db/033-incident-triage.sql:/docker-entrypoint-initdb.d/033-incident-triage.sql:ro
       - ./db/034-stuck-work.sql:/docker-entrypoint-initdb.d/034-stuck-work.sql:ro
       - ./db/035-task-pr-reports.sql:/docker-entrypoint-initdb.d/035-task-pr-reports.sql:ro
+      - ./db/036-role-scorecards.sql:/docker-entrypoint-initdb.d/036-role-scorecards.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s

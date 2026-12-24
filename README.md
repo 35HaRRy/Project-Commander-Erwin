@@ -45,6 +45,7 @@ Development follows a vertical-slice principle: **start with a single task, end-
 - [Subagent child execution](docs/subagent-execution.md) — Temporal child workflow scheduling, independent retries, write serialization, risky subtask review and parent-budget evidence.
 - [CI verification loop](docs/verification-loop.md) — stale-result filtering, transient retries, same-Run correction handoffs, effort escalation and three-round Blocked evidence.
 - [Resolve agent assignments](docs/agent-assignments.md) — executable decision-table assignments, project inheritance, verified PR approval, Run pinning and pinned agent execution.
+- [Monthly role scorecards](docs/role-scorecards.md) — cost and quality by role, Tier and model, Stage 1 agreement, and human-approved routing proposals.
 - [Project Brief](docs/PC%20Erwin.md) — full scope, architecture, task lifecycle, roles, routing, budget, memory, and operations.
 - [Architecture Decision Records (ADRs)](docs/architecture/) — rationale behind key system design decisions.
 - [Detailed Roadmap (TR)](docs/02-pc-erwin-yol-haritasi.md) — phase-by-phase breakdown, exit criteria, and estimated timeline.

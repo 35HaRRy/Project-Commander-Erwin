@@ -182,6 +182,12 @@ function catalogEntry(model: string): ModelCatalogEntry | undefined {
   return modelCatalog.find((entry) => entry.model === model);
 }
 
+export function catalogModel(model: string): { model: string; tier: ModelTier; provider: string } | undefined {
+  const entry = catalogEntry(model)
+    ?? modelCatalog.find((candidate) => candidate.provider === 'anthropic' && modelMentionedIn(model, candidate.model));
+  return entry && { model: entry.model, tier: entry.tier, provider: entry.provider };
+}
+
 export function modelProviderFor(assignment: RoleAssignment): string {
   return catalogEntry(assignment.model)?.provider ?? agentModelProviders[assignment.agent];
 }

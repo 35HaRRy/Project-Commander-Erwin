@@ -69,9 +69,12 @@ function runEvidence(jiraKey, options = {}) {
   };
 }
 
-function record(evidence, pins = []) {
+function record(evidence, pins = [], executedRoles = []) {
+  const measured = evidence.budgetReservations[0]?.actualCostMicros;
   return {
     report: buildRunReport(evidence),
+    executedRoles,
+    measuredCosts: measured === undefined ? [] : [{ role: 'implementer', costMicros: measured }],
     sessions: evidence.routingSessions,
     pins,
     simulated: evidence.leadEvents.every((event) => event.simulated),
@@ -138,9 +141,10 @@ test('scorecard compares cost per merged PR, first-pass CI, rework, severity and
   assert.equal(result.totals.mergedPullRequests, 3);
 });
 
-test('a Run counts only in the month it merged or ended, and simulated or unfinished Runs are excluded', () => {
+test('a Run counts only in the month it ended, and simulated or unfinished Runs are excluded', () => {
   const result = scorecard([
-    record(runEvidence('A-1', { mergedAt: '2026-11-30T23:59:59.000Z', finishedAt: '2026-12-01T00:10:00.000Z' })),
+    record(runEvidence('A-1')),
+    record(runEvidence('A-5', { mergedAt: '2026-11-30T23:59:59.000Z', finishedAt: '2026-12-01T00:10:00.000Z' })),
     record(runEvidence('A-2', { finishedAt: '2026-12-01T00:00:00.000Z' })),
     record(runEvidence('A-3', { simulated: true })),
     record(runEvidence('A-4', { mergedAt: null, closeOutcome: 'started' })),
@@ -158,6 +162,26 @@ test('unmeasured cost and CI are null instead of appearing free or perfect', () 
   assert.equal(sonnet.firstPassCi.rate, null);
 });
 
+test('a merged Run still waiting to close counts later, in the month it ends', () => {
+  const waiting = runEvidence('A-1', { mergedAt: '2026-11-30T10:00:00.000Z', finishedAt: '2026-11-30T11:00:00.000Z', closeOutcome: 'started' });
+  assert.deepEqual(scorecard([record(waiting)]).runs, []);
+  const closed = runEvidence('A-1', { mergedAt: '2026-11-30T10:00:00.000Z', finishedAt: '2026-12-02T11:00:00.000Z' });
+  assert.deepEqual(scorecard([record(closed)]).runs, []);
+  assert.deepEqual(buildRoleScorecard('2026-12', [record(closed)]).runs, ['A-1#1']);
+});
+
+test('settled budget estimates are not measured cost', () => {
+  const estimated = { ...record(runEvidence('A-1', { costMicros: 100 })), measuredCosts: [] };
+  const sonnet = row(scorecard([estimated]), 'implementer', 'Sonnet');
+  assert.equal(sonnet.costMeasuredRuns, 0);
+  assert.equal(sonnet.costPerMergedPrMicros, null);
+});
+
+test('a pinned role that no model executed is not credited to the pinned model', () => {
+  const evidence = runEvidence('A-1', { sessions: [] });
+  assert.deepEqual(scorecard([record(evidence, [{ role: 'implementer', model: 'Opus' }])]).rows, []);
+});
+
 test('an escalated Run stays attributed to the Tier and model that started the role', () => {
   const session = (sessionId, attemptNumber, tier, model) => ({
     sessionId, jiraKey: 'A-1', run: 1, stepNumber: 5, role: 'implementer', attemptNumber, round: attemptNumber,
@@ -173,7 +197,7 @@ test('an escalated Run stays attributed to the Tier and model that started the r
 
 test('the pinned model is used when a role has no routing session', () => {
   const evidence = runEvidence('A-1', { sessions: [] });
-  const result = scorecard([record(evidence, [{ role: 'implementer', model: 'Opus' }, { role: 'reviewer', model: 'gpt-5.1-codex' }])]);
+  const result = scorecard([record(evidence, [{ role: 'implementer', model: 'Opus' }, { role: 'reviewer', model: 'gpt-5.1-codex' }], ['implementer'])]);
   assert.equal(row(result, 'implementer', 'Opus').tier, 'top');
   assert.equal(result.rows.some((item) => item.role === 'reviewer'), false);
 });
@@ -197,6 +221,18 @@ test('too little evidence, any quality regression, or a small saving keeps the c
   for (const regression of [{ ciPassed: false }, { findings: ['major'] }, { escalated: true }, { costMicros: 950 }]) {
     assert.equal(implementerReview([...sonnet, ...haiku(5, regression)]).status, 'keep-current', JSON.stringify(regression));
   }
+});
+
+test('a cheaper model that needs more model escalations is not recommended', () => {
+  const session = (attemptNumber, tier, model) => ({
+    sessionId: `s${attemptNumber}`, stepNumber: 5, role: 'implementer', attemptNumber, round: 1,
+    tier, effort: 'medium', model, provider: 'anthropic', status: 'completed',
+  });
+  const review = implementerReview([
+    ...runs('S', 5, { costMicros: 1000 }),
+    ...runs('H', 5, { costMicros: 400, sessions: [session(1, 'cheap', 'Haiku'), session(2, 'mid', 'Sonnet')] }),
+  ]);
+  assert.equal(review.status, 'keep-current');
 });
 
 test('a material first-pass CI improvement at comparable cost is recommended', () => {

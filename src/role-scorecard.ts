@@ -27,6 +27,8 @@ export interface ScorecardRunRecord {
   report: RunReport;
   sessions: readonly RoutingSessionEvidence[];
   pins: readonly { role: AssignmentRole; model: string }[];
+  executedRoles: readonly AssignmentRole[];
+  measuredCosts: readonly { role: ScorecardRow['role']; costMicros: number }[];
   simulated: boolean;
 }
 
@@ -101,8 +103,10 @@ export function previousMonth(at: Date): string {
 }
 
 function finishedAt(report: RunReport): string | null {
-  return report.prReport.pullRequest?.mergedAt
-    ?? (report.taskStatistics.outcome === 'in-progress' ? null : report.taskStatistics.end);
+  const terminal = report.prReport.timePerStep
+    .filter((step) => step.endedAt && (step.step === 'close' || ['failed', 'cancelled', 'rejected'].includes(step.outcome)))
+    .map((step) => step.endedAt as string);
+  return terminal.sort((left, right) => Date.parse(left) - Date.parse(right))[0] ?? null;
 }
 
 function compareSessions(left: RoutingSessionEvidence, right: RoutingSessionEvidence): number {
@@ -120,25 +124,20 @@ interface RoleAttribution {
 }
 
 function attributeRoles(record: ScorecardRunRecord): RoleAttribution[] {
-  const usage = record.report.stepUsage.filter((step) => step.role !== 'orchestrator');
-  const roles = new Set([...usage.map((step) => step.role), ...record.sessions.map((session) => session.role)]);
+  const roles = new Set<ScorecardRow['role']>([...record.sessions.map((session) => session.role), ...record.executedRoles]);
   return [...roles].flatMap((role) => {
-    if (role === 'orchestrator') return [];
-    const steps = usage.filter((step) => step.role === role);
     const sessions = record.sessions.filter((session) => session.role === role).sort(compareSessions);
-    const pin = record.pins.find((candidate) => candidate.role === role);
-    const costed = steps.filter((step) => step.usageSource !== 'none');
-    const rawModel = sessions[0]?.model ?? pin?.model ?? costed[0]?.model;
-    if (!rawModel) return [];
-    const known = catalogModel(rawModel);
-    const costMicros = costed.reduce((total, step) => total + step.costMicros, 0);
+    const model = sessions[0]?.model ?? record.pins.find((pin) => pin.role === role)?.model;
+    if (!model) return [];
+    const known = catalogModel(model);
+    const costs = record.measuredCosts.filter((cost) => cost.role === role);
     return [{
       role,
-      tier: sessions[0]?.tier ?? known?.tier ?? costed[0]?.tier ?? 'unknown',
-      model: known?.model ?? rawModel,
-      provider: known?.provider ?? sessions[0]?.provider ?? costed[0]?.provider ?? 'unknown',
-      costMicros,
-      costMeasured: costed.length > 0,
+      tier: sessions[0]?.tier ?? known?.tier ?? 'unknown',
+      model: known?.model ?? model,
+      provider: known?.provider ?? sessions[0]?.provider ?? 'unknown',
+      costMicros: costs.reduce((total, cost) => total + cost.costMicros, 0),
+      costMeasured: costs.length > 0,
       escalated: new Set(sessions.map((session) => `${session.tier}|${session.model}`)).size > 1,
     }];
   });
@@ -242,6 +241,7 @@ function improvement(current: ComparableRow, candidate: ComparableRow): string |
   if (candidate.ciRate < current.ciRate
     || candidate.row.rework.averagePerRun > current.row.rework.averagePerRun
     || candidate.row.escalations.averagePerRun > current.row.escalations.averagePerRun
+    || candidate.row.modelEscalations / candidate.row.runCount > current.row.modelEscalations / current.row.runCount
     || severeFindingsPerRun(candidate.row) > severeFindingsPerRun(current.row)) return null;
   if (candidate.cost < current.cost && candidate.cost <= current.cost * (1 - routingReviewPolicy.minimumCostReduction)) {
     return 'Cost per merged PR is at least 10% lower without a quality regression.';

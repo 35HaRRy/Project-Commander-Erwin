@@ -121,6 +121,18 @@ export function pgRoleScorecardStore(pool: Pool) {
       return rows;
     },
 
+    async readExecutedRoles(run: RunKey): Promise<AssignmentRole[]> {
+      const { rows } = await pool.query<{ role: AssignmentRole }>(
+        `SELECT 'planner' AS role FROM task_plans WHERE jira_key = $1 AND run = $2 AND planner_mode = 'acp'
+         UNION ALL
+         SELECT 'implementer' FROM implementation_runs WHERE jira_key = $1 AND run = $2 AND mode = 'native'
+         UNION ALL
+         SELECT 'reviewer' FROM independent_review_runs WHERE jira_key = $1 AND run = $2 AND mode = 'native'`,
+        [run.jiraKey, run.run],
+      );
+      return rows.map((row) => row.role);
+    },
+
     async listComparisons(month: string): Promise<DecisionComparison[]> {
       const { start, end } = monthPeriod(month);
       const { rows } = await pool.query<DecisionComparison>(

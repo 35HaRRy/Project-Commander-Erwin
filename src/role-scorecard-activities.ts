@@ -16,10 +16,25 @@ import {
   type RoutingProposalInput,
   type StoredRoleScorecard,
 } from './role-scorecard-store';
-import { buildRunReport } from './task-pr-report';
+import { buildRunReport, type RunEvidenceInput, type RunReport } from './task-pr-report';
 import { pgTaskPrReportStore } from './task-pr-report-store';
 
 export const MONTHLY_ROLE_SCORECARD_SCHEDULE_ID = 'pc-erwin-role-scorecard-monthly';
+
+// Step settlement also records configured estimates, so only settlements with reported tokens count as measured.
+function measuredCosts(evidence: RunEvidenceInput, report: RunReport): ScorecardRunRecord['measuredCosts'] {
+  const costs = report.stepUsage.flatMap((step) => {
+    const reported = evidence.budgetReservations.some((item) => item.stepNumber === step.stepNumber
+      && item.status === 'settled' && ((item.inputTokens ?? 0) > 0 || (item.outputTokens ?? 0) > 0));
+    return reported && step.role !== 'orchestrator' ? [{ role: step.role, costMicros: step.costMicros }] : [];
+  });
+  const usage = evidence.implementation?.modelUsage as { status?: string; costUsd?: number; currency?: string } | null | undefined;
+  if (!costs.some((cost) => cost.role === 'implementer')
+    && usage?.status === 'recorded' && usage.currency === 'USD' && typeof usage.costUsd === 'number' && usage.costUsd > 0) {
+    costs.push({ role: 'implementer', costMicros: Math.round(usage.costUsd * 1_000_000) });
+  }
+  return costs;
+}
 
 export function createRoleScorecardActivities({ evidencePool, writerPool }: { evidencePool: Pool; writerPool: Pool }) {
   const evidenceStore = pgRoleScorecardStore(evidencePool);
@@ -30,10 +45,15 @@ export function createRoleScorecardActivities({ evidencePool, writerPool }: { ev
   async function collectRuns(month: string): Promise<ScorecardRunRecord[]> {
     const records: ScorecardRunRecord[] = [];
     for (const key of await evidenceStore.listRunKeys(month)) {
-      const [evidence, pins] = await Promise.all([reports.readRunEvidence(key), evidenceStore.readRunPins(key)]);
+      const [evidence, pins, executedRoles] = await Promise.all([
+        reports.readRunEvidence(key), evidenceStore.readRunPins(key), evidenceStore.readExecutedRoles(key),
+      ]);
       if (!evidence) continue;
+      const report = buildRunReport(evidence);
       records.push({
-        report: buildRunReport(evidence),
+        report,
+        executedRoles,
+        measuredCosts: measuredCosts(evidence, report),
         sessions: evidence.routingSessions,
         pins,
         simulated: evidence.leadEvents.every((event) => event.simulated === true),

@@ -288,10 +288,11 @@ async function defaultInvestigate(
     ...(signal.sourceUrl ? { url: signal.sourceUrl } : {}),
     observedAt: signal.occurredAt,
   };
-  const evidence = [alertEvidence, ...logs, ...metrics, ...deploys, ...health];
-  const deployRevision = signal.metadata?.deployRevision;
-  const revisionNote = deployRevision ? ` following deploy ${deployRevision}` : '';
-  const rootCauseSummary = `Read-only Ops-triage investigation of ${signal.service} (${signal.environment}) identified ${signal.errorType}${revisionNote}: ${signal.message.trim().slice(0, 600)}`;
+  const telemetryEvidence = [...logs, ...metrics, ...deploys, ...health];
+  const evidence = [alertEvidence, ...telemetryEvidence];
+  const rootCauseSummary = telemetryEvidence.length > 0
+    ? `Read-only Ops-triage investigation of ${signal.service} (${signal.environment}) corroborated ${signal.errorType} with ${telemetryEvidence.length} telemetry signal(s): ${telemetryEvidence.slice(0, 3).map((item) => `[${item.kind}] ${item.summary.trim().slice(0, 160)}`).join('; ')}`
+    : `Preliminary alert-only Ops-triage summary for ${signal.service} (${signal.environment}) on ${signal.errorType} (no corroborating telemetry evidence returned from read-only checks): ${signal.message.trim().slice(0, 400)}`;
   return {
     rootCauseSummary,
     evidence,

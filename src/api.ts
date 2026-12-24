@@ -41,6 +41,7 @@ import { pgDeploymentStore } from './deployment-store';
 import { registerDeploymentApi } from './deployment-api';
 import { registerRetroMemoryApi } from './retro-memory-api';
 import { registerMemoryConsolidationApi } from './memory-consolidation-api';
+import { registerIncidentTriageApi } from './incident-triage-api';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -231,6 +232,7 @@ async function main() {
   await app.register(registerDeploymentApi, { store: pgDeploymentStore(pool) });
   await app.register(registerRetroMemoryApi, { pool });
   await app.register(registerMemoryConsolidationApi, { pool });
+  await app.register(registerIncidentTriageApi, { pool });
 
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
@@ -377,6 +379,7 @@ async function main() {
       pool.query('SELECT 1 FROM memory_consolidation_pr_batches LIMIT 0'),
       pool.query('SELECT 1 FROM memory_consolidation_conflicts LIMIT 0'),
       pool.query('SELECT 1 FROM run_memory_context_pins LIMIT 0'),
+      pool.query('SELECT 1 FROM incident_triage_runs LIMIT 0'),
       pool.query('SELECT 1 FROM human_decision_requests LIMIT 0'),
       pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
       pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),

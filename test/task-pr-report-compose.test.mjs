@@ -74,6 +74,12 @@ test('Task and PR outcome reporting API reconciles successful Run, failed Run, a
       (${sqlLiteral(taskReopenAcct)}, 'task', ${sqlLiteral(projAAcct)}, 10000000, 10000000);
 
     -- 1. Successful Run (${successKey} Run 1)
+    INSERT INTO task_scheduler_events (jira_key, run, event, detail)
+    VALUES (
+      ${sqlLiteral(successKey)}, 1, 'jira-blocker-updated',
+      ${sqlJson({ jiraKey: successKey, status: 'ready', transitionedTo: 'ready', occurredAt: '2026-12-20T09:55:00.000Z' })}
+    );
+
     INSERT INTO jira_runs (jira_key, run, execution_id, admitted_at)
     VALUES (${sqlLiteral(successKey)}, 1, ${sqlLiteral(execSuccess)}, '2026-12-20T10:00:00.000Z');
 
@@ -267,7 +273,7 @@ test('Task and PR outcome reporting API reconciles successful Run, failed Run, a
   assert.equal(successRes.body.taskStatistics.costMicros, 600_000);
   assert.equal(successRes.body.taskStatistics.memoryProposals, 1);
   assert.equal(successRes.body.prReport.humanWaitingTimeMs, 300_000); // 5 min, NOT double counted across human_decision_requests + pr_approval_runs
-  assert.equal(successRes.body.prReport.leadTimeMs, 1_500_000); // 10:25:00 - 10:00:00
+  assert.equal(successRes.body.prReport.leadTimeMs, 1_800_000); // 10:25:00 - 09:55:00 (includes Ready queue before admission)
   assert.equal(successRes.body.skillInvocations.length, 1);
   assert.equal(successRes.body.skillInvocations[0].invocationCount, 1);
   assert.equal('totalTokens' in successRes.body.skillInvocations[0], false);

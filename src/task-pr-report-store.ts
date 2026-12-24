@@ -739,12 +739,54 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
         occurredAt: iso(r.occurred_at),
       }));
 
+      const intakeStartedAt =
+        leadEvents.find((e) => e.step === 'intake' && e.outcome === 'started')?.occurredAt
+        ?? leadEvents[0]?.occurredAt
+        ?? (jiraRunRes.rows[0] ? iso(jiraRunRes.rows[0].admitted_at) : null);
+
+      let readyAt: string | null = null;
+      if (intakeStartedAt) {
+        const transitionedReady = await pool.query<{ ready_at: string }>(
+          `SELECT detail->>'occurredAt' AS ready_at
+           FROM task_scheduler_events
+           WHERE event = 'jira-blocker-updated'
+             AND detail->>'jiraKey' = $1
+             AND detail->>'status' = 'ready'
+             AND detail->>'transitionedTo' = 'ready'
+             AND (detail->>'occurredAt')::timestamptz <= $2::timestamptz
+           ORDER BY (detail->>'occurredAt')::timestamptz DESC
+           LIMIT 1`,
+          [key.jiraKey, intakeStartedAt],
+        );
+        if (transitionedReady.rows[0]?.ready_at) {
+          readyAt = new Date(transitionedReady.rows[0].ready_at).toISOString();
+        } else {
+          const observedReady = await pool.query<{ ready_at: string }>(
+            `SELECT detail->>'occurredAt' AS ready_at
+             FROM task_scheduler_events
+             WHERE event = 'jira-blocker-updated'
+               AND detail->>'jiraKey' = $1
+               AND detail->>'status' = 'ready'
+               AND (detail->>'occurredAt')::timestamptz <= $2::timestamptz
+             ORDER BY (detail->>'occurredAt')::timestamptz ASC
+             LIMIT 1`,
+            [key.jiraKey, intakeStartedAt],
+          );
+          if (observedReady.rows[0]?.ready_at) {
+            readyAt = new Date(observedReady.rows[0].ready_at).toISOString();
+          }
+        }
+      }
+      if (!readyAt && jiraRunRes.rows[0]) {
+        readyAt = iso(jiraRunRes.rows[0].admitted_at);
+      }
+
       return {
         jiraKey: key.jiraKey,
         run: key.run,
         workflowId,
         executionId,
-        readyAt: jiraRunRes.rows[0] ? iso(jiraRunRes.rows[0].admitted_at) : null,
+        readyAt,
         leadEvents,
         triageDecisions,
         budgetReservations,

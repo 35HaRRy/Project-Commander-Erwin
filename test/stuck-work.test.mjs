@@ -558,3 +558,103 @@ test('observationFromTemporalPendingActivity maps Temporal pending activity hear
   assert.equal(obs.lastHeartbeatAt, new Date(1060 * 1000).toISOString());
   assert.equal(obs.heartbeatTimedOut, true);
 });
+
+test('pollTemporalStuckWork detects stalled running workflows, skips deliberate waits, and recovers completed workflows', async () => {
+  const { defaultStuckWorkConfig } = require('../dist/stuck-work');
+  const { parseLeadWorkflowId, pollTemporalStuckWork } = require('../dist/stuck-work-monitor');
+
+  assert.deepEqual(parseLeadWorkflowId('lead/ERW-44/2'), { jiraKey: 'ERW-44', run: 2 });
+  assert.deepEqual(parseLeadWorkflowId('jira-lead/ERW-44/3'), { jiraKey: 'ERW-44', run: 3 });
+  assert.equal(parseLeadWorkflowId('maintenance/backup-1'), null);
+
+  const store = memoryStore();
+  const sent = [];
+  let clock = 10 * MINUTE;
+  let running = [
+    {
+      workflowId: 'lead/ERW-44/1',
+      runId: 'exec-44-poll-1',
+      pendingActivities: [{
+        activityId: 'act-1',
+        activityType: { name: 'implementNativeChange' },
+        lastStartedTime: { seconds: 0 },
+        lastHeartbeatTime: { seconds: 60 },
+      }],
+    },
+    {
+      workflowId: 'jira-lead/ERW-45/1',
+      runId: 'exec-45-poll-1',
+      pendingActivities: [{
+        activityId: 'act-2',
+        activityType: { name: 'awaitHumanDecision' },
+        lastStartedTime: { seconds: 0 },
+        lastHeartbeatTime: { seconds: 0 },
+      }],
+    },
+  ];
+  const closedStatuses = new Map();
+
+  const temporal = {
+    workflow: {
+      async *list() {
+        for (const item of running) {
+          yield { workflowId: item.workflowId, runId: item.runId };
+        }
+      },
+      getHandle(workflowId) {
+        return {
+          async describe() {
+            const active = running.find((item) => item.workflowId === workflowId);
+            if (active) {
+              return { status: { name: 'RUNNING' }, raw: { pendingActivities: active.pendingActivities } };
+            }
+            const statusName = closedStatuses.get(workflowId);
+            if (statusName) return { status: { name: statusName }, raw: { pendingActivities: [] } };
+            throw new Error('Workflow not found');
+          },
+        };
+      },
+    },
+  };
+
+  const first = await pollTemporalStuckWork({
+    temporal,
+    store,
+    config: defaultStuckWorkConfig,
+    supervisor: 'U123456',
+    notifier: { async notifyStuckWork(payload) { sent.push(payload); } },
+    now: () => clock,
+    lookupWaitKind: async ({ jiraKey }) => (
+      jiraKey === 'ERW-45'
+        ? { waitKind: 'awaiting-human', waitReason: 'Pending human decision gate (human-approval).' }
+        : { waitKind: 'none' }
+    ),
+  });
+
+  assert.equal(first.workflowsChecked, 2);
+  assert.equal(first.activitiesEvaluated, 2);
+  assert.equal(first.alertsSent, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].incident.jiraKey, 'ERW-44');
+
+  // Workflow completes -> next poll automatically recovers the incident
+  clock = 12 * MINUTE;
+  running = [];
+  closedStatuses.set('lead/ERW-44/1', 'COMPLETED');
+
+  const second = await pollTemporalStuckWork({
+    temporal,
+    store,
+    config: defaultStuckWorkConfig,
+    supervisor: 'U123456',
+    notifier: { async notifyStuckWork(payload) { sent.push(payload); } },
+    now: () => clock,
+    lookupWaitKind: async () => ({ waitKind: 'none' }),
+  });
+
+  assert.equal(second.recovered, 1);
+  assert.equal((await store.listActive()).length, 0);
+  const byRun = await store.listByRun({ jiraKey: 'ERW-44', run: 1 });
+  assert.equal(byRun[0].status, 'recovered');
+  assert.match(byRun[0].recoveryDetail, /COMPLETED/);
+});

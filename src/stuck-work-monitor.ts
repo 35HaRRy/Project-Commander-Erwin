@@ -264,3 +264,136 @@ export function observationFromTemporalPendingActivity(input: {
     heartbeatTimedOut,
   };
 }
+
+const leadWorkflowPattern = /^(?:jira-)?lead\/([A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9})\/([1-9][0-9]{0,9})$/;
+
+export function parseLeadWorkflowId(workflowId: string): { jiraKey: string; run: number } | null {
+  const match = leadWorkflowPattern.exec(workflowId);
+  if (!match) return null;
+  const run = Number(match[2]);
+  if (!Number.isSafeInteger(run) || run < 1 || run > 2_147_483_647) return null;
+  return { jiraKey: match[1], run };
+}
+
+export interface TemporalStuckWorkClient {
+  workflow: {
+    list(options?: { query?: string }): AsyncIterable<{ workflowId: string; runId: string }>;
+    getHandle(workflowId: string, runId?: string): {
+      describe(): Promise<{
+        status?: { name?: string };
+        raw?: { pendingActivities?: TemporalPendingActivityLike[] | null };
+      }>;
+    };
+  };
+}
+
+export type StuckWorkWaitLookup = (input: {
+  jiraKey: string;
+  run: number;
+  executionId: string;
+}) => Promise<{ waitKind: StuckWorkWaitKind; waitReason?: string }>;
+
+export interface StuckWorkPollSummary {
+  workflowsChecked: number;
+  activitiesEvaluated: number;
+  alertsSent: number;
+  recovered: number;
+}
+
+export async function pollTemporalStuckWork(options: {
+  temporal: TemporalStuckWorkClient;
+  store: StuckWorkStore;
+  config: StuckWorkConfig;
+  lookupWaitKind: StuckWorkWaitLookup;
+  supervisor?: string;
+  notifier?: StuckWorkNotifier;
+  now?: () => number;
+}): Promise<StuckWorkPollSummary> {
+  const now = options.now ?? Date.now;
+  const monitor = createStuckWorkMonitor({
+    store: options.store,
+    config: options.config,
+    supervisor: options.supervisor,
+    notifier: options.notifier,
+    now,
+  });
+
+  const runningWorkflows = new Set<string>();
+  const seenActivities = new Set<string>();
+  let workflowsChecked = 0;
+  let activitiesEvaluated = 0;
+  let alertsSent = 0;
+  let recovered = 0;
+
+  for await (const execution of options.temporal.workflow.list({ query: 'ExecutionStatus = "Running"' })) {
+    const parsed = parseLeadWorkflowId(execution.workflowId);
+    if (!parsed) continue;
+    workflowsChecked += 1;
+    runningWorkflows.add(execution.workflowId);
+
+    const description = await options.temporal.workflow.getHandle(execution.workflowId, execution.runId).describe();
+    const pendingActivities = description.raw?.pendingActivities ?? [];
+    if (pendingActivities.length === 0) continue;
+
+    const { waitKind, waitReason } = await options.lookupWaitKind({
+      jiraKey: parsed.jiraKey,
+      run: parsed.run,
+      executionId: execution.runId,
+    });
+
+    for (const pendingActivity of pendingActivities) {
+      const activityType = typeof pendingActivity.activityType === 'string'
+        ? pendingActivity.activityType
+        : pendingActivity.activityType?.name ?? 'unknown';
+      const observation = observationFromTemporalPendingActivity({
+        jiraKey: parsed.jiraKey,
+        run: parsed.run,
+        workflowId: execution.workflowId,
+        executionId: execution.runId,
+        step: activityType,
+        waitKind,
+        waitReason,
+        pendingActivity,
+      });
+      seenActivities.add(`${observation.workflowId}::${observation.activityId}`);
+      const result = await monitor.evaluateObservation(observation);
+      activitiesEvaluated += 1;
+      if (result.alertSent) alertsSent += 1;
+      if (result.action === 'recover') recovered += 1;
+    }
+  }
+
+  const activeIncidents = await options.store.listActive(200, 0);
+  const nowIso = new Date(now()).toISOString();
+  for (const incident of activeIncidents) {
+    if (!parseLeadWorkflowId(incident.workflowId)) continue;
+    if (seenActivities.has(`${incident.workflowId}::${incident.activityId}`)) continue;
+
+    if (runningWorkflows.has(incident.workflowId)) {
+      await options.store.markRecovered(
+        incident.incidentId,
+        nowIso,
+        `Activity ${incident.activityType} (${incident.activityId}) is no longer pending in running workflow.`,
+      );
+      recovered += 1;
+      continue;
+    }
+
+    try {
+      const description = await options.temporal.workflow.getHandle(incident.workflowId, incident.executionId).describe();
+      const statusName = description.status?.name ?? '';
+      if (statusName && statusName !== 'RUNNING') {
+        await options.store.markRecovered(
+          incident.incidentId,
+          nowIso,
+          `Workflow reached terminal status (${statusName}).`,
+        );
+        recovered += 1;
+      }
+    } catch {
+      // Workflow does not exist in Temporal (e.g. externally evaluated observation); leave incident untouched.
+    }
+  }
+
+  return { workflowsChecked, activitiesEvaluated, alertsSent, recovered };
+}

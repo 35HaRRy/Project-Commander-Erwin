@@ -6,7 +6,7 @@ import type {
   StuckWorkReason,
   StuckWorkStatus,
 } from './stuck-work';
-import type { StuckWorkStore } from './stuck-work-monitor';
+import type { StuckWorkStore, StuckWorkWaitLookup } from './stuck-work-monitor';
 
 interface IncidentRow {
   incident_id: string;
@@ -204,5 +204,54 @@ export function pgStuckWorkStore(pool: Pool): StuckWorkStore {
       );
       return rows.map(mapRow);
     },
+  };
+}
+
+export function pgStuckWorkWaitLookup(pool: Pool): StuckWorkWaitLookup {
+  return async ({ jiraKey, run, executionId }) => {
+    const humanWait = await pool.query<{ gate: string }>(
+      `SELECT request.gate
+       FROM human_decision_requests request
+       WHERE request.jira_key = $1
+         AND request.run = $2
+         AND request.execution_id::text = $3
+         AND NOT EXISTS (
+           SELECT 1
+           FROM human_decisions decision
+           WHERE decision.execution_id = request.execution_id
+             AND decision.gate = request.gate
+             AND decision.revision = request.revision
+             AND decision.decision_round = request.decision_round
+         )
+       ORDER BY request.requested_at DESC
+       LIMIT 1`,
+      [jiraKey, run, executionId],
+    );
+    if (humanWait.rows[0]) {
+      return {
+        waitKind: 'awaiting-human',
+        waitReason: `Pending human decision gate (${humanWait.rows[0].gate}).`,
+      };
+    }
+
+    const quotaWait = await pool.query<{ decision_status: string; requested_provider: string }>(
+      `SELECT decision_status, requested_provider
+       FROM provider_capacity_steps
+       WHERE jira_key = $1
+         AND run = $2
+         AND lifecycle_status IN ('running', 'blocked')
+         AND decision_status IN ('wait', 'paused-for-pace-decision', 'postponed-low-priority', 'stopped-by-pace-decision')
+       ORDER BY started_at DESC
+       LIMIT 1`,
+      [jiraKey, run],
+    );
+    if (quotaWait.rows[0]) {
+      return {
+        waitKind: 'waiting-quota',
+        waitReason: `Provider capacity ${quotaWait.rows[0].decision_status} (${quotaWait.rows[0].requested_provider}).`,
+      };
+    }
+
+    return { waitKind: 'none' };
   };
 }

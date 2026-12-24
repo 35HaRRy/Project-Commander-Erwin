@@ -44,8 +44,8 @@ import { registerMemoryConsolidationApi } from './memory-consolidation-api';
 import { registerIncidentTriageApi } from './incident-triage-api';
 import { stuckWorkConfigFromEnv } from './stuck-work';
 import { registerStuckWorkApi } from './stuck-work-api';
-import { createStuckWorkSlackNotifier } from './stuck-work-monitor';
-import { pgStuckWorkStore } from './stuck-work-store';
+import { createStuckWorkSlackNotifier, pollTemporalStuckWork } from './stuck-work-monitor';
+import { pgStuckWorkStore, pgStuckWorkWaitLookup } from './stuck-work-store';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -237,16 +237,37 @@ async function main() {
   await app.register(registerRetroMemoryApi, { pool });
   await app.register(registerMemoryConsolidationApi, { pool });
   await app.register(registerIncidentTriageApi, { pool });
+  const stuckWorkConfig = stuckWorkConfigFromEnv(process.env);
+  const stuckWorkStore = pgStuckWorkStore(pool);
+  const stuckWorkWaitLookup = pgStuckWorkWaitLookup(pool);
   const stuckWorkSupervisor = process.env.STUCK_WORK_SUPERVISOR_ID || process.env.SLACK_SUPERVISOR_ID;
   const stuckWorkNotifier = process.env.N8N_DECISION_URL && process.env.N8N_DECISION_TOKEN
     ? createStuckWorkSlackNotifier({ url: process.env.N8N_DECISION_URL, token: process.env.N8N_DECISION_TOKEN })
     : undefined;
   await app.register(registerStuckWorkApi, {
-    store: pgStuckWorkStore(pool),
-    config: stuckWorkConfigFromEnv(process.env),
+    store: stuckWorkStore,
+    config: stuckWorkConfig,
     supervisor: stuckWorkSupervisor,
     notifier: stuckWorkNotifier,
   });
+  let stuckWorkPollRunning = false;
+  const stuckWorkTimer = setInterval(() => {
+    if (stuckWorkPollRunning) return;
+    stuckWorkPollRunning = true;
+    void pollTemporalStuckWork({
+      temporal,
+      store: stuckWorkStore,
+      config: stuckWorkConfig,
+      lookupWaitKind: stuckWorkWaitLookup,
+      supervisor: stuckWorkSupervisor,
+      notifier: stuckWorkNotifier,
+    })
+      .catch((error: unknown) => {
+        app.log.error({ err: error }, 'Stuck-work Temporal poll failed');
+      })
+      .finally(() => { stuckWorkPollRunning = false; });
+  }, stuckWorkConfig.checkIntervalMs);
+  app.addHook('onClose', async () => clearInterval(stuckWorkTimer));
 
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
@@ -411,6 +432,7 @@ async function main() {
       pool.query('SELECT 1 FROM agent_assignment_versions LIMIT 0'),
       pool.query('SELECT 1 FROM agent_assignment_decision_options LIMIT 0'),
       pool.query('SELECT 1 FROM run_agent_assignment_pins LIMIT 0'),
+      pool.query('SELECT 1 FROM stuck_work_incidents LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
       ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
       ...(SLACK_SIGNING_SECRET ? [pool.query('SELECT 1 FROM human_decisions LIMIT 0')] : []),

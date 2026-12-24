@@ -1071,7 +1071,7 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
 
   let leadTimeMs: number | null = null;
   const mergedAt = evidence.postMerge?.mergeEvent?.mergedAt ?? null;
-  if (outcome === 'merged' && mergedAt) {
+  if (mergedAt) {
     const readyOrigin = evidence.readyAt ?? intakeStart;
     if (readyOrigin) {
       const diff = safeMs(mergedAt) - safeMs(readyOrigin);

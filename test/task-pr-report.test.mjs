@@ -768,6 +768,31 @@ test('buildRunReport handles cancelled Run, rejected Run, and step-5 implementat
   assert.equal(rereviewed.prReport.reviewerFindingsBySeverity.major, 1);
   assert.equal(rereviewed.prReport.reviewerFindingsBySeverity.note, 1);
   assert.equal(rereviewed.prReport.reviewerFindingsBySeverity.total, 2);
+
+  // Merged PR with failed post-merge deployment still reports leadTimeMs
+  const failedDeploy = buildRunReport(makeSuccessfulRunEvidence({
+    jiraKey: 'GAMMA-7',
+    run: 1,
+    readyAt: '2026-12-20T09:50:00.000Z',
+    postMerge: {
+      status: 'failed',
+      mergeEvent: {
+        repository: 'example/gamma',
+        mergedAt: '2026-12-20T10:20:00.000Z',
+        mergeCommitSha: '9'.repeat(40),
+        pullRequest: {
+          number: 77,
+          url: 'https://github.com/example/gamma/pull/77',
+          title: 'Deploy failed',
+          branch: 'erwin/gamma-7',
+          headSha: '8'.repeat(40),
+        },
+      },
+      metrics: { changedFiles: ['src/deploy.ts'], outcome: 'failed' },
+    },
+  }));
+  assert.equal(failedDeploy.taskStatistics.outcome, 'failed');
+  assert.equal(failedDeploy.prReport.leadTimeMs, 1_800_000);
 });
 
 test('registerTaskPrReportApi exposes Run, Task, and cross-project endpoints and rejects token fields on skill invocations', async () => {

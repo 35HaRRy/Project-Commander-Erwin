@@ -45,9 +45,11 @@ function seedRun({ jiraKey, month, model, costMicros, account }) {
     INSERT INTO run_agent_assignment_pins (jira_key, run, role, agent, model, model_provider, source, assignment, validation)
     VALUES (${literal(jiraKey)}, 1, 'implementer', 'claude-code', ${literal(model)}, 'anthropic', 'default', '{}', '{}');
     INSERT INTO step_budget_reservations (reservation_id, jira_key, run, step_number, step, task_account_id,
-      estimated_cost_micros, reserved_cost_micros, actual_cost_micros, status, terminal_outcome, settled_at)
+      estimated_cost_micros, reserved_cost_micros, actual_cost_micros, status, terminal_outcome, settled_at, input_tokens, output_tokens)
     VALUES (${literal(`${jiraKey}-implement`)}, ${literal(jiraKey)}, 1, 5, 'implement', ${literal(account)},
-      ${costMicros}, ${costMicros}, ${costMicros}, 'settled', 'succeeded', ${at('10:10:00')});
+      ${costMicros}, ${costMicros}, ${costMicros}, 'settled', 'succeeded', ${at('10:10:00')}, 100, 10);
+    INSERT INTO implementation_runs (jira_key, run, workflow_id, execution_id, mode, status, plan_sha256, model_usage)
+    VALUES (${identity}, 'native', 'succeeded', ${literal('b'.repeat(64))}, '{}');
     INSERT INTO verification_runs (jira_key, run, workflow_id, execution_id, mode, status, current_round, base_effort, pull_request, rounds)
     VALUES (${identity}, 'native', 'verified', 1, 'medium', ${literal(pullRequest)},
       ${literal([{ round: 1, assessment: { headSha: 'a', status: 'passed', failures: [] } }])});
@@ -159,11 +161,18 @@ test('scheduled scorecards produce one proposal per month that activates only af
     actor, approvedBy: 'erwin-owner', approvedAt: '2026-12-15T12:00:00.000Z', pullRequest,
   });
   assert.equal((await activate()).status, 422);
+  const newerVersion = randomUUID();
+  psql(`INSERT INTO agent_assignment_versions (version_id, scope_type, status, assignments, pull_request, created_by, activated_at)
+    VALUES ('${newerVersion}', 'global', 'active', ${literal(proposal.baselineAssignments)}, '{}', ${literal(actor)}, clock_timestamp())`);
   const published = await fetch(`${githubStubUrl}/fixture/pulls/${number}/files`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ path: proposal.approvalArtifact.path, content: proposal.approvalArtifact.content }),
   });
   assert.equal(published.status, 204);
+  const stale = await activate();
+  assert.equal(stale.status, 409, JSON.stringify(stale.body));
+  assert.equal(stale.body.code, 'routing-baseline-changed');
+  psql(`UPDATE agent_assignment_versions SET status = 'superseded' WHERE version_id = '${newerVersion}'`);
   const activated = await activate();
   assert.equal(activated.status, 200, JSON.stringify(activated.body));
 
@@ -171,6 +180,30 @@ test('scheduled scorecards produce one proposal per month that activates only af
   assert.equal(after.pins.implementer.model, 'Haiku');
   assert.equal(after.pins.implementer.sourceVersionId, proposal.proposalId);
   assert.equal((await api(`/runs/${project}-101/1/agent-assignments`)).body.assignments.implementer.model, 'Sonnet');
+  const compareClarity = async (jiraKey, status) => {
+    for (let attempt = 0; ; attempt += 1) {
+      const compared = await api(`/runs/${jiraKey}/1/decision-comparisons`, {
+        decisionPoint: 'clarity-gate', outcome: { status }, evaluator: 'jev', evaluatorVersion: 'fixture-1', actor,
+      });
+      if (compared.status !== 404 || attempt >= 50) return compared;
+      await delay(200);
+    }
+  };
+  const clear = await compareClarity(`${project}-102`, 'complete');
+  assert.equal(clear.status, 201, JSON.stringify(clear.body));
+  psql(`INSERT INTO human_decision_requests (jira_key, run, execution_id, gate, revision, decision_round, requested_at)
+      VALUES (${literal(`${project}-2`)}, 1, '${randomUUID()}', 'clarity-gate', 'description', 1, '${month}-10T09:00:00.000Z');
+    INSERT INTO lead_events (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
+      SELECT ${literal(`${project}-3`)}, 1, workflow_id, execution_id, 2, 'clarity-gate', 'failed', '${month}-10T09:00:00.000Z', 1, true,
+        'Definition of Ready is incomplete and no supervisor is configured' FROM lead_events
+      WHERE jira_key = ${literal(`${project}-3`)} AND step = 'close'`);
+  for (const jiraKey of [`${project}-2`, `${project}-3`]) {
+    const unclear = await compareClarity(jiraKey, 'complete');
+    assert.equal(unclear.status, 201, JSON.stringify(unclear.body));
+    assert.equal(unclear.body.agreed, false);
+    assert.equal(psql(`SELECT to_char(decided_at AT TIME ZONE 'UTC', 'YYYY-MM') FROM stage1_decision_comparisons
+      WHERE jira_key = ${literal(jiraKey)} AND decision_point = 'clarity-gate'`), month);
+  }
   assert.deepEqual(after.triage.decisions[0].outcome, before.triage.decisions[0].outcome);
   assert.equal(after.triage.pinned.bundleSha256, before.triage.pinned.bundleSha256);
   assert.equal((await api(`/role-scorecards/${month}`)).body.proposal.status, 'active');

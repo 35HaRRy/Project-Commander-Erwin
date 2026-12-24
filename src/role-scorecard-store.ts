@@ -153,7 +153,17 @@ export function pgRoleScorecardStore(pool: Pool) {
     }): Promise<RecordComparisonResult> {
       const logged = input.decisionPoint === 'clarity-gate'
         ? await pool.query<{ outcome: Record<string, unknown>; decided_at: Date }>(
-          'SELECT clarity AS outcome, created_at AS decided_at FROM task_plans WHERE jira_key = $1 AND run = $2',
+          `SELECT '{"status":"missing-information"}'::jsonb AS outcome, requested_at AS decided_at
+           FROM human_decision_requests WHERE jira_key = $1 AND run = $2 AND gate = 'clarity-gate'
+           UNION ALL
+           SELECT '{"status":"complete"}'::jsonb, occurred_at FROM lead_events_with_archive
+           WHERE jira_key = $1 AND run = $2 AND step = 'clarity-gate' AND outcome = 'succeeded'
+             AND detail LIKE 'Definition of Ready check complete%'
+           UNION ALL
+           SELECT '{"status":"missing-information"}'::jsonb, occurred_at FROM lead_events_with_archive
+           WHERE jira_key = $1 AND run = $2 AND step = 'clarity-gate' AND outcome = 'failed'
+             AND detail LIKE 'Definition of Ready is incomplete%'
+           ORDER BY decided_at LIMIT 1`,
           [input.jiraKey, input.run],
         )
         : await pool.query<{ outcome: Record<string, unknown>; decided_at: Date }>(

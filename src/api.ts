@@ -42,6 +42,10 @@ import { registerDeploymentApi } from './deployment-api';
 import { registerRetroMemoryApi } from './retro-memory-api';
 import { registerMemoryConsolidationApi } from './memory-consolidation-api';
 import { registerIncidentTriageApi } from './incident-triage-api';
+import { stuckWorkConfigFromEnv } from './stuck-work';
+import { registerStuckWorkApi } from './stuck-work-api';
+import { createStuckWorkSlackNotifier } from './stuck-work-monitor';
+import { pgStuckWorkStore } from './stuck-work-store';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -233,6 +237,15 @@ async function main() {
   await app.register(registerRetroMemoryApi, { pool });
   await app.register(registerMemoryConsolidationApi, { pool });
   await app.register(registerIncidentTriageApi, { pool });
+  const stuckWorkNotifier = process.env.N8N_DECISION_URL && process.env.N8N_DECISION_TOKEN
+    ? createStuckWorkSlackNotifier({ url: process.env.N8N_DECISION_URL, token: process.env.N8N_DECISION_TOKEN })
+    : undefined;
+  await app.register(registerStuckWorkApi, {
+    store: pgStuckWorkStore(pool),
+    config: stuckWorkConfigFromEnv(process.env),
+    supervisor: process.env.SLACK_SUPERVISOR_ID,
+    notifier: stuckWorkNotifier,
+  });
 
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);

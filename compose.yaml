@@ -39,6 +39,7 @@ services:
       - ./db/031-memory-consolidation.sql:/docker-entrypoint-initdb.d/031-memory-consolidation.sql:ro
       - ./db/032-deployments.sql:/docker-entrypoint-initdb.d/032-deployments.sql:ro
       - ./db/033-incident-triage.sql:/docker-entrypoint-initdb.d/033-incident-triage.sql:ro
+      - ./db/034-stuck-work.sql:/docker-entrypoint-initdb.d/034-stuck-work.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s
@@ -152,6 +153,12 @@ services:
       N8N_DECISION_URL: ${N8N_DECISION_URL:-}
       N8N_DECISION_TOKEN: ${N8N_DECISION_TOKEN:-}
       INCIDENT_SLACK_SUPERVISOR_ID: ${INCIDENT_SLACK_SUPERVISOR_ID:-}
+      TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:-}
+      STUCK_WORK_HEARTBEAT_THRESHOLD_MS: ${STUCK_WORK_HEARTBEAT_THRESHOLD_MS:-}
+      STUCK_WORK_ELAPSED_THRESHOLD_MS: ${STUCK_WORK_ELAPSED_THRESHOLD_MS:-}
+      STUCK_WORK_REPEAT_SUPPRESSION_MS: ${STUCK_WORK_REPEAT_SUPPRESSION_MS:-}
+      STUCK_WORK_CHECK_INTERVAL_MS: ${STUCK_WORK_CHECK_INTERVAL_MS:-}
+      SLACK_SUPERVISOR_ID: ${SLACK_SUPERVISOR_ID:-}
     depends_on:
       temporal:
         condition: service_healthy

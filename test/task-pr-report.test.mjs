@@ -729,6 +729,45 @@ test('buildRunReport handles cancelled Run, rejected Run, and step-5 implementat
   assert.equal(reworkInProgress.taskStatistics.outcome, 'in-progress');
   assert.equal(reworkInProgress.prReport.humanRejections.length, 1);
   assert.equal(reworkInProgress.prReport.rework.humanRejectionRounds, 1);
+
+  // Superseded review rounds from an earlier review cycle are preserved in totals
+  const rereviewed = buildRunReport(makeSuccessfulRunEvidence({
+    jiraKey: 'GAMMA-6',
+    run: 1,
+    independentReview: {
+      status: 'approved',
+      currentRound: 1,
+      reviewerProvider: 'openai',
+      reviewerTier: 'mid',
+      rounds: [
+        {
+          round: 1,
+          superseded: true,
+          review: {
+            status: 'changes-requested',
+            reviewedHeadSha: '1'.repeat(40),
+            findings: [{ severity: 'major', detail: 'Initial cycle issue' }],
+          },
+          correction: { status: 'corrected', headSha: '2'.repeat(40), tier: 'mid' },
+        },
+        {
+          round: 1,
+          superseded: false,
+          review: {
+            status: 'approved',
+            reviewedHeadSha: '3'.repeat(40),
+            findings: [{ severity: 'note', detail: 'Looks good after re-review' }],
+          },
+          correction: null,
+        },
+      ],
+    },
+  }));
+  assert.equal(rereviewed.prReport.reviewRounds, 2);
+  assert.equal(rereviewed.prReport.rework.reviewCorrectionRounds, 1);
+  assert.equal(rereviewed.prReport.reviewerFindingsBySeverity.major, 1);
+  assert.equal(rereviewed.prReport.reviewerFindingsBySeverity.note, 1);
+  assert.equal(rereviewed.prReport.reviewerFindingsBySeverity.total, 2);
 });
 
 test('registerTaskPrReportApi exposes Run, Task, and cross-project endpoints and rejects token fields on skill invocations', async () => {

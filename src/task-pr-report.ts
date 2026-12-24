@@ -155,6 +155,7 @@ export interface IndependentReviewEvidence {
     reviewerTier?: string;
     review?: {
       status?: string;
+      reviewedHeadSha?: string | null;
       findings?: {
         severity?: ReviewSeverity | string;
         location?: { path?: string; line?: number };
@@ -826,15 +827,18 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
     : null;
   const ciCorrectionRounds = Math.min(ciFailures, Math.max(0, ciRuns - 1));
 
-  // 5. Independent review rounds & findings — deduplicated by round number
-  const reviewRoundsMap = new Map<number, IndependentReviewEvidence['rounds'][number]>();
-  for (const round of evidence.independentReview?.rounds ?? []) {
-    if (round.superseded) continue;
-    if (!reviewRoundsMap.has(round.round)) {
-      reviewRoundsMap.set(round.round, round);
+  // 5. Independent review rounds & findings — include preserved/superseded cycles while deduplicating retries
+  const reviewRoundsMap = new Map<string, IndependentReviewEvidence['rounds'][number]>();
+  const rawReviewRounds = evidence.independentReview?.rounds ?? [];
+  for (let i = 0; i < rawReviewRounds.length; i += 1) {
+    const round = rawReviewRounds[i];
+    const headKey = round.review?.reviewedHeadSha ?? round.correction?.headSha ?? `idx-${i}`;
+    const key = `${round.superseded ? 'superseded' : 'active'}|${round.round}|${headKey}`;
+    if (!reviewRoundsMap.has(key)) {
+      reviewRoundsMap.set(key, round);
     }
   }
-  const reviewRoundsList = [...reviewRoundsMap.values()].sort((a, b) => a.round - b.round);
+  const reviewRoundsList = [...reviewRoundsMap.values()];
   const reviewRounds = reviewRoundsList.length || (evidence.independentReview?.currentRound ?? 0);
   const reviewerFindingsBySeverity: ReviewerFindingsBySeverity = {
     critical: 0,

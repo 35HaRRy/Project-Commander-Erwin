@@ -617,7 +617,7 @@ export function createJiraIncidentBugClient(config: {
   baseUrl: string;
   projectKey: string;
   authorization: string;
-  runField?: string;
+  runField: string;
   cloudId?: string;
   send?: typeof fetch;
 }): IncidentJiraClient {
@@ -627,7 +627,7 @@ export function createJiraIncidentBugClient(config: {
     throw new Error('Jira baseUrl must be an HTTPS URL, or loopback HTTP for local fixtures, without credentials, query or fragment.');
   }
   if (!/^[A-Z][A-Z0-9_]+$/.test(config.projectKey)) throw new Error('Jira projectKey is invalid.');
-  if (config.runField && !/^customfield_[1-9][0-9]*$/.test(config.runField)) throw new Error('Jira runField must be a Jira custom field id.');
+  if (!/^customfield_[1-9][0-9]*$/.test(config.runField)) throw new Error('Jira runField must be a Jira custom field id.');
   const jiraBase = base;
   const root = config.cloudId
     ? `https://api.atlassian.com/ex/jira/${config.cloudId}`
@@ -719,7 +719,7 @@ export function createJiraIncidentBugClient(config: {
           issuetype: { name: input.issueType },
           summary: input.title.slice(0, 255),
           labels: input.labels,
-          ...(config.runField ? { [config.runField]: 1 } : {}),
+          [config.runField]: 1,
           description: jiraAdfText(descriptionLines.join('\n')),
         },
       }, true);

@@ -38,15 +38,15 @@ function envJiraClient(env: NodeJS.ProcessEnv): IncidentJiraClient | undefined {
     JIRA_INCIDENT_RUN_FIELD,
     JIRA_RUN_FIELD,
   } = env;
-  if (!JIRA_BASE_URL || !JIRA_PROPOSAL_PROJECT_KEY || !JIRA_EMAIL || !JIRA_API_TOKEN) {
+  const runField = JIRA_INCIDENT_RUN_FIELD || JIRA_RUN_FIELD;
+  if (!JIRA_BASE_URL || !JIRA_PROPOSAL_PROJECT_KEY || !JIRA_EMAIL || !JIRA_API_TOKEN || !runField) {
     return undefined;
   }
-  const runField = JIRA_INCIDENT_RUN_FIELD || JIRA_RUN_FIELD;
   return createJiraIncidentBugClient({
     baseUrl: JIRA_BASE_URL,
     projectKey: JIRA_PROPOSAL_PROJECT_KEY,
     authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'),
-    ...(runField ? { runField } : {}),
+    runField,
     ...(JIRA_CLOUD_ID ? { cloudId: JIRA_CLOUD_ID } : {}),
   });
 }

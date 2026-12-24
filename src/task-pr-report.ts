@@ -434,6 +434,7 @@ export interface StepUsageRecord {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  tokensMeasured: boolean;
   costMicros: number;
   usageSource: 'budget-reservation' | 'implementation-fallback' | 'none';
 }
@@ -461,6 +462,7 @@ export interface RunReconciliation {
     memoryProposalsDeduplicated: number;
     skillInvocationsDeduplicated: number;
     usageFallbackSteps: number[];
+    unmeasuredTokenSteps: number[];
   };
 }
 
@@ -953,6 +955,7 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
     ...routingByStep.keys(),
   ]);
   const implUsage = evidence.implementation?.modelUsage;
+  const implHasTokens = Boolean(implUsage && (implUsage.inputTokens !== null && implUsage.inputTokens !== undefined || implUsage.outputTokens !== null && implUsage.outputTokens !== undefined));
   const hasImplFallback =
     !settledReservationsByStep.has(5)
     && Boolean(implUsage && (nonNegativeInt(implUsage.inputTokens) > 0 || nonNegativeInt(implUsage.outputTokens) > 0 || nonNegativeInt(implUsage.costMicros) > 0));
@@ -960,6 +963,7 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
 
   const timingByStep = new Map<number, StepTimingEntry>(timePerStep.map((s) => [s.stepNumber, s]));
   const usageFallbackSteps: number[] = [];
+  const unmeasuredTokenSteps: number[] = [];
 
   const stepUsage: StepUsageRecord[] = [...allStepNumbers]
     .sort((a, b) => a - b)
@@ -974,21 +978,35 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
       const isOrchestrator = role === 'orchestrator';
       let inputTokens = 0;
       let outputTokens = 0;
+      let tokensMeasured = false;
       let costMicros = 0;
       let usageSource: StepUsageRecord['usageSource'] = 'none';
       let model = primarySession?.model ?? reservation?.model ?? (isOrchestrator ? 'none' : triageModel ?? 'unknown');
       let provider = primarySession?.provider ?? reservation?.provider ?? (isOrchestrator ? 'none' : triageProvider ?? 'unknown');
 
       if (reservation) {
-        inputTokens = nonNegativeInt(reservation.inputTokens);
-        outputTokens = nonNegativeInt(reservation.outputTokens);
         costMicros = nonNegativeInt(reservation.actualCostMicros);
         usageSource = 'budget-reservation';
+        const reservationHasTokens = reservation.inputTokens !== null || reservation.outputTokens !== null;
+        if (reservationHasTokens) {
+          inputTokens = nonNegativeInt(reservation.inputTokens);
+          outputTokens = nonNegativeInt(reservation.outputTokens);
+          tokensMeasured = true;
+        } else if (stepNumber === 5 && implHasTokens && implUsage) {
+          inputTokens = nonNegativeInt(implUsage.inputTokens);
+          outputTokens = nonNegativeInt(implUsage.outputTokens);
+          tokensMeasured = true;
+          usageFallbackSteps.push(5);
+        } else {
+          unmeasuredTokenSteps.push(stepNumber);
+        }
         if (reservation.model) model = reservation.model;
         if (reservation.provider) provider = reservation.provider;
       } else if (stepNumber === 5 && hasImplFallback && implUsage) {
         inputTokens = nonNegativeInt(implUsage.inputTokens);
         outputTokens = nonNegativeInt(implUsage.outputTokens);
+        tokensMeasured = implHasTokens;
+        if (!tokensMeasured) unmeasuredTokenSteps.push(stepNumber);
         costMicros = nonNegativeInt(implUsage.costMicros);
         usageSource = 'implementation-fallback';
         usageFallbackSteps.push(5);
@@ -1011,6 +1029,7 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
         inputTokens,
         outputTokens,
         totalTokens: inputTokens + outputTokens,
+        tokensMeasured,
         costMicros,
         usageSource,
       };
@@ -1167,6 +1186,7 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
     memoryProposalsDeduplicated: uniqueMemoryFingerprints.size,
     skillInvocationsDeduplicated,
     usageFallbackSteps,
+    unmeasuredTokenSteps,
   };
 
   const preliminaryReport: RunReport = {

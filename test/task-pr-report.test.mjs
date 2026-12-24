@@ -655,6 +655,43 @@ test('buildRunReport handles cancelled Run, rejected Run, and step-5 implementat
   }));
   assert.equal(unmeasuredLines.prReport.filesChanged, 1);
   assert.deepEqual(unmeasuredLines.prReport.linesChanged, { added: null, deleted: null, total: null });
+
+  const unmeasuredTokens = buildRunReport(makeSuccessfulRunEvidence({
+    jiraKey: 'GAMMA-4',
+    run: 1,
+    budgetReservations: [
+      {
+        reservationId: 'res-plan-null',
+        stepNumber: 4,
+        step: 'plan',
+        status: 'settled',
+        actualCostMicros: 120_000,
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        inputTokens: null,
+        outputTokens: null,
+      },
+      {
+        reservationId: 'res-impl-null',
+        stepNumber: 5,
+        step: 'implement',
+        status: 'settled',
+        actualCostMicros: 550_000,
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        inputTokens: null,
+        outputTokens: null,
+      },
+    ],
+  }));
+  // Step 5 falls back to implementation.modelUsage tokens while keeping reservation cost
+  assert.equal(unmeasuredTokens.taskStatistics.tokens.inputTokens, 40_000);
+  assert.equal(unmeasuredTokens.taskStatistics.tokens.outputTokens, 12_000);
+  assert.equal(unmeasuredTokens.taskStatistics.costMicros, 670_000);
+  assert.deepEqual(unmeasuredTokens.reconciliation.trace.unmeasuredTokenSteps, [4]);
+  assert.equal(unmeasuredTokens.stepUsage.find((s) => s.stepNumber === 4).tokensMeasured, false);
+  assert.equal(unmeasuredTokens.stepUsage.find((s) => s.stepNumber === 5).tokensMeasured, true);
+  assert.equal(unmeasuredTokens.reconciliation.reconciled, true);
 });
 
 test('registerTaskPrReportApi exposes Run, Task, and cross-project endpoints and rejects token fields on skill invocations', async () => {

@@ -105,6 +105,17 @@ function buildOverridesPayload(
   return result;
 }
 
+function activeProjectPolicyFor(
+  changes: readonly DashboardAssignmentChange[],
+  projectKey: string | undefined,
+): { confidential?: boolean; permittedProviders?: readonly string[] } | null {
+  if (!projectKey) return null;
+  const active = changes.find(
+    (change) => change.scopeType === 'project' && change.projectKey === projectKey && change.status === 'active',
+  );
+  return active?.projectPolicy ?? null;
+}
+
 function sourceBadgeTone(source: 'default' | 'global' | 'project'): 'neutral' | 'accent' | 'success' {
   if (source === 'project') return 'success';
   if (source === 'global') return 'accent';
@@ -168,6 +179,8 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
   const [confidential, setConfidential] = useState(false);
   const [permittedAnthropic, setPermittedAnthropic] = useState(true);
   const [permittedOpenai, setPermittedOpenai] = useState(true);
+  const [policyTouched, setPolicyTouched] = useState(false);
+  const [loadedProjectPolicy, setLoadedProjectPolicy] = useState<{ confidential?: boolean; permittedProviders?: readonly string[] } | null>(null);
   const [fallbackImplementerProvider, setFallbackImplementerProvider] = useState('');
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -236,6 +249,13 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
         setState({ status: 'ready', data: snapshot, error: null });
         setStaleNotice(null);
         setDrafts(draftsFromEffective(effective.assignments, scopeType));
+        const storedPolicy = activeProjectPolicyFor(changes, effectiveKey);
+        setLoadedProjectPolicy(storedPolicy);
+        setConfidential(Boolean(storedPolicy?.confidential));
+        const allowed = storedPolicy?.permittedProviders?.map((provider) => provider.toLowerCase()) ?? [];
+        setPermittedAnthropic(allowed.length === 0 || allowed.includes('anthropic'));
+        setPermittedOpenai(allowed.length === 0 || allowed.includes('openai'));
+        setPolicyTouched(false);
       })
       .catch((error: unknown) => {
         if (cancelled) return;
@@ -257,7 +277,16 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
     setReloadIndex((value) => value + 1);
   }, []);
 
+  const noPermittedProviders = scopeType === 'project' && !permittedAnthropic && !permittedOpenai;
+
   const currentProjectPolicy = useCallback(() => {
+    if (!policyTouched) {
+      if (!loadedProjectPolicy) return undefined;
+      return {
+        ...(loadedProjectPolicy.confidential !== undefined ? { confidential: loadedProjectPolicy.confidential } : {}),
+        ...(loadedProjectPolicy.permittedProviders ? { permittedProviders: [...loadedProjectPolicy.permittedProviders] } : {}),
+      };
+    }
     const providers: string[] = [];
     if (permittedAnthropic) providers.push('anthropic');
     if (permittedOpenai) providers.push('openai');
@@ -265,17 +294,22 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
       confidential,
       permittedProviders: providers,
     };
-  }, [confidential, permittedAnthropic, permittedOpenai]);
+  }, [policyTouched, loadedProjectPolicy, confidential, permittedAnthropic, permittedOpenai]);
 
   const runPreview = useCallback(async (nextDrafts: RoleDraftMap) => {
     if (fixture || state.status !== 'ready') return;
+    if (noPermittedProviders) {
+      setPreviewError('Select at least one permitted provider for this project.');
+      return;
+    }
     setPreviewBusy(true);
     setPreviewError(null);
     try {
       const normalizedProject = activeProjectKey.trim().toUpperCase();
+      const projectPolicy = scopeType === 'project' ? currentProjectPolicy() : undefined;
       const result = await previewAssignments({
         ...(scopeType === 'project' && normalizedProject ? { projectKey: normalizedProject } : {}),
-        ...(scopeType === 'project' ? { project: currentProjectPolicy() } : {}),
+        ...(projectPolicy ? { project: projectPolicy } : {}),
         overrides: buildOverridesPayload(nextDrafts, scopeType),
         ...(fallbackImplementerProvider ? { implementerActualProvider: fallbackImplementerProvider } : {}),
       });
@@ -492,6 +526,10 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
       setChangeError(validationError);
       return;
     }
+    if (noPermittedProviders) {
+      setChangeError('Select at least one permitted provider for this project.');
+      return;
+    }
     const prNumber = parseGithubPrNumber(prUrl);
     if (prNumber === null) {
       setChangeError('Provide a valid GitHub pull request URL.');
@@ -500,10 +538,11 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
     setChangeError(null);
     setChangeSubmitting(true);
     try {
+      const projectPolicy = scopeType === 'project' ? currentProjectPolicy() : undefined;
       const created = await createAssignmentChange({
         actor: actor.trim(),
         scopeType,
-        ...(scopeType === 'project' ? { projectKey: normalizedProject, project: currentProjectPolicy() } : {}),
+        ...(scopeType === 'project' ? { projectKey: normalizedProject, ...(projectPolicy ? { project: projectPolicy } : {}) } : {}),
         assignments: buildOverridesPayload(drafts, scopeType),
         pullRequest: {
           url: prUrl.trim(),
@@ -1031,7 +1070,10 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
                 <input
                   type="checkbox"
                   checked={confidential}
-                  onChange={(event) => setConfidential(event.target.checked)}
+                  onChange={(event) => {
+                    setConfidential(event.target.checked);
+                    setPolicyTouched(true);
+                  }}
                   disabled={controlsLocked}
                 />
                 Confidential project (blocks free models)
@@ -1040,7 +1082,10 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
                 <input
                   type="checkbox"
                   checked={permittedAnthropic}
-                  onChange={(event) => setPermittedAnthropic(event.target.checked)}
+                  onChange={(event) => {
+                    setPermittedAnthropic(event.target.checked);
+                    setPolicyTouched(true);
+                  }}
                   disabled={controlsLocked}
                 />
                 Permit anthropic
@@ -1049,12 +1094,18 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
                 <input
                   type="checkbox"
                   checked={permittedOpenai}
-                  onChange={(event) => setPermittedOpenai(event.target.checked)}
+                  onChange={(event) => {
+                    setPermittedOpenai(event.target.checked);
+                    setPolicyTouched(true);
+                  }}
                   disabled={controlsLocked}
                 />
                 Permit openai
               </label>
             </div>
+            {noPermittedProviders && (
+              <p className="form-error" role="alert"><Icon name="alert" />Select at least one permitted provider for this project.</p>
+            )}
             <label className="field">
               Fallback Implementer provider check (optional independence validation)
               <select

@@ -1578,3 +1578,97 @@ test('task detail formats fractional-cent task-budget increases without rounding
   assert.equal(body.pendingDecision.title, 'Task budget increase approval (+$0.0025)');
   assert.match(body.pendingDecision.reason, /\+\$0\.0025/);
 });
+
+test('budgets ignores expired full_until timestamps for retryAfter and keeps pace-stopped steps visible until weekly reset', async () => {
+  const pool = poolWith({
+    providerPolicies: [
+      {
+        provider: 'codex',
+        billing_choice: 'subscription',
+        quota_source: 'token-estimate',
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+        five_hour_limit_tokens: '100000',
+        five_hour_used_tokens: '95000',
+        five_hour_reset_at: new Date('2026-12-16T15:00:00.000Z'),
+        five_hour_full_until: new Date('2026-12-16T11:00:00.000Z'), // expired!
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '100000',
+        week_started_at: new Date('2026-12-13T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-20T00:00:00.000Z'),
+        weekly_full_until: null,
+        interactive_reserve_percent: 20,
+        pace_buffer_percent: 10,
+        pace_status: 'within-pace',
+        active_pace_decision: null,
+        pace_decided_by: null,
+        pace_decided_at: null,
+      },
+      {
+        provider: 'claude-code',
+        billing_choice: 'subscription',
+        quota_source: 'provider-reading',
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+        five_hour_limit_tokens: '100000',
+        five_hour_used_tokens: '10000',
+        five_hour_reset_at: new Date('2026-12-16T15:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '400000',
+        week_started_at: new Date('2026-12-13T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-20T00:00:00.000Z'),
+        weekly_full_until: null,
+        interactive_reserve_percent: 20,
+        pace_buffer_percent: 10,
+        pace_status: 'decided',
+        active_pace_decision: 'stop-all-new-work',
+        pace_decided_by: 'operator@example.test',
+        pace_decided_at: new Date('2026-12-16T11:30:00.000Z'),
+      },
+    ],
+    providerSteps: [
+      {
+        step_check_id: 301,
+        jira_key: 'BETA-60',
+        run: 1,
+        step_number: 2,
+        requested_provider: 'codex',
+        assigned_provider: 'codex',
+        billing_choice: 'subscription',
+        estimated_tokens: '10000',
+        decision_status: 'limit-blocked',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:50:00.000Z'),
+      },
+      {
+        step_check_id: 302,
+        jira_key: 'ALPHA-120',
+        run: 1,
+        step_number: 1,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '5000',
+        decision_status: 'paused-for-pace-decision',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:20:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+
+  // Expired five_hour_full_until must NOT be returned; falls back to five_hour_reset_at
+  const beta60 = body.blockedReservations.find((b) => b.jiraKey === 'BETA-60');
+  assert.ok(beta60);
+  assert.equal(beta60.retryAfter, '2026-12-16T15:00:00.000Z');
+
+  // Step paused for pace approval stays visible as stopped-by-pace-decision timed wait after stop-all-new-work
+  const alpha120 = body.blockedReservations.find((b) => b.jiraKey === 'ALPHA-120');
+  assert.ok(alpha120);
+  assert.equal(alpha120.waitKind, 'timed-wait');
+  assert.equal(alpha120.reasonCode, 'stopped-by-pace-decision');
+  assert.equal(alpha120.retryAfter, '2026-12-20T00:00:00.000Z');
+  assert.equal(alpha120.pendingDecisionHref, null);
+});

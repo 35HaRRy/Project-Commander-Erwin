@@ -524,12 +524,24 @@ export async function readDashboardBudgets(options: {
     if (resolvedTs !== undefined && resolvedTs >= new Date(step.started_at).getTime()) continue;
     const provider = providerMap.get(step.assigned_provider) ?? providerMap.get(step.requested_provider) ?? null;
     const taskHref = `/dashboard/tasks/${encodeURIComponent(step.jira_key)}/${step.run}`;
-    const isPaceApproval = step.decision_status === 'paused-for-pace-decision';
-    if (isPaceApproval && provider && provider.paceStatus !== 'awaiting-decision') continue;
+    const isStoppedByPace = step.decision_status === 'stopped-by-pace-decision'
+      || (step.decision_status === 'paused-for-pace-decision'
+        && provider !== null
+        && provider.paceStatus === 'decided'
+        && provider.activePaceDecision === 'stop-all-new-work');
+    const isPaceApproval = step.decision_status === 'paused-for-pace-decision'
+      && (!provider || provider.paceStatus === 'awaiting-decision');
+    if (step.decision_status === 'paused-for-pace-decision' && !isPaceApproval && !isStoppedByPace) continue;
     const estimatedTokens = num(step.estimated_tokens);
+    const activeFiveHourFull = provider !== null
+      && provider.fiveHourFullUntil !== null
+      && Date.parse(provider.fiveHourFullUntil) > options.now.getTime();
+    const activeWeeklyFull = provider !== null
+      && provider.weeklyFullUntil !== null
+      && Date.parse(provider.weeklyFullUntil) > options.now.getTime();
     const exceedsFiveHourLimit = provider !== null
       && (
-        (provider.fiveHourFullUntil !== null && Date.parse(provider.fiveHourFullUntil) > options.now.getTime())
+        activeFiveHourFull
         || (provider.fiveHourLimitTokens > 0 && (
           provider.remainingFiveHourTokens === 0
           || provider.fiveHourUsedTokens + estimatedTokens > provider.fiveHourLimitTokens
@@ -540,7 +552,7 @@ export async function readDashboardBudgets(options: {
       && (
         provider.remainingAgentWeeklyTokens === 0
         || provider.weeklyUsedTokens + estimatedTokens > provider.agentWeeklyLimitTokens
-        || (provider.weeklyFullUntil !== null && Date.parse(provider.weeklyFullUntil) > options.now.getTime())
+        || activeWeeklyFull
       );
     let reasonCode: DashboardBlockedReservationReason = 'five-hour-window-full';
     let summary = `${step.assigned_provider} window is full. Waiting automatically until reset — no human approval needed.`;
@@ -554,18 +566,18 @@ export async function readDashboardBudgets(options: {
       reasonCode = 'postponed-low-priority';
       summary = `Low-priority step deferred until ${step.assigned_provider} weekly reset per active pace decision.`;
       retryAfter = provider?.weeklyResetAt ?? null;
-    } else if (step.decision_status === 'stopped-by-pace-decision') {
+    } else if (isStoppedByPace) {
       reasonCode = 'stopped-by-pace-decision';
       summary = `New steps on ${step.assigned_provider} are paused until weekly reset per active pace decision.`;
       retryAfter = provider?.weeklyResetAt ?? null;
     } else if (exceedsFiveHourLimit && provider) {
       reasonCode = 'five-hour-window-full';
       summary = `${step.assigned_provider} five-hour window is full. Waiting automatically until reset — no human approval needed.`;
-      retryAfter = provider.fiveHourFullUntil ?? provider.fiveHourResetAt;
+      retryAfter = activeFiveHourFull ? provider.fiveHourFullUntil : provider.fiveHourResetAt;
     } else if (exceedsWeeklyReserve && provider) {
       reasonCode = 'interactive-reserve-reached';
       summary = `${step.assigned_provider} reached the 20% interactive weekly reserve. Work waits automatically until weekly reset.`;
-      retryAfter = provider.weeklyFullUntil ?? provider.weeklyResetAt;
+      retryAfter = activeWeeklyFull ? provider.weeklyFullUntil : provider.weeklyResetAt;
     }
 
     allBlockedReservations.push({

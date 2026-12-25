@@ -1,0 +1,174 @@
+import type {
+  DashboardAgentProvider,
+  DashboardAssignmentChange,
+  DashboardAssignmentRole,
+  DashboardAssignmentValidation,
+  DashboardBillingChoice,
+  DashboardDecisionTable,
+  DashboardEffectiveAssignmentsResponse,
+  DashboardModelCatalogEntry,
+  DashboardRoleSelection,
+  DashboardSubscriptionAccount,
+} from '../../src/dashboard-agents-contract';
+
+export class AgentsApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly validation?: DashboardAssignmentValidation;
+
+  constructor(message: string, status: number, code?: string, validation?: DashboardAssignmentValidation) {
+    super(message);
+    this.name = 'AgentsApiError';
+    this.status = status;
+    this.code = code;
+    this.validation = validation;
+  }
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (init?.body !== undefined) {
+    headers['content-type'] = 'application/json';
+  }
+  const response = await fetch(url, {
+    ...init,
+    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+  });
+  const body = await response.json().catch(() => ({})) as Record<string, unknown>;
+  if (!response.ok) {
+    const message = typeof body.message === 'string' ? body.message : `Request failed with HTTP ${response.status}`;
+    const code = typeof body.code === 'string' ? body.code : undefined;
+    const validation = body.validation as DashboardAssignmentValidation | undefined;
+    throw new AgentsApiError(message, response.status, code, validation);
+  }
+  return body as T;
+}
+
+export async function listSubscriptionAccounts(includeDisconnected = true): Promise<DashboardSubscriptionAccount[]> {
+  const query = includeDisconnected ? '?includeDisconnected=true' : '?includeDisconnected=false';
+  const result = await requestJson<{ accounts: DashboardSubscriptionAccount[] }>(`/subscription-accounts${query}`);
+  return result.accounts;
+}
+
+export interface ConnectSubscriptionPayload {
+  provider: DashboardAgentProvider;
+  accountAlias: string;
+  actor: string;
+  command?: string;
+  args?: string[];
+  workspace?: string;
+  configHome?: string;
+  billing: {
+    choice: DashboardBillingChoice;
+    subscriptionAutomation?: {
+      confirmed: boolean;
+      confirmedAt: string;
+      reference: string;
+    };
+    paidApiOptIn?: boolean;
+    paidApiOptInAt?: string;
+  };
+}
+
+export function connectSubscriptionAccount(payload: ConnectSubscriptionPayload): Promise<DashboardSubscriptionAccount> {
+  return requestJson<DashboardSubscriptionAccount>('/subscription-accounts', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function testSubscriptionAccount(accountId: string): Promise<DashboardSubscriptionAccount> {
+  return requestJson<DashboardSubscriptionAccount>(`/subscription-accounts/${encodeURIComponent(accountId)}/test`, {
+    method: 'POST',
+  });
+}
+
+export function signInSubscriptionAccount(
+  accountId: string,
+  payload: { actor: string; methodId?: string },
+): Promise<{ providerAuthentication: unknown; account: DashboardSubscriptionAccount }> {
+  return requestJson<{ providerAuthentication: unknown; account: DashboardSubscriptionAccount }>(
+    `/subscription-accounts/${encodeURIComponent(accountId)}/sign-in`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function disconnectSubscriptionAccount(
+  accountId: string,
+  payload: { actor: string; reason?: string },
+): Promise<DashboardSubscriptionAccount> {
+  return requestJson<DashboardSubscriptionAccount>(`/subscription-accounts/${encodeURIComponent(accountId)}/disconnect`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function readDecisionTable(): Promise<DashboardDecisionTable> {
+  return requestJson<DashboardDecisionTable>('/agent-assignment-decision-table');
+}
+
+export async function readModelCatalog(): Promise<DashboardModelCatalogEntry[]> {
+  const result = await requestJson<{ models: DashboardModelCatalogEntry[] }>('/agent-assignment-models');
+  return result.models;
+}
+
+export function readEffectiveAssignments(projectKey?: string): Promise<DashboardEffectiveAssignmentsResponse> {
+  const query = projectKey ? `?projectKey=${encodeURIComponent(projectKey)}` : '';
+  return requestJson<DashboardEffectiveAssignmentsResponse>(`/agent-assignments/effective${query}`);
+}
+
+export interface PreviewAssignmentsPayload {
+  projectKey?: string;
+  project?: {
+    confidential?: boolean;
+    permittedProviders?: string[];
+  };
+  overrides?: Partial<Record<DashboardAssignmentRole, DashboardRoleSelection | null>>;
+  implementerActualProvider?: string;
+}
+
+export function previewAssignments(payload: PreviewAssignmentsPayload): Promise<DashboardEffectiveAssignmentsResponse> {
+  return requestJson<DashboardEffectiveAssignmentsResponse>('/agent-assignments/preview', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listAssignmentChanges(filters?: {
+  scopeType?: 'global' | 'project';
+  projectKey?: string;
+}): Promise<DashboardAssignmentChange[]> {
+  const params = new URLSearchParams();
+  if (filters?.scopeType) params.set('scopeType', filters.scopeType);
+  if (filters?.projectKey) params.set('projectKey', filters.projectKey);
+  const query = params.toString() ? `?${params.toString()}` : '';
+  const result = await requestJson<{ changes: DashboardAssignmentChange[] }>(`/agent-assignment-changes${query}`);
+  return result.changes;
+}
+
+export interface CreateAssignmentChangePayload {
+  actor: string;
+  scopeType: 'global' | 'project';
+  projectKey?: string;
+  project?: {
+    confidential?: boolean;
+    permittedProviders?: string[];
+  };
+  assignments: Partial<Record<DashboardAssignmentRole, DashboardRoleSelection | null>>;
+  pullRequest: {
+    url: string;
+    number: number;
+    title?: string;
+  };
+  summary?: string;
+}
+
+export function createAssignmentChange(payload: CreateAssignmentChangePayload): Promise<DashboardAssignmentChange> {
+  return requestJson<DashboardAssignmentChange>('/agent-assignment-changes', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}

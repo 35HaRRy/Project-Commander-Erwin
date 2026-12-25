@@ -18,6 +18,7 @@ import {
   type DashboardTaskDetail,
 } from '../../src/dashboard-ui-contract';
 import { readConfig, readQueue, readTask, submitDecision, type DecisionOutcome } from './api';
+import { AgentsSettingsPage } from './AgentsSettingsPage';
 import {
   ApprovalDialog,
   Badge,
@@ -570,19 +571,29 @@ export default function App() {
   const viewport = query.get('viewport') === 'mobile' ? 'viewport-mobile' : 'viewport-desktop';
   const match = path.match(/^\/dashboard\/tasks\/([A-Z][A-Z0-9_]{1,19}-\d+)\/(\d+)\/?$/);
   const isBaseline = /^\/dashboard\/baseline\/?$/.test(path) && query.get('fixture') === 'baseline';
-  const queueHref = withFixture(query, '/dashboard/');
-  const baselineNav: readonly NavItem[] | undefined = isBaseline ? [
-    { id: 'queue', label: 'Human queue', href: '/dashboard/?fixture=queue', badge: fixtureQueueItems.length },
-    { id: 'baseline', label: 'Design baseline', href: '/dashboard/baseline?fixture=baseline', active: true },
-  ] : undefined;
+  const isAgentsSettings = /^\/dashboard\/settings\/agents\/?$/.test(path);
+  const queueHref = isAgentsSettings ? '/dashboard/' : withFixture(query, '/dashboard/');
+  const settingsHref = '/dashboard/settings/agents';
+  const navItems: readonly NavItem[] = isBaseline
+    ? [
+        { id: 'queue', label: 'Human queue', href: '/dashboard/?fixture=queue', badge: fixtureQueueItems.length },
+        { id: 'agents', label: 'Agents & Subscriptions', href: '/dashboard/settings/agents?fixture=settings' },
+        { id: 'baseline', label: 'Design baseline', href: '/dashboard/baseline?fixture=baseline', active: true },
+      ]
+    : [
+        { id: 'queue', label: 'Human queue', href: queueHref, active: !isAgentsSettings },
+        { id: 'agents', label: 'Agents & Subscriptions', href: settingsHref, active: isAgentsSettings },
+      ];
   const content = isBaseline
     ? <BaselineShowcasePage />
-    : match
-      ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
-      : <QueuePage query={query} navigate={navigate} />;
+    : isAgentsSettings
+      ? <AgentsSettingsPage query={query} />
+      : match
+        ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
+        : <QueuePage query={query} navigate={navigate} />;
   return (
     <div className={viewport}>
-      <Shell queueHref={queueHref} navItems={baselineNav}>{content}</Shell>
+      <Shell queueHref={queueHref} navItems={navItems}>{content}</Shell>
     </div>
   );
 }

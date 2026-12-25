@@ -12,6 +12,11 @@ export default defineConfig({
       '/api': 'http://127.0.0.1:3000',
       '/runs': 'http://127.0.0.1:3000',
       '/simulated-runs': 'http://127.0.0.1:3000',
+      '/subscription-accounts': 'http://127.0.0.1:3000',
+      '/agent-assignments': 'http://127.0.0.1:3000',
+      '/agent-assignment-decision-table': 'http://127.0.0.1:3000',
+      '/agent-assignment-models': 'http://127.0.0.1:3000',
+      '/agent-assignment-changes': 'http://127.0.0.1:3000',
     },
   },
 });

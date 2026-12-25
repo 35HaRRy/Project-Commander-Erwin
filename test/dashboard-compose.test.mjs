@@ -51,8 +51,8 @@ async function until(read, predicate, timeoutMs = 30_000) {
   assert.fail('Timed out waiting for the dashboard state');
 }
 
-test('compose serves the dashboard shell at queue and deep Task detail routes', async () => {
-  for (const path of ['/dashboard/', '/dashboard/tasks/BETA-42/2']) {
+test('compose serves the dashboard shell at queue, Agents & Subscriptions settings, and deep Task detail routes', async () => {
+  for (const path of ['/dashboard/', '/dashboard/settings/agents', '/dashboard/tasks/BETA-42/2']) {
     const response = await fetch(baseUrl + path, { signal: AbortSignal.timeout(5_000) });
     assert.equal(response.status, 200);
     const html = await response.text();
@@ -288,4 +288,63 @@ test('queue and detail expose elapsed evidence for a reviewed PR awaiting decisi
     (body) => !body.items.some((item) => item.jiraKey === jiraKey),
   );
   assert.equal(cancelledQueue.items.some((item) => item.jiraKey === jiraKey), false);
+});
+
+test('browser-driven Agents & Subscriptions screen exercises real Fastify accounts, override preview, independence rejection, inheritance restore, and routing PR', async (t) => {
+  const projectKey = `DASHSET${suffix % 100000}`;
+  const prNumber = 900000 + (suffix % 99999);
+  const prUrl = `https://github.com/35HaRRy/Project-Commander-Erwin/pull/${prNumber}`;
+  t.after(async () => {
+    await composeSql(`DELETE FROM agent_assignment_versions WHERE project_key = ${sqlLiteral(projectKey)}`);
+  });
+
+  const page = await launchChromePage();
+  t.after(() => page.close());
+  await page.setViewport(1440, 1000);
+  await page.navigate(`${baseUrl}/dashboard/settings/agents?project=${projectKey}`);
+
+  await untilBrowser(page, `document.body.innerText.includes('Agents & Subscriptions')`, 'settings heading');
+  await untilBrowser(page, `document.body.innerText.includes('When changes take effect')`, 'effective timing card');
+  await untilBrowser(page, `document.body.innerText.includes('claude-code') && document.body.innerText.includes('codex')`, 'real bootstrapped accounts from Fastify');
+
+  const fill = (selector, value) => page.evaluate(`(() => {
+    const field = document.querySelector(${JSON.stringify(selector)});
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, ${JSON.stringify(value)});
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const select = (selector, value) => page.evaluate(`(() => {
+    const field = document.querySelector(${JSON.stringify(selector)});
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(field, ${JSON.stringify(value)});
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const click = (label) => page.evaluate(`(() => {
+    const target = [...document.querySelectorAll('a, button')].find((el) => el.textContent.trim() === ${JSON.stringify(label)} || el.getAttribute('aria-label') === ${JSON.stringify(label)});
+    target?.click();
+    return Boolean(target);
+  })()`);
+
+  await fill('input[name="operatorActor"]', 'dashboard-supervisor@example.test');
+
+  // Preview a same-provider Reviewer override against real Fastify -> rejected
+  await page.evaluate(`document.querySelector('input[name="override-reviewer"]').click()`);
+  await select('select[name="agent-reviewer"]', 'claude-code');
+  await click('Preview override');
+  await untilBrowser(page, `document.body.innerText.includes('reviewer-provider-not-independent')`, 'real Fastify independence rejection');
+
+  // Restore Reviewer inheritance -> valid again
+  await click('Restore inheritance for Reviewer');
+  await untilBrowser(page, `document.body.innerText.includes('Assignment validation passed')`, 'restored inheritance passes validation');
+
+  // Preview a valid project override on Implementer (Opus)
+  await page.evaluate(`document.querySelector('input[name="override-implementer"]').click()`);
+  await select('select[name="model-implementer"]', 'Opus');
+  await click('Preview override');
+  await untilBrowser(page, `document.body.innerText.includes('Assignment validation passed')`, 'valid project override preview');
+
+  // Submit routing PR change to real Fastify & follow PR link
+  await fill('input[name="pullRequestUrl"]', prUrl);
+  await fill('input[name="pullRequestTitle"]', `Routing override for ${projectKey}`);
+  await click('Submit routing PR change');
+  await untilBrowser(page, `document.body.innerText.includes('Follow routing PR #${prNumber}')`, 'created routing PR link');
 });

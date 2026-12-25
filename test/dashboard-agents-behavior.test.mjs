@@ -1,0 +1,302 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import Fastify from 'fastify';
+import { registerDashboardStatic } from '../dist/dashboard-static.js';
+import { fixtureAgentsSettings } from '../dist/dashboard-agents-contract.js';
+import { fixtureQueue } from '../dist/dashboard-ui-contract.js';
+import { launchChromePage, untilBrowser } from './helpers/chrome-cdp.mjs';
+
+async function startAgentsDashboard(t) {
+  const initial = fixtureAgentsSettings('settings');
+  const state = {
+    accounts: structuredClone(initial.accounts),
+    decisionTable: structuredClone(initial.decisionTable),
+    models: structuredClone(initial.models),
+    effective: structuredClone(initial.effective),
+    changes: structuredClone(initial.changes),
+    failReads: false,
+    staleTestConflict: false,
+    connectedPayloads: [],
+    testedIds: [],
+    disconnectedPayloads: [],
+    previewPayloads: [],
+    createdChanges: [],
+  };
+
+  const app = Fastify();
+  app.get('/api/dashboard/config', async () => ({ supervisor: 'supervisor@example.test', decisionToken: 'test-token' }));
+  app.get('/api/dashboard/queue', async () => fixtureQueue('queue'));
+
+  app.get('/subscription-accounts', async (_request, reply) => {
+    if (state.failReads) return reply.code(500).send({ message: 'Subscription accounts unavailable' });
+    return { accounts: state.accounts };
+  });
+
+  app.post('/subscription-accounts', async (request, reply) => {
+    const body = request.body;
+    state.connectedPayloads.push(body);
+    const created = {
+      ...structuredClone(initial.accounts[0]),
+      accountId: '44444444-4444-4444-8444-444444444444',
+      provider: body.provider,
+      accountAlias: body.accountAlias,
+      connectionState: 'available',
+      billing: body.billing,
+      disconnectedAt: null,
+      disconnectActor: null,
+      disconnectReason: null,
+      runReferences: [],
+    };
+    state.accounts = [created, ...state.accounts];
+    return reply.code(201).send(created);
+  });
+
+  app.post('/subscription-accounts/:accountId/test', async (request, reply) => {
+    state.testedIds.push(request.params.accountId);
+    if (state.staleTestConflict) {
+      return reply.code(409).send({ message: 'Disconnected accounts must be reconnected before testing' });
+    }
+    const account = state.accounts.find((item) => item.accountId === request.params.accountId);
+    if (!account) return reply.code(404).send({ message: 'Subscription account not found' });
+    account.validation.validatedAt = '2026-12-16T12:00:00.000Z';
+    return account;
+  });
+
+  app.post('/subscription-accounts/:accountId/disconnect', async (request, reply) => {
+    state.disconnectedPayloads.push({ accountId: request.params.accountId, body: request.body });
+    const account = state.accounts.find((item) => item.accountId === request.params.accountId);
+    if (!account) return reply.code(404).send({ message: 'Subscription account not found' });
+    account.connectionState = 'disconnected';
+    account.disconnectedAt = '2026-12-16T12:00:00.000Z';
+    account.disconnectActor = request.body.actor;
+    return account;
+  });
+
+  app.get('/agent-assignment-decision-table', async (_request, reply) => {
+    if (state.failReads) return reply.code(500).send({ message: 'Decision table unavailable' });
+    return state.decisionTable;
+  });
+
+  app.get('/agent-assignment-models', async (_request, reply) => {
+    if (state.failReads) return reply.code(500).send({ message: 'Model catalog unavailable' });
+    return { models: state.models };
+  });
+
+  app.get('/agent-assignments/effective', async (request, reply) => {
+    if (state.failReads) return reply.code(500).send({ message: 'Effective assignments unavailable' });
+    return { ...state.effective, projectKey: request.query.projectKey ?? null };
+  });
+
+  app.post('/agent-assignments/preview', async (request) => {
+    const body = request.body;
+    state.previewPayloads.push(body);
+    const defaults = {
+      planner: { role: 'planner', agent: 'claude-code', model: 'Opus', accountAlias: 'claude-primary@example.test', modelProvider: 'anthropic', source: 'default', sourceVersionId: null },
+      implementer: { role: 'implementer', agent: 'claude-code', model: 'Sonnet', accountAlias: 'claude-primary@example.test', modelProvider: 'anthropic', source: 'default', sourceVersionId: null },
+      reviewer: { role: 'reviewer', agent: 'codex', model: 'gpt-5.1-codex', accountAlias: 'codex-reviewer@example.test', modelProvider: 'openai', source: 'default', sourceVersionId: null },
+    };
+    const assignments = structuredClone(defaults);
+    for (const role of ['planner', 'implementer', 'reviewer']) {
+      const override = body.overrides?.[role];
+      if (override) {
+        const provider = override.agent === 'codex' ? 'openai' : 'anthropic';
+        assignments[role] = {
+          role,
+          agent: override.agent,
+          model: override.model,
+          accountAlias: override.accountAlias,
+          modelProvider: provider,
+          source: 'project',
+          sourceVersionId: 'preview',
+        };
+      }
+    }
+    const issues = [];
+    const actualImplementerProvider = (body.implementerActualProvider ?? assignments.implementer.modelProvider).toLowerCase();
+    if (actualImplementerProvider === assignments.reviewer.modelProvider.toLowerCase()) {
+      issues.push({
+        code: 'reviewer-provider-not-independent',
+        role: 'reviewer',
+        detail: `Reviewer provider '${assignments.reviewer.modelProvider}' matches the actual Implementer provider '${actualImplementerProvider}'.`,
+      });
+    }
+    return {
+      projectKey: body.projectKey ?? null,
+      assignments,
+      validation: { status: issues.length ? 'invalid' : 'valid', issues },
+    };
+  });
+
+  app.get('/agent-assignment-changes', async (_request, reply) => {
+    if (state.failReads) return reply.code(500).send({ message: 'Changes unavailable' });
+    return { changes: state.changes };
+  });
+
+  app.post('/agent-assignment-changes', async (request, reply) => {
+    const body = request.body;
+    state.createdChanges.push(body);
+    const created = {
+      versionId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      scopeType: body.scopeType,
+      projectKey: body.projectKey ?? null,
+      status: 'pending-approval',
+      assignments: body.assignments,
+      projectPolicy: body.project ?? null,
+      pullRequest: body.pullRequest,
+      summary: body.summary ?? '',
+      createdBy: body.actor,
+      createdAt: '2026-12-16T12:00:00.000Z',
+      approval: null,
+      activatedAt: null,
+      activatedBy: null,
+      supersededAt: null,
+      approvalMarker: 'agent-assignment-sha256:abcdef123456',
+      approvalArtifact: {
+        path: '.pc-erwin/agent-assignments/cccccccc-cccc-4ccc-8ccc-cccccccccccc.json',
+        content: '{}',
+        approvalMarker: 'agent-assignment-sha256:abcdef123456',
+      },
+    };
+    state.changes = [created, ...state.changes];
+    return reply.code(201).send(created);
+  });
+
+  await registerDashboardStatic(app);
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => app.close());
+
+  const page = await launchChromePage();
+  t.after(() => page.close());
+  await page.setViewport(1440, 1000);
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}/dashboard/`;
+
+  const sees = (text) => untilBrowser(page, `document.body.innerText.includes(${JSON.stringify(text)})`, JSON.stringify(text));
+  const click = async (label) => {
+    const clicked = await page.evaluate(`(() => {
+      const target = [...document.querySelectorAll('a, button')].find((el) => el.textContent.trim() === ${JSON.stringify(label)} || el.getAttribute('aria-label') === ${JSON.stringify(label)});
+      target?.click();
+      return Boolean(target);
+    })()`);
+    assert.ok(clicked, `expected a "${label}" control`);
+  };
+  const fill = (selector, value) => page.evaluate(`(() => {
+    const field = document.querySelector(${JSON.stringify(selector)});
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, ${JSON.stringify(value)});
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const select = (selector, value) => page.evaluate(`(() => {
+    const field = document.querySelector(${JSON.stringify(selector)});
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(field, ${JSON.stringify(value)});
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+
+  return { state, page, baseUrl, sees, click, fill, select };
+}
+
+test('operator navigates to Agents & Subscriptions, connects, tests, and disconnects a subscription', async (t) => {
+  const { state, page, baseUrl, sees, click, fill } = await startAgentsDashboard(t);
+  await page.navigate(baseUrl);
+  await sees('Decisions waiting');
+  await click('Agents & Subscriptions');
+  await sees('When changes take effect');
+  await sees('Disconnecting an account removes PC Erwin access immediately.');
+  await sees('apply exclusively to newly started Runs.');
+
+  const activeNav = await page.evaluate(`document.querySelector('.main-nav a[aria-current="page"]')?.textContent.trim()`);
+  assert.equal(activeNav, 'Agents & Subscriptions');
+
+  await untilBrowser(page, `document.querySelector('input[name="operatorActor"]')?.value === 'supervisor@example.test'`, 'prefilled supervisor actor');
+
+  // Connect a new subscription account
+  await fill('input[name="connectAlias"]', 'claude-second@example.test');
+  await fill('input[name="connectConfigHome"]', '/tmp/erwin-claude-second');
+  await click('Connect subscription');
+  await sees('Connected claude-second@example.test (claude-code): state is available.');
+  assert.equal(state.connectedPayloads.length, 1);
+  assert.equal(state.connectedPayloads[0].accountAlias, 'claude-second@example.test');
+
+  // Test the newly connected account
+  await click('Test claude-second@example.test');
+  await sees('Tested claude-second@example.test: available');
+  assert.equal(state.testedIds.includes('44444444-4444-4444-8444-444444444444'), true);
+
+  // Disconnect the newly connected account
+  await click('Disconnect claude-second@example.test');
+  await sees('Disconnected claude-second@example.test. Access was removed immediately.');
+  assert.equal(state.disconnectedPayloads.length, 1);
+  assert.equal(state.disconnectedPayloads[0].body.actor, 'supervisor@example.test');
+
+  // Verify no horizontal overflow on desktop and mobile
+  assert.equal(await page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), true, 'overflows at 1440px');
+  await page.setViewport(390, 844);
+  assert.equal(await page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), true, 'overflows at 390px');
+});
+
+test('operator previews a project override, rejects a same-provider Reviewer, restores inheritance, and follows the routing PR', async (t) => {
+  const { state, page, baseUrl, sees, click, fill, select } = await startAgentsDashboard(t);
+  await page.navigate(`${baseUrl}settings/agents`);
+  await sees('Role assignments and override preview');
+  await untilBrowser(page, `document.querySelector('input[name="operatorActor"]')?.value === 'supervisor@example.test'`, 'prefilled actor');
+
+  // Override Reviewer to same provider (claude-code / anthropic) as Implementer -> must be rejected
+  await page.evaluate(`document.querySelector('input[name="override-reviewer"]').click()`);
+  await select('select[name="agent-reviewer"]', 'claude-code');
+  await click('Preview override');
+  await sees('reviewer-provider-not-independent');
+  await sees("Reviewer provider 'anthropic' matches the actual Implementer provider 'anthropic'.");
+  const submitDisabled = await page.evaluate(`
+    [...document.querySelectorAll('button[type="submit"]')].find((b) => b.textContent.trim() === 'Submit routing PR change')?.disabled
+  `);
+  assert.equal(submitDisabled, true, 'routing PR submit must be disabled while validation is invalid');
+
+  // Restore inheritance for Reviewer -> returns to default codex and valid state
+  await click('Restore inheritance for Reviewer');
+  await sees('Assignment validation passed');
+
+  // Preview a valid project override on Implementer (Opus)
+  await select('select[name="model-implementer"]', 'Opus');
+  await click('Preview override');
+  await sees('Assignment validation passed');
+
+  // Submit the routing PR change and follow the PR link
+  await fill('input[name="pullRequestUrl"]', 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/207');
+  await fill('input[name="pullRequestTitle"]', 'Override PILOT implementer to Opus');
+  await click('Submit routing PR change');
+  await sees('Routing change recorded as pending PR approval');
+  await sees('Follow routing PR #207');
+  assert.equal(state.createdChanges.length, 1);
+  assert.equal(state.createdChanges[0].pullRequest.number, 207);
+
+  const prHref = await page.evaluate(`
+    [...document.querySelectorAll('a')].find((a) => a.textContent.includes('Follow routing PR #207'))?.getAttribute('href')
+  `);
+  assert.equal(prHref, 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/207');
+
+  // Restore all inherited roles
+  await click('Restore all inherited');
+  await untilBrowser(page, `!document.querySelector('button[aria-label^="Restore inheritance"]')`, 'all roles restored to inherited');
+});
+
+test('settings screen handles error retry and 409 stale conflict recovery', async (t) => {
+  const { state, page, baseUrl, sees, click } = await startAgentsDashboard(t);
+
+  // Error state + Retry
+  state.failReads = true;
+  await page.navigate(`${baseUrl}settings/agents`);
+  await sees('Agents and subscriptions unavailable');
+  state.failReads = false;
+  await click('Retry');
+  await sees('claude-primary@example.test');
+
+  // Stale 409 conflict on Test locks controls until Load current state is clicked
+  state.staleTestConflict = true;
+  await click('Test claude-primary@example.test');
+  await sees('Settings changed in another session');
+  await sees('Disconnected accounts must be reconnected before testing');
+  assert.equal(await page.evaluate(`document.querySelector('input[name="connectAlias"]').disabled`), true);
+
+  state.staleTestConflict = false;
+  await click('Load current state');
+  await untilBrowser(page, `!document.querySelector('input[name="connectAlias"]').disabled`, 'unlocked controls after reload');
+});

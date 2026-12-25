@@ -613,6 +613,15 @@ test('health endpoint aggregates project-filtered Task counts, overdue decisions
     url: '/api/dashboard/health?project=bad-project',
   });
   assert.equal(invalidProject.statusCode, 400);
+
+  const longProjectKey = 'LONG_PROJECT_KEY_WITH_UP_TO_40_CHARS_123';
+  assert.equal(longProjectKey.length, 40);
+  const longProject = await app.inject({
+    method: 'GET',
+    url: `/api/dashboard/health?project=${longProjectKey}`,
+  });
+  assert.equal(longProject.statusCode, 200);
+  assert.equal(longProject.json().selectedProject, longProjectKey);
 });
 
 test('health endpoint classifies blocked verification/review Runs as Blocked in active WIP even after failed step events', async () => {

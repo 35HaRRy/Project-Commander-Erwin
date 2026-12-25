@@ -510,7 +510,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       querystring: {
         type: 'object',
         additionalProperties: false,
-        properties: { project: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{0,19}$' } },
+        properties: { project: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{0,39}$' } },
       },
     },
   }, async (request, reply) => {

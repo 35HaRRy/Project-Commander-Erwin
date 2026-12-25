@@ -344,7 +344,13 @@ export async function readDashboardBudgets(options: {
     const weeklyLimit = num(row.weekly_limit_tokens);
     const weekStartedDate = new Date(row.week_started_at);
     const weeklyResetDate = new Date(row.weekly_reset_at);
-    const weeklyUsed = options.now >= weeklyResetDate ? 0 : num(row.weekly_used_tokens);
+    const weeklyResetElapsed = options.now.getTime() >= weeklyResetDate.getTime();
+    const weeklyUsed = weeklyResetElapsed ? 0 : num(row.weekly_used_tokens);
+    const effectivePaceStatus = weeklyResetElapsed ? 'within-pace' : row.pace_status;
+    const effectiveActivePaceDecision = weeklyResetElapsed ? null : row.active_pace_decision;
+    const effectivePaceDecisionActor = weeklyResetElapsed ? null : row.pace_decision_actor;
+    const effectivePaceDecisionReason = weeklyResetElapsed ? null : row.pace_decision_reason;
+    const effectivePaceDecidedAt = weeklyResetElapsed ? null : (row.pace_decided_at ? iso(row.pace_decided_at) : null);
     const reserveTokens = interactiveReserveTokens(weeklyLimit);
     const agentWeeklyLimit = agentWeeklyLimitTokens(weeklyLimit);
     const remainingAgentWeekly = Math.max(0, agentWeeklyLimit - weeklyUsed);
@@ -365,7 +371,7 @@ export async function readDashboardBudgets(options: {
 
     let waitKind: 'none' | 'timed-wait' | 'human-approval' = 'none';
     let nextResetAt: string | null = null;
-    if (row.pace_status === 'awaiting-decision') {
+    if (effectivePaceStatus === 'awaiting-decision') {
       waitKind = 'human-approval';
     } else if (fiveHourBlocked || weeklyBlocked) {
       waitKind = 'timed-wait';
@@ -395,11 +401,11 @@ export async function readDashboardBudgets(options: {
       allowedPaceTokens: allowedPace,
       elapsedWeekShare: elapsed,
       paceBufferPercent: num(row.pace_buffer_percent),
-      paceStatus: row.pace_status,
-      activePaceDecision: row.active_pace_decision,
-      paceDecisionActor: row.pace_decision_actor,
-      paceDecisionReason: row.pace_decision_reason,
-      paceDecidedAt: row.pace_decided_at ? iso(row.pace_decided_at) : null,
+      paceStatus: effectivePaceStatus,
+      activePaceDecision: effectiveActivePaceDecision,
+      paceDecisionActor: effectivePaceDecisionActor,
+      paceDecisionReason: effectivePaceDecisionReason,
+      paceDecidedAt: effectivePaceDecidedAt,
       weekStartedAt: iso(weekStartedDate),
       weeklyResetAt: iso(weeklyResetDate),
       weeklyFullUntil,

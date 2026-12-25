@@ -638,12 +638,26 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       return reply.code(403).send({ message: 'Dashboard decisions must come from the local dashboard origin' });
     }
     try {
+      const currentNow = now();
+      const policyRows = await options.pool.query<{ pace_status: string; weekly_reset_at: Date | string }>(
+        'SELECT pace_status, weekly_reset_at FROM provider_capacity_policies WHERE provider = $1',
+        [request.body.provider],
+      );
+      const current = policyRows.rows[0];
+      if (!current) {
+        return reply.code(404).send({ message: `Provider capacity policy not found for ${request.body.provider}` });
+      }
+      if (current.pace_status !== 'awaiting-decision' || currentNow.getTime() >= new Date(current.weekly_reset_at).getTime()) {
+        return reply.code(409).send({
+          message: 'Weekly pace decision is no longer pending (weekly window already reset or already decided). Refresh to view current status.',
+        });
+      }
       const result = await pgProviderCapacityStore(options.pool).recordPaceDecision({
         provider: request.body.provider,
         decision: request.body.decision,
         actor: request.body.actor.trim(),
         ...(request.body.reason?.trim() ? { reason: request.body.reason.trim() } : {}),
-        now: now().toISOString(),
+        now: currentNow.toISOString(),
       });
       return reply.code(200).send(result);
     } catch (error) {

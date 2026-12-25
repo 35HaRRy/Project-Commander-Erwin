@@ -1076,3 +1076,51 @@ test('budgets endpoint returns empty projection when no budget or provider capac
   assert.equal(body.spendSummary.dailySpendMicros, 0);
   assert.equal(body.spendSummary.monthlySpendMicros, 0);
 });
+
+test('pace decision endpoint rejects expired weekly pace decisions with 409 after weekly reset', async () => {
+  const pool = poolWith({
+    providerPolicies: [
+      {
+        provider: 'claude-code',
+        billing_choice: 'subscription',
+        quota_source: 'provider-reading',
+        five_hour_limit_tokens: '1000000',
+        five_hour_used_tokens: '500000',
+        five_hour_window_started_at: new Date('2026-12-16T08:00:00.000Z'),
+        five_hour_reset_at: new Date('2026-12-16T13:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '10000000',
+        weekly_used_tokens: '6500000',
+        week_started_at: new Date('2026-12-09T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-16T00:00:00.000Z'),
+        weekly_full_until: null,
+        pace_buffer_percent: 15,
+        pace_status: 'awaiting-decision',
+        active_pace_decision: null,
+        pace_decision_actor: null,
+        pace_decision_reason: null,
+        pace_decided_at: null,
+        last_reading_at: new Date('2026-12-15T23:50:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+
+  // GET budgets resets expired weekly pace to within-pace
+  const getRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(getRes.statusCode, 200);
+  assert.equal(getRes.json().providerQuotas[0].paceStatus, 'within-pace');
+
+  // POST pace-decision rejects the stale form with 409
+  const postRes = await app.inject({
+    method: 'POST',
+    url: '/api/dashboard/budgets/pace-decision',
+    payload: {
+      provider: 'claude-code',
+      decision: 'stop-all-new-work',
+      actor: 'operator@example.test',
+    },
+  });
+  assert.equal(postRes.statusCode, 409);
+  assert.match(postRes.json().message, /no longer pending/i);
+});

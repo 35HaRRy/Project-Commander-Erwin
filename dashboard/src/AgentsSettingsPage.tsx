@@ -142,12 +142,20 @@ function effectiveTimingForChange(change: DashboardAssignmentChange): string {
   return 'Not active';
 }
 
+const PROJECT_KEY_PATTERN = /^[A-Z][A-Z0-9_]{1,19}$/;
+
+function initialProjectKey(query: URLSearchParams): string {
+  const candidate = (query.get('project') || 'PILOT').trim().toUpperCase();
+  return PROJECT_KEY_PATTERN.test(candidate) ? candidate : 'PILOT';
+}
+
 export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
   const fixture = query.get('fixture');
   const [reloadIndex, setReloadIndex] = useState(0);
   const [scopeType, setScopeType] = useState<'global' | 'project'>('project');
-  const [projectKey, setProjectKey] = useState(() => query.get('project') || 'PILOT');
-  const [activeProjectKey, setActiveProjectKey] = useState(() => query.get('project') || 'PILOT');
+  const [projectKey, setProjectKey] = useState(() => initialProjectKey(query));
+  const [activeProjectKey, setActiveProjectKey] = useState(() => initialProjectKey(query));
+  const [projectKeyError, setProjectKeyError] = useState<string | null>(null);
   const [state, setState] = useState<LoadState<DashboardAgentsSettingsSnapshot>>({
     status: 'loading',
     data: null,
@@ -278,6 +286,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
   }, []);
 
   const noPermittedProviders = scopeType === 'project' && !permittedAnthropic && !permittedOpenai;
+  const projectKeyUnloaded = scopeType === 'project' && projectKey.trim().toUpperCase() !== activeProjectKey.trim().toUpperCase();
 
   const currentProjectPolicy = useCallback(() => {
     if (!policyTouched) {
@@ -298,6 +307,10 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
 
   const runPreview = useCallback(async (nextDrafts: RoleDraftMap) => {
     if (fixture || state.status !== 'ready') return;
+    if (projectKeyUnloaded) {
+      setPreviewError(`Load project ${projectKey.trim().toUpperCase() || '(empty)'} before previewing overrides.`);
+      return;
+    }
     if (noPermittedProviders) {
       setPreviewError('Select at least one permitted provider for this project.');
       return;
@@ -524,6 +537,10 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
     });
     if (validationError) {
       setChangeError(validationError);
+      return;
+    }
+    if (projectKeyUnloaded) {
+      setChangeError(`Load project ${projectKey.trim().toUpperCase() || '(empty)'} before submitting a routing change.`);
       return;
     }
     if (noPermittedProviders) {
@@ -1046,7 +1063,10 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
                 <input
                   name="projectKey"
                   value={projectKey}
-                  onChange={(event) => setProjectKey(event.target.value.toUpperCase())}
+                  onChange={(event) => {
+                    setProjectKey(event.target.value.toUpperCase());
+                    setProjectKeyError(null);
+                  }}
                   placeholder="PILOT"
                   disabled={controlsLocked}
                 />
@@ -1054,11 +1074,23 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
                   type="button"
                   className="secondary-button"
                   disabled={controlsLocked || !projectKey.trim()}
-                  onClick={() => setActiveProjectKey(projectKey.trim().toUpperCase())}
+                  onClick={() => {
+                    const normalized = projectKey.trim().toUpperCase();
+                    if (!PROJECT_KEY_PATTERN.test(normalized)) {
+                      setProjectKeyError('Project key must be 2–20 uppercase letters, digits, or underscores starting with a letter (e.g. PILOT).');
+                      return;
+                    }
+                    setProjectKeyError(null);
+                    setActiveProjectKey(normalized);
+                  }}
                 >
                   Load project
                 </button>
               </div>
+              {projectKeyError && <p className="form-error" role="alert"><Icon name="alert" />{projectKeyError}</p>}
+              {!projectKeyError && projectKeyUnloaded && (
+                <p className="form-error" role="status"><Icon name="alert" />Click Load project to switch from {activeProjectKey} before previewing or submitting.</p>
+              )}
             </label>
           )}
         </div>
@@ -1279,7 +1311,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
           <button
             type="button"
             className="primary-button"
-            disabled={controlsLocked || previewBusy}
+            disabled={controlsLocked || previewBusy || projectKeyUnloaded || noPermittedProviders}
             onClick={() => void runPreview(drafts)}
           >
             {previewBusy ? 'Previewing…' : 'Preview override'}
@@ -1352,7 +1384,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
             <button
               type="submit"
               className="primary-button"
-              disabled={controlsLocked || changeSubmitting || validation.status !== 'valid'}
+              disabled={controlsLocked || changeSubmitting || validation.status !== 'valid' || projectKeyUnloaded || noPermittedProviders}
             >
               {changeSubmitting ? 'Submitting…' : 'Submit routing PR change'}
             </button>

@@ -147,7 +147,40 @@ export function fixtureQueue(mode: 'queue' | 'empty' = 'queue', project?: string
 }
 
 export function fixtureTaskDetail(jiraKey: string, run: number): DashboardTaskDetail {
-  const pending = fixtureQueueItems.find((item) => item.jiraKey === jiraKey && item.run === run) ?? fixtureQueueItems[0];
+  const matched = fixtureQueueItems.find((item) => item.jiraKey === jiraKey && item.run === run);
+  if (!matched) {
+    const projectKey = jiraKey.split('-')[0] || 'ALPHA';
+    return {
+      jiraKey,
+      run,
+      projectKey,
+      workflowId: `lead/${jiraKey}/${run}`,
+      executionId: '4f341c33-ff90-4ece-9382-d3efb39d4f49',
+      status: 'In Progress',
+      currentStep: 'verify',
+      generatedAt: fixtureNow,
+      pendingDecision: null,
+      timeline: [
+        { stepNumber: 1, step: 'intake', outcome: 'succeeded', occurredAt: '2026-12-16T08:00:00.000Z', durationMs: 10, detail: 'Task intake completed' },
+        { stepNumber: 2, step: 'triage', outcome: 'succeeded', occurredAt: '2026-12-16T08:01:00.000Z', durationMs: 20, detail: 'Stage 1 triage completed' },
+        { stepNumber: 6, step: 'verify', outcome: 'started', occurredAt: '2026-12-16T11:30:00.000Z', durationMs: null, detail: `Synthetic fixture Run for ${jiraKey} #${run}` },
+      ],
+      plan: {
+        planSha256: planSha,
+        plannerAgent: 'claude-code',
+        plannerMode: 'simulated',
+        plan: {
+          specification: `# Specification\n\nSynthetic fixture detail for ${jiraKey} Run #${run}.`,
+          acceptanceCriteria: ['CI passes', 'Independent review approves'],
+          intendedFiles: ['src/feature.ts', 'test/feature.test.mjs'],
+          subtasks: [{ id: 'implementation', files: ['src/feature.ts'], module: 'core' }],
+        },
+        clarity: { status: 'complete', action: null, answer: null },
+      },
+      prApproval: null,
+    };
+  }
+  const pending = matched;
   const key = pending.jiraKey;
   const runNumber = pending.run;
   return {

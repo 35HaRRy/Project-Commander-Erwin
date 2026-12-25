@@ -51,8 +51,8 @@ async function until(read, predicate, timeoutMs = 30_000) {
   assert.fail('Timed out waiting for the dashboard state');
 }
 
-test('compose serves the dashboard shell at queue, Agents & Subscriptions settings, and deep Task detail routes', async () => {
-  for (const path of ['/dashboard/', '/dashboard/settings/agents', '/dashboard/tasks/BETA-42/2']) {
+test('compose serves the dashboard shell at queue, Project health, Agents & Subscriptions settings, and deep Task detail routes', async () => {
+  for (const path of ['/dashboard/', '/dashboard/health', '/dashboard/settings/agents', '/dashboard/tasks/BETA-42/2']) {
     const response = await fetch(baseUrl + path, { signal: AbortSignal.timeout(5_000) });
     assert.equal(response.status, 200);
     const html = await response.text();
@@ -347,4 +347,81 @@ test('browser-driven Agents & Subscriptions screen exercises real Fastify accoun
   await fill('input[name="pullRequestTitle"]', `Routing override for ${projectKey}`);
   await click('Submit routing PR change');
   await untilBrowser(page, `document.body.innerText.includes('Follow routing PR #${prNumber}')`, 'created routing PR link');
+});
+
+test('project health overview renders real Fastify Task counts, overdue decisions, stalled Runs and opens Task detail', async (t) => {
+  const projectKey = `HLTH${String(suffix).slice(0, 6)}`;
+  const overdueKey = `${projectKey}-101`;
+  const stalledKey = `${projectKey}-102`;
+  const incidentId = randomUUID();
+
+  const started = await request('/simulated-runs', {
+    jiraKey: overdueKey,
+    run: 1,
+    supervisor: 'dashboard-supervisor',
+    task: {
+      title: 'Health overview overdue plan test',
+      description: 'Synthetic risk-labelled Task for the Project Health compose test.',
+      acceptanceCriteria: ['Appears as an overdue decision in Project health.'],
+      labels: ['risk'],
+      workType: 'standard-feature',
+    },
+  });
+  assert.equal(started.status, 202);
+
+  await until(
+    async () => (await request(`/api/dashboard/queue?project=${projectKey}`)).body,
+    (body) => Array.isArray(body.items) && body.items.some((item) => item.jiraKey === overdueKey),
+  );
+
+  // Backdate the pending plan by 26 hours so it crosses the 24h overdue threshold
+  await composeSql(`
+    UPDATE task_plans
+    SET created_at = NOW() - INTERVAL '26 hours'
+    WHERE jira_key = ${sqlLiteral(overdueKey)} AND run = 1;
+  `);
+
+  // Seed an active stalled workflow incident for the same project
+  await composeSql(`
+    INSERT INTO stuck_work_incidents (
+      incident_id, jira_key, run, workflow_id, execution_id, step, activity_id, activity_type,
+      status, reason, last_heartbeat_at, activity_started_at, heartbeat_age_ms, elapsed_ms,
+      first_detected_at, last_evaluated_at, last_alerted_at, alert_count, suppressed_count, detail
+    ) VALUES (
+      ${sqlLiteral(incidentId)}, ${sqlLiteral(stalledKey)}, 1, ${sqlLiteral(`lead/${stalledKey}/1`)},
+      ${sqlLiteral(randomUUID())}, 'implement', 'implement-1', 'runImplementation',
+      'alerting', 'delayed-heartbeat', NOW() - INTERVAL '15 minutes', NOW() - INTERVAL '45 minutes',
+      900000, 2700000, NOW() - INTERVAL '15 minutes', NOW(), NOW() - INTERVAL '15 minutes',
+      2, 0, 'Synthetic stalled workflow for health compose test'
+    );
+  `);
+
+  t.after(async () => {
+    await composeSql(`
+      DELETE FROM stuck_work_incidents WHERE incident_id = ${sqlLiteral(incidentId)};
+    `).catch(() => undefined);
+  });
+
+  const healthRes = await request(`/api/dashboard/health?project=${projectKey}`);
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.body.selectedProject, projectKey);
+  assert.equal(healthRes.body.waitingDecisions.length, 1);
+  assert.equal(healthRes.body.waitingDecisions[0].jiraKey, overdueKey);
+  assert.equal(healthRes.body.waitingDecisions[0].overdue, true);
+  assert.equal(healthRes.body.stalledRuns.length, 1);
+  assert.equal(healthRes.body.stalledRuns[0].jiraKey, stalledKey);
+
+  const page = await launchChromePage();
+  t.after(() => page.close());
+  await page.setViewport(1440, 1000);
+  await page.navigate(`${baseUrl}/dashboard/health?project=${projectKey}`);
+
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes('Project health & WIP'))`, 'health heading');
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes(${JSON.stringify(overdueKey)}) && document.body?.innerText?.includes('Overdue'))`, 'overdue decision rendered');
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes(${JSON.stringify(stalledKey)}) && document.body?.innerText?.includes('Delayed heartbeat'))`, 'stalled workflow rendered');
+
+  await page.evaluate(`document.querySelector(${JSON.stringify(`a[aria-label="Open Task ${overdueKey} run 1"]`)})?.click()`);
+  await delay(150);
+  await untilBrowser(page, `window.location.pathname === ${JSON.stringify(`/dashboard/tasks/${overdueKey}/1`)}`, 'opened Task detail route');
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes('Health overview overdue plan test') || document.body?.innerText?.includes(${JSON.stringify(overdueKey)}))`, 'Task detail loaded');
 });

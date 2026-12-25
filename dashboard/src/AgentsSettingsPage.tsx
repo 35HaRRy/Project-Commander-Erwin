@@ -289,8 +289,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
   const projectKeyUnloaded = scopeType === 'project' && projectKey.trim().toUpperCase() !== activeProjectKey.trim().toUpperCase();
 
   const currentProjectPolicy = useCallback(() => {
-    if (!policyTouched) {
-      if (!loadedProjectPolicy) return undefined;
+    if (!policyTouched && loadedProjectPolicy) {
       return {
         ...(loadedProjectPolicy.confidential !== undefined ? { confidential: loadedProjectPolicy.confidential } : {}),
         ...(loadedProjectPolicy.permittedProviders ? { permittedProviders: [...loadedProjectPolicy.permittedProviders] } : {}),

@@ -1457,6 +1457,7 @@ test('budgets project filter retains shared differently-named project and global
   const opsRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets?project=OPS' });
   assert.equal(opsRes.statusCode, 200);
   const opsBody = opsRes.json();
+  assert.equal(opsBody.spendSummary.monthlySpendMicros, 5_000_000);
   assert.equal(opsBody.spendSummary.remainingGlobalMicros, 200_000_000);
   assert.equal(opsBody.spendSummary.remainingProjectMicros, 80_000_000);
   assert.deepEqual(

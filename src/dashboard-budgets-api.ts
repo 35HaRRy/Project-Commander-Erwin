@@ -708,26 +708,21 @@ export async function readDashboardBudgets(options: {
   }
   const dailySpendMicros = dailySubscriptionMicros + dailyApiMicros;
 
-  const monthlySpendMicros = selectedProject
-    ? projectAccounts.reduce((sum, item) => sum + item.spentMicros, 0)
-    : (globalAccounts.length > 0
-      ? globalAccounts.reduce((sum, item) => sum + item.spentMicros, 0)
-      : projectAccounts.reduce((sum, item) => sum + item.spentMicros, 0));
-  const monthlySubscriptionMicros = selectedProject
-    ? projectAccounts.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0)
-    : (globalAccounts.length > 0
-      ? globalAccounts.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0)
-      : projectAccounts.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0));
-  const monthlyApiMicros = selectedProject
-    ? projectAccounts.reduce((sum, item) => sum + item.apiSpentMicros, 0)
-    : (globalAccounts.length > 0
-      ? globalAccounts.reduce((sum, item) => sum + item.apiSpentMicros, 0)
-      : projectAccounts.reduce((sum, item) => sum + item.apiSpentMicros, 0));
-  const activeReservedMicros = selectedProject
-    ? projectAccounts.reduce((sum, item) => sum + item.reservedMicros, 0)
-    : (globalAccounts.length > 0
-      ? globalAccounts.reduce((sum, item) => sum + item.reservedMicros, 0)
-      : projectAccounts.reduce((sum, item) => sum + item.reservedMicros, 0));
+  const directProjectAccounts = selectedProject
+    ? projectAccounts.filter((item) => item.projectKey === selectedProject)
+    : projectAccounts;
+  const directProjectIds = new Set(directProjectAccounts.map((item) => item.accountId));
+  const sharedFundedTaskAccounts = selectedProject
+    ? selectedTaskAccounts.filter((item) => !item.parentAccountId || !directProjectIds.has(item.parentAccountId))
+    : [];
+  const spendSources = selectedProject
+    ? [...directProjectAccounts, ...sharedFundedTaskAccounts]
+    : (globalAccounts.length > 0 ? globalAccounts : projectAccounts);
+
+  const monthlySpendMicros = spendSources.reduce((sum, item) => sum + item.spentMicros, 0);
+  const monthlySubscriptionMicros = spendSources.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0);
+  const monthlyApiMicros = spendSources.reduce((sum, item) => sum + item.apiSpentMicros, 0);
+  const activeReservedMicros = spendSources.reduce((sum, item) => sum + item.reservedMicros, 0);
   const remainingProjectMicros = projectAccounts.length > 0
     ? projectAccounts.reduce((sum, item) => sum + item.remainingMicros, 0)
     : null;

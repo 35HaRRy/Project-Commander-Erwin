@@ -26,7 +26,7 @@
 
 ## Tasks
 
-- [ ] **Task 1: Theme tokens and baseline provenance contract** (`src/dashboard-baseline.ts`, `dashboard/src/theme/tokens.css`, `dashboard/src/styles.css`, `tsconfig.dashboard.json`, `test/dashboard-ui.test.mjs`).
-- [ ] **Task 2: Reusable React components and baseline showcase** (`dashboard/src/components.tsx`, `dashboard/src/App.tsx`, `dashboard/src/styles.css`, `test/dashboard-behavior.test.mjs`).
-- [ ] **Task 3: Reference screenshots, baseline manifest, review gate, and baseline guide** (`scripts/capture-dashboard.mjs`, `docs/dashboard/reference/baseline-manifest.json`, `docs/dashboard/reference/baseline-components-*.png`, `docs/dashboard/baseline.md`, `test/dashboard-visual.test.mjs`).
+- [x] **Task 1: Theme tokens and baseline provenance contract** (`src/dashboard-baseline.ts`, `dashboard/src/theme/tokens.css`, `dashboard/src/styles.css`, `tsconfig.dashboard.json`, `test/dashboard-ui.test.mjs`).
+- [x] **Task 2: Reusable React components and baseline showcase** (`dashboard/src/components.tsx`, `dashboard/src/App.tsx`, `dashboard/src/styles.css`, `test/dashboard-behavior.test.mjs`).
+- [x] **Task 3: Reference screenshots, baseline manifest, review gate, and baseline guide** (`scripts/capture-dashboard.mjs`, `docs/dashboard/reference/baseline-manifest.json`, `docs/dashboard/reference/baseline-components-*.png`, `docs/dashboard/baseline.md`, `test/dashboard-visual.test.mjs`).
 - [ ] **Task 4: Full verification, PR creation, CI and Devin Review** (`npm run typecheck`, `npm run lint`, `docker compose up --build --wait`, `npm test`, `npm run test:replay`).

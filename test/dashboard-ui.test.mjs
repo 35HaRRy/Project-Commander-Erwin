@@ -548,4 +548,76 @@ test('run reports and role scorecards fixtures support project filtering, scorec
   assert.match(reportsFixtureModeCopy.empty.title, /no run reports/i);
   assert.match(reportsFixtureModeCopy.error.title, /unavailable/i);
   assert.match(reportsFixtureModeCopy.stale.title, /stale/i);
+
+  // Preserves tokensMeasured=false on unmeasured step usage
+  const { projectRunReportSummary } = await import('../dist/dashboard-reports-contract.js');
+  const projected = projectRunReportSummary({
+    jiraKey: 'BETA-99',
+    run: 1,
+    project: 'BETA',
+    workflowId: 'wf-beta-99',
+    executionId: 'ex-beta-99',
+    taskStatistics: {
+      outcome: 'merged',
+      workType: 'feature',
+      risk: false,
+      riskLabel: null,
+      mode: 'standard',
+      tier: 'mid',
+      model: 'Sonnet',
+      effort: 'medium',
+      start: '2026-11-20T10:00:00.000Z',
+      end: '2026-11-20T10:15:00.000Z',
+      durationMs: 900_000,
+      stepDurations: [],
+      reviewRounds: 0,
+      ciRuns: 1,
+      ciFailures: 0,
+      ciPassedFirstTime: true,
+      rework: { totalRounds: 0, ciCorrectionRounds: 0, reviewCorrectionRounds: 0, humanRejectionRounds: 0 },
+      tokens: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      costMicros: 0,
+      retries: 0,
+      humanInterventions: 0,
+      memoryProposals: 0,
+      failureCategory: null,
+    },
+    prReport: {
+      pullRequest: null,
+      leadTimeMs: 900_000,
+      agentWorkingTimeMs: 600_000,
+      humanWaitingTimeMs: 0,
+      filesChanged: 0,
+      linesChanged: { added: null, deleted: null },
+      commits: null,
+      ciRuns: 1,
+      ciFailures: 0,
+      ciPassedFirstTime: true,
+      reviewerFindingsBySeverity: { critical: 0, major: 0, minor: 0, note: 0, total: 0 },
+      reviewRounds: 0,
+      escalations: [],
+      rework: { totalRounds: 0, ciCorrectionRounds: 0, reviewCorrectionRounds: 0, humanRejectionRounds: 0 },
+      outcome: 'merged',
+    },
+    stepUsage: [
+      {
+        stepNumber: 5,
+        step: 'implement',
+        role: 'implementer',
+        model: 'Sonnet',
+        provider: 'claude-code',
+        tier: 'mid',
+        effort: 'medium',
+        durationMs: 600_000,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        tokensMeasured: false,
+        costMicros: 0,
+      },
+    ],
+    skills: [],
+  });
+  assert.equal(projected.stepUsage.length, 1);
+  assert.equal(projected.stepUsage[0].tokensMeasured, false);
 });

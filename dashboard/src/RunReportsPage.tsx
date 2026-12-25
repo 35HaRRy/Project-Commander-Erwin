@@ -110,7 +110,7 @@ function stepColumns(): readonly DataTableColumn<DashboardRunStepUsageSummary>[]
       header: 'Tokens',
       align: 'right',
       mono: true,
-      render: (row) => formatReportTokens(row.totalTokens),
+      render: (row) => (row.tokensMeasured ? formatReportTokens(row.totalTokens) : '—'),
     },
     {
       key: 'cost',

@@ -27,6 +27,7 @@ export interface DashboardRunStepUsageSummary {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  tokensMeasured: boolean;
   costMicros: number;
 }
 
@@ -291,6 +292,7 @@ export function projectRunReportSummary(report: RunReport): DashboardRunReportSu
       inputTokens: step.inputTokens,
       outputTokens: step.outputTokens,
       totalTokens: step.totalTokens,
+      tokensMeasured: step.tokensMeasured,
       costMicros: step.costMicros,
     })),
     taskDetailHref: `/dashboard/tasks/${encodeURIComponent(report.jiraKey)}/${report.run}`,
@@ -425,6 +427,7 @@ const syntheticRuns: DashboardRunReportSummary[] = [
         inputTokens: 65_000,
         outputTokens: 18_000,
         totalTokens: 83_000,
+        tokensMeasured: true,
         costMicros: 1_100_000,
       },
       {
@@ -439,6 +442,7 @@ const syntheticRuns: DashboardRunReportSummary[] = [
         inputTokens: 255_000,
         outputTokens: 89_000,
         totalTokens: 344_000,
+        tokensMeasured: true,
         costMicros: 6_900_000,
       },
       {
@@ -453,6 +457,7 @@ const syntheticRuns: DashboardRunReportSummary[] = [
         inputTokens: 90_000,
         outputTokens: 28_000,
         totalTokens: 118_000,
+        tokensMeasured: true,
         costMicros: 1_800_000,
       },
     ],
@@ -516,6 +521,7 @@ const syntheticRuns: DashboardRunReportSummary[] = [
         inputTokens: 42_000,
         outputTokens: 11_000,
         totalTokens: 53_000,
+        tokensMeasured: true,
         costMicros: 650_000,
       },
       {
@@ -530,6 +536,7 @@ const syntheticRuns: DashboardRunReportSummary[] = [
         inputTokens: 83_000,
         outputTokens: 29_000,
         totalTokens: 112_000,
+        tokensMeasured: true,
         costMicros: 1_950_000,
       },
       {
@@ -544,6 +551,7 @@ const syntheticRuns: DashboardRunReportSummary[] = [
         inputTokens: 40_000,
         outputTokens: 12_000,
         totalTokens: 52_000,
+        tokensMeasured: true,
         costMicros: 800_000,
       },
     ],
@@ -607,6 +615,7 @@ const syntheticRuns: DashboardRunReportSummary[] = [
         inputTokens: 38_000,
         outputTokens: 10_000,
         totalTokens: 48_000,
+        tokensMeasured: true,
         costMicros: 550_000,
       },
       {
@@ -621,6 +630,7 @@ const syntheticRuns: DashboardRunReportSummary[] = [
         inputTokens: 64_000,
         outputTokens: 21_000,
         totalTokens: 85_000,
+        tokensMeasured: true,
         costMicros: 1_450_000,
       },
       {
@@ -635,6 +645,7 @@ const syntheticRuns: DashboardRunReportSummary[] = [
         inputTokens: 30_000,
         outputTokens: 10_000,
         totalTokens: 40_000,
+        tokensMeasured: true,
         costMicros: 650_000,
       },
     ],

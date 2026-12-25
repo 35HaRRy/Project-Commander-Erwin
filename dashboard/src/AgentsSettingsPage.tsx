@@ -1279,9 +1279,15 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
                 <strong>Routing change recorded as pending PR approval</strong>
                 <p>
                   Version <span className="mono">{createdChange.versionId.slice(0, 8)}</span>
-                  {createdChange.approvalArtifact ? ` · Commit ${createdChange.approvalArtifact.path}` : ''}.
+                  {createdChange.approvalMarker ? <> · Marker <span className="mono">{createdChange.approvalMarker}</span></> : null}
+                  {createdChange.approvalArtifact ? <> · Commit <span className="mono">{createdChange.approvalArtifact.path}</span></> : null}.
                   {' '}Takes effect for newly started Runs after human PR approval and activation.
                 </p>
+                {createdChange.approvalArtifact?.content && (
+                  <pre className="plan-text" aria-label="Routing PR approval artifact JSON">
+                    {createdChange.approvalArtifact.content}
+                  </pre>
+                )}
                 <p>
                   <a href={createdChange.pullRequest.url} target="_blank" rel="noreferrer">
                     Follow routing PR #{createdChange.pullRequest.number}

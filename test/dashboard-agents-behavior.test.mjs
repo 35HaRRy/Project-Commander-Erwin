@@ -264,7 +264,10 @@ test('operator previews a project override, rejects a same-provider Reviewer, re
   await fill('input[name="pullRequestTitle"]', 'Override PILOT implementer to Opus');
   await click('Submit routing PR change');
   await sees('Routing change recorded as pending PR approval');
+  await sees('agent-assignment-sha256:abcdef123456');
   await sees('Follow routing PR #207');
+  const artifactJson = await page.evaluate(`document.querySelector('pre[aria-label="Routing PR approval artifact JSON"]')?.textContent.trim()`);
+  assert.equal(artifactJson, '{}');
   assert.equal(state.createdChanges.length, 1);
   assert.equal(state.createdChanges[0].pullRequest.number, 207);
 

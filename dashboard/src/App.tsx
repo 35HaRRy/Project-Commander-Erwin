@@ -1,18 +1,39 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
-  decisionOutcomeMessage,
+  dashboardThemeTokens,
+  TASK_STATUSES,
+} from '../../src/dashboard-baseline';
+import {
   fixtureModeCopy,
+  fixtureNow,
   fixtureQueue,
+  fixtureQueueItems,
   fixtureTaskDetail,
   formatElapsed,
   validateDecisionInput,
-  type DashboardQueue,
+  type DashboardAction,
   type DashboardPlan,
+  type DashboardQueue,
   type DashboardQueueItem,
   type DashboardTaskDetail,
 } from '../../src/dashboard-ui-contract';
 import { readConfig, readQueue, readTask, submitDecision, type DecisionOutcome } from './api';
-import { Badge, EvidenceCard, GateBadge, gateLabel, Icon, Shell, StateView, statusTone } from './components';
+import {
+  ApprovalDialog,
+  Badge,
+  DataTable,
+  EvidenceCard,
+  formatDisplayTime,
+  GateBadge,
+  gateLabel,
+  Icon,
+  OutcomeNotice,
+  Shell,
+  StateView,
+  StatusLabel,
+  type DataTableColumn,
+  type NavItem,
+} from './components';
 
 type LoadState<T> =
   | { status: 'loading'; data: null; error: null }
@@ -24,7 +45,7 @@ function loadingState<T>(): LoadState<T> {
 }
 
 function displayTime(value: string): string {
-  return value.replace('T', ' ').replace('.000Z', ' UTC').replace('Z', ' UTC');
+  return formatDisplayTime(value);
 }
 
 function useLocation(): { path: string; query: URLSearchParams; navigate: (path: string, query?: URLSearchParams) => void } {
@@ -203,12 +224,12 @@ function EvidenceSection({ detail }: { detail: DashboardTaskDetail }) {
               <p>Reviewed head: <span className="mono">{evidence.pullRequest.headSha.slice(0, 12)}</span></p>
             </div>
             <div className="inset">
-              <p className="split"><strong>CI verification</strong><Badge tone={statusTone(evidence.ci.status)}>{evidence.ci.status}</Badge></p>
+              <p className="split"><strong>CI verification</strong><StatusLabel status={evidence.ci.status} /></p>
               <p>{evidence.ci.detail}</p>
               <p>Verified head: <span className="mono">{evidence.ci.verifiedHeadSha.slice(0, 12)}</span></p>
             </div>
             <div className="inset">
-              <p className="split"><strong>Independent review</strong><Badge tone={statusTone(evidence.independentReview.status)}>{evidence.independentReview.status}</Badge></p>
+              <p className="split"><strong>Independent review</strong><StatusLabel status={evidence.independentReview.status} /></p>
               <p>{evidence.independentReview.detail}</p>
               <p>Reviewer: {evidence.independentReview.reviewerProvider}</p>
             </div>
@@ -226,7 +247,7 @@ function EvidenceSection({ detail }: { detail: DashboardTaskDetail }) {
             <li className="inset" key={`${event.stepNumber}-${event.outcome}-${event.occurredAt}`}>
               <span className="step-number">{event.stepNumber}</span>
               <div className="timeline-detail"><strong>{event.step}</strong><p>{event.detail}</p></div>
-              <div className="timeline-outcome"><Badge tone={statusTone(event.outcome)}>{event.outcome}</Badge><span>{displayTime(event.occurredAt)}</span></div>
+              <div className="timeline-outcome"><StatusLabel status={event.outcome} /><span>{displayTime(event.occurredAt)}</span></div>
             </li>
           ))}
         </ol>
@@ -235,27 +256,10 @@ function EvidenceSection({ detail }: { detail: DashboardTaskDetail }) {
   );
 }
 
-function OutcomeNotice({ result }: { result: DecisionOutcome }) {
-  return (
-    <div className={`outcome ${result.status}`} role="status">
-      <Icon name={result.status === 'accepted' ? 'check' : 'alert'} />
-      <div>
-        <strong>{decisionOutcomeMessage(result)}</strong>
-        {result.current && (
-          <p>
-            {result.current.action} by {result.current.actor} at {displayTime(result.current.decidedAt)}
-            {result.current.reason ? ` — ${result.current.reason}` : ''}
-          </p>
-        )}
-      </div>
-    </div>
-  );
-}
-
 function DecisionPanel({ detail, fixture, query, onReload }: { detail: DashboardTaskDetail; fixture: string | null; query: URLSearchParams; onReload: () => void }) {
   const pending = detail.pendingDecision;
   const [actor, setActor] = useState('');
-  const [action, setAction] = useState<'approve' | 'reject'>('approve');
+  const [action, setAction] = useState<DashboardAction>('approve');
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -329,63 +333,30 @@ function DecisionPanel({ detail, fixture, query, onReload }: { detail: Dashboard
     }
   };
 
-  const answeredElsewhere = result?.status === 'duplicate' || result?.status === 'stale';
-  const controlsDisabled = submitting || answeredElsewhere || result?.status === 'accepted';
-  const chooseAction = (next: 'approve' | 'reject') => {
+  const chooseAction = (next: DashboardAction) => {
     setAction(next);
     setError(null);
   };
 
   return (
-    <section className="card decision-panel" aria-labelledby="decision-title">
-      <h2 id="decision-title"><Icon name="shield" />Decision required: <span className="accent">{gateLabel(pending.gate)}</span></h2>
-      <p>{pending.reason}</p>
-      {result && <OutcomeNotice result={result} />}
-      <form onSubmit={submit} className="decision-form">
-        <label className="field">
-          Supervisor actor
-          <input name="actor" value={actor} onChange={(event) => setActor(event.target.value)} placeholder="Supervisor used to start the Run" disabled={controlsDisabled} required />
-        </label>
-        <fieldset disabled={controlsDisabled}>
-          <legend>Decision action</legend>
-          <div className="action-choice">
-            <label className="approve">
-              <input type="radio" name="action" value="approve" checked={action === 'approve'} onChange={() => chooseAction('approve')} disabled={controlsDisabled} />
-              <Icon name="check" />Approve
-            </label>
-            <label className="reject">
-              <input type="radio" name="action" value="reject" checked={action === 'reject'} onChange={() => chooseAction('reject')} disabled={controlsDisabled} />
-              <Icon name="cross" />Reject
-            </label>
-          </div>
-        </fieldset>
-        {action === 'reject' && (
-          <div className="field">
-            <label htmlFor="rejection-reason">Rejection reason</label>
-            <textarea
-              id="rejection-reason"
-              value={reason}
-              onChange={(event) => setReason(event.target.value)}
-              rows={3}
-              maxLength={500}
-              placeholder="Explain what must be corrected"
-              disabled={controlsDisabled}
-              aria-required="true"
-              aria-describedby="rejection-reason-hint"
-            />
-            <p id="rejection-reason-hint" className="split"><span>Required for rejections</span><span>{reason.length}/500</span></p>
-          </div>
-        )}
-        {error && <p className="form-error" role="alert"><Icon name="alert" />{error}</p>}
-        <div className="card-actions">
-          <a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a>
-          {answeredElsewhere && <button type="button" className="secondary-button" onClick={onReload}>Load current state</button>}
-          <button type="submit" className={`primary-button ${action}`} disabled={controlsDisabled}>
-            {submitting ? 'Submitting…' : action === 'approve' ? 'Submit approval' : 'Submit rejection'}
-          </button>
-        </div>
-      </form>
-    </section>
+    <ApprovalDialog
+      variant="panel"
+      titleId="decision-title"
+      subjectLabel={gateLabel(pending.gate)}
+      description={pending.reason}
+      actor={actor}
+      onActorChange={setActor}
+      action={action}
+      onActionChange={chooseAction}
+      reason={reason}
+      onReasonChange={setReason}
+      error={error}
+      submitting={submitting}
+      result={result}
+      onSubmit={submit}
+      onReload={onReload}
+      secondaryAction={<a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a>}
+    />
   );
 }
 
@@ -434,7 +405,7 @@ function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number;
           <Badge tone="accent"><span className="mono">{detail.projectKey}</span></Badge>
           <strong className="mono">{detail.jiraKey}</strong>
           <span className="muted">Run {detail.run}</span>
-          <Badge tone={statusTone(detail.status)}>{detail.status}</Badge>
+          <StatusLabel status={detail.status} />
         </div>
         <h1>{pending?.title ?? `${detail.jiraKey} · Run ${detail.run}`}</h1>
         <p>Current step: <strong>{detail.currentStep ?? 'not started'}</strong>{pending && ` (Round ${pending.decisionRound})`}</p>
@@ -451,16 +422,167 @@ function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number;
   );
 }
 
+const baselineTableColumns: readonly DataTableColumn<DashboardQueueItem>[] = [
+  { key: 'jiraKey', header: 'Task', mono: true, render: (row) => `${row.jiraKey} · Run ${row.run}` },
+  { key: 'project', header: 'Project', mono: true, render: (row) => <Badge>{row.projectKey}</Badge> },
+  { key: 'gate', header: 'Gate', render: (row) => <GateBadge gate={row.gate} /> },
+  { key: 'status', header: 'Status', render: () => <StatusLabel status="Awaiting Human" /> },
+  { key: 'wait', header: 'Elapsed wait', align: 'right', render: (row) => <span className="elapsed">{formatElapsed(row.waitingMs)}</span> },
+];
+
+function BaselineShowcasePage() {
+  const [modalOpen, setModalOpen] = useState(false);
+  const [actor, setActor] = useState('supervisor@example.test');
+  const [action, setAction] = useState<DashboardAction>('approve');
+  const [reason, setReason] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<DecisionOutcome | null>(null);
+
+  const handleModalSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    const validation = validateDecisionInput({ action, reason });
+    if (validation) {
+      setError(validation);
+      return;
+    }
+    setError(null);
+    setResult({
+      status: 'accepted',
+      current: {
+        actor: actor || 'supervisor@example.test',
+        action,
+        ...(reason.trim() ? { reason: reason.trim() } : {}),
+        decidedAt: fixtureNow,
+      },
+    });
+  };
+
+  const resetModal = () => {
+    setAction('approve');
+    setReason('');
+    setError(null);
+    setResult(null);
+  };
+
+  const colorEntries = Object.entries(dashboardThemeTokens.color).slice(0, 12);
+
+  return (
+    <main className="page baseline-grid">
+      <header className="page-heading">
+        <h1>
+          Dashboard design baseline
+          <span className="count">Classic Dashboard</span>
+        </h1>
+        <p>Shared theme tokens and reusable React components captured at {displayTime(fixtureNow)}.</p>
+      </header>
+
+      <EvidenceCard icon="document" title="Theme tokens (color, type, spacing, radii)">
+        <div className="token-grid">
+          {colorEntries.map(([key, token]) => (
+            <div className="token-swatch" key={key}>
+              <span className="token-chip" style={{ background: token.value }} aria-hidden="true" />
+              <div className="token-meta">
+                <code>{token.cssVar}</code>
+                <span>{token.value}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="inset">
+          <p className="split">
+            <span>Type scale: <strong>{dashboardThemeTokens.type.xs.value} / {dashboardThemeTokens.type.sm.value} / {dashboardThemeTokens.type.md.value} / {dashboardThemeTokens.type.lg.value}</strong></span>
+            <span>Spacing: <strong>{dashboardThemeTokens.spacing.space1.value}–{dashboardThemeTokens.spacing.space4.value}</strong></span>
+            <span>Radii: <strong>{dashboardThemeTokens.radii.sm.value} / {dashboardThemeTokens.radii.md.value} / {dashboardThemeTokens.radii.lg.value}</strong></span>
+          </p>
+        </div>
+      </EvidenceCard>
+
+      <EvidenceCard icon="shield" title="Status labels and gate badges">
+        <div className="badge-row">
+          {TASK_STATUSES.map((status) => <StatusLabel key={status} status={status} />)}
+        </div>
+        <div className="badge-row">
+          <GateBadge gate="plan-approval" />
+          <GateBadge gate="pr-approval" />
+        </div>
+      </EvidenceCard>
+
+      <EvidenceCard icon="filter" title="Reusable data table">
+        <DataTable
+          ariaLabel="Baseline pending decisions table"
+          caption="Pending decisions"
+          columns={baselineTableColumns}
+          rows={fixtureQueueItems}
+          rowKey={(row) => `${row.jiraKey}/${row.run}`}
+          highlightRow={(row) => row.jiraKey === 'BETA-42'}
+        />
+        <DataTable
+          ariaLabel="Empty data table example"
+          columns={baselineTableColumns}
+          rows={[]}
+          rowKey={(row) => row.jiraKey}
+          emptyTitle="No matching rows"
+          emptyBody="Filter criteria matched zero synthetic records."
+        />
+      </EvidenceCard>
+
+      <EvidenceCard
+        icon="shield"
+        title="Reusable approval dialog"
+        meta={
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => {
+              resetModal();
+              setModalOpen(true);
+            }}
+          >
+            Open approval dialog
+          </button>
+        }
+      >
+        <p>Approval controls render either inline in Task detail or as an accessible modal dialog for secondary screens.</p>
+      </EvidenceCard>
+
+      <ApprovalDialog
+        variant="dialog"
+        open={modalOpen}
+        subjectLabel="PR approval"
+        description={fixtureQueueItems[0].reason}
+        actor={actor}
+        onActorChange={setActor}
+        action={action}
+        onActionChange={(next) => { setAction(next); setError(null); }}
+        reason={reason}
+        onReasonChange={setReason}
+        error={error}
+        result={result}
+        onSubmit={handleModalSubmit}
+        onClose={() => setModalOpen(false)}
+      />
+    </main>
+  );
+}
+
 export default function App() {
   const { path, query, navigate } = useLocation();
   const viewport = query.get('viewport') === 'mobile' ? 'viewport-mobile' : 'viewport-desktop';
   const match = path.match(/^\/dashboard\/tasks\/([A-Z][A-Z0-9_]{1,19}-\d+)\/(\d+)\/?$/);
-  const content = match
-    ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
-    : <QueuePage query={query} navigate={navigate} />;
+  const isBaseline = /^\/dashboard\/baseline\/?$/.test(path) && query.get('fixture') === 'baseline';
+  const queueHref = withFixture(query, '/dashboard/');
+  const baselineNav: readonly NavItem[] | undefined = isBaseline ? [
+    { id: 'queue', label: 'Human queue', href: '/dashboard/?fixture=queue', badge: fixtureQueueItems.length },
+    { id: 'baseline', label: 'Design baseline', href: '/dashboard/baseline?fixture=baseline', active: true },
+  ] : undefined;
+  const content = isBaseline
+    ? <BaselineShowcasePage />
+    : match
+      ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
+      : <QueuePage query={query} navigate={navigate} />;
   return (
     <div className={viewport}>
-      <Shell queueHref={withFixture(query, '/dashboard/')}>{content}</Shell>
+      <Shell queueHref={queueHref} navItems={baselineNav}>{content}</Shell>
     </div>
   );
 }

@@ -182,3 +182,65 @@ test('queue and Task detail share one shell and fit both reference viewports', a
   }
   assert.equal(shells[0], shells[1]);
 });
+
+test('baseline showcase exercises reusable navigation, status labels, tables and modal approval dialog', async (t) => {
+  const { page, url, click, fill, sees } = await startDashboard(t);
+  await page.navigate(`${url}baseline?fixture=baseline`);
+  await sees('Dashboard design baseline');
+
+  // Navigation renders multiple items with aria-current on the active item and badge support
+  const navItems = await page.evaluate(`[...document.querySelectorAll('.main-nav a')].map((link) => ({
+    text: link.textContent.trim(),
+    current: link.getAttribute('aria-current'),
+  }))`);
+  assert.ok(navItems.length >= 2, 'baseline navigation renders multiple items');
+  assert.equal(navItems.filter((item) => item.current === 'page').length, 1);
+
+  // All 8 canonical Task statuses from PC Erwin §4.1 are rendered as StatusLabel components
+  const renderedStatuses = await page.evaluate(`[...document.querySelectorAll('[data-status-label]')].map((el) => ({
+    status: el.getAttribute('data-status-label'),
+    tone: el.getAttribute('data-tone'),
+  }))`);
+  const byStatus = new Map(renderedStatuses.map((item) => [item.status, item.tone]));
+  for (const [status, tone] of [
+    ['Ready', 'neutral'],
+    ['In Progress', 'accent'],
+    ['Awaiting Human', 'warning'],
+    ['Waiting', 'warning'],
+    ['Blocked', 'danger'],
+    ['Failed', 'danger'],
+    ['Done', 'success'],
+    ['Cancelled', 'neutral'],
+  ]) {
+    assert.equal(byStatus.get(status), tone, `StatusLabel for ${status} uses ${tone} tone`);
+  }
+
+  // DataTable renders populated rows (with highlighted row) and an empty state
+  const tableRows = await page.evaluate(`document.querySelectorAll('.data-table tbody tr').length`);
+  assert.ok(tableRows >= 2, 'DataTable renders synthetic rows');
+  assert.equal(await page.evaluate(`Boolean(document.querySelector('.data-table tbody tr.is-highlighted'))`), true);
+  await sees('No matching rows');
+
+  // Modal ApprovalDialog opens, validates rejection reason, accepts valid submission, and closes on Escape
+  await click('Open approval dialog');
+  await untilBrowser(page, `Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'))`, 'modal approval dialog');
+  await page.evaluate(`(() => {
+    const dialog = document.querySelector('[role="dialog"]');
+    const reject = [...dialog.querySelectorAll('label')].find((el) => el.textContent.trim() === 'Reject');
+    reject?.click();
+  })()`);
+  await fill('[role="dialog"] textarea', '   ');
+  await page.evaluate(`document.querySelector('[role="dialog"] button[type="submit"]').click()`);
+  await sees('A rejection reason is required.');
+
+  await fill('[role="dialog"] textarea', 'Needs a tighter rollback check');
+  await page.evaluate(`document.querySelector('[role="dialog"] button[type="submit"]').click()`);
+  await sees('Decision recorded by supervisor@example.test.');
+
+  await page.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  await untilBrowser(page, `!document.querySelector('[role="dialog"]')`, 'closed modal approval dialog');
+
+  // Mobile viewport (390x844) does not overflow horizontally even with DataTable
+  await page.setViewport(390, 844);
+  assert.equal(await page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), true, 'baseline showcase overflows at 390px');
+});

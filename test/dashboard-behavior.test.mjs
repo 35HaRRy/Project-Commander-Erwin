@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import Fastify from 'fastify';
+import { registerDashboardStatic } from '../dist/dashboard-static.js';
+import { fixtureQueue, fixtureTaskDetail } from '../dist/dashboard-ui-contract.js';
+import { launchChromePage, untilBrowser } from './helpers/chrome-cdp.mjs';
+
+const slackAnswer = { actor: 'U123456', action: 'reject', reason: 'Already rejected in Slack', decidedAt: '2026-12-16T11:00:00.000Z' };
+
+async function startDashboard(t) {
+  const state = {
+    decided: new Set(),
+    submissions: [],
+    queueFails: false,
+    renewed: false,
+    reply: (body) => ({ code: 200, body: { status: 'accepted', current: { ...body, decidedAt: '2026-12-16T12:00:00.000Z' } } }),
+  };
+  const app = Fastify();
+  app.get('/api/dashboard/config', async () => ({ supervisor: 'supervisor@example.test', decisionToken: 'test-token' }));
+  app.get('/api/dashboard/queue', async (request, reply) => {
+    if (state.queueFails) return reply.code(500).send({ message: 'The queue read failed' });
+    const queue = fixtureQueue('queue', request.query.project);
+    return { ...queue, items: queue.items.filter((item) => !state.decided.has(item.jiraKey)) };
+  });
+  app.get('/api/dashboard/tasks/:jiraKey/:run', async (request) => {
+    const detail = fixtureTaskDetail(request.params.jiraKey, Number(request.params.run));
+    if (state.decided.has(detail.jiraKey)) return { ...detail, status: 'In Progress', pendingDecision: null };
+    if (state.renewed) return { ...detail, pendingDecision: { ...detail.pendingDecision, decisionRound: 2, revision: 'f'.repeat(40) } };
+    return detail;
+  });
+  app.post('/api/dashboard/decisions', async (request, reply) => {
+    state.submissions.push({ body: request.body, token: request.headers['x-dashboard-token'] });
+    const result = state.reply(request.body);
+    if (result.body.status === 'accepted') state.decided.add(request.body.jiraKey);
+    return reply.code(result.code).send(result.body);
+  });
+  await registerDashboardStatic(app);
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => app.close());
+  const page = await launchChromePage();
+  t.after(() => page.close());
+  await page.setViewport(1440, 1000);
+  const url = `http://127.0.0.1:${app.server.address().port}/dashboard/`;
+  const click = async (label) => {
+    const clicked = await page.evaluate(`(() => {
+      const target = [...document.querySelectorAll('a, button, label')].find((element) => element.textContent.trim() === ${JSON.stringify(label)});
+      target?.click();
+      return Boolean(target);
+    })()`);
+    assert.ok(clicked, `expected a "${label}" control`);
+  };
+  const fill = (selector, value) => page.evaluate(`(() => {
+    const field = document.querySelector(${JSON.stringify(selector)});
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, ${JSON.stringify(value)});
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const sees = (text) => untilBrowser(page, `document.body.innerText.includes(${JSON.stringify(text)})`, JSON.stringify(text));
+  const openTask = async (path) => {
+    await page.navigate(url + path);
+    await untilBrowser(page, `document.querySelector('.decision-form input[name="actor"]')?.value === 'supervisor@example.test'`, 'the configured supervisor');
+  };
+  return { state, page, url, click, fill, sees, openTask };
+}
+
+const controlsLocked = `[...document.querySelectorAll('.decision-form input, .decision-form textarea, .decision-form button[type="submit"]')].every((control) => control.disabled)`;
+
+test('queue shows both elapsed waits, marks the oldest and filters by project', async (t) => {
+  const { page, url, click, sees } = await startDashboard(t);
+  await page.navigate(url);
+  await sees('2 pending');
+  const cards = await page.evaluate(`[...document.querySelectorAll('.queue-card')].map((card) => ({
+    oldest: Boolean(card.querySelector('.oldest')), wait: card.querySelector('.elapsed').textContent, text: card.innerText }))`);
+  assert.deepEqual(cards.map(({ oldest, wait }) => ({ oldest, wait })), [{ oldest: true, wait: '3h' }, { oldest: false, wait: '1h 30m' }]);
+  assert.match(cards[0].text, /PR approval[\s\S]*BETA-42/);
+  assert.match(cards[1].text, /Plan approval[\s\S]*ALPHA-101/);
+
+  await click('ALPHA');
+  await sees('1 pending');
+  assert.equal(await page.evaluate(`document.querySelector('.project-filter [aria-pressed="true"]').textContent`), 'ALPHA');
+  assert.equal(await page.evaluate('window.location.search'), '?project=ALPHA');
+  assert.equal(await page.evaluate(`document.body.innerText.includes('BETA-42')`), false);
+});
+
+test('supervisor rejects a reviewed PR with a reason and returns to the remaining plan', async (t) => {
+  const { state, page, url, click, fill, sees } = await startDashboard(t);
+  await page.navigate(url);
+  await sees('2 pending');
+  await page.evaluate(`document.querySelector('.queue-card a').click()`);
+  await sees('Approved without blocking findings.');
+  await sees('All required checks passed at the reviewed head.');
+  await untilBrowser(page, `document.querySelector('.decision-form input[name="actor"]')?.value === 'supervisor@example.test'`, 'the configured supervisor');
+
+  await click('Reject');
+  await fill('.decision-form textarea', '   ');
+  await click('Submit rejection');
+  await sees('A rejection reason is required.');
+  assert.equal(state.submissions.length, 0);
+
+  await fill('.decision-form textarea', 'Add a retry test');
+  await sees('16/500');
+  await click('Submit rejection');
+  await sees('Decision recorded by supervisor@example.test.');
+  assert.equal(state.submissions.length, 1);
+  assert.equal(state.submissions[0].token, 'test-token');
+  const { action, reason, jiraKey, gate, decisionRound } = state.submissions[0].body;
+  assert.deepEqual({ action, reason, jiraKey, gate, decisionRound },
+    { action: 'reject', reason: 'Add a retry test', jiraKey: 'BETA-42', gate: 'pr-approval', decisionRound: 1 });
+
+  await click('Return to queue');
+  await sees('1 pending');
+  assert.equal(await page.evaluate(`document.body.innerText.includes('BETA-42')`), false);
+});
+
+test('supervisor approves a risk-labelled plan', async (t) => {
+  const { state, click, sees, openTask } = await startDashboard(t);
+  await openTask('tasks/ALPHA-101/1');
+  await sees('Plan approval stage');
+  await click('Submit approval');
+  await sees('Decision recorded by supervisor@example.test.');
+  assert.equal(state.submissions[0].body.action, 'approve');
+  assert.equal(state.submissions[0].body.gate, 'plan-approval');
+});
+
+test('an answer already recorded in Slack locks the controls until the current state is loaded', async (t) => {
+  const { state, page, click, sees, openTask } = await startDashboard(t);
+  await openTask('tasks/BETA-42/2');
+  state.reply = () => ({ code: 200, body: { status: 'duplicate', current: slackAnswer } });
+  await click('Submit approval');
+  await sees('A decision was already recorded by U123456');
+  await sees('Already rejected in Slack');
+  assert.equal(await page.evaluate(controlsLocked), true);
+
+  state.decided.add('BETA-42');
+  await click('Load current state');
+  await sees('No pending decision');
+  await sees('Already rejected in Slack');
+});
+
+test('a renewed gate resets the controls after a stale reply', async (t) => {
+  const { state, page, click, sees, openTask } = await startDashboard(t);
+  await openTask('tasks/BETA-42/2');
+  state.reply = () => ({ code: 200, body: { status: 'stale', current: slackAnswer } });
+  await click('Submit approval');
+  await sees('This decision is stale.');
+  assert.equal(await page.evaluate(controlsLocked), true);
+  state.renewed = true;
+  await click('Load current state');
+  await sees('Round 2');
+  await untilBrowser(page, `!(${controlsLocked}) && !document.querySelector('.outcome')`, 'unlocked controls for the new round');
+});
+
+test('an unauthorized actor sees the refusal and can correct it', async (t) => {
+  const { state, page, click, sees, openTask } = await startDashboard(t);
+  await openTask('tasks/BETA-42/2');
+  state.reply = () => ({ code: 403, body: { status: 'unauthorized' } });
+  await click('Submit approval');
+  await sees('This actor is not authorized to decide.');
+  assert.equal(await page.evaluate(controlsLocked), false);
+});
+
+test('a failed queue read can be retried', async (t) => {
+  const { state, page, url, click, sees } = await startDashboard(t);
+  state.queueFails = true;
+  await page.navigate(url);
+  await sees('Dashboard data unavailable');
+  state.queueFails = false;
+  await click('Retry');
+  await sees('2 pending');
+});
+
+test('queue and Task detail share one shell and fit both reference viewports', async (t) => {
+  const { page, url, sees } = await startDashboard(t);
+  const shells = [];
+  for (const [width, height] of [[1440, 1000], [390, 844]]) {
+    await page.setViewport(width, height);
+    for (const [path, ready] of [['', '2 pending'], ['tasks/BETA-42/2', 'Pipeline timeline']]) {
+      await page.navigate(url + path);
+      await sees(ready);
+      assert.equal(await page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), true, `/${path} overflows at ${width}px`);
+      if (width === 1440) shells.push(await page.evaluate(`document.querySelector('.topbar').outerHTML`));
+    }
+  }
+  assert.equal(shells[0], shells[1]);
+});

@@ -85,7 +85,7 @@ export interface DashboardTaskDetail {
   workflowId: string;
   executionId: string;
   status: string;
-  currentStep: string;
+  currentStep: string | null;
   generatedAt: string;
   pendingDecision: DashboardQueueItem | null;
   timeline: DashboardTimelineEvent[];

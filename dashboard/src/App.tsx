@@ -7,10 +7,12 @@ import {
   formatElapsed,
   validateDecisionInput,
   type DashboardQueue,
+  type DashboardPlan,
   type DashboardQueueItem,
   type DashboardTaskDetail,
 } from '../../src/dashboard-ui-contract';
 import { readConfig, readQueue, readTask, submitDecision, type DecisionOutcome } from './api';
+import { Badge, EvidenceCard, GateBadge, gateLabel, Icon, Shell, StateView, statusTone } from './components';
 
 type LoadState<T> =
   | { status: 'loading'; data: null; error: null }
@@ -46,63 +48,32 @@ function withFixture(query: URLSearchParams, path: string): string {
   return `${path}${suffix}`;
 }
 
-function Shell({ children, query }: { children: React.ReactNode; query: URLSearchParams }) {
-  return (
-    <div className="app-shell">
-      <header className="topbar">
-        <a className="brand" href={withFixture(query, '/dashboard/')} aria-label="PC Erwin human queue">
-          <span className="brand-mark">E</span>
-          <span>
-            <strong>PC Erwin</strong>
-            <small>Supervision dashboard</small>
-          </span>
-        </a>
-        <nav className="main-nav" aria-label="Dashboard navigation">
-          <a className="nav-link active" href={withFixture(query, '/dashboard/')}>Human queue</a>
-        </nav>
-      </header>
-      {children}
-    </div>
-  );
+function RetryButton({ onRetry }: { onRetry: () => void }) {
+  return <button type="button" className="primary-button" onClick={onRetry}><Icon name="retry" />Retry</button>;
 }
 
-function StateView({ title, body, tone = 'neutral' }: { title: string; body: string; tone?: 'neutral' | 'error' }) {
-  return (
-    <section className={`state-card ${tone}`} aria-live="polite">
-      <h2>{title}</h2>
-      <p>{body}</p>
-    </section>
-  );
-}
-
-function gateLabel(item: DashboardQueueItem): string {
-  return item.gate === 'plan-approval' ? 'Plan approval' : 'PR approval';
-}
-
-function QueueCard({ item, query }: { item: DashboardQueueItem; query: URLSearchParams }) {
+function QueueCard({ item, oldest, query }: { item: DashboardQueueItem; oldest: boolean; query: URLSearchParams }) {
   const detailPath = `/dashboard/tasks/${encodeURIComponent(item.jiraKey)}/${item.run}`;
   return (
-    <article className="queue-card">
-      <div className="queue-card-main">
-        <div className="queue-meta">
-          <span className={`pill ${item.kind}`}>{gateLabel(item)}</span>
-          <span className="project-key">{item.projectKey}</span>
-          <span>{item.jiraKey} · Run {item.run}</span>
-        </div>
-        <h2>{item.title}</h2>
-        <p>{item.reason}</p>
-        <dl className="wait-grid">
-          <div>
-            <dt>Elapsed wait</dt>
-            <dd className="elapsed">{formatElapsed(item.waitingMs)}</dd>
-          </div>
-          <div>
-            <dt>Requested</dt>
-            <dd>{displayTime(item.requestedAt)}</dd>
-          </div>
-        </dl>
+    <article className={`card queue-card${oldest ? ' is-oldest' : ''}`}>
+      {oldest && <span className="oldest"><Icon name="clock" />Oldest</span>}
+      <div className="badge-row">
+        <GateBadge gate={item.gate} />
+        <Badge><span className="mono">{item.projectKey}</span></Badge>
+        <strong className="mono">{item.jiraKey}</strong>
+        <span className="muted">Run {item.run}</span>
       </div>
-      <a className="inspect-link" href={withFixture(query, detailPath)}>Inspect evidence</a>
+      <h2>{item.title}</h2>
+      <p>{item.reason}</p>
+      <dl className="wait-row">
+        <div><dt>Elapsed wait</dt><dd className="elapsed">{formatElapsed(item.waitingMs)}</dd></div>
+        <div><dt>Requested</dt><dd>{displayTime(item.requestedAt)}</dd></div>
+      </dl>
+      <footer className="card-actions">
+        <a className="primary-button" href={withFixture(query, detailPath)} aria-label={`Inspect evidence for ${item.jiraKey} run ${item.run}`}>
+          Inspect evidence<Icon name="chevron" />
+        </a>
+      </footer>
     </article>
   );
 }
@@ -111,6 +82,7 @@ function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (pat
   const project = query.get('project') ?? '';
   const fixture = query.get('fixture');
   const [state, setState] = useState<LoadState<DashboardQueue>>(() => loadingState<DashboardQueue>());
+  const [reloadIndex, setReloadIndex] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -131,7 +103,7 @@ function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (pat
       .then((data) => { if (!cancelled) setState({ status: 'ready', data, error: null }); })
       .catch((error: Error) => { if (!cancelled) setState({ status: 'error', data: null, error: error.message }); });
     return () => { cancelled = true; };
-  }, [fixture, project]);
+  }, [fixture, project, reloadIndex]);
 
   const updateProject = (nextProject: string) => {
     const next = new URLSearchParams(query);
@@ -140,33 +112,62 @@ function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (pat
     navigate('/dashboard/', next);
   };
 
+  const projects = [...new Set([...(state.data?.projects ?? []), ...(project ? [project] : [])])].sort();
+
   return (
     <main className="page">
-      <div className="page-heading">
-        <div>
-          <p className="eyebrow">Human queue</p>
-          <h1>Decisions waiting for the supervisor</h1>
+      <header className="page-heading">
+        <h1>
+          Decisions waiting
+          {state.status === 'ready' && <span className="count">{state.data.items.length} pending</span>}
+        </h1>
+        <p>Review risk-labelled plans and pull request gate approvals.</p>
+        <div className="project-filter" role="group" aria-label="Filter by project">
+          <Icon name="filter" />
+          <span>Project:</span>
+          {['', ...projects].map((key) => (
+            <button key={key} type="button" aria-pressed={project === key} onClick={() => updateProject(key)}>{key || 'All'}</button>
+          ))}
         </div>
-        <label className="project-filter">
-          Project
-          <select value={project} onChange={(event) => updateProject(event.target.value)} aria-label="Filter by project">
-            <option value="">All projects</option>
-            {project && !(state.data?.projects ?? []).includes(project) && <option value={project}>{project}</option>}
-          {(state.data?.projects ?? []).map((key) => <option key={key} value={key}>{key}</option>)}
-          </select>
-        </label>
-      </div>
-      {state.status === 'loading' && <StateView title={fixtureModeCopy.loading.title} body={fixtureModeCopy.loading.body} />}
-      {state.status === 'error' && <StateView tone="error" title={fixtureModeCopy.error.title} body={state.error || fixtureModeCopy.error.body} />}
+      </header>
+      {state.status === 'loading' && <StateView kind="loading" title={fixtureModeCopy.loading.title} body={fixtureModeCopy.loading.body} />}
+      {state.status === 'error' && (
+        <StateView
+          kind="error"
+          title={fixtureModeCopy.error.title}
+          body={state.error || fixtureModeCopy.error.body}
+          action={<RetryButton onRetry={() => setReloadIndex((value) => value + 1)} />}
+        />
+      )}
       {state.status === 'ready' && state.data.items.length === 0 && (
-        <StateView title={fixtureModeCopy.empty.title} body={fixtureModeCopy.empty.body} />
+        <StateView
+          kind="empty"
+          title={fixtureModeCopy.empty.title}
+          body={fixtureModeCopy.empty.body}
+          action={project ? <button type="button" className="secondary-button" onClick={() => updateProject('')}>Show all projects</button> : undefined}
+        />
       )}
       {state.status === 'ready' && state.data.items.length > 0 && (
         <section className="queue-list" aria-label="Pending decisions">
-          {state.data.items.map((item) => <QueueCard key={`${item.jiraKey}/${item.run}/${item.gate}/${item.decisionRound}`} item={item} query={query} />)}
+          {state.data.items.map((item, index) => (
+            <QueueCard key={`${item.jiraKey}/${item.run}/${item.gate}/${item.decisionRound}`} item={item} oldest={index === 0} query={query} />
+          ))}
         </section>
       )}
     </main>
+  );
+}
+
+function PlanContent({ plan }: { plan: Pick<DashboardPlan['plan'], 'specification' | 'acceptanceCriteria' | 'intendedFiles'> }) {
+  return (
+    <>
+      <h3>Specification</h3>
+      <pre>{plan.specification}</pre>
+      <h3>Acceptance criteria</h3>
+      <ul>{plan.acceptanceCriteria.map((criterion) => <li key={criterion}>{criterion}</li>)}</ul>
+      <h3>Intended files</h3>
+      <ul className="file-list">{plan.intendedFiles.map((file) => <li key={file}>{file}</li>)}</ul>
+    </>
   );
 }
 
@@ -174,80 +175,84 @@ function EvidenceSection({ detail }: { detail: DashboardTaskDetail }) {
   const prRound = detail.prApproval?.rounds.find((round) => round.round === detail.prApproval?.currentRound)
     ?? detail.prApproval?.rounds.at(-1);
   const evidence = prRound?.evidence;
+  const planSha = detail.plan?.planSha256 ?? evidence?.plan.sha256;
   return (
-    <div className="evidence-grid">
-      <section className="evidence-card wide">
-        <h2>Plan</h2>
+    <>
+      <EvidenceCard icon="document" title="Plan evidence" meta={planSha && <span className="badge neutral mono">SHA {planSha.slice(0, 12)}</span>}>
         {detail.plan ? (
-          <>
-            <p className="mono">SHA {detail.plan.planSha256.slice(0, 12)} · {detail.plan.plannerAgent} · {detail.plan.plannerMode}</p>
-            <pre>{detail.plan.plan.specification}</pre>
-            <h3>Acceptance criteria</h3>
-            <ul>{detail.plan.plan.acceptanceCriteria.map((criterion) => <li key={criterion}>{criterion}</li>)}</ul>
-            <h3>Intended files</h3>
-            <ul className="file-list">{detail.plan.plan.intendedFiles.map((file) => <li key={file}>{file}</li>)}</ul>
-          </>
+          <div className="inset">
+            <p className="split"><span>Agent: <strong>{detail.plan.plannerAgent}</strong></span><span>Mode: <strong>{detail.plan.plannerMode}</strong></span></p>
+            <PlanContent plan={detail.plan.plan} />
+          </div>
         ) : evidence?.plan ? (
-          <>
-            <p className="mono">SHA {evidence.plan.sha256.slice(0, 12)} · recorded in the PR approval evidence</p>
-            <pre>{evidence.plan.specification}</pre>
-            <h3>Acceptance criteria</h3>
-            <ul>{evidence.plan.acceptanceCriteria.map((criterion) => <li key={criterion}>{criterion}</li>)}</ul>
-            <h3>Intended files</h3>
-            <ul className="file-list">{evidence.plan.intendedFiles.map((file) => <li key={file}>{file}</li>)}</ul>
-          </>
-        ) : <p>No Task plan is recorded for this Run.</p>}
-      </section>
-      <section className="evidence-card">
-        <h2>Pull request</h2>
+          <div className="inset">
+            <p>Recorded in the PR approval evidence</p>
+            <PlanContent plan={evidence.plan} />
+          </div>
+        ) : <p className="inset">No Task plan is recorded for this Run.</p>}
+      </EvidenceCard>
+      <EvidenceCard icon="pull" title="PR, CI and review evidence">
         {evidence ? (
           <>
-            <h3><a href={evidence.pullRequest.url}>#{evidence.pullRequest.number} {evidence.pullRequest.title}</a></h3>
-            <p className="mono">{evidence.pullRequest.branch}</p>
-            <p>Reviewed head <span className="mono">{evidence.pullRequest.headSha.slice(0, 12)}</span></p>
+            <div className="inset">
+              <p className="split">
+                <strong>PR #{evidence.pullRequest.number}: {evidence.pullRequest.title}</strong>
+                <a href={evidence.pullRequest.url} target="_blank" rel="noreferrer">GitHub<Icon name="external" /></a>
+              </p>
+              <p>Branch: <span className="mono">{evidence.pullRequest.branch}</span></p>
+              <p>Reviewed head: <span className="mono">{evidence.pullRequest.headSha.slice(0, 12)}</span></p>
+            </div>
+            <div className="inset">
+              <p className="split"><strong>CI verification</strong><Badge tone={statusTone(evidence.ci.status)}>{evidence.ci.status}</Badge></p>
+              <p>{evidence.ci.detail}</p>
+              <p>Verified head: <span className="mono">{evidence.ci.verifiedHeadSha.slice(0, 12)}</span></p>
+            </div>
+            <div className="inset">
+              <p className="split"><strong>Independent review</strong><Badge tone={statusTone(evidence.independentReview.status)}>{evidence.independentReview.status}</Badge></p>
+              <p>{evidence.independentReview.detail}</p>
+              <p>Reviewer: {evidence.independentReview.reviewerProvider}</p>
+            </div>
           </>
-        ) : <p>No reviewed PR is attached to this decision.</p>}
-      </section>
-      <section className="evidence-card">
-        <h2>CI</h2>
-        {evidence ? (
-          <>
-            <span className={`status-badge ${evidence.ci.status}`}>{evidence.ci.status}</span>
-            <p>{evidence.ci.detail}</p>
-            <p className="mono">Verified {evidence.ci.verifiedHeadSha.slice(0, 12)}</p>
-          </>
-        ) : <p>CI evidence appears when a reviewed PR is waiting.</p>}
-      </section>
-      <section className="evidence-card">
-        <h2>Independent review</h2>
-        {evidence ? (
-          <>
-            <span className={`status-badge ${evidence.independentReview.status}`}>{evidence.independentReview.status}</span>
-            <p>{evidence.independentReview.detail}</p>
-            <p>Reviewer: {evidence.independentReview.reviewerProvider}</p>
-          </>
-        ) : <p>Independent review evidence appears when a reviewed PR is waiting.</p>}
-      </section>
-      <section className="evidence-card wide">
-        <h2>Timeline</h2>
+        ) : detail.pendingDecision?.gate === 'plan-approval' ? (
+          <div className="inset centered">
+            <strong>Plan approval stage</strong>
+            <p>PR, CI and review evidence appears when a reviewed PR is waiting.</p>
+          </div>
+        ) : <p className="inset">No reviewed PR is recorded for this Run.</p>}
+      </EvidenceCard>
+      <EvidenceCard icon="clock" title="Pipeline timeline">
         <ol className="timeline">
           {detail.timeline.map((event) => (
-            <li key={`${event.stepNumber}-${event.outcome}-${event.occurredAt}`}>
-              <span className={`timeline-dot ${event.outcome}`} />
-              <div>
-                <strong>{event.step}</strong>
-                <span>{event.outcome} · {displayTime(event.occurredAt)}</span>
-                <p>{event.detail}</p>
-              </div>
+            <li className="inset" key={`${event.stepNumber}-${event.outcome}-${event.occurredAt}`}>
+              <span className="step-number">{event.stepNumber}</span>
+              <div className="timeline-detail"><strong>{event.step}</strong><p>{event.detail}</p></div>
+              <div className="timeline-outcome"><Badge tone={statusTone(event.outcome)}>{event.outcome}</Badge><span>{displayTime(event.occurredAt)}</span></div>
             </li>
           ))}
         </ol>
-      </section>
+      </EvidenceCard>
+    </>
+  );
+}
+
+function OutcomeNotice({ result }: { result: DecisionOutcome }) {
+  return (
+    <div className={`outcome ${result.status}`} role="status">
+      <Icon name={result.status === 'accepted' ? 'check' : 'alert'} />
+      <div>
+        <strong>{decisionOutcomeMessage(result)}</strong>
+        {result.current && (
+          <p>
+            {result.current.action} by {result.current.actor} at {displayTime(result.current.decidedAt)}
+            {result.current.reason ? ` — ${result.current.reason}` : ''}
+          </p>
+        )}
+      </div>
     </div>
   );
 }
 
-function DecisionPanel({ detail, fixture, query, onDecided }: { detail: DashboardTaskDetail; fixture: string | null; query: URLSearchParams; onDecided: () => void }) {
+function DecisionPanel({ detail, fixture, query, onReload }: { detail: DashboardTaskDetail; fixture: string | null; query: URLSearchParams; onReload: () => void }) {
   const pending = detail.pendingDecision;
   const [actor, setActor] = useState('');
   const [action, setAction] = useState<'approve' | 'reject'>('approve');
@@ -284,28 +289,12 @@ function DecisionPanel({ detail, fixture, query, onDecided }: { detail: Dashboar
     return () => { cancelled = true; };
   }, [fixture]);
 
-  const outcomeText = result ? decisionOutcomeMessage(result) : null;
-
   if (!pending) {
-    if (!result) {
-      return <StateView title="No pending decision" body="This Task is not waiting for a dashboard decision." />;
-    }
     return (
-      <section className="decision-panel" aria-labelledby="decision-title">
-        <div>
-          <p className="eyebrow">Decision submitted</p>
-          <h2 id="decision-title">No pending decision</h2>
-        </div>
-        <div className={`outcome ${result.status}`} role="status">
-          <strong>{outcomeText}</strong>
-          {result.current && (
-            <p>
-              {result.current.action} by {result.current.actor} at {displayTime(result.current.decidedAt)}
-              {result.current.reason ? ` — ${result.current.reason}` : ''}
-            </p>
-          )}
-        </div>
-        <a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a>
+      <section className="card decision-panel" aria-labelledby="decision-title">
+        <h2 id="decision-title"><Icon name="shield" />No pending decision</h2>
+        {result ? <OutcomeNotice result={result} /> : <p>This Task is not waiting for a dashboard decision.</p>}
+        <div className="card-actions"><a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a></div>
       </section>
     );
   }
@@ -332,7 +321,7 @@ function DecisionPanel({ detail, fixture, query, onDecided }: { detail: Dashboar
         ...(reason.trim() ? { reason: reason.trim() } : {}),
       });
       setResult(outcome);
-      if (outcome.status === 'accepted') onDecided();
+      if (outcome.status === 'accepted') onReload();
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : 'The decision could not be submitted.');
     } finally {
@@ -340,51 +329,60 @@ function DecisionPanel({ detail, fixture, query, onDecided }: { detail: Dashboar
     }
   };
 
-  const controlsDisabled = submitting || result?.status === 'accepted';
+  const answeredElsewhere = result?.status === 'duplicate' || result?.status === 'stale';
+  const controlsDisabled = submitting || answeredElsewhere || result?.status === 'accepted';
+  const chooseAction = (next: 'approve' | 'reject') => {
+    setAction(next);
+    setError(null);
+  };
 
   return (
-    <section className="decision-panel" aria-labelledby="decision-title">
-      <div>
-        <p className="eyebrow">Decision required</p>
-        <h2 id="decision-title">{gateLabel(pending)}</h2>
-        <p>{pending.reason}</p>
-      </div>
-      {result && (
-        <div className={`outcome ${result.status}`} role="status">
-          <strong>{outcomeText}</strong>
-          {result.current && (
-            <p>
-              {result.current.action} by {result.current.actor} at {displayTime(result.current.decidedAt)}
-              {result.current.reason ? ` — ${result.current.reason}` : ''}
-            </p>
-          )}
-        </div>
-      )}
+    <section className="card decision-panel" aria-labelledby="decision-title">
+      <h2 id="decision-title"><Icon name="shield" />Decision required: <span className="accent">{gateLabel(pending.gate)}</span></h2>
+      <p>{pending.reason}</p>
+      {result && <OutcomeNotice result={result} />}
       <form onSubmit={submit} className="decision-form">
-        <label>
+        <label className="field">
           Supervisor actor
-          <input value={actor} onChange={(event) => setActor(event.target.value)} placeholder="Supervisor used to start the Run" disabled={controlsDisabled} required />
+          <input name="actor" value={actor} onChange={(event) => setActor(event.target.value)} placeholder="Supervisor used to start the Run" disabled={controlsDisabled} required />
         </label>
-        <div className="action-choice" role="radiogroup" aria-label="Decision action">
-          <label className={action === 'approve' ? 'selected' : ''}>
-            <input type="radio" name="action" value="approve" checked={action === 'approve'} onChange={() => setAction('approve')} disabled={controlsDisabled} />
-            Approve
-          </label>
-          <label className={action === 'reject' ? 'selected' : ''}>
-            <input type="radio" name="action" value="reject" checked={action === 'reject'} onChange={() => setAction('reject')} disabled={controlsDisabled} />
-            Reject
-          </label>
-        </div>
+        <fieldset disabled={controlsDisabled}>
+          <legend>Decision action</legend>
+          <div className="action-choice">
+            <label className="approve">
+              <input type="radio" name="action" value="approve" checked={action === 'approve'} onChange={() => chooseAction('approve')} disabled={controlsDisabled} />
+              <Icon name="check" />Approve
+            </label>
+            <label className="reject">
+              <input type="radio" name="action" value="reject" checked={action === 'reject'} onChange={() => chooseAction('reject')} disabled={controlsDisabled} />
+              <Icon name="cross" />Reject
+            </label>
+          </div>
+        </fieldset>
         {action === 'reject' && (
-          <label>
-            Rejection reason
-            <textarea value={reason} onChange={(event) => setReason(event.target.value)} rows={3} maxLength={500} placeholder="Explain what must be corrected" disabled={controlsDisabled} required />
-          </label>
+          <div className="field">
+            <label htmlFor="rejection-reason">Rejection reason</label>
+            <textarea
+              id="rejection-reason"
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+              rows={3}
+              maxLength={500}
+              placeholder="Explain what must be corrected"
+              disabled={controlsDisabled}
+              aria-required="true"
+              aria-describedby="rejection-reason-hint"
+            />
+            <p id="rejection-reason-hint" className="split"><span>Required for rejections</span><span>{reason.length}/500</span></p>
+          </div>
         )}
-        {error && <p className="form-error" role="alert">{error}</p>}
-        <div className="button-row">
-          <button type="submit" disabled={controlsDisabled}>{submitting ? 'Submitting…' : `Submit ${action}`}</button>
+        {error && <p className="form-error" role="alert"><Icon name="alert" />{error}</p>}
+        <div className="card-actions">
           <a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a>
+          {answeredElsewhere && <button type="button" className="secondary-button" onClick={onReload}>Load current state</button>}
+          <button type="submit" className={`primary-button ${action}`} disabled={controlsDisabled}>
+            {submitting ? 'Submitting…' : action === 'approve' ? 'Submit approval' : 'Submit rejection'}
+          </button>
         </div>
       </form>
     </section>
@@ -417,24 +415,37 @@ function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number;
     return () => { cancelled = true; };
   }, [fixture, jiraKey, run, reloadIndex]);
 
-  if (state.status === 'loading') return <main className="page"><StateView title={fixtureModeCopy.loading.title} body={fixtureModeCopy.loading.body} /></main>;
-  if (state.status === 'error') return <main className="page"><StateView tone="error" title={fixtureModeCopy.error.title} body={state.error} /></main>;
+  const reload = () => setReloadIndex((value) => value + 1);
+  const backLink = <a className="secondary-button back-link" href={withFixture(query, '/dashboard/')}><Icon name="back" />Return to queue</a>;
+  if (state.status === 'loading') {
+    return <main className="page">{backLink}<StateView kind="loading" title={fixtureModeCopy.loading.title} body={fixtureModeCopy.loading.body} /></main>;
+  }
+  if (state.status === 'error') {
+    return <main className="page">{backLink}<StateView kind="error" title={fixtureModeCopy.error.title} body={state.error} action={<RetryButton onRetry={reload} />} /></main>;
+  }
   const detail = state.data;
+  const pending = detail.pendingDecision;
   return (
     <main className="page detail-page">
-      <a className="back-link" href={withFixture(query, '/dashboard/')}>← Back to human queue</a>
-      <header className="task-header">
-        <div>
-          <p className="eyebrow">Task detail</p>
-          <h1>{detail.jiraKey} · Run {detail.run}</h1>
-          <p>{detail.projectKey} · {detail.currentStep}</p>
+      {backLink}
+      <header className="card task-header">
+        <p className="visually-hidden">Task detail</p>
+        <div className="badge-row">
+          <Badge tone="accent"><span className="mono">{detail.projectKey}</span></Badge>
+          <strong className="mono">{detail.jiraKey}</strong>
+          <span className="muted">Run {detail.run}</span>
+          <Badge tone={statusTone(detail.status)}>{detail.status}</Badge>
         </div>
-        <div className="task-status">
-          <span className="status-badge awaiting">{detail.status}</span>
-          {detail.pendingDecision && <strong>{formatElapsed(detail.pendingDecision.waitingMs)} waiting</strong>}
-        </div>
+        <h1>{pending?.title ?? `${detail.jiraKey} · Run ${detail.run}`}</h1>
+        <p>Current step: <strong>{detail.currentStep ?? 'not started'}</strong>{pending && ` (Round ${pending.decisionRound})`}</p>
+        {pending && (
+          <dl className="inset wait-grid">
+            <div><dt>Elapsed wait</dt><dd className="elapsed"><Icon name="clock" />{formatElapsed(pending.waitingMs)}</dd></div>
+            <div><dt>Requested</dt><dd>{displayTime(pending.requestedAt)}</dd></div>
+          </dl>
+        )}
       </header>
-      <DecisionPanel detail={detail} fixture={fixture} query={query} onDecided={() => setReloadIndex((value) => value + 1)} />
+      <DecisionPanel detail={detail} fixture={fixture} query={query} onReload={reload} />
       <EvidenceSection detail={detail} />
     </main>
   );
@@ -449,7 +460,7 @@ export default function App() {
     : <QueuePage query={query} navigate={navigate} />;
   return (
     <div className={viewport}>
-      <Shell query={query}>{content}</Shell>
+      <Shell queueHref={withFixture(query, '/dashboard/')}>{content}</Shell>
     </div>
   );
 }

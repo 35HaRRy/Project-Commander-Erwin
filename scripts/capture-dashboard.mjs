@@ -44,6 +44,8 @@ for (const [name, route, width, height] of captures) {
       '--no-sandbox',
       '--disable-gpu',
       '--hide-scrollbars',
+      '--force-prefers-reduced-motion',
+      '--disable-partial-raster',
       '--force-device-scale-factor=1',
       '--virtual-time-budget=3000',
       `--user-data-dir=${profile}`,

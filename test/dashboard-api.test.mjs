@@ -100,7 +100,7 @@ function verificationRow(overrides = {}) {
   };
 }
 
-function poolWith({ plans = [], approvals = [], projects = [], timeline = [], planDetail = null, triageDetail = null, implementation = null, verification = null, review = null, approvalDetail = null } = {}) {
+function poolWith({ plans = [], approvals = [], projects = [], queuedTasks = [], timeline = [], planDetail = null, triageDetail = null, implementation = null, verification = null, review = null, approvalDetail = null } = {}) {
   const calls = [];
   return {
     calls,
@@ -108,6 +108,7 @@ function poolWith({ plans = [], approvals = [], projects = [], timeline = [], pl
       const text = String(sql);
       calls.push({ sql: text, values });
       if (text.includes('FROM project_lifecycle')) return { rows: projects };
+      if (text.includes('FROM task_scheduler_tasks')) return { rows: queuedTasks };
       if (text.includes('FROM task_plans tp')) return { rows: plans };
       if (text.includes('FROM pr_approval_runs') && text.includes("status = 'awaiting-decision'")) return { rows: approvals };
       if (text.includes('FROM lead_events_with_archive')) return { rows: timeline };
@@ -709,4 +710,26 @@ test('health endpoint classifies unanswered clarity-gate requests as Awaiting Hu
   const body = res.json();
   assert.equal(body.taskCounts.byStatus['Awaiting Human'], 1);
   assert.equal(body.taskCounts.byStatus['In Progress'], 0);
+});
+
+test('health endpoint includes queued scheduler Tasks in Ready and total Task counts', async () => {
+  const { inMemoryTaskPrReportStore } = await import('../dist/task-pr-report-store.js');
+  const app = await dashboardApp({
+    pool: poolWith({
+      queuedTasks: [
+        { jira_key: 'GAMMA-12', run: 1, project_key: 'GAMMA', ready_at: '2026-12-16T11:45:00.000Z' },
+      ],
+    }),
+    reportStore: inMemoryTaskPrReportStore([]),
+    stuckWorkStore: { async listActive() { return []; } },
+  });
+
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/health' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.deepEqual(body.projects, ['GAMMA']);
+  assert.equal(body.taskCounts.totalTasks, 1);
+  assert.equal(body.taskCounts.byStatus.Ready, 1);
+  assert.equal(body.taskCounts.activeWip, 0);
+  assert.equal(body.projectSummaries[0].totalTasks, 1);
 });

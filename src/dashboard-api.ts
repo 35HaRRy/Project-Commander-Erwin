@@ -297,6 +297,23 @@ async function readProjectMetadata(
   return map;
 }
 
+interface QueuedTaskRow {
+  jira_key: string;
+  run: number;
+  project_key: string;
+  ready_at: Date | string;
+}
+
+async function readQueuedSchedulerTasks(pool: Pool): Promise<QueuedTaskRow[]> {
+  const { rows } = await pool.query<QueuedTaskRow>(
+    `SELECT jira_key, run, project_key, ready_at
+       FROM task_scheduler_tasks
+      WHERE status IN ('queued', 'leased')
+      ORDER BY ready_at ASC, jira_key ASC, run ASC`,
+  );
+  return rows;
+}
+
 async function readDashboardHealth(
   options: {
     pool: Pool;
@@ -306,8 +323,9 @@ async function readDashboardHealth(
     project?: string;
   },
 ): Promise<DashboardProjectHealth> {
-  const [projectMeta, queue, activeIncidents, runKeys] = await Promise.all([
+  const [projectMeta, queuedTasks, queue, activeIncidents, runKeys] = await Promise.all([
     readProjectMetadata(options.pool),
+    readQueuedSchedulerTasks(options.pool),
     readDashboardQueue(options.pool, options.now),
     options.stuckWorkStore.listActive(200, 0),
     options.reportStore.listRunKeys({}),
@@ -345,7 +363,33 @@ async function readDashboardHealth(
     }))
     .sort((left, right) => right.elapsedMs - left.elapsedMs);
 
-  const allDeliveryOutcomes: DashboardDeliveryOutcomeRow[] = evidences
+  const recordedRunIds = new Set(evidences
+    .filter((evidence): evidence is RunEvidenceInput => evidence !== null)
+    .map((evidence) => `${evidence.jiraKey}#${evidence.run}`));
+
+  const queuedReadyRows: DashboardDeliveryOutcomeRow[] = queuedTasks
+    .filter((row) => !recordedRunIds.has(`${row.jira_key}#${row.run}`))
+    .map((row) => ({
+      jiraKey: row.jira_key,
+      run: Number(row.run),
+      projectKey: row.project_key,
+      status: 'Ready',
+      outcome: 'in-progress',
+      currentStep: 'scheduler-queue',
+      ciPassedFirstTime: null,
+      ciRuns: 0,
+      ciFailures: 0,
+      reviewRounds: 0,
+      escalationCount: 0,
+      humanInterventions: 0,
+      pullRequestNumber: null,
+      pullRequestTitle: null,
+      updatedAt: iso(row.ready_at),
+      taskHref: taskDetailHref(row.jira_key, Number(row.run)),
+    }));
+
+  const allDeliveryOutcomes: DashboardDeliveryOutcomeRow[] = [
+    ...evidences
     .filter((evidence): evidence is RunEvidenceInput => evidence !== null)
     .map((evidence) => {
       const report = buildRunReport(evidence);
@@ -375,8 +419,9 @@ async function readDashboardHealth(
         updatedAt,
         taskHref: taskDetailHref(evidence.jiraKey, evidence.run),
       };
-    })
-    .sort((left, right) => {
+    }),
+    ...queuedReadyRows,
+  ].sort((left, right) => {
       const leftTs = left.updatedAt ? Date.parse(left.updatedAt) : 0;
       const rightTs = right.updatedAt ? Date.parse(right.updatedAt) : 0;
       if (rightTs !== leftTs) return rightTs - leftTs;

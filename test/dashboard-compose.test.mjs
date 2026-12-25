@@ -51,8 +51,8 @@ async function until(read, predicate, timeoutMs = 30_000) {
   assert.fail('Timed out waiting for the dashboard state');
 }
 
-test('compose serves the dashboard shell at queue and deep Task detail routes', async () => {
-  for (const path of ['/dashboard/', '/dashboard/tasks/BETA-42/2']) {
+test('compose serves the dashboard shell at queue, Project health, Agents & Subscriptions settings, and deep Task detail routes', async () => {
+  for (const path of ['/dashboard/', '/dashboard/health', '/dashboard/settings/agents', '/dashboard/tasks/BETA-42/2']) {
     const response = await fetch(baseUrl + path, { signal: AbortSignal.timeout(5_000) });
     assert.equal(response.status, 200);
     const html = await response.text();
@@ -147,12 +147,7 @@ test('browser-driven detail inspection rejects a real pending plan and returns t
   t.after(() => page.close());
   await page.navigate(`${baseUrl}/dashboard/`);
   await untilBrowser(page, `document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the real pending plan in the rendered queue');
-  await page.evaluate(`(() => {
-    const select = document.querySelector('.project-filter select');
-    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-    setter.call(select, 'DASHUI');
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-  })()`);
+  await page.evaluate(`[...document.querySelectorAll('.project-filter button')].find((button) => button.textContent === 'DASHUI')?.click()`);
   await untilBrowser(page, `window.location.search.includes('project=DASHUI') && document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the project-filtered queue');
   await page.evaluate(`document.querySelector('a[href*="/dashboard/tasks/${jiraKey}/1"]')?.click()`);
   await untilBrowser(page, `document.body.innerText.toLowerCase().includes('task detail') && document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the rendered Task detail');
@@ -161,7 +156,7 @@ test('browser-driven detail inspection rejects a real pending plan and returns t
   await page.evaluate(`document.querySelector('input[type="radio"][value="reject"]').click()`);
   await untilBrowser(page, `Boolean(document.querySelector('.decision-form textarea'))`, 'the rejection reason control');
   await page.evaluate(`(() => {
-    const input = document.querySelector('.decision-form input:not([type])');
+    const input = document.querySelector('.decision-form input[name="actor"]');
     const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
     inputSetter.call(input, 'dashboard-supervisor');
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -170,10 +165,10 @@ test('browser-driven detail inspection rejects a real pending plan and returns t
     reasonSetter.call(reason, 'Browser-driven rejection; revise the evidence.');
     reason.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
-  await page.evaluate(`[...document.querySelectorAll('button')].find((button) => button.textContent.includes('Submit reject'))?.click()`);
+  await page.evaluate(`[...document.querySelectorAll('button')].find((button) => button.textContent.includes('Submit rejection'))?.click()`);
   await untilBrowser(page, `document.body.innerText.toLowerCase().includes('decision recorded')`, 'the accepted decision outcome');
   await page.evaluate(`document.querySelector('.decision-panel .secondary-button')?.click()`);
-  await untilBrowser(page, `document.body.innerText.toLowerCase().includes('decisions waiting for the supervisor')`, 'the return to the human queue');
+  await untilBrowser(page, `document.querySelector('h1')?.textContent.includes('Decisions waiting')`, 'the return to the human queue');
   await untilBrowser(page, `!document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the decided plan to leave the queue');
 });
 
@@ -293,4 +288,140 @@ test('queue and detail expose elapsed evidence for a reviewed PR awaiting decisi
     (body) => !body.items.some((item) => item.jiraKey === jiraKey),
   );
   assert.equal(cancelledQueue.items.some((item) => item.jiraKey === jiraKey), false);
+});
+
+test('browser-driven Agents & Subscriptions screen exercises real Fastify accounts, override preview, independence rejection, inheritance restore, and routing PR', async (t) => {
+  const projectKey = `DASHSET${suffix % 100000}`;
+  const prNumber = 900000 + (suffix % 99999);
+  const prUrl = `https://github.com/35HaRRy/Project-Commander-Erwin/pull/${prNumber}`;
+  t.after(async () => {
+    await composeSql(`DELETE FROM agent_assignment_versions WHERE project_key = ${sqlLiteral(projectKey)}`);
+  });
+
+  const page = await launchChromePage();
+  t.after(() => page.close());
+  await page.setViewport(1440, 1000);
+  await page.navigate(`${baseUrl}/dashboard/settings/agents?project=${projectKey}`);
+
+  await untilBrowser(page, `document.body.innerText.includes('Agents & Subscriptions')`, 'settings heading');
+  await untilBrowser(page, `document.body.innerText.includes('When changes take effect')`, 'effective timing card');
+  await untilBrowser(page, `document.body.innerText.includes('claude-code') && document.body.innerText.includes('codex')`, 'real bootstrapped accounts from Fastify');
+
+  const fill = (selector, value) => page.evaluate(`(() => {
+    const field = document.querySelector(${JSON.stringify(selector)});
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, ${JSON.stringify(value)});
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const select = (selector, value) => page.evaluate(`(() => {
+    const field = document.querySelector(${JSON.stringify(selector)});
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(field, ${JSON.stringify(value)});
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const click = (label) => page.evaluate(`(() => {
+    const target = [...document.querySelectorAll('a, button')].find((el) => el.textContent.trim() === ${JSON.stringify(label)} || el.getAttribute('aria-label') === ${JSON.stringify(label)});
+    target?.click();
+    return Boolean(target);
+  })()`);
+
+  await fill('input[name="operatorActor"]', 'dashboard-supervisor@example.test');
+
+  // Preview a same-provider Reviewer override against real Fastify -> rejected
+  await page.evaluate(`document.querySelector('input[name="override-reviewer"]').click()`);
+  await select('select[name="agent-reviewer"]', 'claude-code');
+  await click('Preview override');
+  await untilBrowser(page, `document.body.innerText.includes('reviewer-provider-not-independent')`, 'real Fastify independence rejection');
+
+  // Restore Reviewer inheritance -> valid again
+  await click('Restore inheritance for Reviewer');
+  await untilBrowser(page, `document.body.innerText.includes('Assignment validation passed')`, 'restored inheritance passes validation');
+
+  // Preview a valid project override on Implementer (Opus)
+  await page.evaluate(`document.querySelector('input[name="override-implementer"]').click()`);
+  await select('select[name="model-implementer"]', 'Opus');
+  await click('Preview override');
+  await untilBrowser(page, `document.body.innerText.includes('Assignment validation passed')`, 'valid project override preview');
+
+  // Submit routing PR change to real Fastify & follow PR link
+  await fill('input[name="pullRequestUrl"]', prUrl);
+  await fill('input[name="pullRequestTitle"]', `Routing override for ${projectKey}`);
+  await click('Submit routing PR change');
+  await untilBrowser(page, `document.body.innerText.includes('Follow routing PR #${prNumber}')`, 'created routing PR link');
+});
+
+test('project health overview renders real Fastify Task counts, overdue decisions, stalled Runs and opens Task detail', async (t) => {
+  const projectKey = `HLTH${String(suffix).slice(0, 6)}`;
+  const overdueKey = `${projectKey}-101`;
+  const stalledKey = `${projectKey}-102`;
+  const incidentId = randomUUID();
+
+  const started = await request('/simulated-runs', {
+    jiraKey: overdueKey,
+    run: 1,
+    supervisor: 'dashboard-supervisor',
+    task: {
+      title: 'Health overview overdue plan test',
+      description: 'Synthetic risk-labelled Task for the Project Health compose test.',
+      acceptanceCriteria: ['Appears as an overdue decision in Project health.'],
+      labels: ['risk'],
+      workType: 'standard-feature',
+    },
+  });
+  assert.equal(started.status, 202);
+
+  await until(
+    async () => (await request(`/api/dashboard/queue?project=${projectKey}`)).body,
+    (body) => Array.isArray(body.items) && body.items.some((item) => item.jiraKey === overdueKey),
+  );
+
+  // Backdate the pending plan by 26 hours so it crosses the 24h overdue threshold
+  await composeSql(`
+    UPDATE task_plans
+    SET created_at = NOW() - INTERVAL '26 hours'
+    WHERE jira_key = ${sqlLiteral(overdueKey)} AND run = 1;
+  `);
+
+  // Seed an active stalled workflow incident for the same project
+  await composeSql(`
+    INSERT INTO stuck_work_incidents (
+      incident_id, jira_key, run, workflow_id, execution_id, step, activity_id, activity_type,
+      status, reason, last_heartbeat_at, activity_started_at, heartbeat_age_ms, elapsed_ms,
+      first_detected_at, last_evaluated_at, last_alerted_at, alert_count, suppressed_count, detail
+    ) VALUES (
+      ${sqlLiteral(incidentId)}, ${sqlLiteral(stalledKey)}, 1, ${sqlLiteral(`lead/${stalledKey}/1`)},
+      ${sqlLiteral(randomUUID())}, 'implement', 'implement-1', 'runImplementation',
+      'alerting', 'delayed-heartbeat', NOW() - INTERVAL '15 minutes', NOW() - INTERVAL '45 minutes',
+      900000, 2700000, NOW() - INTERVAL '15 minutes', NOW(), NOW() - INTERVAL '15 minutes',
+      2, 0, 'Synthetic stalled workflow for health compose test'
+    );
+  `);
+
+  t.after(async () => {
+    await composeSql(`
+      DELETE FROM stuck_work_incidents WHERE incident_id = ${sqlLiteral(incidentId)};
+    `).catch(() => undefined);
+  });
+
+  const healthRes = await request(`/api/dashboard/health?project=${projectKey}`);
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.body.selectedProject, projectKey);
+  assert.equal(healthRes.body.waitingDecisions.length, 1);
+  assert.equal(healthRes.body.waitingDecisions[0].jiraKey, overdueKey);
+  assert.equal(healthRes.body.waitingDecisions[0].overdue, true);
+  assert.equal(healthRes.body.stalledRuns.length, 1);
+  assert.equal(healthRes.body.stalledRuns[0].jiraKey, stalledKey);
+
+  const page = await launchChromePage();
+  t.after(() => page.close());
+  await page.setViewport(1440, 1000);
+  await page.navigate(`${baseUrl}/dashboard/health?project=${projectKey}`);
+
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes('Project health & WIP'))`, 'health heading');
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes(${JSON.stringify(overdueKey)}) && document.body?.innerText?.includes('Overdue'))`, 'overdue decision rendered');
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes(${JSON.stringify(stalledKey)}) && document.body?.innerText?.includes('Delayed heartbeat'))`, 'stalled workflow rendered');
+
+  await page.evaluate(`document.querySelector(${JSON.stringify(`a[aria-label="Open Task ${overdueKey} run 1"]`)})?.click()`);
+  await delay(150);
+  await untilBrowser(page, `window.location.pathname === ${JSON.stringify(`/dashboard/tasks/${overdueKey}/1`)}`, 'opened Task detail route');
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes('Health overview overdue plan test') || document.body?.innerText?.includes(${JSON.stringify(overdueKey)}))`, 'Task detail loaded');
 });

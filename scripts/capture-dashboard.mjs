@@ -1,11 +1,28 @@
-import { accessSync, mkdirSync, statSync } from 'node:fs';
+import { accessSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+const committedReferenceDir = resolve('docs/dashboard/reference');
 const baseUrl = process.env.DASHBOARD_URL ?? 'http://127.0.0.1:3000/dashboard/';
-const outputDir = resolve(process.env.DASHBOARD_CAPTURE_DIR ?? 'docs/dashboard/reference');
+const outputDir = resolve(process.env.DASHBOARD_CAPTURE_DIR ?? committedReferenceDir);
+const args = process.argv.slice(2);
+const hasApproveFlag = args.includes('--approve-baseline-update') || process.env.APPROVE_BASELINE_UPDATE === '1';
+const reasonArg = args.find((arg) => arg.startsWith('--reason='))?.slice('--reason='.length);
+const reviewReason = (reasonArg ?? process.env.BASELINE_UPDATE_REASON ?? '').trim();
+const reviewerArg = args.find((arg) => arg.startsWith('--reviewed-by='))?.slice('--reviewed-by='.length);
+const reviewedBy = (reviewerArg ?? process.env.BASELINE_REVIEWED_BY ?? 'developer').trim();
+
+if (outputDir === committedReferenceDir && (!hasApproveFlag || !reviewReason)) {
+  console.error(
+    'Refusing to overwrite committed baseline screenshots in docs/dashboard/reference without review approval.\n'
+    + 'Inspect visual differences first, then rerun with APPROVE_BASELINE_UPDATE=1 BASELINE_UPDATE_REASON="<reason>" '
+    + '(or --approve-baseline-update --reason="<reason>").',
+  );
+  process.exit(1);
+}
+
 const chromeCandidates = [
   process.env.CHROME_BIN,
   '/usr/bin/google-chrome',
@@ -32,9 +49,25 @@ const captures = [
   ['state-error-mobile.png', '?fixture=error', 390, 844],
   ['state-stale-desktop.png', 'tasks/BETA-42/2?fixture=stale', 1440, 1000],
   ['state-stale-mobile.png', 'tasks/BETA-42/2?fixture=stale', 390, 844],
+  ['baseline-components-desktop.png', 'baseline?fixture=baseline', 1440, 1000],
+  ['baseline-components-mobile.png', 'baseline?fixture=baseline', 390, 844],
+  ['agents-settings-desktop.png', 'settings/agents?fixture=settings', 1440, 1000],
+  ['agents-settings-mobile.png', 'settings/agents?fixture=settings', 390, 844],
+  ['agents-settings-empty-desktop.png', 'settings/agents?fixture=empty', 1440, 1000],
+  ['agents-settings-empty-mobile.png', 'settings/agents?fixture=empty', 390, 844],
+  ['agents-settings-stale-desktop.png', 'settings/agents?fixture=stale', 1440, 1000],
+  ['agents-settings-stale-mobile.png', 'settings/agents?fixture=stale', 390, 844],
+  ['project-health-desktop.png', 'health?fixture=health', 1440, 1000],
+  ['project-health-mobile.png', 'health?fixture=health', 390, 844],
+  ['project-health-empty-desktop.png', 'health?fixture=empty', 1440, 1000],
+  ['project-health-empty-mobile.png', 'health?fixture=empty', 390, 844],
+  ['project-health-stale-desktop.png', 'health?fixture=stale', 1440, 1000],
+  ['project-health-stale-mobile.png', 'health?fixture=stale', 390, 844],
 ];
 
 mkdirSync(outputDir, { recursive: true });
+const capturedScreens = [];
+
 for (const [name, route, width, height] of captures) {
   const target = join(outputDir, name);
   const profile = mkdtempSync(join(tmpdir(), 'dashboard-capture-'));
@@ -44,6 +77,8 @@ for (const [name, route, width, height] of captures) {
       '--no-sandbox',
       '--disable-gpu',
       '--hide-scrollbars',
+      '--force-prefers-reduced-motion',
+      '--disable-partial-raster',
       '--force-device-scale-factor=1',
       '--virtual-time-budget=3000',
       `--user-data-dir=${profile}`,
@@ -53,8 +88,47 @@ for (const [name, route, width, height] of captures) {
     ], { encoding: 'utf8' });
     if (result.status !== 0) throw new Error(`Chrome capture failed for ${name}: ${result.stderr || result.stdout}`);
     if (!statSync(target).size) throw new Error(`Chrome wrote an empty capture for ${name}`);
+    const sha256 = createHash('sha256').update(readFileSync(target)).digest('hex');
+    capturedScreens.push({ file: name, route, width, height, sha256 });
     console.log(`${name}: ${width}x${height}`);
   } finally {
     rmSync(profile, { recursive: true, force: true });
   }
+}
+
+if (outputDir === committedReferenceDir) {
+  const manifestPath = join(committedReferenceDir, 'baseline-manifest.json');
+  const existing = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : null;
+  const manifest = {
+    version: 1,
+    fixtureNow: '2026-12-16T12:00:00.000Z',
+    source: existing?.source ?? {
+      selectedCandidate: 'ai-studio',
+      adaptationStatus: 'completed',
+      comparisonIssue: 18,
+      adaptationIssue: 19,
+      referencePath: 'docs/dashboard/ai-studio-reference',
+      designName: 'AI Studio Classic Dashboard (dark, sky)',
+    },
+    tokens: {
+      stylesheet: 'dashboard/src/theme/tokens.css',
+      module: 'src/dashboard-baseline.ts',
+      groups: ['color', 'type', 'spacing', 'radii'],
+    },
+    components: {
+      module: 'dashboard/src/components.tsx',
+      navigation: ['Shell', 'Navigation'],
+      tables: ['DataTable'],
+      statusLabels: ['StatusLabel', 'Badge', 'GateBadge'],
+      approvalDialogs: ['ApprovalDialog', 'OutcomeNotice'],
+    },
+    screens: capturedScreens,
+    baselineReview: {
+      reviewedBy,
+      reason: reviewReason,
+      updatedAt: new Date().toISOString(),
+    },
+  };
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  console.log(`Updated ${manifestPath}`);
 }

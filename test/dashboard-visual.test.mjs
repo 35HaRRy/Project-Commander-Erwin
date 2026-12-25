@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { inflateSync } from 'node:zlib';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { validateBaselineManifest } from '../dist/dashboard-baseline.js';
 
 const expected = {
   'queue-desktop.png': [1440, 1000],
@@ -20,6 +21,20 @@ const expected = {
   'state-error-mobile.png': [390, 844],
   'state-stale-desktop.png': [1440, 1000],
   'state-stale-mobile.png': [390, 844],
+  'baseline-components-desktop.png': [1440, 1000],
+  'baseline-components-mobile.png': [390, 844],
+  'agents-settings-desktop.png': [1440, 1000],
+  'agents-settings-mobile.png': [390, 844],
+  'agents-settings-empty-desktop.png': [1440, 1000],
+  'agents-settings-empty-mobile.png': [390, 844],
+  'agents-settings-stale-desktop.png': [1440, 1000],
+  'agents-settings-stale-mobile.png': [390, 844],
+  'project-health-desktop.png': [1440, 1000],
+  'project-health-mobile.png': [390, 844],
+  'project-health-empty-desktop.png': [1440, 1000],
+  'project-health-empty-mobile.png': [390, 844],
+  'project-health-stale-desktop.png': [1440, 1000],
+  'project-health-stale-mobile.png': [390, 844],
 };
 
 function pngSize(file) {
@@ -155,7 +170,35 @@ function capture(directory) {
   });
 }
 
-test('dashboard captures are reproducible at fixed desktop and mobile viewport sizes', { timeout: 30_000 }, () => {
+test('committed baseline manifest matches every reference screenshot and requires review for updates', () => {
+  const manifest = JSON.parse(readFileSync('docs/dashboard/reference/baseline-manifest.json', 'utf8'));
+  const validation = validateBaselineManifest(manifest);
+  assert.deepEqual(validation, { valid: true, errors: [] });
+
+  const byFile = new Map(manifest.screens.map((screen) => [screen.file, screen]));
+  assert.equal(byFile.size, Object.keys(expected).length, 'manifest covers every expected reference capture');
+  for (const [name, [width, height]] of Object.entries(expected)) {
+    const entry = byFile.get(name);
+    assert.ok(entry, `manifest includes ${name}`);
+    assert.deepEqual([entry.width, entry.height], [width, height], `${name} manifest size matches`);
+    const file = join('docs/dashboard/reference', name);
+    assert.deepEqual(pngSize(file), [width, height], `${name} file size matches`);
+    assert.equal(entry.sha256, hash(file), `${name} sha256 matches the committed reference PNG`);
+  }
+
+  const env = { ...process.env };
+  delete env.APPROVE_BASELINE_UPDATE;
+  delete env.BASELINE_UPDATE_REASON;
+  delete env.DASHBOARD_CAPTURE_DIR;
+  const blocked = spawnSync(process.execPath, ['scripts/capture-dashboard.mjs'], {
+    encoding: 'utf8',
+    env,
+  });
+  assert.notEqual(blocked.status, 0, 'updating committed reference screenshots without review approval must fail');
+  assert.match(`${blocked.stderr}\n${blocked.stdout}`, /review|APPROVE_BASELINE_UPDATE/i);
+});
+
+test('dashboard captures are reproducible at fixed desktop and mobile viewport sizes', { timeout: 60_000 }, () => {
   const first = mkdtempSync(join(tmpdir(), 'dashboard-visual-a-'));
   const second = mkdtempSync(join(tmpdir(), 'dashboard-visual-b-'));
   try {
@@ -180,6 +223,8 @@ test('dashboard captures are reproducible at fixed desktop and mobile viewport s
     assert.ok(compareVisualBlocks(altered, reference).changedRatio > 0.02, 'block comparison detects a material visual difference');
     assert.notEqual(hash(join(first, 'queue-desktop.png')), hash(join(first, 'task-detail-desktop.png')));
     assert.notEqual(hash(join(first, 'queue-desktop.png')), hash(join(first, 'queue-mobile.png')));
+    assert.notEqual(hash(join(first, 'agents-settings-desktop.png')), hash(join(first, 'agents-settings-mobile.png')));
+    assert.notEqual(hash(join(first, 'agents-settings-desktop.png')), hash(join(first, 'queue-desktop.png')));
   } finally {
     rmSync(first, { recursive: true, force: true });
     rmSync(second, { recursive: true, force: true });

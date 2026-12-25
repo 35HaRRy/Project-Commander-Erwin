@@ -6,7 +6,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
+  if (!response.ok && body.status !== 'unauthorized') {
     throw new Error(typeof body.message === 'string' ? body.message : `Request failed with HTTP ${response.status}`);
   }
   return body as T;

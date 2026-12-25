@@ -1,16 +1,41 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
-  decisionOutcomeMessage,
+  dashboardThemeTokens,
+  TASK_STATUSES,
+} from '../../src/dashboard-baseline';
+import {
   fixtureModeCopy,
+  fixtureNow,
   fixtureQueue,
+  fixtureQueueItems,
   fixtureTaskDetail,
   formatElapsed,
   validateDecisionInput,
+  type DashboardAction,
+  type DashboardPlan,
   type DashboardQueue,
   type DashboardQueueItem,
   type DashboardTaskDetail,
 } from '../../src/dashboard-ui-contract';
 import { readConfig, readQueue, readTask, submitDecision, type DecisionOutcome } from './api';
+import { AgentsSettingsPage } from './AgentsSettingsPage';
+import { ProjectHealthPage } from './ProjectHealthPage';
+import {
+  ApprovalDialog,
+  Badge,
+  DataTable,
+  EvidenceCard,
+  formatDisplayTime,
+  GateBadge,
+  gateLabel,
+  Icon,
+  OutcomeNotice,
+  Shell,
+  StateView,
+  StatusLabel,
+  type DataTableColumn,
+  type NavItem,
+} from './components';
 
 type LoadState<T> =
   | { status: 'loading'; data: null; error: null }
@@ -22,7 +47,7 @@ function loadingState<T>(): LoadState<T> {
 }
 
 function displayTime(value: string): string {
-  return value.replace('T', ' ').replace('.000Z', ' UTC').replace('Z', ' UTC');
+  return formatDisplayTime(value);
 }
 
 function useLocation(): { path: string; query: URLSearchParams; navigate: (path: string, query?: URLSearchParams) => void } {
@@ -46,63 +71,32 @@ function withFixture(query: URLSearchParams, path: string): string {
   return `${path}${suffix}`;
 }
 
-function Shell({ children, query }: { children: React.ReactNode; query: URLSearchParams }) {
-  return (
-    <div className="app-shell">
-      <header className="topbar">
-        <a className="brand" href={withFixture(query, '/dashboard/')} aria-label="PC Erwin human queue">
-          <span className="brand-mark">E</span>
-          <span>
-            <strong>PC Erwin</strong>
-            <small>Supervision dashboard</small>
-          </span>
-        </a>
-        <nav className="main-nav" aria-label="Dashboard navigation">
-          <a className="nav-link active" href={withFixture(query, '/dashboard/')}>Human queue</a>
-        </nav>
-      </header>
-      {children}
-    </div>
-  );
+function RetryButton({ onRetry }: { onRetry: () => void }) {
+  return <button type="button" className="primary-button" onClick={onRetry}><Icon name="retry" />Retry</button>;
 }
 
-function StateView({ title, body, tone = 'neutral' }: { title: string; body: string; tone?: 'neutral' | 'error' }) {
-  return (
-    <section className={`state-card ${tone}`} aria-live="polite">
-      <h2>{title}</h2>
-      <p>{body}</p>
-    </section>
-  );
-}
-
-function gateLabel(item: DashboardQueueItem): string {
-  return item.gate === 'plan-approval' ? 'Plan approval' : 'PR approval';
-}
-
-function QueueCard({ item, query }: { item: DashboardQueueItem; query: URLSearchParams }) {
+function QueueCard({ item, oldest, query }: { item: DashboardQueueItem; oldest: boolean; query: URLSearchParams }) {
   const detailPath = `/dashboard/tasks/${encodeURIComponent(item.jiraKey)}/${item.run}`;
   return (
-    <article className="queue-card">
-      <div className="queue-card-main">
-        <div className="queue-meta">
-          <span className={`pill ${item.kind}`}>{gateLabel(item)}</span>
-          <span className="project-key">{item.projectKey}</span>
-          <span>{item.jiraKey} · Run {item.run}</span>
-        </div>
-        <h2>{item.title}</h2>
-        <p>{item.reason}</p>
-        <dl className="wait-grid">
-          <div>
-            <dt>Elapsed wait</dt>
-            <dd className="elapsed">{formatElapsed(item.waitingMs)}</dd>
-          </div>
-          <div>
-            <dt>Requested</dt>
-            <dd>{displayTime(item.requestedAt)}</dd>
-          </div>
-        </dl>
+    <article className={`card queue-card${oldest ? ' is-oldest' : ''}`}>
+      {oldest && <span className="oldest"><Icon name="clock" />Oldest</span>}
+      <div className="badge-row">
+        <GateBadge gate={item.gate} />
+        <Badge><span className="mono">{item.projectKey}</span></Badge>
+        <strong className="mono">{item.jiraKey}</strong>
+        <span className="muted">Run {item.run}</span>
       </div>
-      <a className="inspect-link" href={withFixture(query, detailPath)}>Inspect evidence</a>
+      <h2>{item.title}</h2>
+      <p>{item.reason}</p>
+      <dl className="wait-row">
+        <div><dt>Elapsed wait</dt><dd className="elapsed">{formatElapsed(item.waitingMs)}</dd></div>
+        <div><dt>Requested</dt><dd>{displayTime(item.requestedAt)}</dd></div>
+      </dl>
+      <footer className="card-actions">
+        <a className="primary-button" href={withFixture(query, detailPath)} aria-label={`Inspect evidence for ${item.jiraKey} run ${item.run}`}>
+          Inspect evidence<Icon name="chevron" />
+        </a>
+      </footer>
     </article>
   );
 }
@@ -111,6 +105,7 @@ function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (pat
   const project = query.get('project') ?? '';
   const fixture = query.get('fixture');
   const [state, setState] = useState<LoadState<DashboardQueue>>(() => loadingState<DashboardQueue>());
+  const [reloadIndex, setReloadIndex] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -131,7 +126,7 @@ function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (pat
       .then((data) => { if (!cancelled) setState({ status: 'ready', data, error: null }); })
       .catch((error: Error) => { if (!cancelled) setState({ status: 'error', data: null, error: error.message }); });
     return () => { cancelled = true; };
-  }, [fixture, project]);
+  }, [fixture, project, reloadIndex]);
 
   const updateProject = (nextProject: string) => {
     const next = new URLSearchParams(query);
@@ -140,33 +135,62 @@ function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (pat
     navigate('/dashboard/', next);
   };
 
+  const projects = [...new Set([...(state.data?.projects ?? []), ...(project ? [project] : [])])].sort();
+
   return (
     <main className="page">
-      <div className="page-heading">
-        <div>
-          <p className="eyebrow">Human queue</p>
-          <h1>Decisions waiting for the supervisor</h1>
+      <header className="page-heading">
+        <h1>
+          Decisions waiting
+          {state.status === 'ready' && <span className="count">{state.data.items.length} pending</span>}
+        </h1>
+        <p>Review risk-labelled plans and pull request gate approvals.</p>
+        <div className="project-filter" role="group" aria-label="Filter by project">
+          <Icon name="filter" />
+          <span>Project:</span>
+          {['', ...projects].map((key) => (
+            <button key={key} type="button" aria-pressed={project === key} onClick={() => updateProject(key)}>{key || 'All'}</button>
+          ))}
         </div>
-        <label className="project-filter">
-          Project
-          <select value={project} onChange={(event) => updateProject(event.target.value)} aria-label="Filter by project">
-            <option value="">All projects</option>
-            {project && !(state.data?.projects ?? []).includes(project) && <option value={project}>{project}</option>}
-          {(state.data?.projects ?? []).map((key) => <option key={key} value={key}>{key}</option>)}
-          </select>
-        </label>
-      </div>
-      {state.status === 'loading' && <StateView title={fixtureModeCopy.loading.title} body={fixtureModeCopy.loading.body} />}
-      {state.status === 'error' && <StateView tone="error" title={fixtureModeCopy.error.title} body={state.error || fixtureModeCopy.error.body} />}
+      </header>
+      {state.status === 'loading' && <StateView kind="loading" title={fixtureModeCopy.loading.title} body={fixtureModeCopy.loading.body} />}
+      {state.status === 'error' && (
+        <StateView
+          kind="error"
+          title={fixtureModeCopy.error.title}
+          body={state.error || fixtureModeCopy.error.body}
+          action={<RetryButton onRetry={() => setReloadIndex((value) => value + 1)} />}
+        />
+      )}
       {state.status === 'ready' && state.data.items.length === 0 && (
-        <StateView title={fixtureModeCopy.empty.title} body={fixtureModeCopy.empty.body} />
+        <StateView
+          kind="empty"
+          title={fixtureModeCopy.empty.title}
+          body={fixtureModeCopy.empty.body}
+          action={project ? <button type="button" className="secondary-button" onClick={() => updateProject('')}>Show all projects</button> : undefined}
+        />
       )}
       {state.status === 'ready' && state.data.items.length > 0 && (
         <section className="queue-list" aria-label="Pending decisions">
-          {state.data.items.map((item) => <QueueCard key={`${item.jiraKey}/${item.run}/${item.gate}/${item.decisionRound}`} item={item} query={query} />)}
+          {state.data.items.map((item, index) => (
+            <QueueCard key={`${item.jiraKey}/${item.run}/${item.gate}/${item.decisionRound}`} item={item} oldest={index === 0} query={query} />
+          ))}
         </section>
       )}
     </main>
+  );
+}
+
+function PlanContent({ plan }: { plan: Pick<DashboardPlan['plan'], 'specification' | 'acceptanceCriteria' | 'intendedFiles'> }) {
+  return (
+    <>
+      <h3>Specification</h3>
+      <pre>{plan.specification}</pre>
+      <h3>Acceptance criteria</h3>
+      <ul>{plan.acceptanceCriteria.map((criterion) => <li key={criterion}>{criterion}</li>)}</ul>
+      <h3>Intended files</h3>
+      <ul className="file-list">{plan.intendedFiles.map((file) => <li key={file}>{file}</li>)}</ul>
+    </>
   );
 }
 
@@ -174,83 +198,70 @@ function EvidenceSection({ detail }: { detail: DashboardTaskDetail }) {
   const prRound = detail.prApproval?.rounds.find((round) => round.round === detail.prApproval?.currentRound)
     ?? detail.prApproval?.rounds.at(-1);
   const evidence = prRound?.evidence;
+  const planSha = detail.plan?.planSha256 ?? evidence?.plan.sha256;
   return (
-    <div className="evidence-grid">
-      <section className="evidence-card wide">
-        <h2>Plan</h2>
+    <>
+      <EvidenceCard icon="document" title="Plan evidence" meta={planSha && <span className="badge neutral mono">SHA {planSha.slice(0, 12)}</span>}>
         {detail.plan ? (
-          <>
-            <p className="mono">SHA {detail.plan.planSha256.slice(0, 12)} · {detail.plan.plannerAgent} · {detail.plan.plannerMode}</p>
-            <pre>{detail.plan.plan.specification}</pre>
-            <h3>Acceptance criteria</h3>
-            <ul>{detail.plan.plan.acceptanceCriteria.map((criterion) => <li key={criterion}>{criterion}</li>)}</ul>
-            <h3>Intended files</h3>
-            <ul className="file-list">{detail.plan.plan.intendedFiles.map((file) => <li key={file}>{file}</li>)}</ul>
-          </>
+          <div className="inset">
+            <p className="split"><span>Agent: <strong>{detail.plan.plannerAgent}</strong></span><span>Mode: <strong>{detail.plan.plannerMode}</strong></span></p>
+            <PlanContent plan={detail.plan.plan} />
+          </div>
         ) : evidence?.plan ? (
-          <>
-            <p className="mono">SHA {evidence.plan.sha256.slice(0, 12)} · recorded in the PR approval evidence</p>
-            <pre>{evidence.plan.specification}</pre>
-            <h3>Acceptance criteria</h3>
-            <ul>{evidence.plan.acceptanceCriteria.map((criterion) => <li key={criterion}>{criterion}</li>)}</ul>
-            <h3>Intended files</h3>
-            <ul className="file-list">{evidence.plan.intendedFiles.map((file) => <li key={file}>{file}</li>)}</ul>
-          </>
-        ) : <p>No Task plan is recorded for this Run.</p>}
-      </section>
-      <section className="evidence-card">
-        <h2>Pull request</h2>
+          <div className="inset">
+            <p>Recorded in the PR approval evidence</p>
+            <PlanContent plan={evidence.plan} />
+          </div>
+        ) : <p className="inset">No Task plan is recorded for this Run.</p>}
+      </EvidenceCard>
+      <EvidenceCard icon="pull" title="PR, CI and review evidence">
         {evidence ? (
           <>
-            <h3><a href={evidence.pullRequest.url}>#{evidence.pullRequest.number} {evidence.pullRequest.title}</a></h3>
-            <p className="mono">{evidence.pullRequest.branch}</p>
-            <p>Reviewed head <span className="mono">{evidence.pullRequest.headSha.slice(0, 12)}</span></p>
+            <div className="inset">
+              <p className="split">
+                <strong>PR #{evidence.pullRequest.number}: {evidence.pullRequest.title}</strong>
+                <a href={evidence.pullRequest.url} target="_blank" rel="noreferrer">GitHub<Icon name="external" /></a>
+              </p>
+              <p>Branch: <span className="mono">{evidence.pullRequest.branch}</span></p>
+              <p>Reviewed head: <span className="mono">{evidence.pullRequest.headSha.slice(0, 12)}</span></p>
+            </div>
+            <div className="inset">
+              <p className="split"><strong>CI verification</strong><StatusLabel status={evidence.ci.status} /></p>
+              <p>{evidence.ci.detail}</p>
+              <p>Verified head: <span className="mono">{evidence.ci.verifiedHeadSha.slice(0, 12)}</span></p>
+            </div>
+            <div className="inset">
+              <p className="split"><strong>Independent review</strong><StatusLabel status={evidence.independentReview.status} /></p>
+              <p>{evidence.independentReview.detail}</p>
+              <p>Reviewer: {evidence.independentReview.reviewerProvider}</p>
+            </div>
           </>
-        ) : <p>No reviewed PR is attached to this decision.</p>}
-      </section>
-      <section className="evidence-card">
-        <h2>CI</h2>
-        {evidence ? (
-          <>
-            <span className={`status-badge ${evidence.ci.status}`}>{evidence.ci.status}</span>
-            <p>{evidence.ci.detail}</p>
-            <p className="mono">Verified {evidence.ci.verifiedHeadSha.slice(0, 12)}</p>
-          </>
-        ) : <p>CI evidence appears when a reviewed PR is waiting.</p>}
-      </section>
-      <section className="evidence-card">
-        <h2>Independent review</h2>
-        {evidence ? (
-          <>
-            <span className={`status-badge ${evidence.independentReview.status}`}>{evidence.independentReview.status}</span>
-            <p>{evidence.independentReview.detail}</p>
-            <p>Reviewer: {evidence.independentReview.reviewerProvider}</p>
-          </>
-        ) : <p>Independent review evidence appears when a reviewed PR is waiting.</p>}
-      </section>
-      <section className="evidence-card wide">
-        <h2>Timeline</h2>
+        ) : detail.pendingDecision?.gate === 'plan-approval' ? (
+          <div className="inset centered">
+            <strong>Plan approval stage</strong>
+            <p>PR, CI and review evidence appears when a reviewed PR is waiting.</p>
+          </div>
+        ) : <p className="inset">No reviewed PR is recorded for this Run.</p>}
+      </EvidenceCard>
+      <EvidenceCard icon="clock" title="Pipeline timeline">
         <ol className="timeline">
           {detail.timeline.map((event) => (
-            <li key={`${event.stepNumber}-${event.outcome}-${event.occurredAt}`}>
-              <span className={`timeline-dot ${event.outcome}`} />
-              <div>
-                <strong>{event.step}</strong>
-                <span>{event.outcome} · {displayTime(event.occurredAt)}</span>
-                <p>{event.detail}</p>
-              </div>
+            <li className="inset" key={`${event.stepNumber}-${event.outcome}-${event.occurredAt}`}>
+              <span className="step-number">{event.stepNumber}</span>
+              <div className="timeline-detail"><strong>{event.step}</strong><p>{event.detail}</p></div>
+              <div className="timeline-outcome"><StatusLabel status={event.outcome} /><span>{displayTime(event.occurredAt)}</span></div>
             </li>
           ))}
         </ol>
-      </section>
-    </div>
+      </EvidenceCard>
+    </>
   );
 }
 
-function DecisionPanel({ detail, fixture, query, onDecided }: { detail: DashboardTaskDetail; fixture: string | null; query: URLSearchParams; onDecided: () => void }) {
+function DecisionPanel({ detail, fixture, query, onReload }: { detail: DashboardTaskDetail; fixture: string | null; query: URLSearchParams; onReload: () => void }) {
   const pending = detail.pendingDecision;
   const [actor, setActor] = useState('');
-  const [action, setAction] = useState<'approve' | 'reject'>('approve');
+  const [action, setAction] = useState<DashboardAction>('approve');
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -284,28 +295,12 @@ function DecisionPanel({ detail, fixture, query, onDecided }: { detail: Dashboar
     return () => { cancelled = true; };
   }, [fixture]);
 
-  const outcomeText = result ? decisionOutcomeMessage(result) : null;
-
   if (!pending) {
-    if (!result) {
-      return <StateView title="No pending decision" body="This Task is not waiting for a dashboard decision." />;
-    }
     return (
-      <section className="decision-panel" aria-labelledby="decision-title">
-        <div>
-          <p className="eyebrow">Decision submitted</p>
-          <h2 id="decision-title">No pending decision</h2>
-        </div>
-        <div className={`outcome ${result.status}`} role="status">
-          <strong>{outcomeText}</strong>
-          {result.current && (
-            <p>
-              {result.current.action} by {result.current.actor} at {displayTime(result.current.decidedAt)}
-              {result.current.reason ? ` — ${result.current.reason}` : ''}
-            </p>
-          )}
-        </div>
-        <a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a>
+      <section className="card decision-panel" aria-labelledby="decision-title">
+        <h2 id="decision-title"><Icon name="shield" />No pending decision</h2>
+        {result ? <OutcomeNotice result={result} /> : <p>This Task is not waiting for a dashboard decision.</p>}
+        <div className="card-actions"><a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a></div>
       </section>
     );
   }
@@ -332,7 +327,7 @@ function DecisionPanel({ detail, fixture, query, onDecided }: { detail: Dashboar
         ...(reason.trim() ? { reason: reason.trim() } : {}),
       });
       setResult(outcome);
-      if (outcome.status === 'accepted') onDecided();
+      if (outcome.status === 'accepted') onReload();
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : 'The decision could not be submitted.');
     } finally {
@@ -340,54 +335,30 @@ function DecisionPanel({ detail, fixture, query, onDecided }: { detail: Dashboar
     }
   };
 
-  const controlsDisabled = submitting || result?.status === 'accepted';
+  const chooseAction = (next: DashboardAction) => {
+    setAction(next);
+    setError(null);
+  };
 
   return (
-    <section className="decision-panel" aria-labelledby="decision-title">
-      <div>
-        <p className="eyebrow">Decision required</p>
-        <h2 id="decision-title">{gateLabel(pending)}</h2>
-        <p>{pending.reason}</p>
-      </div>
-      {result && (
-        <div className={`outcome ${result.status}`} role="status">
-          <strong>{outcomeText}</strong>
-          {result.current && (
-            <p>
-              {result.current.action} by {result.current.actor} at {displayTime(result.current.decidedAt)}
-              {result.current.reason ? ` — ${result.current.reason}` : ''}
-            </p>
-          )}
-        </div>
-      )}
-      <form onSubmit={submit} className="decision-form">
-        <label>
-          Supervisor actor
-          <input value={actor} onChange={(event) => setActor(event.target.value)} placeholder="Supervisor used to start the Run" disabled={controlsDisabled} required />
-        </label>
-        <div className="action-choice" role="radiogroup" aria-label="Decision action">
-          <label className={action === 'approve' ? 'selected' : ''}>
-            <input type="radio" name="action" value="approve" checked={action === 'approve'} onChange={() => setAction('approve')} disabled={controlsDisabled} />
-            Approve
-          </label>
-          <label className={action === 'reject' ? 'selected' : ''}>
-            <input type="radio" name="action" value="reject" checked={action === 'reject'} onChange={() => setAction('reject')} disabled={controlsDisabled} />
-            Reject
-          </label>
-        </div>
-        {action === 'reject' && (
-          <label>
-            Rejection reason
-            <textarea value={reason} onChange={(event) => setReason(event.target.value)} rows={3} maxLength={500} placeholder="Explain what must be corrected" disabled={controlsDisabled} required />
-          </label>
-        )}
-        {error && <p className="form-error" role="alert">{error}</p>}
-        <div className="button-row">
-          <button type="submit" disabled={controlsDisabled}>{submitting ? 'Submitting…' : `Submit ${action}`}</button>
-          <a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a>
-        </div>
-      </form>
-    </section>
+    <ApprovalDialog
+      variant="panel"
+      titleId="decision-title"
+      subjectLabel={gateLabel(pending.gate)}
+      description={pending.reason}
+      actor={actor}
+      onActorChange={setActor}
+      action={action}
+      onActionChange={chooseAction}
+      reason={reason}
+      onReasonChange={setReason}
+      error={error}
+      submitting={submitting}
+      result={result}
+      onSubmit={submit}
+      onReload={onReload}
+      secondaryAction={<a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a>}
+    />
   );
 }
 
@@ -417,25 +388,181 @@ function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number;
     return () => { cancelled = true; };
   }, [fixture, jiraKey, run, reloadIndex]);
 
-  if (state.status === 'loading') return <main className="page"><StateView title={fixtureModeCopy.loading.title} body={fixtureModeCopy.loading.body} /></main>;
-  if (state.status === 'error') return <main className="page"><StateView tone="error" title={fixtureModeCopy.error.title} body={state.error} /></main>;
+  const reload = () => setReloadIndex((value) => value + 1);
+  const backLink = <a className="secondary-button back-link" href={withFixture(query, '/dashboard/')}><Icon name="back" />Return to queue</a>;
+  if (state.status === 'loading') {
+    return <main className="page">{backLink}<StateView kind="loading" title={fixtureModeCopy.loading.title} body={fixtureModeCopy.loading.body} /></main>;
+  }
+  if (state.status === 'error') {
+    return <main className="page">{backLink}<StateView kind="error" title={fixtureModeCopy.error.title} body={state.error} action={<RetryButton onRetry={reload} />} /></main>;
+  }
   const detail = state.data;
+  const pending = detail.pendingDecision;
   return (
     <main className="page detail-page">
-      <a className="back-link" href={withFixture(query, '/dashboard/')}>← Back to human queue</a>
-      <header className="task-header">
-        <div>
-          <p className="eyebrow">Task detail</p>
-          <h1>{detail.jiraKey} · Run {detail.run}</h1>
-          <p>{detail.projectKey} · {detail.currentStep}</p>
+      {backLink}
+      <header className="card task-header">
+        <p className="visually-hidden">Task detail</p>
+        <div className="badge-row">
+          <Badge tone="accent"><span className="mono">{detail.projectKey}</span></Badge>
+          <strong className="mono">{detail.jiraKey}</strong>
+          <span className="muted">Run {detail.run}</span>
+          <StatusLabel status={detail.status} />
         </div>
-        <div className="task-status">
-          <span className="status-badge awaiting">{detail.status}</span>
-          {detail.pendingDecision && <strong>{formatElapsed(detail.pendingDecision.waitingMs)} waiting</strong>}
-        </div>
+        <h1>{pending?.title ?? `${detail.jiraKey} · Run ${detail.run}`}</h1>
+        <p>Current step: <strong>{detail.currentStep ?? 'not started'}</strong>{pending && ` (Round ${pending.decisionRound})`}</p>
+        {pending && (
+          <dl className="inset wait-grid">
+            <div><dt>Elapsed wait</dt><dd className="elapsed"><Icon name="clock" />{formatElapsed(pending.waitingMs)}</dd></div>
+            <div><dt>Requested</dt><dd>{displayTime(pending.requestedAt)}</dd></div>
+          </dl>
+        )}
       </header>
-      <DecisionPanel detail={detail} fixture={fixture} query={query} onDecided={() => setReloadIndex((value) => value + 1)} />
+      <DecisionPanel detail={detail} fixture={fixture} query={query} onReload={reload} />
       <EvidenceSection detail={detail} />
+    </main>
+  );
+}
+
+const baselineTableColumns: readonly DataTableColumn<DashboardQueueItem>[] = [
+  { key: 'jiraKey', header: 'Task', mono: true, render: (row) => `${row.jiraKey} · Run ${row.run}` },
+  { key: 'project', header: 'Project', mono: true, render: (row) => <Badge>{row.projectKey}</Badge> },
+  { key: 'gate', header: 'Gate', render: (row) => <GateBadge gate={row.gate} /> },
+  { key: 'status', header: 'Status', render: () => <StatusLabel status="Awaiting Human" /> },
+  { key: 'wait', header: 'Elapsed wait', align: 'right', render: (row) => <span className="elapsed">{formatElapsed(row.waitingMs)}</span> },
+];
+
+function BaselineShowcasePage() {
+  const [modalOpen, setModalOpen] = useState(false);
+  const [actor, setActor] = useState('supervisor@example.test');
+  const [action, setAction] = useState<DashboardAction>('approve');
+  const [reason, setReason] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<DecisionOutcome | null>(null);
+
+  const handleModalSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    const validation = validateDecisionInput({ action, reason });
+    if (validation) {
+      setError(validation);
+      return;
+    }
+    setError(null);
+    setResult({
+      status: 'accepted',
+      current: {
+        actor: actor || 'supervisor@example.test',
+        action,
+        ...(reason.trim() ? { reason: reason.trim() } : {}),
+        decidedAt: fixtureNow,
+      },
+    });
+  };
+
+  const resetModal = () => {
+    setAction('approve');
+    setReason('');
+    setError(null);
+    setResult(null);
+  };
+
+  const colorEntries = Object.entries(dashboardThemeTokens.color).slice(0, 12);
+
+  return (
+    <main className="page baseline-grid">
+      <header className="page-heading">
+        <h1>
+          Dashboard design baseline
+          <span className="count">Classic Dashboard</span>
+        </h1>
+        <p>Shared theme tokens and reusable React components captured at {displayTime(fixtureNow)}.</p>
+      </header>
+
+      <EvidenceCard icon="document" title="Theme tokens (color, type, spacing, radii)">
+        <div className="token-grid">
+          {colorEntries.map(([key, token]) => (
+            <div className="token-swatch" key={key}>
+              <span className="token-chip" style={{ background: token.value }} aria-hidden="true" />
+              <div className="token-meta">
+                <code>{token.cssVar}</code>
+                <span>{token.value}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="inset">
+          <p className="split">
+            <span>Type scale: <strong>{dashboardThemeTokens.type.xs.value} / {dashboardThemeTokens.type.sm.value} / {dashboardThemeTokens.type.md.value} / {dashboardThemeTokens.type.lg.value}</strong></span>
+            <span>Spacing: <strong>{dashboardThemeTokens.spacing.space1.value}–{dashboardThemeTokens.spacing.space4.value}</strong></span>
+            <span>Radii: <strong>{dashboardThemeTokens.radii.sm.value} / {dashboardThemeTokens.radii.md.value} / {dashboardThemeTokens.radii.lg.value}</strong></span>
+          </p>
+        </div>
+      </EvidenceCard>
+
+      <EvidenceCard icon="shield" title="Status labels and gate badges">
+        <div className="badge-row">
+          {TASK_STATUSES.map((status) => <StatusLabel key={status} status={status} />)}
+        </div>
+        <div className="badge-row">
+          <GateBadge gate="plan-approval" />
+          <GateBadge gate="pr-approval" />
+        </div>
+      </EvidenceCard>
+
+      <EvidenceCard icon="filter" title="Reusable data table">
+        <DataTable
+          ariaLabel="Baseline pending decisions table"
+          caption="Pending decisions"
+          columns={baselineTableColumns}
+          rows={fixtureQueueItems}
+          rowKey={(row) => `${row.jiraKey}/${row.run}`}
+          highlightRow={(row) => row.jiraKey === 'BETA-42'}
+        />
+        <DataTable
+          ariaLabel="Empty data table example"
+          columns={baselineTableColumns}
+          rows={[]}
+          rowKey={(row) => row.jiraKey}
+          emptyTitle="No matching rows"
+          emptyBody="Filter criteria matched zero synthetic records."
+        />
+      </EvidenceCard>
+
+      <EvidenceCard
+        icon="shield"
+        title="Reusable approval dialog"
+        meta={
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => {
+              resetModal();
+              setModalOpen(true);
+            }}
+          >
+            Open approval dialog
+          </button>
+        }
+      >
+        <p>Approval controls render either inline in Task detail or as an accessible modal dialog for secondary screens.</p>
+      </EvidenceCard>
+
+      <ApprovalDialog
+        variant="dialog"
+        open={modalOpen}
+        subjectLabel="PR approval"
+        description={fixtureQueueItems[0].reason}
+        actor={actor}
+        onActorChange={setActor}
+        action={action}
+        onActionChange={(next) => { setAction(next); setError(null); }}
+        reason={reason}
+        onReasonChange={setReason}
+        error={error}
+        result={result}
+        onSubmit={handleModalSubmit}
+        onClose={() => setModalOpen(false)}
+      />
     </main>
   );
 }
@@ -444,12 +571,36 @@ export default function App() {
   const { path, query, navigate } = useLocation();
   const viewport = query.get('viewport') === 'mobile' ? 'viewport-mobile' : 'viewport-desktop';
   const match = path.match(/^\/dashboard\/tasks\/([A-Z][A-Z0-9_]{1,19}-\d+)\/(\d+)\/?$/);
-  const content = match
-    ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
-    : <QueuePage query={query} navigate={navigate} />;
+  const isBaseline = /^\/dashboard\/baseline\/?$/.test(path) && query.get('fixture') === 'baseline';
+  const isHealth = /^\/dashboard\/health\/?$/.test(path);
+  const isAgentsSettings = /^\/dashboard\/settings\/agents\/?$/.test(path);
+  const queueHref = (isAgentsSettings || isHealth) ? '/dashboard/' : withFixture(query, '/dashboard/');
+  const healthHref = '/dashboard/health';
+  const settingsHref = '/dashboard/settings/agents';
+  const navItems: readonly NavItem[] = isBaseline
+    ? [
+        { id: 'queue', label: 'Human queue', href: '/dashboard/?fixture=queue', badge: fixtureQueueItems.length },
+        { id: 'health', label: 'Project health', href: '/dashboard/health?fixture=health' },
+        { id: 'agents', label: 'Agents & Subscriptions', href: '/dashboard/settings/agents?fixture=settings' },
+        { id: 'baseline', label: 'Design baseline', href: '/dashboard/baseline?fixture=baseline', active: true },
+      ]
+    : [
+        { id: 'queue', label: 'Human queue', href: queueHref, active: !isAgentsSettings && !isHealth },
+        { id: 'health', label: 'Project health', href: healthHref, active: isHealth },
+        { id: 'agents', label: 'Agents & Subscriptions', href: settingsHref, active: isAgentsSettings },
+      ];
+  const content = isBaseline
+    ? <BaselineShowcasePage />
+    : isHealth
+      ? <ProjectHealthPage query={query} navigate={navigate} />
+      : isAgentsSettings
+        ? <AgentsSettingsPage query={query} />
+        : match
+          ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
+          : <QueuePage query={query} navigate={navigate} />;
   return (
     <div className={viewport}>
-      <Shell query={query}>{content}</Shell>
+      <Shell queueHref={queueHref} navItems={navItems}>{content}</Shell>
     </div>
   );
 }

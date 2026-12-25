@@ -1,6 +1,19 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
+import type { TaskStatus } from './dashboard-baseline';
+import {
+  buildProjectSummaries,
+  computeDeliveryRates,
+  computeTaskCounts,
+  HEALTH_STALE_THRESHOLD_MS,
+  OVERDUE_DECISION_THRESHOLD_MS,
+  taskDetailHref,
+  type DashboardDeliveryOutcomeRow,
+  type DashboardHealthDecisionItem,
+  type DashboardProjectHealth,
+  type DashboardStalledRun,
+} from './dashboard-health-contract';
 import { readTimeline } from './events';
 import { decisionActions, type DecisionReply, type DecisionResult } from './human-decision';
 import { pgImplementationStore } from './implementation-store';
@@ -8,6 +21,10 @@ import { pgIndependentReviewStore } from './independent-review-store';
 import { pgTaskPlanStore } from './planner-store';
 import type { PrApprovalRoundRecord } from './pr-approval';
 import { pgPrApprovalStore } from './pr-approval-store';
+import type { StuckWorkStore } from './stuck-work-monitor';
+import { pgStuckWorkStore } from './stuck-work-store';
+import { buildRunReport, type RunEvidenceInput } from './task-pr-report';
+import { pgTaskPrReportStore, type TaskPrReportStore } from './task-pr-report-store';
 import { pgTriageStore } from './triage-store';
 import { pgVerificationStore } from './verification-store';
 
@@ -41,6 +58,15 @@ interface DashboardApiOptions {
   supervisor?: string;
   decisionToken?: string;
   now?: () => Date;
+  reportStore?: TaskPrReportStore;
+  stuckWorkStore?: Pick<StuckWorkStore, 'listActive'>;
+}
+
+interface ProjectMetaRow {
+  project_key: string;
+  repository: string | null;
+  lifecycle_status: string | null;
+  intake_enabled: boolean | null;
 }
 
 interface PlanQueueRow {
@@ -191,7 +217,9 @@ async function readDashboardQueue(pool: Pool, now: Date): Promise<DashboardQueue
   };
 }
 
-function latestTimelineStatus(timeline: Awaited<ReturnType<typeof readTimeline>>): { status: string; currentStep: string | null } {
+function latestTimelineStatus(
+  timeline: readonly { stepNumber: number; step: string; outcome: string }[],
+): { status: TaskStatus; currentStep: string | null } {
   const ordered = [...timeline].sort((left, right) => left.stepNumber - right.stepNumber);
   const started = [...ordered].reverse().find((event) => event.outcome === 'started'
     && !ordered.some((candidate) => candidate.stepNumber === event.stepNumber && candidate.outcome !== 'started'));
@@ -204,11 +232,265 @@ function latestTimelineStatus(timeline: Awaited<ReturnType<typeof readTimeline>>
   return { status: 'In Progress', currentStep: terminal.step };
 }
 
+const QUEUE_TRACKED_GATES = new Set(['plan-approval', 'pr-approval']);
+
+function unansweredHumanDecision(evidence: RunEvidenceInput): { gate: string } | null {
+  if (!evidence.humanDecisionRequests.length) return null;
+  const answered = new Set(
+    evidence.humanDecisions.map((decision) => `${decision.gate}:${decision.revision}:${decision.decisionRound}`),
+  );
+  const latestByGate = new Map<string, RunEvidenceInput['humanDecisionRequests'][number]>();
+  for (const request of evidence.humanDecisionRequests) {
+    if (QUEUE_TRACKED_GATES.has(request.gate)) continue;
+    const prev = latestByGate.get(request.gate);
+    if (!prev) {
+      latestByGate.set(request.gate, request);
+      continue;
+    }
+    const prevTs = Date.parse(prev.requestedAt);
+    const nextTs = Date.parse(request.requestedAt);
+    if (nextTs > prevTs || (nextTs === prevTs && request.decisionRound >= prev.decisionRound)) {
+      latestByGate.set(request.gate, request);
+    }
+  }
+  for (const request of latestByGate.values()) {
+    if (!answered.has(`${request.gate}:${request.revision}:${request.decisionRound}`)) {
+      return { gate: request.gate };
+    }
+  }
+  return null;
+}
+
+function resolveCanonicalRunStatus(
+  evidence: RunEvidenceInput,
+  pendingDecision: DashboardQueueItem | null,
+): { status: TaskStatus; currentStep: string | null } {
+  const baseStatus = latestTimelineStatus(evidence.leadEvents);
+  if (pendingDecision) {
+    return {
+      status: 'Awaiting Human',
+      currentStep: pendingDecision.kind === 'pr' ? 'human-approval' : 'plan',
+    };
+  }
+  const doneOrCancelled = baseStatus.status === 'Done' || baseStatus.status === 'Cancelled';
+  const openHumanRequest = !doneOrCancelled && baseStatus.status !== 'Failed'
+    ? unansweredHumanDecision(evidence)
+    : null;
+  if (openHumanRequest) {
+    return {
+      status: 'Awaiting Human',
+      currentStep: baseStatus.currentStep ?? openHumanRequest.gate,
+    };
+  }
+  const blocked = evidence.verification?.status === 'blocked' || evidence.independentReview?.status === 'blocked';
+  const waiting = !blocked && verificationIsWaiting(evidence.verification);
+  const status: TaskStatus = doneOrCancelled
+    ? baseStatus.status
+    : blocked
+      ? 'Blocked'
+      : baseStatus.status === 'Failed'
+        ? 'Failed'
+        : waiting
+          ? 'Waiting'
+          : baseStatus.status;
+  return { status, currentStep: baseStatus.currentStep };
+}
+
+async function readProjectMetadata(
+  pool: Pool,
+): Promise<Map<string, { repository: string | null; lifecycleStatus: string | null; intakeEnabled: boolean | null }>> {
+  const map = new Map<string, { repository: string | null; lifecycleStatus: string | null; intakeEnabled: boolean | null }>();
+  const { rows } = await pool.query<ProjectMetaRow>(
+    'SELECT project_key, repository, lifecycle_status, intake_enabled FROM project_lifecycle ORDER BY project_key ASC',
+  );
+  for (const row of rows) {
+    if (typeof row.project_key === 'string' && row.project_key) {
+      map.set(row.project_key, {
+        repository: row.repository ?? null,
+        lifecycleStatus: row.lifecycle_status ?? null,
+        intakeEnabled: typeof row.intake_enabled === 'boolean' ? row.intake_enabled : null,
+      });
+    }
+  }
+  return map;
+}
+
+interface QueuedTaskRow {
+  jira_key: string;
+  run: number;
+  project_key: string;
+  ready_at: Date | string;
+}
+
+async function readQueuedSchedulerTasks(pool: Pool): Promise<QueuedTaskRow[]> {
+  const { rows } = await pool.query<QueuedTaskRow>(
+    `SELECT jira_key, run, project_key, ready_at
+       FROM task_scheduler_tasks
+      WHERE status IN ('queued', 'leased')
+      ORDER BY ready_at ASC, jira_key ASC, run ASC`,
+  );
+  return rows;
+}
+
+async function readDashboardHealth(
+  options: {
+    pool: Pool;
+    reportStore: TaskPrReportStore;
+    stuckWorkStore: Pick<StuckWorkStore, 'listActive'>;
+    now: Date;
+    project?: string;
+  },
+): Promise<DashboardProjectHealth> {
+  const [projectMeta, queuedTasks, queue, activeIncidents, runKeys] = await Promise.all([
+    readProjectMetadata(options.pool),
+    readQueuedSchedulerTasks(options.pool),
+    readDashboardQueue(options.pool, options.now),
+    options.stuckWorkStore.listActive(200, 0),
+    options.reportStore.listRunKeys({}),
+  ]);
+
+  const evidences = await Promise.all(runKeys.map((key) => options.reportStore.readRunEvidence(key)));
+  const pendingByRun = new Map(queue.items.map((item) => [`${item.jiraKey}#${item.run}`, item]));
+
+  const allDecisions: DashboardHealthDecisionItem[] = queue.items
+    .map((item) => ({
+      ...item,
+      overdue: item.waitingMs >= OVERDUE_DECISION_THRESHOLD_MS,
+      taskHref: taskDetailHref(item.jiraKey, item.run),
+    }))
+    .sort((left, right) => right.waitingMs - left.waitingMs);
+
+  const allStalledRuns: DashboardStalledRun[] = activeIncidents
+    .map((incident) => ({
+      incidentId: incident.incidentId,
+      jiraKey: incident.jiraKey,
+      run: incident.run,
+      projectKey: projectKey(incident.jiraKey),
+      workflowId: incident.workflowId,
+      step: incident.step,
+      activityId: incident.activityId,
+      activityType: incident.activityType,
+      reason: incident.reason,
+      heartbeatAgeMs: incident.heartbeatAgeMs,
+      elapsedMs: incident.elapsedMs,
+      firstDetectedAt: incident.firstDetectedAt,
+      lastEvaluatedAt: incident.lastEvaluatedAt,
+      alertCount: incident.alertCount,
+      detail: incident.detail,
+      taskHref: taskDetailHref(incident.jiraKey, incident.run),
+    }))
+    .sort((left, right) => right.elapsedMs - left.elapsedMs);
+
+  const recordedRunIds = new Set(evidences
+    .filter((evidence): evidence is RunEvidenceInput => evidence !== null)
+    .map((evidence) => `${evidence.jiraKey}#${evidence.run}`));
+
+  const queuedReadyRows: DashboardDeliveryOutcomeRow[] = queuedTasks
+    .filter((row) => !recordedRunIds.has(`${row.jira_key}#${row.run}`))
+    .map((row) => ({
+      jiraKey: row.jira_key,
+      run: Number(row.run),
+      projectKey: row.project_key,
+      status: 'Ready',
+      outcome: 'in-progress',
+      currentStep: 'scheduler-queue',
+      ciPassedFirstTime: null,
+      ciRuns: 0,
+      ciFailures: 0,
+      reviewRounds: 0,
+      escalationCount: 0,
+      humanInterventions: 0,
+      pullRequestNumber: null,
+      pullRequestTitle: null,
+      updatedAt: iso(row.ready_at),
+      taskHref: taskDetailHref(row.jira_key, Number(row.run)),
+    }));
+
+  const allDeliveryOutcomes: DashboardDeliveryOutcomeRow[] = [
+    ...evidences
+    .filter((evidence): evidence is RunEvidenceInput => evidence !== null)
+    .map((evidence) => {
+      const report = buildRunReport(evidence);
+      const pending = pendingByRun.get(`${evidence.jiraKey}#${evidence.run}`) ?? null;
+      const { status, currentStep } = resolveCanonicalRunStatus(evidence, pending);
+      const lastEventAt = evidence.leadEvents.length
+        ? evidence.leadEvents
+          .map((event) => event.occurredAt)
+          .sort((left, right) => Date.parse(right) - Date.parse(left))[0]
+        : null;
+      const updatedAt = report.taskStatistics.end ?? lastEventAt ?? report.taskStatistics.start;
+      return {
+        jiraKey: evidence.jiraKey,
+        run: evidence.run,
+        projectKey: report.project,
+        status,
+        outcome: report.taskStatistics.outcome,
+        currentStep,
+        ciPassedFirstTime: report.taskStatistics.ciPassedFirstTime,
+        ciRuns: report.prReport.ciRuns,
+        ciFailures: report.prReport.ciFailures,
+        reviewRounds: report.taskStatistics.reviewRounds,
+        escalationCount: report.prReport.escalations.length,
+        humanInterventions: report.taskStatistics.humanInterventions,
+        pullRequestNumber: report.prReport.pullRequest?.number ?? null,
+        pullRequestTitle: report.prReport.pullRequest?.title ?? null,
+        updatedAt,
+        taskHref: taskDetailHref(evidence.jiraKey, evidence.run),
+      };
+    }),
+    ...queuedReadyRows,
+  ].sort((left, right) => {
+      const leftTs = left.updatedAt ? Date.parse(left.updatedAt) : 0;
+      const rightTs = right.updatedAt ? Date.parse(right.updatedAt) : 0;
+      if (rightTs !== leftTs) return rightTs - leftTs;
+      if (left.jiraKey !== right.jiraKey) return left.jiraKey.localeCompare(right.jiraKey);
+      return right.run - left.run;
+    });
+
+  const projects = [...new Set([
+    ...projectMeta.keys(),
+    ...allDecisions.map((item) => item.projectKey),
+    ...allStalledRuns.map((item) => item.projectKey),
+    ...allDeliveryOutcomes.map((item) => item.projectKey),
+  ])].sort();
+
+  const selectedProject = options.project ?? null;
+  const filteredRows = selectedProject
+    ? allDeliveryOutcomes.filter((row) => row.projectKey === selectedProject)
+    : allDeliveryOutcomes;
+  const filteredDecisions = selectedProject
+    ? allDecisions.filter((item) => item.projectKey === selectedProject)
+    : allDecisions;
+  const filteredStalled = selectedProject
+    ? allStalledRuns.filter((item) => item.projectKey === selectedProject)
+    : allStalledRuns;
+
+  return {
+    generatedAt: options.now.toISOString(),
+    overdueThresholdMs: OVERDUE_DECISION_THRESHOLD_MS,
+    staleThresholdMs: HEALTH_STALE_THRESHOLD_MS,
+    selectedProject,
+    projects,
+    projectSummaries: buildProjectSummaries({
+      projects,
+      projectMeta,
+      rows: allDeliveryOutcomes,
+      waitingDecisions: allDecisions,
+      stalledRuns: allStalledRuns,
+    }),
+    taskCounts: computeTaskCounts(filteredRows),
+    waitingDecisions: filteredDecisions,
+    stalledRuns: filteredStalled,
+    deliveryRates: computeDeliveryRates(filteredRows),
+    deliveryOutcomes: filteredRows,
+  };
+}
+
 
 function verificationIsWaiting(verification: {
   status: string;
   currentRound: number;
-  rounds: Array<{ round: number; assessment?: { status?: string } }>;
+  rounds: Array<{ round: number; assessment?: { status?: string } | null }>;
 } | null): boolean {
   if (!verification || verification.status !== 'in-progress') return false;
   const round = verification.rounds.findLast((candidate) => candidate.round === verification.currentRound)
@@ -252,6 +534,8 @@ function validDashboardBrowserSource(request: FastifyRequest): boolean {
 
 export async function registerDashboardApi(app: FastifyInstance, options: DashboardApiOptions): Promise<void> {
   const now = options.now ?? (() => new Date());
+  const reportStore = options.reportStore ?? pgTaskPrReportStore(options.pool);
+  const stuckWorkStore = options.stuckWorkStore ?? pgStuckWorkStore(options.pool);
   const runParamsSchema = {
     type: 'object',
     properties: {
@@ -282,6 +566,27 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
     const queue = await readDashboardQueue(options.pool, now());
     const project = request.query.project;
     return project ? { ...queue, items: queue.items.filter((item) => item.projectKey === project) } : queue;
+  });
+
+  app.get<{ Querystring: { project?: string } }>('/api/dashboard/health', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { project: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{0,39}$' } },
+      },
+    },
+  }, async (request, reply) => {
+    if (!validDashboardBrowserSource(request)) {
+      return reply.code(403).send({ message: 'Dashboard data must be read from the local dashboard origin' });
+    }
+    return readDashboardHealth({
+      pool: options.pool,
+      reportStore,
+      stuckWorkStore,
+      now: now(),
+      project: request.query.project,
+    });
   });
 
   app.get<{ Params: { jiraKey: string; run: string } }>('/api/dashboard/tasks/:jiraKey/:run', {

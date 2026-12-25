@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 test('queue fixtures use fixed synthetic data and time for reproducible captures', async () => {
@@ -48,4 +49,132 @@ test('fixture modes cover loading empty error and stale states', async () => {
   assert.equal(fixtureModeCopy.empty.title, 'No decisions waiting');
   assert.equal(fixtureModeCopy.error.title, 'Dashboard data unavailable');
   assert.match(fixtureModeCopy.stale.title, /already recorded|stale/i);
+});
+
+test('theme tokens define color, type, spacing and radii and stay in sync with tokens.css', async () => {
+  const { dashboardThemeTokens, TASK_STATUSES } = await import('../dist/dashboard-baseline.js');
+  assert.deepEqual(Object.keys(dashboardThemeTokens), ['color', 'type', 'spacing', 'radii']);
+  const tokensCss = readFileSync('dashboard/src/theme/tokens.css', 'utf8');
+  const stylesCss = readFileSync('dashboard/src/styles.css', 'utf8');
+  assert.match(stylesCss, /@import\s+['"]\.\/theme\/tokens\.css['"];/);
+
+  for (const [groupName, group] of Object.entries(dashboardThemeTokens)) {
+    const entries = Object.entries(group);
+    assert.ok(entries.length >= 3, `${groupName} exposes at least 3 tokens`);
+    for (const [name, token] of entries) {
+      assert.match(token.cssVar, /^--[a-z0-9-]+$/, `${groupName}.${name} uses a CSS custom property`);
+      assert.ok(token.value.length > 0, `${groupName}.${name} has a non-empty value`);
+      const escapedVar = token.cssVar.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const match = tokensCss.match(new RegExp(`${escapedVar}\\s*:\\s*([^;]+);`));
+      assert.ok(match, `${token.cssVar} is defined in dashboard/src/theme/tokens.css`);
+      assert.equal(match[1].trim(), token.value, `${token.cssVar} matches dashboardThemeTokens.${groupName}.${name}`);
+    }
+  }
+
+  assert.deepEqual(TASK_STATUSES, [
+    'Ready',
+    'In Progress',
+    'Awaiting Human',
+    'Waiting',
+    'Blocked',
+    'Failed',
+    'Done',
+    'Cancelled',
+  ]);
+});
+
+test('baseline manifest accepts either a completed AI Studio adaptation or an explicitly skipped adaptation', async () => {
+  const { validateBaselineManifest } = await import('../dist/dashboard-baseline.js');
+  const base = {
+    version: 1,
+    fixtureNow: '2026-12-16T12:00:00.000Z',
+    tokens: {
+      stylesheet: 'dashboard/src/theme/tokens.css',
+      module: 'src/dashboard-baseline.ts',
+      groups: ['color', 'type', 'spacing', 'radii'],
+    },
+    components: {
+      module: 'dashboard/src/components.tsx',
+      navigation: ['Shell', 'Navigation'],
+      tables: ['DataTable'],
+      statusLabels: ['StatusLabel', 'Badge', 'GateBadge'],
+      approvalDialogs: ['ApprovalDialog', 'OutcomeNotice'],
+    },
+    screens: [
+      { file: 'queue-desktop.png', route: '?fixture=queue', width: 1440, height: 1000, sha256: 'a'.repeat(64) },
+      { file: 'task-detail-desktop.png', route: 'tasks/BETA-42/2?fixture=pr', width: 1440, height: 1000, sha256: 'b'.repeat(64) },
+    ],
+    baselineReview: {
+      reviewedBy: 'developer',
+      reason: 'Published Classic Dashboard baseline after issue #19 adaptation',
+      updatedAt: '2026-12-25T12:00:00.000Z',
+    },
+  };
+
+  const completed = validateBaselineManifest({
+    ...base,
+    source: {
+      selectedCandidate: 'ai-studio',
+      adaptationStatus: 'completed',
+      comparisonIssue: 18,
+      adaptationIssue: 19,
+      referencePath: 'docs/dashboard/ai-studio-reference',
+      designName: 'AI Studio Classic Dashboard (dark, sky)',
+    },
+  });
+  assert.deepEqual(completed, { valid: true, errors: [] });
+
+  const skipped = validateBaselineManifest({
+    ...base,
+    source: {
+      selectedCandidate: 'working-ui',
+      adaptationStatus: 'skipped',
+      comparisonIssue: 18,
+      adaptationIssue: 19,
+      skipReason: 'Developer selected the working UI in issue #18 and skipped AI Studio adaptation.',
+      designName: 'Working UI baseline',
+    },
+  });
+  assert.deepEqual(skipped, { valid: true, errors: [] });
+
+  const invalidSkipped = validateBaselineManifest({
+    ...base,
+    source: {
+      selectedCandidate: 'working-ui',
+      adaptationStatus: 'skipped',
+      comparisonIssue: 18,
+      adaptationIssue: 19,
+      skipReason: '   ',
+      designName: 'Working UI baseline',
+    },
+  });
+  assert.equal(invalidSkipped.valid, false);
+  assert.ok(invalidSkipped.errors.some((error) => /skipReason/i.test(error)));
+
+  const invalidAiStudio = validateBaselineManifest({
+    ...base,
+    source: {
+      selectedCandidate: 'ai-studio',
+      adaptationStatus: 'skipped',
+      comparisonIssue: 18,
+      adaptationIssue: 19,
+      designName: 'AI Studio',
+    },
+  });
+  assert.equal(invalidAiStudio.valid, false);
+
+  const missingReview = validateBaselineManifest({
+    ...base,
+    source: {
+      selectedCandidate: 'ai-studio',
+      adaptationStatus: 'completed',
+      comparisonIssue: 18,
+      adaptationIssue: 19,
+      referencePath: 'docs/dashboard/ai-studio-reference',
+      designName: 'AI Studio Classic Dashboard (dark, sky)',
+    },
+    baselineReview: { reviewedBy: '', reason: '', updatedAt: 'not-a-date' },
+  });
+  assert.equal(missingReview.valid, false);
+  assert.ok(missingReview.errors.some((error) => /baselineReview/i.test(error)));
 });

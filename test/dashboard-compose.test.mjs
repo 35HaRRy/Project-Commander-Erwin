@@ -147,12 +147,7 @@ test('browser-driven detail inspection rejects a real pending plan and returns t
   t.after(() => page.close());
   await page.navigate(`${baseUrl}/dashboard/`);
   await untilBrowser(page, `document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the real pending plan in the rendered queue');
-  await page.evaluate(`(() => {
-    const select = document.querySelector('.project-filter select');
-    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-    setter.call(select, 'DASHUI');
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-  })()`);
+  await page.evaluate(`[...document.querySelectorAll('.project-filter button')].find((button) => button.textContent === 'DASHUI')?.click()`);
   await untilBrowser(page, `window.location.search.includes('project=DASHUI') && document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the project-filtered queue');
   await page.evaluate(`document.querySelector('a[href*="/dashboard/tasks/${jiraKey}/1"]')?.click()`);
   await untilBrowser(page, `document.body.innerText.toLowerCase().includes('task detail') && document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the rendered Task detail');
@@ -161,7 +156,7 @@ test('browser-driven detail inspection rejects a real pending plan and returns t
   await page.evaluate(`document.querySelector('input[type="radio"][value="reject"]').click()`);
   await untilBrowser(page, `Boolean(document.querySelector('.decision-form textarea'))`, 'the rejection reason control');
   await page.evaluate(`(() => {
-    const input = document.querySelector('.decision-form input:not([type])');
+    const input = document.querySelector('.decision-form input[name="actor"]');
     const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
     inputSetter.call(input, 'dashboard-supervisor');
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -170,10 +165,10 @@ test('browser-driven detail inspection rejects a real pending plan and returns t
     reasonSetter.call(reason, 'Browser-driven rejection; revise the evidence.');
     reason.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
-  await page.evaluate(`[...document.querySelectorAll('button')].find((button) => button.textContent.includes('Submit reject'))?.click()`);
+  await page.evaluate(`[...document.querySelectorAll('button')].find((button) => button.textContent.includes('Submit rejection'))?.click()`);
   await untilBrowser(page, `document.body.innerText.toLowerCase().includes('decision recorded')`, 'the accepted decision outcome');
   await page.evaluate(`document.querySelector('.decision-panel .secondary-button')?.click()`);
-  await untilBrowser(page, `document.body.innerText.toLowerCase().includes('decisions waiting for the supervisor')`, 'the return to the human queue');
+  await untilBrowser(page, `document.querySelector('h1')?.textContent.includes('Decisions waiting')`, 'the return to the human queue');
   await untilBrowser(page, `!document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the decided plan to leave the queue');
 });
 

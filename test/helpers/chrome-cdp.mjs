@@ -102,6 +102,10 @@ export async function launchChromePage() {
     await send('Page.navigate', { url });
   }
 
+  async function setViewport(width, height) {
+    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+  }
+
   async function close() {
     try { socket.close(); } catch {}
     if (child.exitCode === null && child.signalCode === null) {
@@ -112,7 +116,7 @@ export async function launchChromePage() {
     await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 
-  return { navigate, evaluate, close };
+  return { navigate, evaluate, setViewport, close };
 }
 
 export async function untilBrowser(page, expression, description, timeoutMs = 10_000) {

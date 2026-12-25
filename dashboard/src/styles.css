@@ -258,9 +258,11 @@ legend { margin-bottom: .25rem; padding: 0; color: var(--muted); font-size: var(
 .reservation-inspector { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--accent-line); border-radius: var(--radius-md); background: var(--bg); }
 
 .reports-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
-.heading-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-2); }
+.reports-page > *, .reports-split-grid > * { min-width: 0; max-width: 100%; }
+.reports-page .page-heading { grid-template-columns: minmax(0, 1fr); width: 100%; }
+.heading-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-2); width: 100%; }
 .snapshot-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: var(--text-xs); }
-.reports-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.reports-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); width: 100%; min-width: 0; max-width: 100%; }
 .report-cell-stack { display: grid; gap: .125rem; white-space: normal; min-width: 8rem; }
 .report-cell-right { justify-items: end; }
 .trace-run-list { display: flex; flex-wrap: wrap; gap: .375rem; white-space: normal; }

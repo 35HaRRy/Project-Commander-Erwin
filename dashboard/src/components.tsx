@@ -1,4 +1,4 @@
-import { useEffect, useId, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type FormEvent, type ReactNode } from 'react';
 import {
   decisionOutcomeMessage,
   type DashboardAction,
@@ -282,6 +282,15 @@ export interface ApprovalDialogProps {
   titleId?: string;
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+    (element) => element.offsetParent !== null || element === document.activeElement,
+  );
+}
+
 export function ApprovalDialog({
   variant = 'panel',
   open = true,
@@ -310,15 +319,56 @@ export function ApprovalDialog({
   const resolvedTitleId = titleId ?? `approval-title-${generatedId}`;
   const reasonId = `rejection-reason-${generatedId}`;
   const hintId = `rejection-reason-hint-${generatedId}`;
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
-    if (variant !== 'dialog' || !open || !onClose) return;
+    if (variant !== 'dialog' || !open) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const initialFocusables = getFocusableElements(dialog);
+    (initialFocusables[0] ?? dialog).focus();
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') {
+        if (onCloseRef.current) {
+          event.preventDefault();
+          onCloseRef.current();
+        }
+        return;
+      }
+      if (event.key !== 'Tab') return;
+
+      const focusables = getFocusableElements(dialog);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !dialog.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
     };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [variant, open, onClose]);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (previousFocus && previousFocus.isConnected) previousFocus.focus();
+    };
+  }, [variant, open]);
 
   if (variant === 'dialog' && !open) return null;
 
@@ -327,10 +377,12 @@ export function ApprovalDialog({
 
   const content = (
     <section
+      ref={dialogRef}
       className={`card decision-panel${variant === 'dialog' ? ' approval-dialog' : ''}`}
       aria-labelledby={resolvedTitleId}
       role={variant === 'dialog' ? 'dialog' : undefined}
       aria-modal={variant === 'dialog' ? true : undefined}
+      tabIndex={variant === 'dialog' ? -1 : undefined}
     >
       <div className={variant === 'dialog' ? 'split dialog-header' : undefined}>
         <h2 id={resolvedTitleId}>

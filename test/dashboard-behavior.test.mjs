@@ -184,7 +184,7 @@ test('queue and Task detail share one shell and fit both reference viewports', a
 });
 
 test('baseline showcase exercises reusable navigation, status labels, tables and modal approval dialog', async (t) => {
-  const { page, url, click, fill, sees } = await startDashboard(t);
+  const { page, url, fill, sees } = await startDashboard(t);
   await page.navigate(`${url}baseline?fixture=baseline`);
   await sees('Dashboard design baseline');
 
@@ -221,9 +221,30 @@ test('baseline showcase exercises reusable navigation, status labels, tables and
   assert.equal(await page.evaluate(`Boolean(document.querySelector('.data-table tbody tr.is-highlighted'))`), true);
   await sees('No matching rows');
 
-  // Modal ApprovalDialog opens, validates rejection reason, accepts valid submission, and closes on Escape
-  await click('Open approval dialog');
+  // Modal ApprovalDialog moves focus inside on open, traps Tab/Shift+Tab, validates rejection, and restores focus on close
+  await page.evaluate(`(() => {
+    const trigger = [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Open approval dialog');
+    trigger.focus();
+    trigger.click();
+  })()`);
   await untilBrowser(page, `Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'))`, 'modal approval dialog');
+  assert.equal(
+    await page.evaluate(`Boolean(document.querySelector('[role="dialog"]')?.contains(document.activeElement))`),
+    true,
+    'opening ApprovalDialog moves keyboard focus inside the dialog',
+  );
+  await page.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }))`);
+  assert.equal(
+    await page.evaluate(`Boolean(document.querySelector('[role="dialog"]')?.contains(document.activeElement))`),
+    true,
+    'Shift+Tab from first control stays trapped inside ApprovalDialog',
+  );
+  await page.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))`);
+  assert.equal(
+    await page.evaluate(`Boolean(document.querySelector('[role="dialog"]')?.contains(document.activeElement))`),
+    true,
+    'Tab from last control wraps inside ApprovalDialog',
+  );
   await page.evaluate(`(() => {
     const dialog = document.querySelector('[role="dialog"]');
     const reject = [...dialog.querySelectorAll('label')].find((el) => el.textContent.trim() === 'Reject');
@@ -239,6 +260,11 @@ test('baseline showcase exercises reusable navigation, status labels, tables and
 
   await page.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
   await untilBrowser(page, `!document.querySelector('[role="dialog"]')`, 'closed modal approval dialog');
+  assert.equal(
+    await page.evaluate(`document.activeElement?.textContent?.trim()`),
+    'Open approval dialog',
+    'closing ApprovalDialog restores focus to the trigger button',
+  );
 
   // Mobile viewport (390x844) does not overflow horizontally even with DataTable
   await page.setViewport(390, 844);

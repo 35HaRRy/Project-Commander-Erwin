@@ -712,6 +712,56 @@ test('health endpoint classifies unanswered clarity-gate requests as Awaiting Hu
   assert.equal(body.taskCounts.byStatus['In Progress'], 0);
 });
 
+test('health endpoint ignores superseded approval requests once a replacement revision is answered', async () => {
+  const { inMemoryTaskPrReportStore } = await import('../dist/task-pr-report-store.js');
+  const reportStore = inMemoryTaskPrReportStore([
+    {
+      jiraKey: 'ALPHA-203',
+      run: 1,
+      workflowId: 'lead/ALPHA-203/1',
+      executionId: 'af341c33-ff90-4ece-9382-d3efb39d4f49',
+      leadEvents: [
+        { jiraKey: 'ALPHA-203', run: 1, workflowId: 'lead/ALPHA-203/1', executionId: 'af341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 9, step: 'merge', outcome: 'started', occurredAt: '2026-12-16T11:30:00.000Z', durationMs: null, detail: 'merging approved revision' },
+      ],
+      triageDecisions: [],
+      budgetReservations: [],
+      routingSessions: [],
+      routingInterventions: [],
+      implementation: null,
+      verification: null,
+      independentReview: null,
+      prApproval: null,
+      humanDecisionRequests: [
+        { gate: 'pr-approval', revision: 'rev-1', decisionRound: 1, requestedAt: '2026-12-16T10:00:00.000Z' },
+        { gate: 'pr-approval', revision: 'rev-2', decisionRound: 2, requestedAt: '2026-12-16T11:00:00.000Z' },
+        { gate: 'clarity-gate', revision: 'c-1', decisionRound: 1, requestedAt: '2026-12-16T09:00:00.000Z' },
+        { gate: 'clarity-gate', revision: 'c-2', decisionRound: 2, requestedAt: '2026-12-16T09:10:00.000Z' },
+      ],
+      humanDecisions: [
+        { gate: 'pr-approval', revision: 'rev-2', decisionRound: 2, action: 'approve', actor: 'supervisor', decidedAt: '2026-12-16T11:15:00.000Z' },
+        { gate: 'clarity-gate', revision: 'c-2', decisionRound: 2, action: 'answer', actor: 'supervisor', decidedAt: '2026-12-16T09:15:00.000Z' },
+      ],
+      budgetDecisions: [],
+      postMerge: null,
+      cancellation: null,
+      memoryProposals: [],
+      skillInvocations: [],
+    },
+  ]);
+
+  const app = await dashboardApp({
+    pool: poolWith(),
+    reportStore,
+    stuckWorkStore: { async listActive() { return []; } },
+  });
+
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/health' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.equal(body.taskCounts.byStatus['Awaiting Human'], 0);
+  assert.equal(body.taskCounts.byStatus['In Progress'], 1);
+});
+
 test('health endpoint includes queued scheduler Tasks in Ready and total Task counts', async () => {
   const { inMemoryTaskPrReportStore } = await import('../dist/task-pr-report-store.js');
   const app = await dashboardApp({

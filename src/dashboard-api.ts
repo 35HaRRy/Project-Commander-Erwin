@@ -232,15 +232,33 @@ function latestTimelineStatus(
   return { status: 'In Progress', currentStep: terminal.step };
 }
 
+const QUEUE_TRACKED_GATES = new Set(['plan-approval', 'pr-approval']);
+
 function unansweredHumanDecision(evidence: RunEvidenceInput): { gate: string } | null {
   if (!evidence.humanDecisionRequests.length) return null;
   const answered = new Set(
     evidence.humanDecisions.map((decision) => `${decision.gate}:${decision.revision}:${decision.decisionRound}`),
   );
-  const open = [...evidence.humanDecisionRequests]
-    .reverse()
-    .find((request) => !answered.has(`${request.gate}:${request.revision}:${request.decisionRound}`));
-  return open ? { gate: open.gate } : null;
+  const latestByGate = new Map<string, RunEvidenceInput['humanDecisionRequests'][number]>();
+  for (const request of evidence.humanDecisionRequests) {
+    if (QUEUE_TRACKED_GATES.has(request.gate)) continue;
+    const prev = latestByGate.get(request.gate);
+    if (!prev) {
+      latestByGate.set(request.gate, request);
+      continue;
+    }
+    const prevTs = Date.parse(prev.requestedAt);
+    const nextTs = Date.parse(request.requestedAt);
+    if (nextTs > prevTs || (nextTs === prevTs && request.decisionRound >= prev.decisionRound)) {
+      latestByGate.set(request.gate, request);
+    }
+  }
+  for (const request of latestByGate.values()) {
+    if (!answered.has(`${request.gate}:${request.revision}:${request.decisionRound}`)) {
+      return { gate: request.gate };
+    }
+  }
+  return null;
 }
 
 function resolveCanonicalRunStatus(

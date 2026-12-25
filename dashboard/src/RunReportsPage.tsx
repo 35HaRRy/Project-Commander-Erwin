@@ -439,7 +439,12 @@ export function RunReportsPage({
                 key={key}
                 type="button"
                 aria-pressed={project === key}
-                onClick={() => updateFilter({ project: key })}
+                onClick={() => {
+                  const nextRun = key === ''
+                    ? (selectedRun?.runKey ?? null)
+                    : (selectedRun && selectedRun.projectKey === key ? selectedRun.runKey : null);
+                  updateFilter({ project: key, run: nextRun });
+                }}
               >
                 {key || 'All'}
               </button>

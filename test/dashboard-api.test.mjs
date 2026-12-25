@@ -1770,3 +1770,256 @@ test('budgets does not let a cleared pace pause hide an active quota wait for th
   assert.equal(alpha130.reasonCode, 'interactive-reserve-reached');
   assert.equal(alpha130.retryAfter, '2026-12-20T00:00:00.000Z');
 });
+
+test('reports endpoint returns project-filtered run reports, usage, role scorecard, scorecard-to-run trace, and routing proposal PR', async () => {
+  const proposalId = '11111111-2222-4333-8444-555555555555';
+  const runEvidenceByKey = new Map([
+    ['BETA-42#2', {
+      jiraKey: 'BETA-42',
+      run: 2,
+      workflowId: 'lead/BETA-42/2',
+      executionId: '5f341c33-ff90-4ece-9382-d3efb39d4f49',
+      leadEvents: [
+        { jiraKey: 'BETA-42', run: 2, workflowId: 'lead/BETA-42/2', executionId: '5f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 1, step: 'intake', outcome: 'succeeded', occurredAt: '2026-11-18T08:00:00.000Z', durationMs: 1000, detail: 'Intake' },
+        { jiraKey: 'BETA-42', run: 2, workflowId: 'lead/BETA-42/2', executionId: '5f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 5, step: 'implement', outcome: 'succeeded', occurredAt: '2026-11-18T09:00:00.000Z', durationMs: 2_820_000, detail: 'Implemented' },
+        { jiraKey: 'BETA-42', run: 2, workflowId: 'lead/BETA-42/2', executionId: '5f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 11, step: 'close', outcome: 'succeeded', occurredAt: '2026-11-18T14:25:00.000Z', durationMs: 5000, detail: 'Closed' },
+      ],
+      triageDecisions: [
+        { decisionPoint: 'triage', outcome: { workType: 'standard-feature', risk: { isRisky: true, label: 'high-risk' }, executionMode: { mode: 'native' }, routing: { tier: 'top', effort: 'high', model: 'Opus', provider: 'claude-code' } } },
+      ],
+      budgetReservations: [
+        { reservationId: 'res-b1', jiraKey: 'BETA-42', run: 2, stepNumber: 5, step: 'implement', actualCostMicros: 9_800_000, status: 'settled', terminalOutcome: 'succeeded', provider: 'claude-code', model: 'Opus', inputTokens: 410_000, outputTokens: 135_000 },
+      ],
+      routingSessions: [
+        { sessionId: 'sess-b1', jiraKey: 'BETA-42', run: 2, stepNumber: 5, role: 'implementer', attemptNumber: 1, round: 1, tier: 'top', effort: 'high', model: 'Opus', provider: 'claude-code', status: 'completed' },
+      ],
+      routingInterventions: [],
+      implementation: {
+        status: 'completed',
+        pullRequest: { number: 73, url: 'https://github.example.test/acme/beta/pull/73', title: 'Harden retry serialization', branch: 'pc-erwin/beta-42/run-2', headSha, changedFiles: ['src/a.ts', 'src/b.ts'], linesAdded: 120, linesDeleted: 30 },
+      },
+      verification: {
+        status: 'verified',
+        currentRound: 2,
+        rounds: [
+          { round: 1, assessment: { headSha, status: 'retry', failures: [{ name: 'test', kind: 'tests', cause: 'deterministic', detail: 'failed' }] } },
+          { round: 2, assessment: { headSha, status: 'verified', failures: [] } },
+        ],
+      },
+      independentReview: {
+        status: 'approved',
+        currentRound: 3,
+        reviewerProvider: 'codex',
+        rounds: [
+          { round: 1, review: { status: 'changes-requested', findings: [{ severity: 'major', detail: 'Fix race' }] } },
+          { round: 2, review: { status: 'changes-requested', findings: [{ severity: 'minor', detail: 'Add test' }] } },
+          { round: 3, review: { status: 'approved', findings: [] } },
+        ],
+      },
+      prApproval: null,
+      humanDecisionRequests: [
+        { gate: 'pr-approval', revision: headSha, decisionRound: 1, requestedAt: '2026-11-18T10:00:00.000Z' },
+      ],
+      humanDecisions: [
+        { gate: 'pr-approval', revision: headSha, decisionRound: 1, actor: 'supervisor', action: 'approve', reason: null, decidedAt: '2026-11-18T13:30:00.000Z' },
+      ],
+      budgetDecisions: [],
+      postMerge: {
+        status: 'completed',
+        mergeEvent: {
+          pullRequest: { number: 73, url: 'https://github.example.test/acme/beta/pull/73', title: 'Harden retry serialization', branch: 'pc-erwin/beta-42/run-2', headSha },
+          mergedAt: '2026-11-18T14:20:00.000Z',
+        },
+        metrics: { changedFiles: ['src/a.ts', 'src/b.ts'], linesAdded: 120, linesDeleted: 30, outcome: 'merged' },
+      },
+      cancellation: null,
+      memoryProposals: [],
+      skillInvocations: [],
+    }],
+    ['ALPHA-108#1', {
+      jiraKey: 'ALPHA-108',
+      run: 1,
+      workflowId: 'lead/ALPHA-108/1',
+      executionId: '6f341c33-ff90-4ece-9382-d3efb39d4f49',
+      leadEvents: [
+        { jiraKey: 'ALPHA-108', run: 1, workflowId: 'lead/ALPHA-108/1', executionId: '6f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 1, step: 'intake', outcome: 'succeeded', occurredAt: '2026-11-21T09:15:00.000Z', durationMs: 1000, detail: 'Intake' },
+        { jiraKey: 'ALPHA-108', run: 1, workflowId: 'lead/ALPHA-108/1', executionId: '6f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 5, step: 'implement', outcome: 'succeeded', occurredAt: '2026-11-21T10:00:00.000Z', durationMs: 1_200_000, detail: 'Implemented' },
+        { jiraKey: 'ALPHA-108', run: 1, workflowId: 'lead/ALPHA-108/1', executionId: '6f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 11, step: 'close', outcome: 'succeeded', occurredAt: '2026-11-21T11:30:00.000Z', durationMs: 5000, detail: 'Closed' },
+      ],
+      triageDecisions: [
+        { decisionPoint: 'triage', outcome: { workType: 'standard-feature', risk: { isRisky: false }, executionMode: { mode: 'native' }, routing: { tier: 'mid', effort: 'medium', model: 'Sonnet', provider: 'claude-code' } } },
+      ],
+      budgetReservations: [
+        { reservationId: 'res-a1', jiraKey: 'ALPHA-108', run: 1, stepNumber: 5, step: 'implement', actualCostMicros: 3_400_000, status: 'settled', terminalOutcome: 'succeeded', provider: 'claude-code', model: 'Sonnet', inputTokens: 165_000, outputTokens: 52_000 },
+      ],
+      routingSessions: [],
+      routingInterventions: [],
+      implementation: {
+        status: 'completed',
+        pullRequest: { number: 114, url: 'https://github.example.test/acme/alpha/pull/114', title: 'Add replay guard', branch: 'pc-erwin/alpha-108/run-1', headSha },
+      },
+      verification: { status: 'verified', currentRound: 1, rounds: [{ round: 1, assessment: { headSha, status: 'verified', failures: [] } }] },
+      independentReview: { status: 'approved', currentRound: 1, reviewerProvider: 'codex', rounds: [{ round: 1, review: { status: 'approved', findings: [] } }] },
+      prApproval: null,
+      humanDecisionRequests: [{ gate: 'pr-approval', revision: headSha, decisionRound: 1, requestedAt: '2026-11-21T10:30:00.000Z' }],
+      humanDecisions: [{ gate: 'pr-approval', revision: headSha, decisionRound: 1, actor: 'supervisor', action: 'approve', reason: null, decidedAt: '2026-11-21T11:00:00.000Z' }],
+      budgetDecisions: [],
+      postMerge: {
+        status: 'completed',
+        mergeEvent: {
+          pullRequest: { number: 114, url: 'https://github.example.test/acme/alpha/pull/114', title: 'Add replay guard', branch: 'pc-erwin/alpha-108/run-1', headSha },
+          mergedAt: '2026-11-21T11:25:00.000Z',
+        },
+        metrics: { changedFiles: ['src/guard.ts'], linesAdded: 40, linesDeleted: 2, outcome: 'merged' },
+      },
+      cancellation: null,
+      memoryProposals: [],
+      skillInvocations: [],
+    }],
+  ]);
+
+  const reportStore = {
+    async listRunKeys({ project } = {}) {
+      const keys = [{ jiraKey: 'ALPHA-108', run: 1 }, { jiraKey: 'BETA-42', run: 2 }];
+      return project ? keys.filter((k) => k.jiraKey.startsWith(`${project}-`)) : keys;
+    },
+    async readRunEvidence({ jiraKey, run }) {
+      return runEvidenceByKey.get(`${jiraKey}#${run}`) ?? null;
+    },
+    async recordSkillInvocation() {
+      throw new Error('not used');
+    },
+  };
+
+  const scorecardReport = {
+    schemaVersion: 1,
+    executionPolicy: 'rule-based',
+    month: '2026-11',
+    period: { start: '2026-11-01T00:00:00.000Z', end: '2026-12-01T00:00:00.000Z' },
+    runs: ['ALPHA-108#1', 'BETA-42#2'],
+    totals: { runCount: 2, mergedPullRequests: 2, excludedSimulatedRuns: 0 },
+    rows: [
+      {
+        role: 'implementer',
+        tier: 'top',
+        model: 'Opus',
+        provider: 'claude-code',
+        runs: ['BETA-42#2'],
+        runCount: 1,
+        mergedPullRequests: 1,
+        costMicros: 9_800_000,
+        costMeasuredRuns: 1,
+        costPerMergedPrMicros: 9_800_000,
+        firstPassCi: { passed: 0, measured: 1, rate: 0 },
+        rework: { totalRounds: 3, averagePerRun: 3 },
+        findingsBySeverity: { critical: 0, major: 1, minor: 1, note: 0, total: 2 },
+        escalations: { total: 0, averagePerRun: 0 },
+        modelEscalations: 0,
+      },
+    ],
+    routingReview: [
+      {
+        role: 'implementer',
+        status: 'change-recommended',
+        current: { agent: 'claude-code', model: 'Opus', accountAlias: 'claude-team' },
+        proposed: { agent: 'claude-code', model: 'Sonnet', accountAlias: 'claude-team' },
+        reasons: ['Cost per merged PR is at least 10% lower without a quality regression.'],
+        evidence: { current: null, proposed: null },
+      },
+    ],
+    stage1Agreement: [],
+  };
+
+  const customPool = {
+    async query(sql, values = []) {
+      const text = String(sql);
+      if (text.includes('FROM project_lifecycle')) {
+        return { rows: [{ project_key: 'ALPHA' }, { project_key: 'BETA' }] };
+      }
+      if (text.includes('FROM role_scorecards scorecard LEFT JOIN routing_update_proposals')) {
+        return { rows: [{ month: '2026-11', generatedAt: new Date('2026-12-01T01:00:00.000Z'), proposalId }] };
+      }
+      if (text.includes('FROM role_scorecards WHERE month = $1')) {
+        return values[0] === '2026-11'
+          ? { rows: [{ report: scorecardReport, generated_by: 'monthly-job', generated_at: new Date('2026-12-01T01:00:00.000Z') }] }
+          : { rows: [] };
+      }
+      if (text.includes('FROM routing_update_proposals proposal')) {
+        return values[0] === '2026-11'
+          ? {
+              rows: [{
+                proposal_id: proposalId,
+                month: '2026-11',
+                baseline_version_id: null,
+                baseline_assignments: {},
+                assignments: {},
+                changes: scorecardReport.routingReview,
+                summary: 'Switch default implementer to Sonnet',
+                created_at: new Date('2026-12-01T01:05:00.000Z'),
+                review_status: 'pending-approval',
+              }],
+            }
+          : { rows: [] };
+      }
+      if (text.includes('FROM agent_assignment_versions')) {
+        return {
+          rows: [{
+            version_id: proposalId,
+            scope_type: 'global',
+            project_key: null,
+            status: 'pending-approval',
+            assignments: {},
+            project_policy: null,
+            pull_request: { url: 'https://github.example.test/acme/pc-erwin/pull/204', number: 204, title: 'Switch implementer to Sonnet' },
+            summary: 'Switch default implementer to Sonnet',
+            created_by: 'supervisor',
+            created_at: new Date('2026-12-01T01:10:00.000Z'),
+            approved_by: null,
+            approved_at: null,
+            activated_at: null,
+            activated_by: null,
+            superseded_at: null,
+          }],
+        };
+      }
+      return { rows: [] };
+    },
+  };
+
+  const app = await dashboardApp({ pool: customPool, reportStore });
+
+  const allRes = await app.inject({ method: 'GET', url: '/api/dashboard/reports' });
+  assert.equal(allRes.statusCode, 200);
+  const all = allRes.json();
+  assert.equal(all.generatedAt, '2026-12-16T12:00:00.000Z');
+  assert.deepEqual(all.projects, ['ALPHA', 'BETA']);
+  assert.equal(all.selectedMonth, '2026-11');
+  assert.equal(all.runs.length, 2);
+  assert.equal(all.runs[0].jiraKey, 'BETA-42', 'costliest run is listed first');
+  assert.equal(all.runs[0].costMicros, 9_800_000);
+  assert.equal(all.runs[0].humanWaitingTimeMs, 3.5 * 60 * 60 * 1000);
+  assert.equal(all.runs[0].reviewRounds, 3);
+  assert.equal(all.runs[0].pullRequest.number, 73);
+  assert.equal(all.scorecard.month, '2026-11');
+  assert.equal(all.scorecard.rows[0].matchedRuns[0].runKey, 'BETA-42#2');
+  assert.equal(all.scorecard.rows[0].matchedRuns[0].prNumber, 73);
+  assert.equal(all.scorecard.proposal.status, 'pending-approval');
+  assert.equal(all.scorecard.proposal.pullRequest.number, 204);
+
+  // Project filter
+  const betaRes = await app.inject({ method: 'GET', url: '/api/dashboard/reports?project=BETA' });
+  assert.equal(betaRes.statusCode, 200);
+  const beta = betaRes.json();
+  assert.equal(beta.selectedProject, 'BETA');
+  assert.deepEqual(beta.projects, ['ALPHA', 'BETA']);
+  assert.equal(beta.runs.length, 1);
+  assert.equal(beta.runs[0].jiraKey, 'BETA-42');
+
+  // Foreign origin rejected
+  const forbidden = await app.inject({
+    method: 'GET',
+    url: '/api/dashboard/reports',
+    headers: { origin: 'https://evil.example' },
+  });
+  assert.equal(forbidden.statusCode, 403);
+});

@@ -471,3 +471,81 @@ test('budgets and provider quotas fixtures support measured vs estimated quota, 
   assert.match(budgetsFixtureModeCopy.error.title, /unavailable/i);
   assert.match(budgetsFixtureModeCopy.stale.title, /stale/i);
 });
+
+test('run reports and role scorecards fixtures support project filtering, scorecard-to-run tracing, human wait, review rounds, routing proposals, and states', async () => {
+  const {
+    REPORTS_STALE_THRESHOLD_MS,
+    fixtureRunReportsScorecards,
+    formatReportUsd,
+    formatReportTokens,
+    formatReportDuration,
+    formatReportPercent,
+    isReportsSnapshotStale,
+    reportsFixtureModeCopy,
+  } = await import('../dist/dashboard-reports-contract.js');
+  const { fixtureNow } = await import('../dist/dashboard-ui-contract.js');
+
+  assert.equal(REPORTS_STALE_THRESHOLD_MS, 5 * 60 * 1000);
+  assert.equal(formatReportUsd(0), '$0.00');
+  assert.equal(formatReportUsd(9_800_000), '$9.80');
+  assert.equal(formatReportUsd(4_200), '$0.0042');
+  assert.equal(formatReportUsd(null), '—');
+  assert.equal(formatReportTokens(0), '0');
+  assert.equal(formatReportTokens(950), '950');
+  assert.equal(formatReportTokens(185_000), '185k');
+  assert.equal(formatReportTokens(1_450_000), '1.45M');
+  assert.equal(formatReportDuration(null), '—');
+  assert.equal(formatReportDuration(45_000), '45s');
+  assert.equal(formatReportDuration(5_400_000), '1h 30m');
+  assert.equal(formatReportPercent(0.8), '80%');
+  assert.equal(formatReportPercent(null), '—');
+
+  const all = fixtureRunReportsScorecards('reports');
+  assert.equal(all.generatedAt, fixtureNow);
+  assert.equal(all.selectedProject, null);
+  assert.equal(all.selectedMonth, '2026-11');
+  assert.deepEqual(all.projects, ['ALPHA', 'BETA']);
+  assert.equal(isReportsSnapshotStale(all.generatedAt, Date.parse(fixtureNow)), false);
+
+  assert.ok(all.runs.length >= 3, 'fixture has multiple runs across projects');
+  // Runs are ordered by cost descending so the costliest PR is first
+  assert.ok(all.runs[0].costMicros >= all.runs[1].costMicros);
+  const costlyRun = all.runs[0];
+  assert.ok(costlyRun.pullRequest !== null, 'costliest run includes PR evidence');
+  assert.ok(costlyRun.humanWaitingTimeMs > 0, 'costliest run exposes human waiting time');
+  assert.ok(costlyRun.reviewRounds >= 2, 'costliest run exposes review rounds');
+  assert.ok(costlyRun.stepUsage.length > 0, 'costliest run includes per-step usage');
+  assert.equal(costlyRun.taskDetailHref, `/dashboard/tasks/${encodeURIComponent(costlyRun.jiraKey)}/${costlyRun.run}`);
+
+  assert.ok(all.scorecard !== null, 'fixture includes a monthly role scorecard');
+  assert.equal(all.scorecard.month, '2026-11');
+  assert.ok(all.scorecard.rows.length >= 3, 'scorecard includes multiple role rows');
+  const implementerRow = all.scorecard.rows.find((row) => row.role === 'implementer' && row.matchedRuns.some((r) => r.runKey === costlyRun.runKey));
+  assert.ok(implementerRow, 'scorecard row links directly to the costly PR run');
+  assert.ok(all.scorecard.proposal !== null, 'scorecard includes a proposed routing change');
+  assert.ok(all.scorecard.proposal.changes.length >= 1);
+  assert.ok(all.scorecard.proposal.pullRequest?.url.includes('/pull/'));
+  assert.ok(all.scorecard.proposal.settingsHref.startsWith('/dashboard/settings/agents'));
+
+  // Filters cleanly by selected project
+  const beta = fixtureRunReportsScorecards('reports', 'BETA');
+  assert.equal(beta.selectedProject, 'BETA');
+  assert.deepEqual(beta.projects, ['ALPHA', 'BETA']);
+  assert.ok(beta.runs.length > 0);
+  assert.ok(beta.runs.every((run) => run.projectKey === 'BETA'));
+  assert.equal(beta.summary.totalRuns, beta.runs.length);
+
+  // Empty state
+  const empty = fixtureRunReportsScorecards('empty');
+  assert.equal(empty.runs.length, 0);
+  assert.equal(empty.scorecard, null);
+  assert.equal(empty.summary.totalRuns, 0);
+
+  // Stale state
+  const stale = fixtureRunReportsScorecards('stale');
+  assert.equal(isReportsSnapshotStale(stale.generatedAt, Date.parse(fixtureNow)), true);
+  assert.match(reportsFixtureModeCopy.loading.title, /loading/i);
+  assert.match(reportsFixtureModeCopy.empty.title, /no run reports/i);
+  assert.match(reportsFixtureModeCopy.error.title, /unavailable/i);
+  assert.match(reportsFixtureModeCopy.stale.title, /stale/i);
+});

@@ -3,6 +3,8 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
 import type { TaskStatus } from './dashboard-baseline';
 import { readDashboardBudgets } from './dashboard-budgets-api';
+import { readDashboardReports } from './dashboard-reports-api';
+import { monthPattern } from './role-scorecard';
 import {
   buildProjectSummaries,
   computeDeliveryRates,
@@ -26,7 +28,7 @@ import { ProviderCapacityInputError, weeklyPaceDecisions, type WeeklyPaceDecisio
 import { pgProviderCapacityStore } from './provider-capacity-store';
 import type { StuckWorkStore } from './stuck-work-monitor';
 import { pgStuckWorkStore } from './stuck-work-store';
-import { buildRunReport, type RunEvidenceInput } from './task-pr-report';
+import { buildRunReport, type ReportOutcome, type RunEvidenceInput } from './task-pr-report';
 import { pgTaskPrReportStore, type TaskPrReportStore } from './task-pr-report-store';
 import { pgTriageStore } from './triage-store';
 import { pgVerificationStore } from './verification-store';
@@ -661,6 +663,32 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       stuckWorkStore,
       now: now(),
       project: request.query.project,
+    });
+  });
+
+  app.get<{ Querystring: { project?: string; month?: string; outcome?: ReportOutcome } }>('/api/dashboard/reports', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          project: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{0,39}$' },
+          month: { type: 'string', pattern: monthPattern },
+          outcome: { type: 'string', enum: ['merged', 'rejected', 'failed', 'cancelled', 'in-progress'] },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    if (!validDashboardBrowserSource(request)) {
+      return reply.code(403).send({ message: 'Dashboard data must be read from the local dashboard origin' });
+    }
+    return readDashboardReports({
+      pool: options.pool,
+      reportStore,
+      now: now(),
+      project: request.query.project,
+      month: request.query.month,
+      outcome: request.query.outcome,
     });
   });
 

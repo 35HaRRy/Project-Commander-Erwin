@@ -397,15 +397,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
       });
       setReloadIndex((value) => value + 1);
     } catch (error) {
-      if (error instanceof AgentsApiError && error.status === 409) {
-        setStaleNotice({
-          title: agentsSettingsModeCopy.stale.title,
-          body: agentsSettingsModeCopy.stale.body,
-          detail: error.message,
-        });
-      } else {
-        setConnectError(error instanceof Error ? error.message : 'Unable to connect subscription account.');
-      }
+      setConnectError(error instanceof Error ? error.message : 'Unable to connect subscription account.');
     } finally {
       setConnectSubmitting(false);
     }
@@ -456,18 +448,10 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
       });
       setReloadIndex((value) => value + 1);
     } catch (error) {
-      if (error instanceof AgentsApiError && error.status === 409) {
-        setStaleNotice({
-          title: agentsSettingsModeCopy.stale.title,
-          body: agentsSettingsModeCopy.stale.body,
-          detail: error.message,
-        });
-      } else {
-        setAccountNotice({
-          tone: 'invalid',
-          text: error instanceof Error ? error.message : 'Provider sign-in failed.',
-        });
-      }
+      setAccountNotice({
+        tone: 'invalid',
+        text: error instanceof Error ? error.message : 'Provider sign-in failed.',
+      });
     } finally {
       setBusyAccountId(null);
     }

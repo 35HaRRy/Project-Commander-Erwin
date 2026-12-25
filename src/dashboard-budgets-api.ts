@@ -273,9 +273,9 @@ export async function readDashboardBudgets(options: {
         ORDER BY CASE scope WHEN 'global' THEN 0 WHEN 'project' THEN 1 ELSE 2 END, account_id ASC`,
     ),
     options.pool.query<{ task_account_id: string; approved_increase_micros: string | number }>(
-      `SELECT task_account_id, COALESCE(SUM(approved_increase_micros), 0)::bigint AS approved_increase_micros
+      `SELECT task_account_id, COALESCE(SUM(increase_micros), 0)::bigint AS approved_increase_micros
          FROM task_budget_decisions
-        WHERE decision = 'approve'
+        WHERE action = 'approve-increase'
         GROUP BY task_account_id`,
     ),
     options.pool.query<DailySpendRow>(

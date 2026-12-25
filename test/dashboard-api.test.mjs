@@ -148,7 +148,11 @@ function poolWith({
       if (text.includes('FROM independent_review_runs')) return { rows: review ? [review] : [] };
       if (text.includes('FROM pr_approval_runs') && text.includes('WHERE jira_key = $1 AND run = $2')) return { rows: approvalDetail ? [approvalDetail] : [] };
       if (text.includes('FROM budget_accounts')) return { rows: budgetAccounts };
-      if (text.includes('FROM task_budget_decisions')) return { rows: approvedTaskIncreases };
+      if (text.includes('FROM task_budget_decisions')) {
+        assert.ok(text.includes('SUM(increase_micros)'), 'task_budget_decisions query must use increase_micros column');
+        assert.ok(text.includes("action = 'approve-increase'"), 'task_budget_decisions query must filter action = approve-increase');
+        return { rows: approvedTaskIncreases };
+      }
       if (text.includes('FROM step_budget_reservations')) return { rows: dailySpendRows };
       if (text.includes('FROM budget_events')) return { rows: budgetEvents };
       if (text.includes('FROM provider_capacity_policies')) return { rows: providerPolicies };

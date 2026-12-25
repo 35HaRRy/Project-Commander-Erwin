@@ -321,6 +321,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
       const normalizedProject = activeProjectKey.trim().toUpperCase();
       const projectPolicy = scopeType === 'project' ? currentProjectPolicy() : undefined;
       const result = await previewAssignments({
+        scopeType,
         ...(scopeType === 'project' && normalizedProject ? { projectKey: normalizedProject } : {}),
         ...(projectPolicy ? { project: projectPolicy } : {}),
         overrides: buildOverridesPayload(nextDrafts, scopeType),

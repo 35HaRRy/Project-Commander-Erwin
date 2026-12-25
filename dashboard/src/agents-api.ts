@@ -121,6 +121,7 @@ export function readEffectiveAssignments(projectKey?: string): Promise<Dashboard
 }
 
 export interface PreviewAssignmentsPayload {
+  scopeType?: 'global' | 'project';
   projectKey?: string;
   project?: {
     confidential?: boolean;

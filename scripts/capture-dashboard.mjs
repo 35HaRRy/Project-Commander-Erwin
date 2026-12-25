@@ -63,6 +63,12 @@ const captures = [
   ['project-health-empty-mobile.png', 'health?fixture=empty', 390, 844],
   ['project-health-stale-desktop.png', 'health?fixture=stale', 1440, 1000],
   ['project-health-stale-mobile.png', 'health?fixture=stale', 390, 844],
+  ['budgets-quotas-desktop.png', 'budgets?fixture=budgets', 1440, 1000],
+  ['budgets-quotas-mobile.png', 'budgets?fixture=budgets', 390, 844],
+  ['budgets-quotas-empty-desktop.png', 'budgets?fixture=empty', 1440, 1000],
+  ['budgets-quotas-empty-mobile.png', 'budgets?fixture=empty', 390, 844],
+  ['budgets-quotas-stale-desktop.png', 'budgets?fixture=stale', 1440, 1000],
+  ['budgets-quotas-stale-mobile.png', 'budgets?fixture=stale', 390, 844],
 ];
 
 mkdirSync(outputDir, { recursive: true });

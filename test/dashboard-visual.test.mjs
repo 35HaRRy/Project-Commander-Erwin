@@ -35,6 +35,12 @@ const expected = {
   'project-health-empty-mobile.png': [390, 844],
   'project-health-stale-desktop.png': [1440, 1000],
   'project-health-stale-mobile.png': [390, 844],
+  'budgets-quotas-desktop.png': [1440, 1000],
+  'budgets-quotas-mobile.png': [390, 844],
+  'budgets-quotas-empty-desktop.png': [1440, 1000],
+  'budgets-quotas-empty-mobile.png': [390, 844],
+  'budgets-quotas-stale-desktop.png': [1440, 1000],
+  'budgets-quotas-stale-mobile.png': [390, 844],
 };
 
 function pngSize(file) {

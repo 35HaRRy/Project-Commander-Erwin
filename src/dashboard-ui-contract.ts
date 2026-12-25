@@ -1,10 +1,10 @@
 export const fixtureNow = '2026-12-16T12:00:00.000Z';
 
-export type DashboardGate = 'plan-approval' | 'pr-approval';
+export type DashboardGate = 'plan-approval' | 'pr-approval' | 'task-budget';
 export type DashboardAction = 'approve' | 'reject';
 
 export interface DashboardQueueItem {
-  kind: 'plan' | 'pr';
+  kind: 'plan' | 'pr' | 'budget';
   jiraKey: string;
   run: number;
   projectKey: string;
@@ -148,6 +148,54 @@ export function fixtureQueue(mode: 'queue' | 'empty' = 'queue', project?: string
 
 export function fixtureTaskDetail(jiraKey: string, run: number): DashboardTaskDetail {
   const matched = fixtureQueueItems.find((item) => item.jiraKey === jiraKey && item.run === run);
+  if (!matched && jiraKey === 'ALPHA-108' && run === 1) {
+    const budgetDecision: DashboardQueueItem = {
+      kind: 'budget',
+      jiraKey: 'ALPHA-108',
+      run: 1,
+      projectKey: 'ALPHA',
+      workflowId: 'lead/ALPHA-108/1',
+      executionId: '6f341c33-ff90-4ece-9382-d3efb39d4f49',
+      gate: 'task-budget',
+      revision: '5-2000000-15000000',
+      decisionRound: 1,
+      reason: 'Task budget limit ($15.00) reached before implementation; approve an exact increase of $2.00 or refuse it.',
+      evidenceUrl: 'https://github.example.test/acme/alpha/issues/108',
+      requestedAt: '2026-12-16T11:40:00.000Z',
+      waitingMs: 20 * 60 * 1000,
+      actions: ['approve', 'reject'],
+      title: 'Task budget increase approval (+$2.00)',
+    };
+    return {
+      jiraKey: 'ALPHA-108',
+      run: 1,
+      projectKey: 'ALPHA',
+      workflowId: budgetDecision.workflowId,
+      executionId: budgetDecision.executionId,
+      status: 'Awaiting Human',
+      currentStep: 'implementation',
+      generatedAt: fixtureNow,
+      pendingDecision: budgetDecision,
+      timeline: [
+        { stepNumber: 1, step: 'intake', outcome: 'succeeded', occurredAt: '2026-12-16T08:30:00.000Z', durationMs: 12, detail: 'Task intake completed' },
+        { stepNumber: 2, step: 'triage', outcome: 'succeeded', occurredAt: '2026-12-16T08:31:00.000Z', durationMs: 18, detail: 'Stage 1 triage completed' },
+        { stepNumber: 5, step: 'implementation', outcome: 'started', occurredAt: budgetDecision.requestedAt, durationMs: null, detail: 'Waiting for explicit Task budget increase (+$2.00)' },
+      ],
+      plan: {
+        planSha256: planSha,
+        plannerAgent: 'claude-code',
+        plannerMode: 'simulated',
+        plan: {
+          specification: '# Specification\n\nComplete ALPHA-108 implementation after approving the $2.00 Task budget increase.',
+          acceptanceCriteria: ['Budget increase approved or refused by supervisor', 'CI passes'],
+          intendedFiles: ['src/feature.ts', 'test/feature.test.mjs'],
+          subtasks: [{ id: 'implementation', files: ['src/feature.ts'], module: 'core' }],
+        },
+        clarity: { status: 'complete', action: null, answer: null },
+      },
+      prApproval: null,
+    };
+  }
   if (!matched) {
     const projectKey = jiraKey.split('-')[0] || 'ALPHA';
     return {

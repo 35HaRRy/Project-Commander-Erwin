@@ -240,11 +240,28 @@ legend { margin-bottom: .25rem; padding: 0; color: var(--muted); font-size: var(
 .status-count-tile { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2); border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--bg); }
 .status-count-tile strong { color: var(--text); font-size: var(--text-md); }
 
+.budgets-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
+.budgets-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-2); }
+.provider-quota-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
+.provider-quota-card { display: grid; align-content: start; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--bg); }
+.provider-quota-card.is-approval { border-color: var(--danger-line); }
+.provider-quota-card.is-timed-wait { border-color: var(--warning-line); }
+.provider-quota-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.quota-meter-group { display: grid; gap: .375rem; }
+.quota-meter-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-1); font-size: var(--text-xs); color: var(--text-soft); }
+.quota-bar { height: .5rem; overflow: hidden; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); }
+.quota-bar-fill { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
+.quota-bar-fill.is-warning { background: var(--warning-text); }
+.quota-bar-fill.is-danger { background: var(--danger-fill); }
+.pace-decision-form { display: grid; gap: var(--space-2); padding: var(--space-2); border: 1px solid var(--danger-line); border-radius: var(--radius-md); background: var(--panel); }
+.pace-decision-heading { display: inline-flex; align-items: center; gap: .375rem; color: var(--danger-text); font-size: var(--text-sm); }
+.reservation-inspector { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--accent-line); border-radius: var(--radius-md); background: var(--bg); }
+
 .viewport-mobile .page { width: min(100%, 480px); margin: 0 auto; }
 
 @media (max-width: 960px) {
-  .role-editor-grid { grid-template-columns: minmax(0, 1fr); }
-  .health-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .role-editor-grid, .provider-quota-grid { grid-template-columns: minmax(0, 1fr); }
+  .health-kpi-grid, .budgets-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .status-breakdown-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
@@ -253,7 +270,7 @@ legend { margin-bottom: .25rem; padding: 0; color: var(--muted); font-size: var(
   .page { padding: var(--space-2); }
   .card { padding: var(--space-3); }
   .project-filter { width: 100%; }
-  .timing-grid, .form-grid, .health-kpi-grid, .status-breakdown-grid { grid-template-columns: minmax(0, 1fr); }
+  .timing-grid, .form-grid, .health-kpi-grid, .budgets-kpi-grid, .status-breakdown-grid, .provider-quota-grid { grid-template-columns: minmax(0, 1fr); }
   .health-stale-banner { flex-wrap: wrap; }
   .card-actions { flex-direction: column-reverse; }
   .card-actions > * { width: 100%; }

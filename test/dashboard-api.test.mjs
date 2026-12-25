@@ -100,7 +100,28 @@ function verificationRow(overrides = {}) {
   };
 }
 
-function poolWith({ plans = [], approvals = [], projects = [], queuedTasks = [], timeline = [], planDetail = null, triageDetail = null, implementation = null, verification = null, review = null, approvalDetail = null } = {}) {
+function poolWith({
+  plans = [],
+  approvals = [],
+  projects = [],
+  queuedTasks = [],
+  timeline = [],
+  planDetail = null,
+  triageDetail = null,
+  implementation = null,
+  verification = null,
+  review = null,
+  approvalDetail = null,
+  budgetAccounts = [],
+  dailySpendRows = [],
+  monthlySpendRows = [],
+  budgetEvents = [],
+  openBudgetDecisions = [],
+  approvedTaskIncreases = [],
+  providerPolicies = [],
+  providerSteps = [],
+  providerNotifications = [],
+} = {}) {
   const calls = [];
   return {
     calls,
@@ -111,6 +132,14 @@ function poolWith({ plans = [], approvals = [], projects = [], queuedTasks = [],
       if (text.includes('FROM task_scheduler_tasks')) return { rows: queuedTasks };
       if (text.includes('FROM task_plans tp')) return { rows: plans };
       if (text.includes('FROM pr_approval_runs') && text.includes("status = 'awaiting-decision'")) return { rows: approvals };
+      if (text.includes('FROM human_decision_requests')) {
+        if (values.length >= 2) {
+          return {
+            rows: openBudgetDecisions.filter((row) => row.jira_key === values[0] && Number(row.run) === Number(values[1])),
+          };
+        }
+        return { rows: openBudgetDecisions };
+      }
       if (text.includes('FROM lead_events_with_archive')) return { rows: timeline };
       if (text.includes('FROM run_pinned_versions')) return { rows: [] };
       if (text.includes('FROM task_plans') && text.includes('WHERE jira_key = $1 AND run = $2')) return { rows: planDetail ? [planDetail] : [] };
@@ -119,6 +148,18 @@ function poolWith({ plans = [], approvals = [], projects = [], queuedTasks = [],
       if (text.includes('FROM verification_runs')) return { rows: verification ? [verification] : [] };
       if (text.includes('FROM independent_review_runs')) return { rows: review ? [review] : [] };
       if (text.includes('FROM pr_approval_runs') && text.includes('WHERE jira_key = $1 AND run = $2')) return { rows: approvalDetail ? [approvalDetail] : [] };
+      if (text.includes('FROM budget_accounts')) return { rows: budgetAccounts };
+      if (text.includes('FROM task_budget_decisions')) {
+        assert.ok(text.includes('SUM(increase_micros)'), 'task_budget_decisions query must use increase_micros column');
+        assert.ok(text.includes("action = 'approve-increase'"), 'task_budget_decisions query must filter action = approve-increase');
+        return { rows: approvedTaskIncreases };
+      }
+      if (text.includes('FROM step_budget_reservations') && text.includes('monthly_micros')) return { rows: monthlySpendRows };
+      if (text.includes('FROM step_budget_reservations')) return { rows: dailySpendRows };
+      if (text.includes('FROM budget_events')) return { rows: budgetEvents };
+      if (text.includes('FROM provider_capacity_policies')) return { rows: providerPolicies };
+      if (text.includes('FROM provider_capacity_steps')) return { rows: providerSteps };
+      if (text.includes('FROM provider_capacity_notifications')) return { rows: providerNotifications };
       throw new Error(`Unexpected SQL: ${text}`);
     },
   };
@@ -782,4 +823,950 @@ test('health endpoint includes queued scheduler Tasks in Ready and total Task co
   assert.equal(body.taskCounts.byStatus.Ready, 1);
   assert.equal(body.taskCounts.activeWip, 0);
   assert.equal(body.projectSummaries[0].totalTasks, 1);
+});
+
+test('budgets endpoint aggregates daily/monthly spend, measured vs estimated provider quotas, blocked reservations, timed waits vs approvals, and project filters', async () => {
+  const pool = poolWith({
+    projects: [
+      { project_key: 'ALPHA', repository: 'acme/alpha', lifecycle_status: 'active', intake_enabled: true },
+      { project_key: 'BETA', repository: 'acme/beta', lifecycle_status: 'active', intake_enabled: true },
+    ],
+    approvals: [prRow()],
+    budgetAccounts: [
+      {
+        account_id: 'global:stage1',
+        scope: 'global',
+        parent_account_id: null,
+        initial_ceiling_micros: '250000000',
+        ceiling_micros: '250000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '12000000',
+        spent_micros: '148500000',
+        subscription_spent_micros: '118500000',
+        api_spent_micros: '30000000',
+      },
+      {
+        account_id: 'project:ALPHA',
+        scope: 'project',
+        parent_account_id: 'global:stage1',
+        initial_ceiling_micros: '120000000',
+        ceiling_micros: '120000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '6000000',
+        spent_micros: '108500000',
+        subscription_spent_micros: '84500000',
+        api_spent_micros: '24000000',
+      },
+      {
+        account_id: 'project:BETA',
+        scope: 'project',
+        parent_account_id: 'global:stage1',
+        initial_ceiling_micros: '100000000',
+        ceiling_micros: '100000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '6000000',
+        spent_micros: '40000000',
+        subscription_spent_micros: '34000000',
+        api_spent_micros: '6000000',
+      },
+      {
+        account_id: 'task:ALPHA-108',
+        scope: 'task',
+        parent_account_id: 'project:ALPHA',
+        initial_ceiling_micros: '15000000',
+        ceiling_micros: '15000000',
+        buffer_percent: 0,
+        current_period: '2026-12',
+        reserved_micros: '1500000',
+        spent_micros: '13500000',
+        subscription_spent_micros: '11000000',
+        api_spent_micros: '2500000',
+      },
+    ],
+    dailySpendRows: [
+      { project_key: 'ALPHA', billing_mode: 'subscription', total_micros: '19200000' },
+      { project_key: 'ALPHA', billing_mode: 'api', total_micros: '5600000' },
+      { project_key: 'BETA', billing_mode: 'subscription', total_micros: '11400000' },
+    ],
+    budgetEvents: [
+      {
+        event_id: '108',
+        account_id: 'task:ALPHA-108',
+        jira_key: 'ALPHA-108',
+        run: 1,
+        step_number: 5,
+        event_type: 'approval-required',
+        amount_micros: '3500000',
+        detail: {
+          step: 'implement',
+          provider: 'claude-code',
+          billingMode: 'subscription',
+          requiredIncreaseMicros: 2_000_000,
+          committedMicros: 15_000_000,
+          ceilingMicros: 15_000_000,
+        },
+        occurred_at: new Date('2026-12-16T11:20:00.000Z'),
+      },
+    ],
+    openBudgetDecisions: [
+      {
+        jira_key: 'ALPHA-108',
+        run: 1,
+        execution_id: '6f341c33-ff90-4ece-9382-d3efb39d4f49',
+        gate: 'task-budget',
+        revision: '5-2000000-15000000',
+        decision_round: 1,
+        requested_at: new Date('2026-12-16T11:20:00.000Z'),
+      },
+    ],
+    providerPolicies: [
+      {
+        provider: 'claude-code',
+        billing_choice: 'subscription',
+        quota_source: 'provider-reading',
+        five_hour_limit_tokens: '500000',
+        five_hour_used_tokens: '410000',
+        five_hour_window_started_at: new Date('2026-12-16T09:00:00.000Z'),
+        five_hour_reset_at: new Date('2026-12-16T14:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '2000000',
+        weekly_used_tokens: '1240000',
+        week_started_at: new Date('2026-12-12T06:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-19T06:00:00.000Z'),
+        weekly_full_until: null,
+        pace_buffer_percent: 5,
+        pace_status: 'awaiting-decision',
+        active_pace_decision: null,
+        pace_decision_actor: null,
+        pace_decision_reason: null,
+        pace_decided_at: null,
+        last_reading_at: new Date('2026-12-16T11:56:00.000Z'),
+      },
+      {
+        provider: 'codex',
+        billing_choice: 'subscription',
+        quota_source: 'token-estimate',
+        five_hour_limit_tokens: '300000',
+        five_hour_used_tokens: '300000',
+        five_hour_window_started_at: new Date('2026-12-16T10:00:00.000Z'),
+        five_hour_reset_at: new Date('2026-12-16T15:00:00.000Z'),
+        five_hour_full_until: new Date('2026-12-16T15:00:00.000Z'),
+        weekly_limit_tokens: '1500000',
+        weekly_used_tokens: '640000',
+        week_started_at: new Date('2026-12-12T06:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-19T06:00:00.000Z'),
+        weekly_full_until: null,
+        pace_buffer_percent: 5,
+        pace_status: 'within-pace',
+        active_pace_decision: null,
+        pace_decision_actor: null,
+        pace_decision_reason: null,
+        pace_decided_at: null,
+        last_reading_at: null,
+      },
+    ],
+    providerSteps: [
+      {
+        step_check_id: 'cap-beta-42',
+        jira_key: 'BETA-42',
+        run: 2,
+        step_number: 7,
+        requested_provider: 'codex',
+        assigned_provider: 'codex',
+        billing_choice: 'subscription',
+        estimated_tokens: '65000',
+        decision_status: 'wait',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:35:00.000Z'),
+      },
+      {
+        step_check_id: 'cap-alpha-101',
+        jira_key: 'ALPHA-101',
+        run: 1,
+        step_number: 4,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '90000',
+        decision_status: 'paused-for-pace-decision',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:42:00.000Z'),
+      },
+      {
+        step_check_id: 'cap-running-1',
+        jira_key: 'ALPHA-105',
+        run: 1,
+        step_number: 3,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '40000',
+        decision_status: 'allowed',
+        lifecycle_status: 'running',
+        started_at: new Date('2026-12-16T11:50:00.000Z'),
+      },
+    ],
+    providerNotifications: [
+      {
+        notification_id: 'notif-1',
+        provider: 'claude-code',
+        event_type: 'weekly-pace-exceeded',
+        billing_choice: 'subscription',
+        reason: 'Weekly usage exceeded elapsed-week pace',
+        reset_at: new Date('2026-12-19T06:00:00.000Z'),
+        fallback_provider: null,
+        created_at: new Date('2026-12-16T11:42:00.000Z'),
+      },
+    ],
+  });
+
+  const app = await dashboardApp({ pool });
+  const allRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(allRes.statusCode, 200);
+  const all = allRes.json();
+
+  assert.equal(all.generatedAt, '2026-12-16T12:00:00.000Z');
+  assert.equal(all.periodMonth, '2026-12');
+  assert.equal(all.dayUtc, '2026-12-16');
+  assert.equal(all.selectedProject, null);
+  assert.deepEqual(all.projects, ['ALPHA', 'BETA']);
+  assert.equal(all.spendSummary.dailySpendMicros, 36_200_000);
+  assert.equal(all.spendSummary.dailySubscriptionMicros, 30_600_000);
+  assert.equal(all.spendSummary.dailyApiMicros, 5_600_000);
+  assert.equal(all.spendSummary.monthlySpendMicros, 148_500_000);
+  assert.equal(all.spendSummary.remainingGlobalMicros, 89_500_000);
+  assert.equal(all.spendSummary.remainingProjectMicros, 59_500_000);
+  assert.equal(all.spendSummary.newTasksAllowed, false);
+
+  const claude = all.providerQuotas.find((p) => p.provider === 'claude-code');
+  const codex = all.providerQuotas.find((p) => p.provider === 'codex');
+  assert.equal(claude.quotaSource, 'provider-reading');
+  assert.equal(claude.waitKind, 'human-approval');
+  assert.equal(claude.runningStepsCount, 1);
+  assert.equal(claude.interactiveReserveTokens, 400_000);
+  assert.equal(claude.agentWeeklyLimitTokens, 1_600_000);
+  assert.equal(codex.quotaSource, 'token-estimate');
+  assert.equal(codex.waitKind, 'timed-wait');
+  assert.equal(codex.nextResetAt, '2026-12-16T15:00:00.000Z');
+
+  assert.equal(all.blockedReservations.length, 3);
+  const budgetBlock = all.blockedReservations.find((item) => item.source === 'budget');
+  const timedWait = all.blockedReservations.find((item) => item.waitKind === 'timed-wait');
+  const paceBlock = all.blockedReservations.find((item) => item.reasonCode === 'weekly-pace-exceeded');
+  assert.equal(budgetBlock.waitKind, 'human-approval');
+  assert.equal(budgetBlock.pendingDecisionHref, '/dashboard/tasks/ALPHA-108/1');
+  assert.equal(budgetBlock.requiredIncreaseMicros, 2_000_000);
+  assert.equal(timedWait.jiraKey, 'BETA-42');
+  assert.equal(timedWait.retryAfter, '2026-12-16T15:00:00.000Z');
+  assert.equal(timedWait.pendingDecisionHref, null);
+  assert.equal(paceBlock.waitKind, 'human-approval');
+  assert.equal(paceBlock.pendingDecisionHref, '#pace-decision-claude-code');
+
+  assert.ok(all.pendingDecisions.some((item) => item.kind === 'budget-approval' && item.jiraKey === 'ALPHA-108'));
+  assert.ok(all.pendingDecisions.some((item) => item.kind === 'pace-decision' && item.provider === 'claude-code'));
+  assert.ok(all.pendingDecisions.some((item) => item.kind === 'task-gate' && item.jiraKey === 'BETA-42'));
+
+  // Project-filtered view
+  const betaRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets?project=BETA' });
+  assert.equal(betaRes.statusCode, 200);
+  const beta = betaRes.json();
+  assert.equal(beta.selectedProject, 'BETA');
+  assert.equal(beta.spendSummary.dailySpendMicros, 11_400_000);
+  assert.equal(beta.spendSummary.monthlySpendMicros, 40_000_000);
+  assert.equal(beta.spendSummary.remainingProjectMicros, 54_000_000);
+  assert.equal(beta.spendSummary.newTasksAllowed, true);
+  assert.equal(beta.budgetAccounts.some((a) => a.accountId === 'project:ALPHA'), false);
+  assert.equal(beta.budgetAccounts.some((a) => a.accountId === 'project:BETA'), true);
+  assert.equal(beta.blockedReservations.length, 1);
+  assert.equal(beta.blockedReservations[0].jiraKey, 'BETA-42');
+
+  // Foreign origin rejected
+  const foreign = await app.inject({
+    method: 'GET',
+    url: '/api/dashboard/budgets',
+    headers: { origin: 'https://evil.example.test' },
+  });
+  assert.equal(foreign.statusCode, 403);
+});
+
+test('budgets endpoint returns empty projection when no budget or provider capacity records exist', async () => {
+  const app = await dashboardApp({ pool: poolWith() });
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.equal(body.budgetAccounts.length, 0);
+  assert.equal(body.providerQuotas.length, 0);
+  assert.equal(body.blockedReservations.length, 0);
+  assert.equal(body.pendingDecisions.length, 0);
+  assert.equal(body.spendSummary.dailySpendMicros, 0);
+  assert.equal(body.spendSummary.monthlySpendMicros, 0);
+});
+
+test('pace decision endpoint rejects expired weekly pace decisions with 409 after weekly reset', async () => {
+  const pool = poolWith({
+    providerPolicies: [
+      {
+        provider: 'claude-code',
+        billing_choice: 'subscription',
+        quota_source: 'provider-reading',
+        five_hour_limit_tokens: '1000000',
+        five_hour_used_tokens: '500000',
+        five_hour_window_started_at: new Date('2026-12-16T08:00:00.000Z'),
+        five_hour_reset_at: new Date('2026-12-16T13:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '10000000',
+        weekly_used_tokens: '6500000',
+        week_started_at: new Date('2026-12-09T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-16T00:00:00.000Z'),
+        weekly_full_until: null,
+        pace_buffer_percent: 15,
+        pace_status: 'awaiting-decision',
+        active_pace_decision: null,
+        pace_decision_actor: null,
+        pace_decision_reason: null,
+        pace_decided_at: null,
+        last_reading_at: new Date('2026-12-15T23:50:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+
+  // GET budgets resets expired weekly pace to within-pace
+  const getRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(getRes.statusCode, 200);
+  assert.equal(getRes.json().providerQuotas[0].paceStatus, 'within-pace');
+
+  // POST pace-decision rejects the stale form with 409
+  const postRes = await app.inject({
+    method: 'POST',
+    url: '/api/dashboard/budgets/pace-decision',
+    payload: {
+      provider: 'claude-code',
+      decision: 'stop-all-new-work',
+      actor: 'operator@example.test',
+    },
+  });
+  assert.equal(postRes.statusCode, 409);
+  assert.match(postRes.json().message, /no longer pending/i);
+});
+
+test('task detail surfaces open task-budget approvals and budgets omits failed parent/step ceiling blocks from pending decisions', async () => {
+  const pool = poolWith({
+    budgetEvents: [
+      {
+        event_id: 80,
+        account_id: 'task:ALPHA-108',
+        jira_key: 'ALPHA-108',
+        run: 1,
+        step_number: 5,
+        event_type: 'approval-required',
+        amount_micros: '3000000',
+        detail: { requiredIncreaseMicros: 2_000_000, committedMicros: 15_000_000, ceilingMicros: 15_000_000 },
+        occurred_at: new Date('2026-12-16T11:40:00.000Z'),
+      },
+      {
+        event_id: 81,
+        account_id: 'task:ALPHA-109',
+        jira_key: 'ALPHA-109',
+        run: 1,
+        step_number: 4,
+        event_type: 'parent-ceiling-blocked',
+        amount_micros: '5000000',
+        detail: { committedMicros: 120_000_000, ceilingMicros: 120_000_000 },
+        occurred_at: new Date('2026-12-16T11:45:00.000Z'),
+      },
+    ],
+    openBudgetDecisions: [
+      {
+        jira_key: 'ALPHA-108',
+        run: 1,
+        execution_id: '6f341c33-ff90-4ece-9382-d3efb39d4f49',
+        gate: 'task-budget',
+        revision: '5-2000000-15000000',
+        decision_round: 1,
+        requested_at: new Date('2026-12-16T11:40:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+
+  // Budgets endpoint only lists ALPHA-108 as a pending decision, not failed ALPHA-109 parent-ceiling-blocked
+  const budgetsRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(budgetsRes.statusCode, 200);
+  const budgetsBody = budgetsRes.json();
+  const alpha108Block = budgetsBody.blockedReservations.find((b) => b.jiraKey === 'ALPHA-108');
+  const alpha109Block = budgetsBody.blockedReservations.find((b) => b.jiraKey === 'ALPHA-109');
+  assert.equal(alpha108Block.pendingDecisionHref, '/dashboard/tasks/ALPHA-108/1');
+  assert.equal(alpha109Block.pendingDecisionHref, null);
+  assert.equal(budgetsBody.pendingDecisions.filter((d) => d.kind === 'budget-approval').length, 1);
+  assert.equal(budgetsBody.pendingDecisions[0].jiraKey, 'ALPHA-108');
+
+  // Task detail returns the pending task-budget decision so DecisionPanel can approve or reject it
+  const detailRes = await app.inject({ method: 'GET', url: '/api/dashboard/tasks/ALPHA-108/1' });
+  assert.equal(detailRes.statusCode, 200);
+  const detailBody = detailRes.json();
+  assert.equal(detailBody.status, 'Awaiting Human');
+  assert.equal(detailBody.pendingDecision.kind, 'budget');
+  assert.equal(detailBody.pendingDecision.gate, 'task-budget');
+  assert.deepEqual(detailBody.pendingDecision.actions, ['approve', 'reject']);
+});
+
+test('budgets hides retried blocked steps, reports zero remaining on full provider windows, and uses weekly reset for weekly-reserve waits', async () => {
+  const pool = poolWith({
+    providerPolicies: [
+      {
+        provider: 'claude-code',
+        billing_choice: 'subscription',
+        quota_source: 'provider-reading',
+        five_hour_limit_tokens: '500000',
+        five_hour_used_tokens: '200000',
+        five_hour_window_started_at: new Date('2026-12-16T09:00:00.000Z'),
+        five_hour_reset_at: new Date('2026-12-16T14:00:00.000Z'),
+        five_hour_full_until: new Date('2026-12-16T14:00:00.000Z'),
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '750000',
+        week_started_at: new Date('2026-12-12T06:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-19T06:00:00.000Z'),
+        weekly_full_until: null,
+        pace_buffer_percent: 5,
+        pace_status: 'within-pace',
+        active_pace_decision: null,
+        pace_decision_actor: null,
+        pace_decision_reason: null,
+        pace_decided_at: null,
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+      },
+      {
+        provider: 'codex',
+        billing_choice: 'subscription',
+        quota_source: 'token-estimate',
+        five_hour_limit_tokens: '500000',
+        five_hour_used_tokens: '200000',
+        five_hour_window_started_at: new Date('2026-12-16T09:00:00.000Z'),
+        five_hour_reset_at: new Date('2026-12-16T14:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '750000',
+        week_started_at: new Date('2026-12-12T06:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-19T06:00:00.000Z'),
+        weekly_full_until: null,
+        pace_buffer_percent: 5,
+        pace_status: 'within-pace',
+        active_pace_decision: null,
+        pace_decision_actor: null,
+        pace_decision_reason: null,
+        pace_decided_at: null,
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+      },
+    ],
+    providerSteps: [
+      // Earlier blocked attempt for ALPHA-201 step 3, superseded by a completed retry
+      {
+        step_check_id: 'cap-old-blocked',
+        jira_key: 'ALPHA-201',
+        run: 1,
+        step_number: 3,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '30000',
+        decision_status: 'wait',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:00:00.000Z'),
+      },
+      {
+        step_check_id: 'cap-retried-ok',
+        jira_key: 'ALPHA-201',
+        run: 1,
+        step_number: 3,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '30000',
+        decision_status: 'allowed',
+        lifecycle_status: 'completed',
+        started_at: new Date('2026-12-16T11:10:00.000Z'),
+      },
+      // Step that crosses agentWeeklyLimitTokens (800k) with 750k used + 80k estimated = 830k while 5h has room
+      {
+        step_check_id: 'cap-weekly-reserve',
+        jira_key: 'ALPHA-202',
+        run: 1,
+        step_number: 4,
+        requested_provider: 'codex',
+        assigned_provider: 'codex',
+        billing_choice: 'subscription',
+        estimated_tokens: '80000',
+        decision_status: 'wait',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:50:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+
+  // BUG_0006: five_hour_full_until forces remainingFiveHourTokens to 0 even when used < limit
+  assert.equal(body.providerQuotas[0].remainingFiveHourTokens, 0);
+
+  // BUG_0004: ALPHA-201 retried step is not shown as blocked
+  assert.equal(body.blockedReservations.some((b) => b.jiraKey === 'ALPHA-201'), false);
+
+  // BUG_0005: ALPHA-202 crossing weekly interactive reserve gets weekly reset retry time
+  const weeklyBlock = body.blockedReservations.find((b) => b.jiraKey === 'ALPHA-202');
+  assert.ok(weeklyBlock);
+  assert.equal(weeklyBlock.reasonCode, 'interactive-reserve-reached');
+  assert.equal(weeklyBlock.retryAfter, '2026-12-19T06:00:00.000Z');
+});
+
+test('budgets includes approved Task increases in effective balance and sums/matches multiple global accounts accurately', async () => {
+  const pool = poolWith({
+    budgetAccounts: [
+      {
+        account_id: 'global:east',
+        scope: 'global',
+        parent_account_id: null,
+        initial_ceiling_micros: '100000000',
+        ceiling_micros: '100000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '0',
+        spent_micros: '30000000',
+        subscription_spent_micros: '30000000',
+        api_spent_micros: '0',
+      },
+      {
+        account_id: 'global:west',
+        scope: 'global',
+        parent_account_id: null,
+        initial_ceiling_micros: '200000000',
+        ceiling_micros: '200000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '10000000',
+        spent_micros: '50000000',
+        subscription_spent_micros: '40000000',
+        api_spent_micros: '10000000',
+      },
+      {
+        account_id: 'project:WEST',
+        scope: 'project',
+        parent_account_id: 'global:west',
+        initial_ceiling_micros: '80000000',
+        ceiling_micros: '80000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '10000000',
+        spent_micros: '50000000',
+        subscription_spent_micros: '40000000',
+        api_spent_micros: '10000000',
+      },
+      {
+        account_id: 'task:WEST-9',
+        scope: 'task',
+        parent_account_id: 'project:WEST',
+        initial_ceiling_micros: '10000000',
+        ceiling_micros: '10000000',
+        buffer_percent: 0,
+        current_period: '2026-12',
+        reserved_micros: '0',
+        spent_micros: '10000000',
+        subscription_spent_micros: '10000000',
+        api_spent_micros: '0',
+      },
+    ],
+    approvedTaskIncreases: [
+      { task_account_id: 'task:WEST-9', approved_increase_micros: '5000000' },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+
+  // All projects: sums BOTH global:east ($30) + global:west ($50) = $80 spent, $70 + $140 = $210 remaining
+  const allRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(allRes.statusCode, 200);
+  const allBody = allRes.json();
+  assert.equal(allBody.spendSummary.monthlySpendMicros, 80_000_000);
+  assert.equal(allBody.spendSummary.remainingGlobalMicros, 210_000_000);
+
+  // BUG_0007: task:WEST-9 includes its $5 approved increase (effective ceiling $15, remaining $5, not exhausted)
+  const taskAccount = allBody.budgetAccounts.find((a) => a.accountId === 'task:WEST-9');
+  assert.equal(taskAccount.ceilingMicros, 15_000_000);
+  assert.equal(taskAccount.remainingMicros, 5_000_000);
+  assert.equal(taskAccount.exhausted, false);
+
+  // BUG_0008: filtering to WEST matches global:west ($140 remaining), NOT global:east ($70 remaining)
+  const westRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets?project=WEST' });
+  assert.equal(westRes.statusCode, 200);
+  const westBody = westRes.json();
+  assert.equal(westBody.spendSummary.remainingGlobalMicros, 140_000_000);
+  assert.deepEqual(
+    westBody.budgetAccounts.filter((a) => a.scope === 'global').map((a) => a.accountId),
+    ['global:west'],
+  );
+});
+
+test('budgets project filter retains shared differently-named project and global budgets funding its tasks', async () => {
+  const pool = poolWith({
+    budgetAccounts: [
+      {
+        account_id: 'global:shared-platform',
+        scope: 'global',
+        parent_account_id: null,
+        initial_ceiling_micros: '300000000',
+        ceiling_micros: '300000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '0',
+        spent_micros: '100000000',
+        subscription_spent_micros: '100000000',
+        api_spent_micros: '0',
+      },
+      {
+        account_id: 'project:platform-pool',
+        scope: 'project',
+        parent_account_id: 'global:shared-platform',
+        initial_ceiling_micros: '120000000',
+        ceiling_micros: '120000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '0',
+        spent_micros: '40000000',
+        subscription_spent_micros: '40000000',
+        api_spent_micros: '0',
+      },
+      {
+        account_id: 'task:OPS-12',
+        scope: 'task',
+        parent_account_id: 'project:platform-pool',
+        initial_ceiling_micros: '15000000',
+        ceiling_micros: '15000000',
+        buffer_percent: 0,
+        current_period: '2026-12',
+        reserved_micros: '0',
+        spent_micros: '5000000',
+        subscription_spent_micros: '5000000',
+        api_spent_micros: '0',
+      },
+      {
+        account_id: 'task:OPS-11',
+        scope: 'task',
+        parent_account_id: 'project:platform-pool',
+        initial_ceiling_micros: '15000000',
+        ceiling_micros: '15000000',
+        buffer_percent: 0,
+        current_period: '2026-11',
+        reserved_micros: '0',
+        spent_micros: '9000000',
+        subscription_spent_micros: '9000000',
+        api_spent_micros: '0',
+      },
+    ],
+    monthlySpendRows: [
+      { project_key: 'OPS', billing_mode: 'subscription', monthly_micros: '7000000' },
+      { project_key: 'CORE', billing_mode: 'subscription', monthly_micros: '33000000' },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+
+  const opsRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets?project=OPS' });
+  assert.equal(opsRes.statusCode, 200);
+  const opsBody = opsRes.json();
+  // Uses settled current-month reservations for OPS ($7), excluding CORE ($33) and prior-month spend
+  assert.equal(opsBody.spendSummary.monthlySpendMicros, 7_000_000);
+  assert.equal(opsBody.spendSummary.remainingGlobalMicros, 200_000_000);
+  assert.equal(opsBody.spendSummary.remainingProjectMicros, 80_000_000);
+  assert.deepEqual(
+    opsBody.budgetAccounts.map((a) => a.accountId),
+    ['global:shared-platform', 'project:platform-pool', 'task:OPS-12', 'task:OPS-11'],
+  );
+});
+
+test('budgets prefers five-hour retry time when both five-hour and weekly reserve are crossed and hides expired pace waits', async () => {
+  const pool = poolWith({
+    providerPolicies: [
+      {
+        provider: 'codex',
+        billing_choice: 'subscription',
+        quota_source: 'token-estimate',
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+        five_hour_limit_tokens: '100000',
+        five_hour_used_tokens: '90000',
+        five_hour_reset_at: new Date('2026-12-16T15:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '795000',
+        week_started_at: new Date('2026-12-13T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-20T00:00:00.000Z'),
+        weekly_full_until: null,
+        interactive_reserve_percent: 20,
+        pace_buffer_percent: 10,
+        pace_status: 'within-pace',
+        active_pace_decision: null,
+        pace_decided_by: null,
+        pace_decided_at: null,
+      },
+      {
+        provider: 'claude-code',
+        billing_choice: 'subscription',
+        quota_source: 'provider-reading',
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+        five_hour_limit_tokens: '100000',
+        five_hour_used_tokens: '10000',
+        five_hour_reset_at: new Date('2026-12-16T15:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '100000',
+        week_started_at: new Date('2026-12-08T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-15T00:00:00.000Z'),
+        weekly_full_until: null,
+        interactive_reserve_percent: 20,
+        pace_buffer_percent: 10,
+        pace_status: 'awaiting-decision',
+        active_pace_decision: null,
+        pace_decided_by: null,
+        pace_decided_at: null,
+      },
+    ],
+    providerSteps: [
+      {
+        step_check_id: 201,
+        jira_key: 'BETA-50',
+        run: 1,
+        step_number: 2,
+        requested_provider: 'codex',
+        assigned_provider: 'codex',
+        billing_choice: 'subscription',
+        estimated_tokens: '20000',
+        decision_status: 'limit-blocked',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:50:00.000Z'),
+      },
+      {
+        step_check_id: 202,
+        jira_key: 'ALPHA-99',
+        run: 1,
+        step_number: 1,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '5000',
+        decision_status: 'paused-for-pace-decision',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-14T20:00:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+
+  // Five-hour limit takes precedence over weekly reserve (matches evaluateProviderCapacity)
+  const beta50 = body.blockedReservations.find((b) => b.jiraKey === 'BETA-50');
+  assert.ok(beta50);
+  assert.equal(beta50.reasonCode, 'five-hour-window-full');
+  assert.equal(beta50.retryAfter, '2026-12-16T15:00:00.000Z');
+
+  // Expired pace wait after weekly_reset_at is omitted instead of linking to a hidden form
+  assert.equal(body.blockedReservations.find((b) => b.jiraKey === 'ALPHA-99'), undefined);
+});
+
+test('task detail formats fractional-cent task-budget increases without rounding to $0.00', async () => {
+  const pool = poolWith({
+    openBudgetDecisions: [
+      {
+        jira_key: 'ALPHA-115',
+        run: 1,
+        execution_id: '7a9d35b1-7f4e-4d1c-91a6-57cc9a9f3e21',
+        gate: 'task-budget',
+        revision: '3-2500-15000000',
+        decision_round: 1,
+        requested_at: new Date('2026-12-16T11:50:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/tasks/ALPHA-115/1' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.ok(body.pendingDecision);
+  assert.equal(body.pendingDecision.title, 'Task budget increase approval (+$0.0025)');
+  assert.match(body.pendingDecision.reason, /\+\$0\.0025/);
+});
+
+test('budgets ignores expired full_until timestamps for retryAfter and keeps pace-stopped steps visible until weekly reset', async () => {
+  const pool = poolWith({
+    providerPolicies: [
+      {
+        provider: 'codex',
+        billing_choice: 'subscription',
+        quota_source: 'token-estimate',
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+        five_hour_limit_tokens: '100000',
+        five_hour_used_tokens: '95000',
+        five_hour_reset_at: new Date('2026-12-16T15:00:00.000Z'),
+        five_hour_full_until: new Date('2026-12-16T11:00:00.000Z'), // expired!
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '100000',
+        week_started_at: new Date('2026-12-13T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-20T00:00:00.000Z'),
+        weekly_full_until: null,
+        interactive_reserve_percent: 20,
+        pace_buffer_percent: 10,
+        pace_status: 'within-pace',
+        active_pace_decision: null,
+        pace_decided_by: null,
+        pace_decided_at: null,
+      },
+      {
+        provider: 'claude-code',
+        billing_choice: 'subscription',
+        quota_source: 'provider-reading',
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+        five_hour_limit_tokens: '100000',
+        five_hour_used_tokens: '10000',
+        five_hour_reset_at: new Date('2026-12-16T15:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '400000',
+        week_started_at: new Date('2026-12-13T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-20T00:00:00.000Z'),
+        weekly_full_until: null,
+        interactive_reserve_percent: 20,
+        pace_buffer_percent: 10,
+        pace_status: 'decided',
+        active_pace_decision: 'stop-all-new-work',
+        pace_decided_by: 'operator@example.test',
+        pace_decided_at: new Date('2026-12-16T11:30:00.000Z'),
+      },
+    ],
+    providerSteps: [
+      {
+        step_check_id: 301,
+        jira_key: 'BETA-60',
+        run: 1,
+        step_number: 2,
+        requested_provider: 'codex',
+        assigned_provider: 'codex',
+        billing_choice: 'subscription',
+        estimated_tokens: '10000',
+        decision_status: 'limit-blocked',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:50:00.000Z'),
+      },
+      {
+        step_check_id: 302,
+        jira_key: 'ALPHA-120',
+        run: 1,
+        step_number: 1,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '5000',
+        decision_status: 'paused-for-pace-decision',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:20:00.000Z'),
+      },
+      {
+        step_check_id: 303,
+        jira_key: 'ALPHA-120',
+        run: 1,
+        step_number: 1,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '5000',
+        decision_status: 'stopped-by-pace-decision',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:35:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+
+  // Expired five_hour_full_until must NOT be returned; falls back to five_hour_reset_at
+  const beta60 = body.blockedReservations.find((b) => b.jiraKey === 'BETA-60');
+  assert.ok(beta60);
+  assert.equal(beta60.retryAfter, '2026-12-16T15:00:00.000Z');
+
+  // Repeated blocked checks for ALPHA-120 step 1 are deduplicated to one stopped-by-pace-decision wait
+  const alpha120Matches = body.blockedReservations.filter((b) => b.jiraKey === 'ALPHA-120');
+  assert.equal(alpha120Matches.length, 1);
+  const alpha120 = alpha120Matches[0];
+  assert.equal(alpha120.waitKind, 'timed-wait');
+  assert.equal(alpha120.reasonCode, 'stopped-by-pace-decision');
+  assert.equal(alpha120.retryAfter, '2026-12-20T00:00:00.000Z');
+  assert.equal(alpha120.pendingDecisionHref, null);
+});
+
+test('budgets does not let a cleared pace pause hide an active quota wait for the same step', async () => {
+  const pool = poolWith({
+    providerPolicies: [
+      {
+        provider: 'claude-code',
+        billing_choice: 'subscription',
+        quota_source: 'provider-reading',
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+        five_hour_limit_tokens: '500000',
+        five_hour_used_tokens: '100000',
+        five_hour_reset_at: new Date('2026-12-16T15:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '800000',
+        week_started_at: new Date('2026-12-13T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-20T00:00:00.000Z'),
+        weekly_full_until: null,
+        interactive_reserve_percent: 20,
+        pace_buffer_percent: 10,
+        pace_status: 'decided',
+        active_pace_decision: 'continue-past-pace',
+        pace_decided_by: 'operator@example.test',
+        pace_decided_at: new Date('2026-12-16T11:45:00.000Z'),
+      },
+    ],
+    providerSteps: [
+      {
+        step_check_id: 401,
+        jira_key: 'ALPHA-130',
+        run: 1,
+        step_number: 2,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '5000',
+        decision_status: 'limit-blocked',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:40:00.000Z'),
+      },
+      {
+        step_check_id: 402,
+        jira_key: 'ALPHA-130',
+        run: 1,
+        step_number: 2,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '5000',
+        decision_status: 'paused-for-pace-decision',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:42:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  const alpha130 = body.blockedReservations.find((b) => b.jiraKey === 'ALPHA-130');
+  assert.ok(alpha130);
+  assert.equal(alpha130.reasonCode, 'interactive-reserve-reached');
+  assert.equal(alpha130.retryAfter, '2026-12-20T00:00:00.000Z');
 });

@@ -107,6 +107,25 @@ test('navigates to Reports & Scorecards, traces costly PR from scorecard to Run,
   );
   assert.ok(state.requests.some((req) => req.project === 'ALPHA'));
 
+  // Cross-project scorecard trace: clicking BETA-42#2 while filtered to ALPHA clears filter and opens BETA-42#2
+  await page.evaluate(`(() => {
+    const button = document.querySelector('button[aria-label="Inspect run BETA-42#2"]');
+    button?.click();
+  })()`);
+  await untilBrowser(
+    page,
+    `!window.location.search.includes('project=ALPHA') && document.querySelector('#run-evidence-inspector')?.innerText.includes('BETA-42 · Run 2')`,
+    'cross-project scorecard trace to BETA-42#2',
+  );
+
+  // Browser Back restores ALPHA-filtered view and ALPHA-108#1 in inspector
+  await page.evaluate(`window.history.back()`);
+  await untilBrowser(
+    page,
+    `window.location.search.includes('project=ALPHA') && document.querySelector('#run-evidence-inspector')?.innerText.includes('ALPHA-108 · Run 1')`,
+    'browser back restores ALPHA-108#1',
+  );
+
   // Trace to Task detail from inspector
   await page.evaluate(`(() => {
     const link = document.querySelector('#run-evidence-inspector a[href*="/dashboard/tasks/"]');

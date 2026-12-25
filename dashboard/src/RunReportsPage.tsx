@@ -166,7 +166,6 @@ export function RunReportsPage({
   const fixture = query.get('fixture');
   const [state, setState] = useState<LoadState<DashboardReportsPayload>>(() => loadingState<DashboardReportsPayload>());
   const [reloadIndex, setReloadIndex] = useState(0);
-  const [selectedRunKey, setSelectedRunKey] = useState<string | null>(() => query.get('run'));
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -210,18 +209,6 @@ export function RunReportsPage({
   }, [fixture, project, month, reloadIndex]);
 
   useEffect(() => {
-    if (state.status !== 'ready') return;
-    const runs = state.data.runs;
-    if (runs.length === 0) {
-      setSelectedRunKey(null);
-      return;
-    }
-    if (!selectedRunKey || !runs.some((run) => run.runKey === selectedRunKey)) {
-      setSelectedRunKey(runs[0].runKey);
-    }
-  }, [state, selectedRunKey]);
-
-  useEffect(() => {
     if (fixture) return;
     const interval = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(interval);
@@ -245,7 +232,6 @@ export function RunReportsPage({
   };
 
   const inspectMatchedRun = (matched: DashboardScorecardMatchedRun) => {
-    setSelectedRunKey(matched.runKey);
     if (!matched.inCurrentFilter && project) {
       updateFilter({ project: '', run: matched.runKey });
     } else {
@@ -261,7 +247,10 @@ export function RunReportsPage({
     fixture === 'stale'
     || (!fixture && isReportsSnapshotStale(state.data.generatedAt, nowMs, state.data.staleThresholdMs))
   );
-  const selectedRun = data?.runs.find((run) => run.runKey === selectedRunKey) ?? data?.runs[0] ?? null;
+  const requestedRunKey = query.get('run');
+  const selectedRun = (requestedRunKey
+    ? data?.runs.find((run) => run.runKey === requestedRunKey)
+    : null) ?? data?.runs[0] ?? null;
 
   const scorecardColumns: readonly DataTableColumn<DashboardScorecardRowView>[] = [
     {
@@ -349,10 +338,7 @@ export function RunReportsPage({
           <button
             type="button"
             className="link-button mono"
-            onClick={() => {
-              setSelectedRunKey(row.runKey);
-              updateFilter({ run: row.runKey });
-            }}
+            onClick={() => updateFilter({ run: row.runKey })}
           >
             {row.jiraKey} · Run {row.run}
           </button>

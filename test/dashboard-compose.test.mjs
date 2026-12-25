@@ -425,3 +425,105 @@ test('project health overview renders real Fastify Task counts, overdue decision
   await untilBrowser(page, `window.location.pathname === ${JSON.stringify(`/dashboard/tasks/${overdueKey}/1`)}`, 'opened Task detail route');
   await untilBrowser(page, `Boolean(document.body?.innerText?.includes('Health overview overdue plan test') || document.body?.innerText?.includes(${JSON.stringify(overdueKey)}))`, 'Task detail loaded');
 });
+
+test('budgets and provider quotas screen renders real Fastify spend, measured vs estimated quota, and timed wait vs approval', async (t) => {
+  const projectKey = `BUDG${String(suffix).slice(0, 6)}`;
+  const globalAccountId = `global:compose-${suffix}`;
+  const projectAccountId = `project:${projectKey}`;
+  const taskJiraKey = `${projectKey}-101`;
+  const waitJiraKey = `${projectKey}-102`;
+  const taskAccountId = `task:${taskJiraKey}`;
+  const reservationId = `res-compose-${suffix}`;
+  const measuredProvider = `compose-claude-${suffix}`;
+  const estimatedProvider = `compose-codex-${suffix}`;
+  const stepCheckId = `cap-compose-${suffix}`;
+  const currentPeriod = new Date().toISOString().slice(0, 7);
+
+  t.after(async () => {
+    await composeSql(`
+      DELETE FROM provider_capacity_steps WHERE step_check_id = ${sqlLiteral(stepCheckId)};
+      DELETE FROM provider_capacity_notifications WHERE provider IN (${sqlLiteral(measuredProvider)}, ${sqlLiteral(estimatedProvider)});
+      DELETE FROM provider_capacity_policies WHERE provider IN (${sqlLiteral(measuredProvider)}, ${sqlLiteral(estimatedProvider)});
+      DELETE FROM budget_events WHERE account_id = ${sqlLiteral(taskAccountId)};
+      DELETE FROM step_budget_reservations WHERE reservation_id = ${sqlLiteral(reservationId)};
+      DELETE FROM budget_accounts WHERE account_id IN (${sqlLiteral(taskAccountId)}, ${sqlLiteral(projectAccountId)}, ${sqlLiteral(globalAccountId)});
+    `).catch(() => undefined);
+  });
+
+  await composeSql(`
+    INSERT INTO budget_accounts (
+      account_id, scope, parent_account_id, initial_ceiling_micros, ceiling_micros, buffer_percent,
+      current_period, reserved_micros, spent_micros, subscription_spent_micros, api_spent_micros
+    ) VALUES
+      (${sqlLiteral(globalAccountId)}, 'global', NULL, 200000000, 200000000, 10, ${sqlLiteral(currentPeriod)}, 5000000, 80000000, 65000000, 15000000),
+      (${sqlLiteral(projectAccountId)}, 'project', ${sqlLiteral(globalAccountId)}, 90000000, 90000000, 10, ${sqlLiteral(currentPeriod)}, 3000000, 42000000, 32000000, 10000000),
+      (${sqlLiteral(taskAccountId)}, 'task', ${sqlLiteral(projectAccountId)}, 10000000, 10000000, 0, ${sqlLiteral(currentPeriod)}, 1000000, 9000000, 9000000, 0);
+
+    INSERT INTO step_budget_reservations (
+      reservation_id, jira_key, run, step_number, step, task_account_id,
+      estimated_cost_micros, reserved_cost_micros, actual_cost_micros,
+      status, terminal_outcome, settled_at, billing_mode, provider, period_month
+    ) VALUES (
+      ${sqlLiteral(reservationId)}, ${sqlLiteral(taskJiraKey)}, 1, 3, 'implement', ${sqlLiteral(taskAccountId)},
+      4000000, 4000000, 4500000, 'settled', 'succeeded', NOW(), 'subscription', ${sqlLiteral(measuredProvider)}, ${sqlLiteral(currentPeriod)}
+    );
+
+    INSERT INTO budget_events (
+      account_id, jira_key, run, step_number, event_type, amount_micros, detail
+    ) VALUES (
+      ${sqlLiteral(taskAccountId)}, ${sqlLiteral(taskJiraKey)}, 1, 4, 'approval-required', 2500000,
+      '{"step":"implement","provider":"claude-code","billingMode":"subscription","requiredIncreaseMicros":2500000,"committedMicros":10000000,"ceilingMicros":10000000}'::jsonb
+    );
+
+    INSERT INTO provider_capacity_policies (
+      provider, billing_choice, quota_source,
+      five_hour_limit_tokens, five_hour_used_tokens, five_hour_window_started_at, five_hour_reset_at, five_hour_full_until,
+      weekly_limit_tokens, weekly_used_tokens, week_started_at, weekly_reset_at,
+      pace_buffer_percent, pace_status, last_reading_at
+    ) VALUES
+      (
+        ${sqlLiteral(measuredProvider)}, 'subscription', 'provider-reading',
+        500000, 350000, NOW() - INTERVAL '2 hours', NOW() + INTERVAL '3 hours', NULL,
+        2000000, 1300000, NOW() - INTERVAL '3 days', NOW() + INTERVAL '4 days',
+        5, 'awaiting-decision', NOW() - INTERVAL '1 minute'
+      ),
+      (
+        ${sqlLiteral(estimatedProvider)}, 'subscription', 'token-estimate',
+        300000, 300000, NOW() - INTERVAL '2 hours', NOW() + INTERVAL '3 hours', NOW() + INTERVAL '3 hours',
+        1500000, 500000, NOW() - INTERVAL '3 days', NOW() + INTERVAL '4 days',
+        5, 'within-pace', NULL
+      );
+
+    INSERT INTO provider_capacity_steps (
+      step_check_id, budget_reservation_id, jira_key, run, step_number,
+      requested_provider, assigned_provider, billing_choice, priority,
+      estimated_tokens, decision_status, lifecycle_status
+    ) VALUES (
+      ${sqlLiteral(stepCheckId)}, ${sqlLiteral(`cap-res-${suffix}`)}, ${sqlLiteral(waitJiraKey)}, 1, 6,
+      ${sqlLiteral(estimatedProvider)}, ${sqlLiteral(estimatedProvider)}, 'subscription', 'normal',
+      50000, 'wait', 'blocked'
+    );
+  `);
+
+  const budgetsRes = await request(`/api/dashboard/budgets?project=${projectKey}`);
+  assert.equal(budgetsRes.status, 200);
+  assert.equal(budgetsRes.body.selectedProject, projectKey);
+  assert.equal(budgetsRes.body.spendSummary.dailySpendMicros, 4_500_000);
+  assert.equal(budgetsRes.body.spendSummary.monthlySpendMicros, 42_000_000);
+  assert.equal(budgetsRes.body.spendSummary.remainingProjectMicros, 45_000_000);
+  assert.ok(budgetsRes.body.providerQuotas.some((p) => p.provider === measuredProvider && p.quotaSource === 'provider-reading'));
+  assert.ok(budgetsRes.body.providerQuotas.some((p) => p.provider === estimatedProvider && p.quotaSource === 'token-estimate'));
+  assert.ok(budgetsRes.body.blockedReservations.some((b) => b.jiraKey === taskJiraKey && b.waitKind === 'human-approval'));
+  assert.ok(budgetsRes.body.blockedReservations.some((b) => b.jiraKey === waitJiraKey && b.waitKind === 'timed-wait'));
+
+  const page = await launchChromePage();
+  t.after(() => page.close());
+  await page.setViewport(1440, 1000);
+  await page.navigate(`${baseUrl}/dashboard/budgets?project=${projectKey}`);
+
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes('Budgets & Provider Quotas'))`, 'budgets heading');
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes('$4.50') && document.body?.innerText?.includes('$42.00'))`, 'daily and monthly spend rendered');
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes('Measured') && document.body?.innerText?.includes('Estimated'))`, 'measured vs estimated rendered');
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes(${JSON.stringify(taskJiraKey)}) && document.body?.innerText?.includes('Approval required'))`, 'approval block rendered');
+  await untilBrowser(page, `Boolean(document.body?.innerText?.includes(${JSON.stringify(waitJiraKey)}) && document.body?.innerText?.includes('Timed wait'))`, 'timed wait rendered');
+});

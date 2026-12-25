@@ -19,6 +19,7 @@ import {
 } from '../../src/dashboard-ui-contract';
 import { readConfig, readQueue, readTask, submitDecision, type DecisionOutcome } from './api';
 import { AgentsSettingsPage } from './AgentsSettingsPage';
+import { BudgetsQuotasPage } from './BudgetsQuotasPage';
 import { ProjectHealthPage } from './ProjectHealthPage';
 import {
   ApprovalDialog,
@@ -573,31 +574,37 @@ export default function App() {
   const match = path.match(/^\/dashboard\/tasks\/([A-Z][A-Z0-9_]{1,19}-\d+)\/(\d+)\/?$/);
   const isBaseline = /^\/dashboard\/baseline\/?$/.test(path) && query.get('fixture') === 'baseline';
   const isHealth = /^\/dashboard\/health\/?$/.test(path);
+  const isBudgets = /^\/dashboard\/budgets\/?$/.test(path);
   const isAgentsSettings = /^\/dashboard\/settings\/agents\/?$/.test(path);
-  const queueHref = (isAgentsSettings || isHealth) ? '/dashboard/' : withFixture(query, '/dashboard/');
+  const queueHref = (isAgentsSettings || isHealth || isBudgets) ? '/dashboard/' : withFixture(query, '/dashboard/');
   const healthHref = '/dashboard/health';
+  const budgetsHref = '/dashboard/budgets';
   const settingsHref = '/dashboard/settings/agents';
   const navItems: readonly NavItem[] = isBaseline
     ? [
         { id: 'queue', label: 'Human queue', href: '/dashboard/?fixture=queue', badge: fixtureQueueItems.length },
         { id: 'health', label: 'Project health', href: '/dashboard/health?fixture=health' },
+        { id: 'budgets', label: 'Budgets & Quotas', href: '/dashboard/budgets?fixture=budgets' },
         { id: 'agents', label: 'Agents & Subscriptions', href: '/dashboard/settings/agents?fixture=settings' },
         { id: 'baseline', label: 'Design baseline', href: '/dashboard/baseline?fixture=baseline', active: true },
       ]
     : [
-        { id: 'queue', label: 'Human queue', href: queueHref, active: !isAgentsSettings && !isHealth },
+        { id: 'queue', label: 'Human queue', href: queueHref, active: !isAgentsSettings && !isHealth && !isBudgets },
         { id: 'health', label: 'Project health', href: healthHref, active: isHealth },
+        { id: 'budgets', label: 'Budgets & Quotas', href: budgetsHref, active: isBudgets },
         { id: 'agents', label: 'Agents & Subscriptions', href: settingsHref, active: isAgentsSettings },
       ];
   const content = isBaseline
     ? <BaselineShowcasePage />
     : isHealth
       ? <ProjectHealthPage query={query} navigate={navigate} />
-      : isAgentsSettings
-        ? <AgentsSettingsPage query={query} />
-        : match
-          ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
-          : <QueuePage query={query} navigate={navigate} />;
+      : isBudgets
+        ? <BudgetsQuotasPage query={query} navigate={navigate} />
+        : isAgentsSettings
+          ? <AgentsSettingsPage query={query} />
+          : match
+            ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
+            : <QueuePage query={query} navigate={navigate} />;
   return (
     <div className={viewport}>
       <Shell queueHref={queueHref} navItems={navItems}>{content}</Shell>

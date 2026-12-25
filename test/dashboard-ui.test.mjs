@@ -394,3 +394,80 @@ test('project health fixtures use fixed synthetic data and support project filte
   assert.match(healthFixtureModeCopy.error.title, /unavailable/i);
   assert.match(healthFixtureModeCopy.stale.title, /stale/i);
 });
+
+test('budgets and provider quotas fixtures support measured vs estimated quota, blocked reservations, timed waits vs approvals, and project filtering', async () => {
+  const {
+    BUDGETS_STALE_THRESHOLD_MS,
+    fixtureBudgetsQuotas,
+    formatUsdFromMicros,
+    formatTokens,
+    formatPercent,
+    quotaSourceLabel,
+    waitClassificationLabel,
+    isBudgetsSnapshotStale,
+    budgetsFixtureModeCopy,
+  } = await import('../dist/dashboard-budgets-contract.js');
+  const { fixtureNow } = await import('../dist/dashboard-ui-contract.js');
+
+  assert.equal(BUDGETS_STALE_THRESHOLD_MS, 5 * 60 * 1000);
+  assert.equal(formatUsdFromMicros(0), '$0.00');
+  assert.equal(formatUsdFromMicros(12_500_000), '$12.50');
+  assert.equal(formatUsdFromMicros(1_250_000_000), '$1,250.00');
+  assert.equal(formatUsdFromMicros(4_200), '$0.0042');
+  assert.equal(formatTokens(0), '0');
+  assert.equal(formatTokens(850), '850');
+  assert.equal(formatTokens(450_000), '450k');
+  assert.equal(formatTokens(1_250_000), '1.25M');
+  assert.equal(formatPercent(80, 100), '80%');
+  assert.equal(formatPercent(0, 0), '—');
+  assert.equal(quotaSourceLabel('provider-reading'), 'Measured');
+  assert.equal(quotaSourceLabel('token-estimate'), 'Estimated');
+  assert.equal(waitClassificationLabel('timed-wait'), 'Timed wait');
+  assert.equal(waitClassificationLabel('human-approval'), 'Approval required');
+
+  const all = fixtureBudgetsQuotas('budgets');
+  assert.equal(all.generatedAt, fixtureNow);
+  assert.equal(all.selectedProject, null);
+  assert.deepEqual(all.projects, ['ALPHA', 'BETA']);
+  assert.equal(isBudgetsSnapshotStale(all.generatedAt, Date.parse(fixtureNow)), false);
+  assert.ok(all.spendSummary.dailySpendMicros > 0);
+  assert.ok(all.spendSummary.monthlySpendMicros >= all.spendSummary.dailySpendMicros);
+  assert.ok(all.spendSummary.remainingGlobalMicros !== null && all.spendSummary.remainingGlobalMicros >= 0);
+
+  // Compares measured vs estimated provider quotas
+  assert.ok(all.providerQuotas.some((provider) => provider.quotaSource === 'provider-reading'));
+  assert.ok(all.providerQuotas.some((provider) => provider.quotaSource === 'token-estimate'));
+  assert.ok(all.providerQuotas.some((provider) => provider.paceStatus === 'awaiting-decision'));
+
+  // Distinguishes timed wait from human approval among blocked reservations
+  const timedWait = all.blockedReservations.find((item) => item.waitKind === 'timed-wait');
+  const approval = all.blockedReservations.find((item) => item.waitKind === 'human-approval');
+  assert.ok(timedWait, 'fixture includes a timed wait');
+  assert.ok(timedWait.retryAfter, 'timed wait exposes retryAfter timestamp');
+  assert.ok(approval, 'fixture includes an approval-required blocked reservation');
+  assert.ok(approval.pendingDecisionHref, 'approval block links to the relevant pending decision');
+
+  assert.ok(all.pendingDecisions.some((item) => item.kind === 'budget-approval' && item.href.startsWith('/dashboard/tasks/')));
+  assert.ok(all.pendingDecisions.some((item) => item.kind === 'pace-decision'));
+
+  // Filters cleanly by selected project
+  const beta = fixtureBudgetsQuotas('budgets', 'BETA');
+  assert.equal(beta.selectedProject, 'BETA');
+  assert.deepEqual(beta.projects, ['ALPHA', 'BETA']);
+  assert.ok(beta.budgetAccounts.some((account) => account.scope === 'project' && account.projectKey === 'BETA'));
+  assert.equal(beta.budgetAccounts.some((account) => account.scope === 'project' && account.projectKey === 'ALPHA'), false);
+  assert.ok(beta.blockedReservations.every((item) => item.projectKey === 'BETA'));
+
+  const empty = fixtureBudgetsQuotas('empty');
+  assert.equal(empty.budgetAccounts.length, 0);
+  assert.equal(empty.providerQuotas.length, 0);
+  assert.equal(empty.blockedReservations.length, 0);
+  assert.equal(empty.pendingDecisions.length, 0);
+
+  const stale = fixtureBudgetsQuotas('stale');
+  assert.equal(isBudgetsSnapshotStale(stale.generatedAt, Date.parse(fixtureNow)), true);
+  assert.match(budgetsFixtureModeCopy.loading.title, /loading/i);
+  assert.match(budgetsFixtureModeCopy.empty.title, /no budget/i);
+  assert.match(budgetsFixtureModeCopy.error.title, /unavailable/i);
+  assert.match(budgetsFixtureModeCopy.stale.title, /stale/i);
+});

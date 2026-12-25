@@ -1,0 +1,648 @@
+import type { Pool } from 'pg';
+import {
+  BUDGETS_STALE_THRESHOLD_MS,
+  formatUsdFromMicros,
+  type DashboardBlockedReservation,
+  type DashboardBlockedReservationReason,
+  type DashboardBudgetAccount,
+  type DashboardBudgetPendingDecision,
+  type DashboardBudgetsQuotas,
+  type DashboardCapacityNotification,
+  type DashboardProviderQuota,
+} from './dashboard-budgets-contract';
+import {
+  agentWeeklyLimitTokens,
+  allowedPaceTokens,
+  elapsedWeekShare,
+  interactiveReserveTokens,
+  type CapacityBillingChoice,
+  type CapacitySource,
+  type PaceStatus,
+  type WeeklyPaceDecision,
+} from './provider-capacity';
+
+interface BudgetAccountRow {
+  account_id: string;
+  scope: 'global' | 'project' | 'task';
+  parent_account_id: string | null;
+  initial_ceiling_micros: string | number;
+  ceiling_micros: string | number;
+  buffer_percent: number;
+  current_period: string;
+  reserved_micros: string | number;
+  spent_micros: string | number;
+  subscription_spent_micros: string | number;
+  api_spent_micros: string | number;
+}
+
+interface DailySpendRow {
+  project_key: string;
+  billing_mode: 'subscription' | 'api';
+  total_micros: string | number;
+}
+
+interface BudgetEventRow {
+  event_id: string | number;
+  account_id: string | null;
+  jira_key: string | null;
+  run: number | null;
+  step_number: number | null;
+  event_type: string;
+  amount_micros: string | number | null;
+  detail: Record<string, unknown> | null;
+  occurred_at: Date | string;
+}
+
+interface ProviderPolicyRow {
+  provider: string;
+  billing_choice: CapacityBillingChoice;
+  quota_source: CapacitySource;
+  five_hour_limit_tokens: string | number;
+  five_hour_used_tokens: string | number;
+  five_hour_window_started_at: Date | string;
+  five_hour_reset_at: Date | string;
+  five_hour_full_until: Date | string | null;
+  weekly_limit_tokens: string | number;
+  weekly_used_tokens: string | number;
+  week_started_at: Date | string;
+  weekly_reset_at: Date | string;
+  weekly_full_until: Date | string | null;
+  pace_buffer_percent: number;
+  pace_status: PaceStatus;
+  active_pace_decision: WeeklyPaceDecision | null;
+  pace_decision_actor: string | null;
+  pace_decision_reason: string | null;
+  pace_decided_at: Date | string | null;
+  last_reading_at: Date | string | null;
+}
+
+interface ProviderStepRow {
+  step_check_id: string;
+  jira_key: string;
+  run: number;
+  step_number: number;
+  requested_provider: string;
+  assigned_provider: string;
+  billing_choice: CapacityBillingChoice;
+  estimated_tokens: string | number;
+  decision_status: string;
+  lifecycle_status: 'running' | 'blocked';
+  started_at: Date | string;
+}
+
+interface ProviderNotificationRow {
+  notification_id: string;
+  provider: string;
+  event_type: string;
+  billing_choice: CapacityBillingChoice;
+  reason: string;
+  reset_at: Date | string | null;
+  fallback_provider: string | null;
+  created_at: Date | string;
+}
+
+export interface DashboardQueueSummaryItem {
+  kind: 'plan' | 'pr';
+  jiraKey: string;
+  run: number;
+  projectKey: string;
+  title: string;
+  reason: string;
+  requestedAt: string;
+  waitingMs: number;
+}
+
+function iso(value: Date | string): string {
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function num(value: string | number | null | undefined): number {
+  if (value === null || value === undefined) return 0;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function optionalNum(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function extractProjectKeyFromJira(jiraKey: string): string {
+  return jiraKey.split('-', 1)[0];
+}
+
+function extractProjectKeyFromAccount(row: BudgetAccountRow): string | null {
+  if (row.scope === 'project') {
+    return row.account_id.startsWith('project:')
+      ? row.account_id.slice('project:'.length)
+      : row.account_id;
+  }
+  if (row.scope === 'task') {
+    if (row.parent_account_id?.startsWith('project:')) {
+      return row.parent_account_id.slice('project:'.length);
+    }
+    const stripped = row.account_id.startsWith('task:')
+      ? row.account_id.slice('task:'.length)
+      : row.account_id;
+    return extractProjectKeyFromJira(stripped);
+  }
+  return null;
+}
+
+function extractJiraKeyFromAccount(row: BudgetAccountRow): string | null {
+  if (row.scope !== 'task') return null;
+  return row.account_id.startsWith('task:')
+    ? row.account_id.slice('task:'.length)
+    : row.account_id;
+}
+
+function projectBudgetAccount(row: BudgetAccountRow): DashboardBudgetAccount {
+  const ceilingMicros = num(row.ceiling_micros);
+  const initialCeilingMicros = num(row.initial_ceiling_micros);
+  const spentMicros = num(row.spent_micros);
+  const reservedMicros = num(row.reserved_micros);
+  const subscriptionSpentMicros = num(row.subscription_spent_micros);
+  const apiSpentMicros = num(row.api_spent_micros);
+  const bufferPercent = num(row.buffer_percent);
+  const bufferReserveMicros = bufferPercent > 0
+    ? Math.ceil((ceilingMicros * bufferPercent) / 100)
+    : 0;
+  const newWorkLimitMicros = Math.max(0, ceilingMicros - bufferReserveMicros);
+  const committedMicros = spentMicros + reservedMicros;
+  const remainingMicros = Math.max(0, ceilingMicros - committedMicros);
+  const warning = ceilingMicros > 0 && committedMicros * 100 >= ceilingMicros * 80;
+  const bufferReached = bufferPercent > 0 && committedMicros >= newWorkLimitMicros;
+  const exhausted = ceilingMicros > 0 ? committedMicros >= ceilingMicros : false;
+
+  return {
+    accountId: row.account_id,
+    scope: row.scope,
+    parentAccountId: row.parent_account_id,
+    projectKey: extractProjectKeyFromAccount(row),
+    jiraKey: extractJiraKeyFromAccount(row),
+    currentPeriod: row.current_period,
+    initialCeilingMicros,
+    ceilingMicros,
+    bufferPercent,
+    bufferReserveMicros,
+    newWorkLimitMicros,
+    spentMicros,
+    reservedMicros,
+    committedMicros,
+    remainingMicros,
+    subscriptionSpentMicros,
+    apiSpentMicros,
+    warning,
+    bufferReached,
+    exhausted,
+    newTasksAllowed: !exhausted && !bufferReached,
+  };
+}
+
+const blockedBudgetEventTypes = new Set<string>([
+  'approval-required',
+  'parent-ceiling-blocked',
+  'step-ceiling-blocked',
+  'buffer-blocked',
+]);
+
+function mapBudgetEventReason(eventType: string): DashboardBlockedReservationReason {
+  switch (eventType) {
+    case 'approval-required': return 'task-approval-required';
+    case 'parent-ceiling-blocked': return 'parent-ceiling-blocked';
+    case 'step-ceiling-blocked': return 'step-ceiling-blocked';
+    case 'buffer-blocked': return 'buffer-blocked';
+    default: return 'task-approval-required';
+  }
+}
+
+function summarizeBudgetBlock(row: BudgetEventRow, reasonCode: DashboardBlockedReservationReason): string {
+  const detail = row.detail ?? {};
+  const required = optionalNum(detail.requiredIncreaseMicros);
+  const ceiling = optionalNum(detail.ceilingMicros);
+  if (reasonCode === 'task-approval-required') {
+    const ceilingText = ceiling !== null ? ` (${formatUsdFromMicros(ceiling)})` : '';
+    const increaseText = required !== null ? ` Requires +${formatUsdFromMicros(required)} human budget approval.` : ' Requires human budget approval.';
+    return `Task ceiling reached${ceilingText}.${increaseText}`;
+  }
+  if (reasonCode === 'buffer-blocked') {
+    return 'Project or global reserve buffer reached. New work pauses until a human adjusts the ceiling or the monthly period resets.';
+  }
+  if (reasonCode === 'step-ceiling-blocked') {
+    return 'Step reservation exceeds the configured per-step ceiling and requires human review.';
+  }
+  return 'Parent project or global budget ceiling reached. New step reservations require human budget action.';
+}
+
+export async function readDashboardBudgets(options: {
+  pool: Pool;
+  now: Date;
+  project?: string;
+  queueItems: readonly DashboardQueueSummaryItem[];
+}): Promise<DashboardBudgetsQuotas> {
+  const dayStart = new Date(Date.UTC(
+    options.now.getUTCFullYear(),
+    options.now.getUTCMonth(),
+    options.now.getUTCDate(),
+    0, 0, 0, 0,
+  ));
+  const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+  const periodMonth = `${dayStart.getUTCFullYear()}-${String(dayStart.getUTCMonth() + 1).padStart(2, '0')}`;
+  const dayUtc = dayStart.toISOString().slice(0, 10);
+
+  const [
+    projectRows,
+    accountRows,
+    dailySpendRows,
+    budgetEventRows,
+    providerPolicyRows,
+    providerStepRows,
+    notificationRows,
+  ] = await Promise.all([
+    options.pool.query<{ project_key: string }>('SELECT project_key FROM project_lifecycle'),
+    options.pool.query<BudgetAccountRow>(
+      `SELECT account_id, scope, parent_account_id, initial_ceiling_micros, ceiling_micros,
+              buffer_percent, current_period, reserved_micros, spent_micros,
+              subscription_spent_micros, api_spent_micros
+         FROM budget_accounts
+        ORDER BY CASE scope WHEN 'global' THEN 0 WHEN 'project' THEN 1 ELSE 2 END, account_id ASC`,
+    ),
+    options.pool.query<DailySpendRow>(
+      `SELECT split_part(jira_key, '-', 1) AS project_key,
+              billing_mode,
+              COALESCE(SUM(actual_cost_micros), 0) AS total_micros
+         FROM step_budget_reservations
+        WHERE status = 'settled'
+          AND settled_at >= $1
+          AND settled_at < $2
+        GROUP BY split_part(jira_key, '-', 1), billing_mode`,
+      [dayStart.toISOString(), dayEnd.toISOString()],
+    ),
+    options.pool.query<BudgetEventRow>(
+      `SELECT DISTINCT ON (jira_key, run, step_number)
+              event_id, account_id, jira_key, run, step_number, event_type, amount_micros, detail, occurred_at
+         FROM budget_events
+        WHERE jira_key IS NOT NULL
+          AND run IS NOT NULL
+          AND event_type IN (
+            'approval-required', 'parent-ceiling-blocked', 'step-ceiling-blocked', 'buffer-blocked',
+            'increase-approved', 'increase-refused', 'reservation', 'settlement'
+          )
+        ORDER BY jira_key, run, step_number, occurred_at DESC, event_id DESC`,
+    ),
+    options.pool.query<ProviderPolicyRow>(
+      `SELECT provider, billing_choice, quota_source,
+              five_hour_limit_tokens, five_hour_used_tokens,
+              five_hour_window_started_at, five_hour_reset_at, five_hour_full_until,
+              weekly_limit_tokens, weekly_used_tokens,
+              week_started_at, weekly_reset_at, weekly_full_until,
+              pace_buffer_percent, pace_status, active_pace_decision,
+              pace_decision_actor, pace_decision_reason, pace_decided_at, last_reading_at
+         FROM provider_capacity_policies
+        ORDER BY provider ASC`,
+    ),
+    options.pool.query<ProviderStepRow>(
+      `SELECT step_check_id, jira_key, run, step_number, requested_provider, assigned_provider,
+              billing_choice, estimated_tokens, decision_status, lifecycle_status, started_at
+         FROM provider_capacity_steps
+        WHERE lifecycle_status IN ('running', 'blocked')
+        ORDER BY started_at DESC
+        LIMIT 100`,
+    ),
+    options.pool.query<ProviderNotificationRow>(
+      `SELECT notification_id, provider, event_type, billing_choice, reason, reset_at, fallback_provider, created_at
+         FROM provider_capacity_notifications
+        ORDER BY created_at DESC
+        LIMIT 12`,
+    ),
+  ]);
+
+  const allAccounts = accountRows.rows.map(projectBudgetAccount);
+  const selectedProject = options.project ?? null;
+
+  const runningByProvider = new Map<string, number>();
+  const projectStepsByProvider = new Map<string, number>();
+  for (const step of providerStepRows.rows) {
+    if (step.lifecycle_status === 'running') {
+      runningByProvider.set(step.assigned_provider, (runningByProvider.get(step.assigned_provider) ?? 0) + 1);
+    }
+    const stepProject = extractProjectKeyFromJira(step.jira_key);
+    if (!selectedProject || stepProject === selectedProject) {
+      projectStepsByProvider.set(step.assigned_provider, (projectStepsByProvider.get(step.assigned_provider) ?? 0) + 1);
+    }
+  }
+
+  const providerMap = new Map<string, DashboardProviderQuota>();
+  const providerQuotas: DashboardProviderQuota[] = providerPolicyRows.rows.map((row) => {
+    const fiveHourLimit = num(row.five_hour_limit_tokens);
+    const fiveHourResetDate = new Date(row.five_hour_reset_at);
+    const fiveHourUsed = options.now >= fiveHourResetDate ? 0 : num(row.five_hour_used_tokens);
+    const remainingFiveHour = Math.max(0, fiveHourLimit - fiveHourUsed);
+    const fiveHourFullUntil = row.five_hour_full_until ? iso(row.five_hour_full_until) : null;
+
+    const weeklyLimit = num(row.weekly_limit_tokens);
+    const weekStartedDate = new Date(row.week_started_at);
+    const weeklyResetDate = new Date(row.weekly_reset_at);
+    const weeklyUsed = options.now >= weeklyResetDate ? 0 : num(row.weekly_used_tokens);
+    const reserveTokens = interactiveReserveTokens(weeklyLimit);
+    const agentWeeklyLimit = agentWeeklyLimitTokens(weeklyLimit);
+    const remainingAgentWeekly = Math.max(0, agentWeeklyLimit - weeklyUsed);
+    const elapsed = elapsedWeekShare(weekStartedDate, options.now, weeklyResetDate);
+    const allowedPace = allowedPaceTokens(
+      weeklyLimit,
+      weekStartedDate,
+      options.now,
+      num(row.pace_buffer_percent),
+      weeklyResetDate,
+    );
+    const weeklyFullUntil = row.weekly_full_until ? iso(row.weekly_full_until) : null;
+
+    const fiveHourBlocked = (fiveHourFullUntil !== null && Date.parse(fiveHourFullUntil) > options.now.getTime())
+      || (fiveHourLimit > 0 && remainingFiveHour === 0);
+    const weeklyBlocked = (weeklyFullUntil !== null && Date.parse(weeklyFullUntil) > options.now.getTime())
+      || (agentWeeklyLimit > 0 && remainingAgentWeekly === 0);
+
+    let waitKind: 'none' | 'timed-wait' | 'human-approval' = 'none';
+    let nextResetAt: string | null = null;
+    if (row.pace_status === 'awaiting-decision') {
+      waitKind = 'human-approval';
+    } else if (fiveHourBlocked || weeklyBlocked) {
+      waitKind = 'timed-wait';
+      const candidates = [
+        fiveHourBlocked ? (fiveHourFullUntil ?? iso(fiveHourResetDate)) : null,
+        weeklyBlocked ? (weeklyFullUntil ?? iso(weeklyResetDate)) : null,
+      ].filter((value): value is string => value !== null);
+      candidates.sort();
+      nextResetAt = candidates[0] ?? null;
+    }
+
+    const projected: DashboardProviderQuota = {
+      provider: row.provider,
+      billingChoice: row.billing_choice,
+      quotaSource: row.quota_source,
+      lastReadingAt: row.last_reading_at ? iso(row.last_reading_at) : null,
+      fiveHourLimitTokens: fiveHourLimit,
+      fiveHourUsedTokens: fiveHourUsed,
+      remainingFiveHourTokens: remainingFiveHour,
+      fiveHourResetAt: iso(fiveHourResetDate),
+      fiveHourFullUntil,
+      weeklyLimitTokens: weeklyLimit,
+      weeklyUsedTokens: weeklyUsed,
+      interactiveReserveTokens: reserveTokens,
+      agentWeeklyLimitTokens: agentWeeklyLimit,
+      remainingAgentWeeklyTokens: remainingAgentWeekly,
+      allowedPaceTokens: allowedPace,
+      elapsedWeekShare: elapsed,
+      paceBufferPercent: num(row.pace_buffer_percent),
+      paceStatus: row.pace_status,
+      activePaceDecision: row.active_pace_decision,
+      paceDecisionActor: row.pace_decision_actor,
+      paceDecisionReason: row.pace_decision_reason,
+      paceDecidedAt: row.pace_decided_at ? iso(row.pace_decided_at) : null,
+      weekStartedAt: iso(weekStartedDate),
+      weeklyResetAt: iso(weeklyResetDate),
+      weeklyFullUntil,
+      runningStepsCount: runningByProvider.get(row.provider) ?? 0,
+      projectStepCount: projectStepsByProvider.get(row.provider) ?? 0,
+      waitKind,
+      nextResetAt,
+    };
+    providerMap.set(row.provider, projected);
+    return projected;
+  });
+
+  const allBlockedReservations: DashboardBlockedReservation[] = [];
+
+  for (const row of budgetEventRows.rows) {
+    if (!blockedBudgetEventTypes.has(row.event_type) || !row.jira_key || !row.run) continue;
+    const reasonCode = mapBudgetEventReason(row.event_type);
+    const detail = row.detail ?? {};
+    const taskHref = `/dashboard/tasks/${encodeURIComponent(row.jira_key)}/${row.run}`;
+    allBlockedReservations.push({
+      id: `budget-event-${row.event_id}`,
+      source: 'budget',
+      waitKind: 'human-approval',
+      jiraKey: row.jira_key,
+      run: row.run,
+      projectKey: extractProjectKeyFromJira(row.jira_key),
+      stepNumber: row.step_number,
+      step: typeof detail.step === 'string' ? detail.step : null,
+      accountId: row.account_id,
+      provider: typeof detail.provider === 'string' ? detail.provider : null,
+      billingMode: typeof detail.billingMode === 'string' ? detail.billingMode : null,
+      reasonCode,
+      summary: summarizeBudgetBlock(row, reasonCode),
+      requestedMicros: optionalNum(row.amount_micros),
+      requiredIncreaseMicros: optionalNum(detail.requiredIncreaseMicros),
+      committedMicros: optionalNum(detail.committedMicros),
+      ceilingMicros: optionalNum(detail.ceilingMicros),
+      estimatedTokens: null,
+      retryAfter: null,
+      occurredAt: iso(row.occurred_at),
+      taskHref,
+      pendingDecisionHref: taskHref,
+      pendingDecisionLabel: 'Open pending decision',
+    });
+  }
+
+  for (const step of providerStepRows.rows) {
+    if (step.lifecycle_status !== 'blocked') continue;
+    const provider = providerMap.get(step.assigned_provider) ?? providerMap.get(step.requested_provider) ?? null;
+    const taskHref = `/dashboard/tasks/${encodeURIComponent(step.jira_key)}/${step.run}`;
+    const isPaceApproval = step.decision_status === 'paused-for-pace-decision';
+    let reasonCode: DashboardBlockedReservationReason = 'five-hour-window-full';
+    let summary = `${step.assigned_provider} window is full. Waiting automatically until reset — no human approval needed.`;
+    let retryAfter: string | null = provider?.nextResetAt ?? provider?.fiveHourResetAt ?? null;
+
+    if (isPaceApproval) {
+      reasonCode = 'weekly-pace-exceeded';
+      summary = `${step.assigned_provider} exceeded elapsed-week pace. Choose a weekly pace decision to resume or redirect new steps.`;
+      retryAfter = null;
+    } else if (step.decision_status === 'postponed-low-priority') {
+      reasonCode = 'postponed-low-priority';
+      summary = `Low-priority step deferred until ${step.assigned_provider} weekly reset per active pace decision.`;
+      retryAfter = provider?.weeklyResetAt ?? null;
+    } else if (step.decision_status === 'stopped-by-pace-decision') {
+      reasonCode = 'stopped-by-pace-decision';
+      summary = `New steps on ${step.assigned_provider} are paused until weekly reset per active pace decision.`;
+      retryAfter = provider?.weeklyResetAt ?? null;
+    } else if (provider && provider.agentWeeklyLimitTokens > 0 && provider.remainingAgentWeeklyTokens === 0) {
+      reasonCode = 'interactive-reserve-reached';
+      summary = `${step.assigned_provider} reached the 20% interactive weekly reserve. Work waits automatically until weekly reset.`;
+      retryAfter = provider.weeklyFullUntil ?? provider.weeklyResetAt;
+    }
+
+    allBlockedReservations.push({
+      id: `cap-step-${step.step_check_id}`,
+      source: 'provider-capacity',
+      waitKind: isPaceApproval ? 'human-approval' : 'timed-wait',
+      jiraKey: step.jira_key,
+      run: step.run,
+      projectKey: extractProjectKeyFromJira(step.jira_key),
+      stepNumber: step.step_number,
+      step: null,
+      accountId: null,
+      provider: step.assigned_provider,
+      billingMode: step.billing_choice,
+      reasonCode,
+      summary,
+      requestedMicros: null,
+      requiredIncreaseMicros: null,
+      committedMicros: null,
+      ceilingMicros: null,
+      estimatedTokens: num(step.estimated_tokens),
+      retryAfter,
+      occurredAt: iso(step.started_at),
+      taskHref,
+      pendingDecisionHref: isPaceApproval ? `#pace-decision-${step.assigned_provider}` : null,
+      pendingDecisionLabel: isPaceApproval ? 'Open pace decision' : null,
+    });
+  }
+
+  allBlockedReservations.sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt));
+
+  const allPendingDecisions: DashboardBudgetPendingDecision[] = [];
+  for (const block of allBlockedReservations) {
+    if (block.source !== 'budget') continue;
+    allPendingDecisions.push({
+      id: `budget-approval:${block.jiraKey}:${block.run}:${block.stepNumber ?? 0}`,
+      kind: 'budget-approval',
+      title: `Budget approval for ${block.jiraKey}`,
+      projectKey: block.projectKey,
+      jiraKey: block.jiraKey,
+      run: block.run,
+      provider: block.provider,
+      reason: block.summary,
+      requestedAt: block.occurredAt,
+      waitingMs: Math.max(0, options.now.getTime() - Date.parse(block.occurredAt)),
+      href: block.taskHref,
+      actionLabel: 'Open pending decision',
+    });
+  }
+  for (const provider of providerQuotas) {
+    if (provider.paceStatus !== 'awaiting-decision') continue;
+    const notif = notificationRows.rows.find(
+      (item) => item.provider === provider.provider && item.event_type === 'weekly-pace-exceeded',
+    );
+    const requestedAt = notif ? iso(notif.created_at) : options.now.toISOString();
+    allPendingDecisions.push({
+      id: `pace-decision:${provider.provider}`,
+      kind: 'pace-decision',
+      title: `Weekly pace decision for ${provider.provider}`,
+      projectKey: null,
+      jiraKey: null,
+      run: null,
+      provider: provider.provider,
+      reason: notif?.reason ?? `Weekly usage exceeded elapsed-week pace allowance on ${provider.provider}.`,
+      requestedAt,
+      waitingMs: Math.max(0, options.now.getTime() - Date.parse(requestedAt)),
+      href: `#pace-decision-${provider.provider}`,
+      actionLabel: 'Decide weekly pace',
+    });
+  }
+  for (const item of options.queueItems) {
+    allPendingDecisions.push({
+      id: `task-gate:${item.jiraKey}:${item.run}:${item.kind}`,
+      kind: 'task-gate',
+      title: `${item.title} (${item.jiraKey})`,
+      projectKey: item.projectKey,
+      jiraKey: item.jiraKey,
+      run: item.run,
+      provider: null,
+      reason: item.reason,
+      requestedAt: item.requestedAt,
+      waitingMs: item.waitingMs,
+      href: `/dashboard/tasks/${encodeURIComponent(item.jiraKey)}/${item.run}`,
+      actionLabel: 'Open pending decision',
+    });
+  }
+  allPendingDecisions.sort((a, b) => Date.parse(a.requestedAt) - Date.parse(b.requestedAt));
+
+  const projects = [...new Set([
+    ...projectRows.rows.map((row) => row.project_key),
+    ...allAccounts.map((account) => account.projectKey).filter((key): key is string => Boolean(key)),
+    ...dailySpendRows.rows.map((row) => row.project_key).filter(Boolean),
+    ...allBlockedReservations.map((item) => item.projectKey),
+    ...options.queueItems.map((item) => item.projectKey),
+  ])].sort();
+
+  const filteredAccounts = selectedProject
+    ? allAccounts.filter((item) => item.scope === 'global' || item.projectKey === selectedProject)
+    : allAccounts;
+  const filteredBlocked = selectedProject
+    ? allBlockedReservations.filter((item) => item.projectKey === selectedProject)
+    : allBlockedReservations;
+  const filteredDecisions = selectedProject
+    ? allPendingDecisions.filter((item) => item.projectKey === null || item.projectKey === selectedProject)
+    : allPendingDecisions;
+
+  const filteredDaily = selectedProject
+    ? dailySpendRows.rows.filter((row) => row.project_key === selectedProject)
+    : dailySpendRows.rows;
+  let dailySubscriptionMicros = 0;
+  let dailyApiMicros = 0;
+  for (const row of filteredDaily) {
+    if (row.billing_mode === 'api') dailyApiMicros += num(row.total_micros);
+    else dailySubscriptionMicros += num(row.total_micros);
+  }
+  const dailySpendMicros = dailySubscriptionMicros + dailyApiMicros;
+
+  const globalAccount = filteredAccounts.find((item) => item.scope === 'global') ?? null;
+  const projectAccounts = filteredAccounts.filter((item) => item.scope === 'project');
+  const monthlySpendMicros = selectedProject
+    ? projectAccounts.reduce((sum, item) => sum + item.spentMicros, 0)
+    : (globalAccount?.spentMicros ?? projectAccounts.reduce((sum, item) => sum + item.spentMicros, 0));
+  const monthlySubscriptionMicros = selectedProject
+    ? projectAccounts.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0)
+    : (globalAccount?.subscriptionSpentMicros ?? projectAccounts.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0));
+  const monthlyApiMicros = selectedProject
+    ? projectAccounts.reduce((sum, item) => sum + item.apiSpentMicros, 0)
+    : (globalAccount?.apiSpentMicros ?? projectAccounts.reduce((sum, item) => sum + item.apiSpentMicros, 0));
+  const activeReservedMicros = selectedProject
+    ? projectAccounts.reduce((sum, item) => sum + item.reservedMicros, 0)
+    : (globalAccount?.reservedMicros ?? projectAccounts.reduce((sum, item) => sum + item.reservedMicros, 0));
+  const remainingProjectMicros = projectAccounts.length > 0
+    ? projectAccounts.reduce((sum, item) => sum + item.remainingMicros, 0)
+    : null;
+  const remainingGlobalMicros = globalAccount ? globalAccount.remainingMicros : null;
+  const newTasksAllowed = (globalAccount?.newTasksAllowed ?? true)
+    && projectAccounts.every((item) => item.newTasksAllowed);
+
+  const recentNotifications: DashboardCapacityNotification[] = notificationRows.rows.map((row) => ({
+    notificationId: row.notification_id,
+    provider: row.provider,
+    eventType: row.event_type,
+    billingChoice: row.billing_choice,
+    reason: row.reason,
+    resetAt: row.reset_at ? iso(row.reset_at) : null,
+    fallbackProvider: row.fallback_provider,
+    createdAt: iso(row.created_at),
+  }));
+
+  return {
+    generatedAt: options.now.toISOString(),
+    staleThresholdMs: BUDGETS_STALE_THRESHOLD_MS,
+    periodMonth,
+    dayUtc,
+    selectedProject,
+    projects,
+    spendSummary: {
+      dailySpendMicros,
+      dailySubscriptionMicros,
+      dailyApiMicros,
+      monthlySpendMicros,
+      monthlySubscriptionMicros,
+      monthlyApiMicros,
+      activeReservedMicros,
+      remainingProjectMicros,
+      remainingGlobalMicros,
+      newTasksAllowed,
+    },
+    budgetAccounts: filteredAccounts,
+    providerQuotas,
+    blockedReservations: filteredBlocked,
+    pendingDecisions: filteredDecisions,
+    recentNotifications,
+  };
+}

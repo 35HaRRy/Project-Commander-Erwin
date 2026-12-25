@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
 import type { TaskStatus } from './dashboard-baseline';
+import { readDashboardBudgets } from './dashboard-budgets-api';
 import {
   buildProjectSummaries,
   computeDeliveryRates,
@@ -21,6 +22,8 @@ import { pgIndependentReviewStore } from './independent-review-store';
 import { pgTaskPlanStore } from './planner-store';
 import type { PrApprovalRoundRecord } from './pr-approval';
 import { pgPrApprovalStore } from './pr-approval-store';
+import { ProviderCapacityInputError, weeklyPaceDecisions, type WeeklyPaceDecision } from './provider-capacity';
+import { pgProviderCapacityStore } from './provider-capacity-store';
 import type { StuckWorkStore } from './stuck-work-monitor';
 import { pgStuckWorkStore } from './stuck-work-store';
 import { buildRunReport, type RunEvidenceInput } from './task-pr-report';
@@ -587,6 +590,68 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       now: now(),
       project: request.query.project,
     });
+  });
+
+  app.get<{ Querystring: { project?: string } }>('/api/dashboard/budgets', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { project: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{0,39}$' } },
+      },
+    },
+  }, async (request, reply) => {
+    if (!validDashboardBrowserSource(request)) {
+      return reply.code(403).send({ message: 'Dashboard data must be read from the local dashboard origin' });
+    }
+    const currentNow = now();
+    const queue = await readDashboardQueue(options.pool, currentNow);
+    return readDashboardBudgets({
+      pool: options.pool,
+      now: currentNow,
+      project: request.query.project,
+      queueItems: queue.items,
+    });
+  });
+
+  app.post<{
+    Body: { provider: string; decision: WeeklyPaceDecision; actor: string; reason?: string };
+  }>('/api/dashboard/budgets/pace-decision', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['provider', 'decision', 'actor'],
+        additionalProperties: false,
+        properties: {
+          provider: { type: 'string', minLength: 1, maxLength: 100, pattern: '^[a-z0-9][a-z0-9:_-]*$' },
+          decision: { type: 'string', enum: [...weeklyPaceDecisions] },
+          actor: { type: 'string', minLength: 1, maxLength: 200, pattern: '\\S' },
+          reason: { type: 'string', maxLength: 500 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    if (options.decisionToken && !tokenMatches(request.headers['x-dashboard-token'], options.decisionToken)) {
+      return reply.code(403).send({ message: 'The dashboard credential is missing or incorrect' });
+    }
+    if (!validDashboardBrowserSource(request)) {
+      return reply.code(403).send({ message: 'Dashboard decisions must come from the local dashboard origin' });
+    }
+    try {
+      const result = await pgProviderCapacityStore(options.pool).recordPaceDecision({
+        provider: request.body.provider,
+        decision: request.body.decision,
+        actor: request.body.actor.trim(),
+        ...(request.body.reason?.trim() ? { reason: request.body.reason.trim() } : {}),
+        now: now().toISOString(),
+      });
+      return reply.code(200).send(result);
+    } catch (error) {
+      if (error instanceof ProviderCapacityInputError) {
+        return reply.code(400).send({ message: error.message });
+      }
+      throw error;
+    }
   });
 
   app.get<{ Params: { jiraKey: string; run: string } }>('/api/dashboard/tasks/:jiraKey/:run', {

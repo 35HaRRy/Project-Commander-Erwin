@@ -72,6 +72,7 @@ export function ProjectHealthPage({
   const fixture = query.get('fixture');
   const [state, setState] = useState<LoadState<DashboardProjectHealth>>(() => loadingState());
   const [reloadIndex, setReloadIndex] = useState(0);
+  const [clockMs, setClockMs] = useState(() => Date.now());
 
   useEffect(() => {
     let cancelled = false;
@@ -103,8 +104,22 @@ export function ProjectHealthPage({
   };
 
   const data = state.data;
+
+  useEffect(() => {
+    if (fixture || !data) return;
+    const generatedMs = Date.parse(data.generatedAt);
+    if (!Number.isFinite(generatedMs)) return;
+    const remainingMs = generatedMs + data.staleThresholdMs - Date.now();
+    if (remainingMs <= 0) {
+      setClockMs(Date.now());
+      return;
+    }
+    const timer = window.setTimeout(() => setClockMs(Date.now()), remainingMs);
+    return () => window.clearTimeout(timer);
+  }, [fixture, data]);
+
   const projects = [...new Set([...(data?.projects ?? []), ...(project ? [project] : [])])].sort();
-  const referenceNowMs = fixture ? Date.parse(fixtureNow) : Date.now();
+  const referenceNowMs = fixture ? Date.parse(fixtureNow) : Math.max(clockMs, Date.now());
   const stale = data
     ? fixture === 'stale' || isHealthSnapshotStale(data.generatedAt, referenceNowMs, data.staleThresholdMs)
     : false;

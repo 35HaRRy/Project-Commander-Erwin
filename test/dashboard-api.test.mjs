@@ -115,6 +115,8 @@ function poolWith({
   budgetAccounts = [],
   dailySpendRows = [],
   budgetEvents = [],
+  openBudgetDecisions = [],
+  approvedTaskIncreases = [],
   providerPolicies = [],
   providerSteps = [],
   providerNotifications = [],
@@ -129,6 +131,14 @@ function poolWith({
       if (text.includes('FROM task_scheduler_tasks')) return { rows: queuedTasks };
       if (text.includes('FROM task_plans tp')) return { rows: plans };
       if (text.includes('FROM pr_approval_runs') && text.includes("status = 'awaiting-decision'")) return { rows: approvals };
+      if (text.includes('FROM human_decision_requests')) {
+        if (values.length >= 2) {
+          return {
+            rows: openBudgetDecisions.filter((row) => row.jira_key === values[0] && Number(row.run) === Number(values[1])),
+          };
+        }
+        return { rows: openBudgetDecisions };
+      }
       if (text.includes('FROM lead_events_with_archive')) return { rows: timeline };
       if (text.includes('FROM run_pinned_versions')) return { rows: [] };
       if (text.includes('FROM task_plans') && text.includes('WHERE jira_key = $1 AND run = $2')) return { rows: planDetail ? [planDetail] : [] };
@@ -138,6 +148,7 @@ function poolWith({
       if (text.includes('FROM independent_review_runs')) return { rows: review ? [review] : [] };
       if (text.includes('FROM pr_approval_runs') && text.includes('WHERE jira_key = $1 AND run = $2')) return { rows: approvalDetail ? [approvalDetail] : [] };
       if (text.includes('FROM budget_accounts')) return { rows: budgetAccounts };
+      if (text.includes('FROM task_budget_decisions')) return { rows: approvedTaskIncreases };
       if (text.includes('FROM step_budget_reservations')) return { rows: dailySpendRows };
       if (text.includes('FROM budget_events')) return { rows: budgetEvents };
       if (text.includes('FROM provider_capacity_policies')) return { rows: providerPolicies };
@@ -894,6 +905,17 @@ test('budgets endpoint aggregates daily/monthly spend, measured vs estimated pro
         occurred_at: new Date('2026-12-16T11:20:00.000Z'),
       },
     ],
+    openBudgetDecisions: [
+      {
+        jira_key: 'ALPHA-108',
+        run: 1,
+        execution_id: '6f341c33-ff90-4ece-9382-d3efb39d4f49',
+        gate: 'task-budget',
+        revision: '5-2000000-15000000',
+        decision_round: 1,
+        requested_at: new Date('2026-12-16T11:20:00.000Z'),
+      },
+    ],
     providerPolicies: [
       {
         provider: 'claude-code',
@@ -1123,4 +1145,65 @@ test('pace decision endpoint rejects expired weekly pace decisions with 409 afte
   });
   assert.equal(postRes.statusCode, 409);
   assert.match(postRes.json().message, /no longer pending/i);
+});
+
+test('task detail surfaces open task-budget approvals and budgets omits failed parent/step ceiling blocks from pending decisions', async () => {
+  const pool = poolWith({
+    budgetEvents: [
+      {
+        event_id: 80,
+        account_id: 'task:ALPHA-108',
+        jira_key: 'ALPHA-108',
+        run: 1,
+        step_number: 5,
+        event_type: 'approval-required',
+        amount_micros: '3000000',
+        detail: { requiredIncreaseMicros: 2_000_000, committedMicros: 15_000_000, ceilingMicros: 15_000_000 },
+        occurred_at: new Date('2026-12-16T11:40:00.000Z'),
+      },
+      {
+        event_id: 81,
+        account_id: 'task:ALPHA-109',
+        jira_key: 'ALPHA-109',
+        run: 1,
+        step_number: 4,
+        event_type: 'parent-ceiling-blocked',
+        amount_micros: '5000000',
+        detail: { committedMicros: 120_000_000, ceilingMicros: 120_000_000 },
+        occurred_at: new Date('2026-12-16T11:45:00.000Z'),
+      },
+    ],
+    openBudgetDecisions: [
+      {
+        jira_key: 'ALPHA-108',
+        run: 1,
+        execution_id: '6f341c33-ff90-4ece-9382-d3efb39d4f49',
+        gate: 'task-budget',
+        revision: '5-2000000-15000000',
+        decision_round: 1,
+        requested_at: new Date('2026-12-16T11:40:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+
+  // Budgets endpoint only lists ALPHA-108 as a pending decision, not failed ALPHA-109 parent-ceiling-blocked
+  const budgetsRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(budgetsRes.statusCode, 200);
+  const budgetsBody = budgetsRes.json();
+  const alpha108Block = budgetsBody.blockedReservations.find((b) => b.jiraKey === 'ALPHA-108');
+  const alpha109Block = budgetsBody.blockedReservations.find((b) => b.jiraKey === 'ALPHA-109');
+  assert.equal(alpha108Block.pendingDecisionHref, '/dashboard/tasks/ALPHA-108/1');
+  assert.equal(alpha109Block.pendingDecisionHref, null);
+  assert.equal(budgetsBody.pendingDecisions.filter((d) => d.kind === 'budget-approval').length, 1);
+  assert.equal(budgetsBody.pendingDecisions[0].jiraKey, 'ALPHA-108');
+
+  // Task detail returns the pending task-budget decision so DecisionPanel can approve or reject it
+  const detailRes = await app.inject({ method: 'GET', url: '/api/dashboard/tasks/ALPHA-108/1' });
+  assert.equal(detailRes.statusCode, 200);
+  const detailBody = detailRes.json();
+  assert.equal(detailBody.status, 'Awaiting Human');
+  assert.equal(detailBody.pendingDecision.kind, 'budget');
+  assert.equal(detailBody.pendingDecision.gate, 'task-budget');
+  assert.deepEqual(detailBody.pendingDecision.actions, ['approve', 'reject']);
 });

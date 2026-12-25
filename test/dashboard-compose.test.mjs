@@ -444,6 +444,7 @@ test('budgets and provider quotas screen renders real Fastify spend, measured vs
       DELETE FROM provider_capacity_steps WHERE step_check_id = ${sqlLiteral(stepCheckId)};
       DELETE FROM provider_capacity_notifications WHERE provider IN (${sqlLiteral(measuredProvider)}, ${sqlLiteral(estimatedProvider)});
       DELETE FROM provider_capacity_policies WHERE provider IN (${sqlLiteral(measuredProvider)}, ${sqlLiteral(estimatedProvider)});
+      DELETE FROM human_decision_requests WHERE jira_key = ${sqlLiteral(taskJiraKey)};
       DELETE FROM budget_events WHERE account_id = ${sqlLiteral(taskAccountId)};
       DELETE FROM step_budget_reservations WHERE reservation_id = ${sqlLiteral(reservationId)};
       DELETE FROM budget_accounts WHERE account_id IN (${sqlLiteral(taskAccountId)}, ${sqlLiteral(projectAccountId)}, ${sqlLiteral(globalAccountId)});
@@ -473,6 +474,12 @@ test('budgets and provider quotas screen renders real Fastify spend, measured vs
     ) VALUES (
       ${sqlLiteral(taskAccountId)}, ${sqlLiteral(taskJiraKey)}, 1, 4, 'approval-required', 2500000,
       '{"step":"implement","provider":"claude-code","billingMode":"subscription","requiredIncreaseMicros":2500000,"committedMicros":10000000,"ceilingMicros":10000000}'::jsonb
+    );
+
+    INSERT INTO human_decision_requests (
+      jira_key, run, execution_id, gate, revision, decision_round
+    ) VALUES (
+      ${sqlLiteral(taskJiraKey)}, 1, '6f341c33-ff90-4ece-9382-d3efb39d4f49', 'task-budget', '4-2500000-10000000', 1
     );
 
     INSERT INTO provider_capacity_policies (

@@ -32,13 +32,13 @@ import { pgTriageStore } from './triage-store';
 import { pgVerificationStore } from './verification-store';
 
 export interface DashboardQueueItem {
-  kind: 'plan' | 'pr';
+  kind: 'plan' | 'pr' | 'budget';
   jiraKey: string;
   run: number;
   projectKey: string;
   workflowId: string;
   executionId: string;
-  gate: 'plan-approval' | 'pr-approval';
+  gate: 'plan-approval' | 'pr-approval' | 'task-budget';
   revision: string;
   decisionRound: number;
   reason: string;
@@ -217,6 +217,75 @@ async function readDashboardQueue(pool: Pool, now: Date): Promise<DashboardQueue
     generatedAt: now.toISOString(),
     projects: [...new Set(items.map((item) => item.projectKey))].sort(),
     items,
+  };
+}
+
+interface TaskBudgetDecisionRequestRow {
+  jira_key: string;
+  run: number;
+  execution_id: string;
+  gate: string;
+  revision: string;
+  decision_round: number;
+  requested_at: Date | string;
+}
+
+async function readPendingTaskBudgetDecision(
+  pool: Pool,
+  key: { jiraKey: string; run: number },
+  now: Date,
+): Promise<DashboardQueueItem | null> {
+  const result = await pool.query<TaskBudgetDecisionRequestRow>(
+    `SELECT hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate, hdr.revision, hdr.decision_round, hdr.requested_at
+       FROM human_decision_requests hdr
+      WHERE hdr.jira_key = $1
+        AND hdr.run = $2
+        AND hdr.gate = 'task-budget'
+        AND NOT EXISTS (
+          SELECT 1
+            FROM human_decisions hd
+           WHERE hd.execution_id = hdr.execution_id
+             AND hd.gate = hdr.gate
+             AND hd.revision = hdr.revision
+             AND hd.decision_round = hdr.decision_round
+        )
+        AND NOT EXISTS (
+          SELECT 1
+            FROM lead_events_with_archive terminal
+           WHERE terminal.jira_key = hdr.jira_key
+             AND terminal.run = hdr.run
+             AND terminal.execution_id = hdr.execution_id
+             AND terminal.outcome IN ('failed', 'rejected', 'cancelled', 'succeeded')
+             AND terminal.occurred_at >= hdr.requested_at
+        )
+      ORDER BY hdr.requested_at DESC
+      LIMIT 1`,
+    [key.jiraKey, key.run],
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  const requestedAt = new Date(row.requested_at).toISOString();
+  const parts = row.revision.split('-');
+  const increaseMicros = parts.length >= 2 ? Number(parts[1]) : Number.NaN;
+  const increaseText = Number.isFinite(increaseMicros) && increaseMicros > 0
+    ? ` (+$${(increaseMicros / 1_000_000).toFixed(2)})`
+    : '';
+  return {
+    kind: 'budget',
+    jiraKey: row.jira_key,
+    run: Number(row.run),
+    projectKey: projectKey(row.jira_key),
+    workflowId: `lead/${row.jira_key}/${row.run}`,
+    executionId: row.execution_id,
+    gate: 'task-budget',
+    revision: row.revision,
+    decisionRound: Number(row.decision_round),
+    reason: `Task budget limit reached; approve the requested increase${increaseText} or refuse it.`,
+    evidenceUrl: `/dashboard/budgets?project=${encodeURIComponent(projectKey(row.jira_key))}`,
+    requestedAt,
+    waitingMs: Math.max(0, now.getTime() - Date.parse(requestedAt)),
+    actions: ['approve', 'reject'],
+    title: `Task budget increase approval${increaseText}`,
   };
 }
 
@@ -679,7 +748,8 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       return reply.code(400).send({ message: 'Run number exceeds the supported integer range' });
     }
     const key = { jiraKey: request.params.jiraKey, run: runNumber };
-    const [timeline, plan, triage, implementation, verification, independentReview, prApproval, queue] = await Promise.all([
+    const currentNow = now();
+    const [timeline, plan, triage, implementation, verification, independentReview, prApproval, queue, pendingBudget] = await Promise.all([
       readTimeline(options.pool, key),
       pgTaskPlanStore(options.pool).readPlan(key),
       pgTriageStore(options.pool).readRunTriage(key),
@@ -687,12 +757,15 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       pgVerificationStore(options.pool).read(key),
       pgIndependentReviewStore(options.pool).read(key),
       pgPrApprovalStore(options.pool).read(key),
-      readDashboardQueue(options.pool, now()),
+      readDashboardQueue(options.pool, currentNow),
+      readPendingTaskBudgetDecision(options.pool, key, currentNow),
     ]);
-    if (!timeline.length && !plan && !prApproval) {
+    if (!timeline.length && !plan && !prApproval && !pendingBudget) {
       return reply.code(404).send({ message: 'No dashboard Task detail found for this Run' });
     }
-    const pendingDecision = queue.items.find((item) => item.jiraKey === key.jiraKey && item.run === key.run) ?? null;
+    const pendingDecision = queue.items.find((item) => item.jiraKey === key.jiraKey && item.run === key.run)
+      ?? pendingBudget
+      ?? null;
     const baseStatus = latestTimelineStatus(timeline);
     const terminalBase = ['Done', 'Cancelled', 'Failed'].includes(baseStatus.status);
     const blocked = verification?.status === 'blocked' || independentReview?.status === 'blocked';
@@ -701,7 +774,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       : blocked ? 'Blocked'
       : waiting ? 'Waiting'
       : baseStatus.status;
-    const firstIdentity = plan ?? prApproval ?? timeline[0];
+    const firstIdentity = plan ?? prApproval ?? timeline[0] ?? pendingBudget;
     return {
       jiraKey: key.jiraKey,
       run: key.run,
@@ -709,8 +782,14 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       workflowId: firstIdentity && 'workflowId' in firstIdentity ? firstIdentity.workflowId : null,
       executionId: firstIdentity && 'executionId' in firstIdentity ? firstIdentity.executionId : null,
       status: pendingDecision ? 'Awaiting Human' : lifecycleStatus,
-      currentStep: pendingDecision?.kind === 'pr' ? 'human-approval' : pendingDecision?.kind === 'plan' ? 'plan' : baseStatus.currentStep,
-      generatedAt: now().toISOString(),
+      currentStep: pendingDecision?.kind === 'pr'
+        ? 'human-approval'
+        : pendingDecision?.kind === 'plan'
+          ? 'plan'
+          : pendingDecision?.kind === 'budget'
+            ? (baseStatus.currentStep ?? 'budget-approval')
+            : baseStatus.currentStep,
+      generatedAt: currentNow.toISOString(),
       pendingDecision,
       timeline,
       plan,

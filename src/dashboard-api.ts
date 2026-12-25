@@ -232,6 +232,17 @@ function latestTimelineStatus(
   return { status: 'In Progress', currentStep: terminal.step };
 }
 
+function unansweredHumanDecision(evidence: RunEvidenceInput): { gate: string } | null {
+  if (!evidence.humanDecisionRequests.length) return null;
+  const answered = new Set(
+    evidence.humanDecisions.map((decision) => `${decision.gate}:${decision.revision}:${decision.decisionRound}`),
+  );
+  const open = [...evidence.humanDecisionRequests]
+    .reverse()
+    .find((request) => !answered.has(`${request.gate}:${request.revision}:${request.decisionRound}`));
+  return open ? { gate: open.gate } : null;
+}
+
 function resolveCanonicalRunStatus(
   evidence: RunEvidenceInput,
   pendingDecision: DashboardQueueItem | null,
@@ -244,6 +255,15 @@ function resolveCanonicalRunStatus(
     };
   }
   const doneOrCancelled = baseStatus.status === 'Done' || baseStatus.status === 'Cancelled';
+  const openHumanRequest = !doneOrCancelled && baseStatus.status !== 'Failed'
+    ? unansweredHumanDecision(evidence)
+    : null;
+  if (openHumanRequest) {
+    return {
+      status: 'Awaiting Human',
+      currentStep: baseStatus.currentStep ?? openHumanRequest.gate,
+    };
+  }
   const blocked = evidence.verification?.status === 'blocked' || evidence.independentReview?.status === 'blocked';
   const waiting = !blocked && verificationIsWaiting(evidence.verification);
   const status: TaskStatus = doneOrCancelled

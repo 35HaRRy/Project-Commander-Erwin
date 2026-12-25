@@ -657,3 +657,47 @@ test('health endpoint classifies blocked verification/review Runs as Blocked in 
   assert.equal(body.taskCounts.byStatus.Failed, 0);
   assert.equal(body.taskCounts.activeWip, 1);
 });
+
+test('health endpoint classifies unanswered clarity-gate requests as Awaiting Human', async () => {
+  const { inMemoryTaskPrReportStore } = await import('../dist/task-pr-report-store.js');
+  const reportStore = inMemoryTaskPrReportStore([
+    {
+      jiraKey: 'ALPHA-202',
+      run: 1,
+      workflowId: 'lead/ALPHA-202/1',
+      executionId: '9f341c33-ff90-4ece-9382-d3efb39d4f49',
+      leadEvents: [
+        { jiraKey: 'ALPHA-202', run: 1, workflowId: 'lead/ALPHA-202/1', executionId: '9f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 3, step: 'clarity-gate', outcome: 'started', occurredAt: '2026-12-16T11:00:00.000Z', durationMs: null, detail: 'waiting for clarification' },
+      ],
+      triageDecisions: [],
+      budgetReservations: [],
+      routingSessions: [],
+      routingInterventions: [],
+      implementation: null,
+      verification: null,
+      independentReview: null,
+      prApproval: null,
+      humanDecisionRequests: [
+        { gate: 'clarity-gate', revision: 'rev-1', decisionRound: 1, requestedAt: '2026-12-16T11:00:00.000Z' },
+      ],
+      humanDecisions: [],
+      budgetDecisions: [],
+      postMerge: null,
+      cancellation: null,
+      memoryProposals: [],
+      skillInvocations: [],
+    },
+  ]);
+
+  const app = await dashboardApp({
+    pool: poolWith(),
+    reportStore,
+    stuckWorkStore: { async listActive() { return []; } },
+  });
+
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/health' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.equal(body.taskCounts.byStatus['Awaiting Human'], 1);
+  assert.equal(body.taskCounts.byStatus['In Progress'], 0);
+});

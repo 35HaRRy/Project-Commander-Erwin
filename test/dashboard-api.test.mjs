@@ -1237,6 +1237,28 @@ test('budgets hides retried blocked steps, reports zero remaining on full provid
         pace_decided_at: null,
         last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
       },
+      {
+        provider: 'codex',
+        billing_choice: 'subscription',
+        quota_source: 'token-estimate',
+        five_hour_limit_tokens: '500000',
+        five_hour_used_tokens: '200000',
+        five_hour_window_started_at: new Date('2026-12-16T09:00:00.000Z'),
+        five_hour_reset_at: new Date('2026-12-16T14:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '750000',
+        week_started_at: new Date('2026-12-12T06:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-19T06:00:00.000Z'),
+        weekly_full_until: null,
+        pace_buffer_percent: 5,
+        pace_status: 'within-pace',
+        active_pace_decision: null,
+        pace_decision_actor: null,
+        pace_decision_reason: null,
+        pace_decided_at: null,
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+      },
     ],
     providerSteps: [
       // Earlier blocked attempt for ALPHA-201 step 3, superseded by a completed retry
@@ -1266,14 +1288,14 @@ test('budgets hides retried blocked steps, reports zero remaining on full provid
         lifecycle_status: 'completed',
         started_at: new Date('2026-12-16T11:10:00.000Z'),
       },
-      // Step that crosses agentWeeklyLimitTokens (800k) with 750k used + 80k estimated = 830k
+      // Step that crosses agentWeeklyLimitTokens (800k) with 750k used + 80k estimated = 830k while 5h has room
       {
         step_check_id: 'cap-weekly-reserve',
         jira_key: 'ALPHA-202',
         run: 1,
         step_number: 4,
-        requested_provider: 'claude-code',
-        assigned_provider: 'claude-code',
+        requested_provider: 'codex',
+        assigned_provider: 'codex',
         billing_choice: 'subscription',
         estimated_tokens: '80000',
         decision_status: 'wait',
@@ -1441,4 +1463,94 @@ test('budgets project filter retains shared differently-named project and global
     opsBody.budgetAccounts.map((a) => a.accountId),
     ['global:shared-platform', 'project:platform-pool', 'task:OPS-12'],
   );
+});
+
+test('budgets prefers five-hour retry time when both five-hour and weekly reserve are crossed and hides expired pace waits', async () => {
+  const pool = poolWith({
+    providerPolicies: [
+      {
+        provider: 'codex',
+        billing_choice: 'subscription',
+        quota_source: 'token-estimate',
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+        five_hour_limit_tokens: '100000',
+        five_hour_used_tokens: '90000',
+        five_hour_reset_at: new Date('2026-12-16T15:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '795000',
+        week_started_at: new Date('2026-12-13T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-20T00:00:00.000Z'),
+        weekly_full_until: null,
+        interactive_reserve_percent: 20,
+        pace_buffer_percent: 10,
+        pace_status: 'within-pace',
+        active_pace_decision: null,
+        pace_decided_by: null,
+        pace_decided_at: null,
+      },
+      {
+        provider: 'claude-code',
+        billing_choice: 'subscription',
+        quota_source: 'provider-reading',
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+        five_hour_limit_tokens: '100000',
+        five_hour_used_tokens: '10000',
+        five_hour_reset_at: new Date('2026-12-16T15:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '100000',
+        week_started_at: new Date('2026-12-08T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-15T00:00:00.000Z'),
+        weekly_full_until: null,
+        interactive_reserve_percent: 20,
+        pace_buffer_percent: 10,
+        pace_status: 'awaiting-decision',
+        active_pace_decision: null,
+        pace_decided_by: null,
+        pace_decided_at: null,
+      },
+    ],
+    providerSteps: [
+      {
+        step_check_id: 201,
+        jira_key: 'BETA-50',
+        run: 1,
+        step_number: 2,
+        requested_provider: 'codex',
+        assigned_provider: 'codex',
+        billing_choice: 'subscription',
+        estimated_tokens: '20000',
+        decision_status: 'limit-blocked',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:50:00.000Z'),
+      },
+      {
+        step_check_id: 202,
+        jira_key: 'ALPHA-99',
+        run: 1,
+        step_number: 1,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '5000',
+        decision_status: 'paused-for-pace-decision',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-14T20:00:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+
+  // Five-hour limit takes precedence over weekly reserve (matches evaluateProviderCapacity)
+  const beta50 = body.blockedReservations.find((b) => b.jiraKey === 'BETA-50');
+  assert.ok(beta50);
+  assert.equal(beta50.reasonCode, 'five-hour-window-full');
+  assert.equal(beta50.retryAfter, '2026-12-16T15:00:00.000Z');
+
+  // Expired pace wait after weekly_reset_at is omitted instead of linking to a hidden form
+  assert.equal(body.blockedReservations.find((b) => b.jiraKey === 'ALPHA-99'), undefined);
 });

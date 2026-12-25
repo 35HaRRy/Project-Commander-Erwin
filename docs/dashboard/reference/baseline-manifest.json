@@ -142,7 +142,7 @@
       "route": "settings/agents?fixture=settings",
       "width": 1440,
       "height": 1000,
-      "sha256": "995432b6c14815cd7a16cb32ac85d453a25ba6658c2b0e65d789181017968d69"
+      "sha256": "85db337f48bc56649cf12d435867b668f665d2faf60af7a0561f861323ba53e4"
     },
     {
       "file": "agents-settings-mobile.png",
@@ -156,7 +156,7 @@
       "route": "settings/agents?fixture=empty",
       "width": 1440,
       "height": 1000,
-      "sha256": "2d9e4a60c5629135dece41aa62b57b7d4bae794a962585c5112f4cc4d110549f"
+      "sha256": "5b86ab665a4950d22933e1eff83a399e10c5856cec71304049c760f66be61b8b"
     },
     {
       "file": "agents-settings-empty-mobile.png",
@@ -182,7 +182,7 @@
   ],
   "baselineReview": {
     "reviewedBy": "devin",
-    "reason": "Add Agents & Subscriptions settings screen (#27) and shared navigation link",
-    "updatedAt": "2026-12-25T12:34:24.068Z"
+    "reason": "Update Agents & Subscriptions baseline after requiring explicit billing consent (#27)",
+    "updatedAt": "2026-12-25T12:46:11.566Z"
   }
 }

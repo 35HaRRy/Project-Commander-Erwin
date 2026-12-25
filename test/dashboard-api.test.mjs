@@ -1207,3 +1207,91 @@ test('task detail surfaces open task-budget approvals and budgets omits failed p
   assert.equal(detailBody.pendingDecision.gate, 'task-budget');
   assert.deepEqual(detailBody.pendingDecision.actions, ['approve', 'reject']);
 });
+
+test('budgets hides retried blocked steps, reports zero remaining on full provider windows, and uses weekly reset for weekly-reserve waits', async () => {
+  const pool = poolWith({
+    providerPolicies: [
+      {
+        provider: 'claude-code',
+        billing_choice: 'subscription',
+        quota_source: 'provider-reading',
+        five_hour_limit_tokens: '500000',
+        five_hour_used_tokens: '200000',
+        five_hour_window_started_at: new Date('2026-12-16T09:00:00.000Z'),
+        five_hour_reset_at: new Date('2026-12-16T14:00:00.000Z'),
+        five_hour_full_until: new Date('2026-12-16T14:00:00.000Z'),
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '750000',
+        week_started_at: new Date('2026-12-12T06:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-19T06:00:00.000Z'),
+        weekly_full_until: null,
+        pace_buffer_percent: 5,
+        pace_status: 'within-pace',
+        active_pace_decision: null,
+        pace_decision_actor: null,
+        pace_decision_reason: null,
+        pace_decided_at: null,
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+      },
+    ],
+    providerSteps: [
+      // Earlier blocked attempt for ALPHA-201 step 3, superseded by a completed retry
+      {
+        step_check_id: 'cap-old-blocked',
+        jira_key: 'ALPHA-201',
+        run: 1,
+        step_number: 3,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '30000',
+        decision_status: 'wait',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:00:00.000Z'),
+      },
+      {
+        step_check_id: 'cap-retried-ok',
+        jira_key: 'ALPHA-201',
+        run: 1,
+        step_number: 3,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '30000',
+        decision_status: 'allowed',
+        lifecycle_status: 'completed',
+        started_at: new Date('2026-12-16T11:10:00.000Z'),
+      },
+      // Step that crosses agentWeeklyLimitTokens (800k) with 750k used + 80k estimated = 830k
+      {
+        step_check_id: 'cap-weekly-reserve',
+        jira_key: 'ALPHA-202',
+        run: 1,
+        step_number: 4,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '80000',
+        decision_status: 'wait',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:50:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+
+  // BUG_0006: five_hour_full_until forces remainingFiveHourTokens to 0 even when used < limit
+  assert.equal(body.providerQuotas[0].remainingFiveHourTokens, 0);
+
+  // BUG_0004: ALPHA-201 retried step is not shown as blocked
+  assert.equal(body.blockedReservations.some((b) => b.jiraKey === 'ALPHA-201'), false);
+
+  // BUG_0005: ALPHA-202 crossing weekly interactive reserve gets weekly reset retry time
+  const weeklyBlock = body.blockedReservations.find((b) => b.jiraKey === 'ALPHA-202');
+  assert.ok(weeklyBlock);
+  assert.equal(weeklyBlock.reasonCode, 'interactive-reserve-reached');
+  assert.equal(weeklyBlock.retryAfter, '2026-12-19T06:00:00.000Z');
+});

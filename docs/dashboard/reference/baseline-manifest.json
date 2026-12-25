@@ -44,145 +44,187 @@
       "route": "?fixture=queue",
       "width": 1440,
       "height": 1000,
-      "sha256": "738975f8c46dcc76be193354d394d453de7c64514d172efd970cf4426d8071f6"
+      "sha256": "6871d88fda639ec5ed9eac75248f6d3225d186e14048e776aaa31df91a86c2c8"
     },
     {
       "file": "queue-mobile.png",
       "route": "?fixture=queue",
       "width": 390,
       "height": 844,
-      "sha256": "a08eec6e448802d8326bd365e194c27b5ff6b3759d7a866d210f1ba7740eb3d0"
+      "sha256": "9f076149f6aac2ac1afdd09cfa3645065895a8fc4223def5a6fa6a5e1b9815a6"
     },
     {
       "file": "task-detail-desktop.png",
       "route": "tasks/BETA-42/2?fixture=pr",
       "width": 1440,
       "height": 1000,
-      "sha256": "6459c2024aea6fe3d00c1fcb31b53511a12e5548e5aa358da952e928fa6d11d9"
+      "sha256": "a2f5bf40916efc5d6568d4f4bb767ef8a47573454a3945a34cd7e9f976859b5b"
     },
     {
       "file": "task-detail-mobile.png",
       "route": "tasks/BETA-42/2?fixture=pr",
       "width": 390,
       "height": 844,
-      "sha256": "b9a9615d95ce1f7c58de1559399d49fb2c9f2336bb0ef1e1676134a799128c08"
+      "sha256": "46a12aba557c2b81c16669255a98ddd27ebde3b3edb2ecaf6b6299fd33f90d2f"
     },
     {
       "file": "state-loading-desktop.png",
       "route": "?fixture=loading",
       "width": 1440,
       "height": 1000,
-      "sha256": "2e54f74c85fc567ffbbc0bc71c511e054e4597d7f99d5e3df1c28afcd0a5a377"
+      "sha256": "9f49d44333c42ba9f4d005670f7c4c2c265bd3334d63a22319fbf998a2d9dfb8"
     },
     {
       "file": "state-loading-mobile.png",
       "route": "?fixture=loading",
       "width": 390,
       "height": 844,
-      "sha256": "ec436eacf4605018908f02aa0677808623086dd247b05a8bf7fcdf901798110d"
+      "sha256": "24567e057b2a76c8e6cd94607d7ff0b3864387155885484ef1736de575cff382"
     },
     {
       "file": "state-empty-desktop.png",
       "route": "?fixture=empty",
       "width": 1440,
       "height": 1000,
-      "sha256": "90a3d04d3504da9f7d91fab469091c667796fcedfb62c0b0792f668bf9b8e7ca"
+      "sha256": "421be5a7bb2a39c5937dbf5bc08626533ceabe359dbf6ded3f771006277d4590"
     },
     {
       "file": "state-empty-mobile.png",
       "route": "?fixture=empty",
       "width": 390,
       "height": 844,
-      "sha256": "d7d21576a68a4998fd4bff2103185389e4b6c8934d24defec868885eadd38441"
+      "sha256": "d82879bb26916706d9a046bbea060d31db637bc593318da39158d9220c340d5c"
     },
     {
       "file": "state-error-desktop.png",
       "route": "?fixture=error",
       "width": 1440,
       "height": 1000,
-      "sha256": "4cb0352e7782e90e54979c91961a990788f8b49e012c860269e7dacd63cbcbb5"
+      "sha256": "38f23da607a18c024af4c02bb8d42e3f525d5c62e454c88da985ac035518b3ba"
     },
     {
       "file": "state-error-mobile.png",
       "route": "?fixture=error",
       "width": 390,
       "height": 844,
-      "sha256": "e75377b23cd753527dc7533ccd56d61d571489fc5a4b52b738a32c2afb35456d"
+      "sha256": "fcd7c6cf88a162fd8f9cf99069d5451bfe7daf14f3d5226f8b4b23722939e234"
     },
     {
       "file": "state-stale-desktop.png",
       "route": "tasks/BETA-42/2?fixture=stale",
       "width": 1440,
       "height": 1000,
-      "sha256": "b121bf2c8c1466413c109b3c16748dcee222aee8c978c8d09249b855bc27228c"
+      "sha256": "249926d0d594ee749c0110b8b72c9785c959e12f0a002d75ef7f97245096f47d"
     },
     {
       "file": "state-stale-mobile.png",
       "route": "tasks/BETA-42/2?fixture=stale",
       "width": 390,
       "height": 844,
-      "sha256": "ace9bec6b6f4d66bfa999e8d388fe415385bfc3bff9e60f6c5fa54d23cbb5d95"
+      "sha256": "03a37088cc696ea7e5044fb68892c5c156bd83167492686c4dbf6dd394a2f605"
     },
     {
       "file": "baseline-components-desktop.png",
       "route": "baseline?fixture=baseline",
       "width": 1440,
       "height": 1000,
-      "sha256": "0601828d909670660a448365d7a4e0c0be7432a9285651db9182a7824c63110e"
+      "sha256": "636c44bcb3b12df23a277395478abe818ff4a536941909d01f8f34d57b248828"
     },
     {
       "file": "baseline-components-mobile.png",
       "route": "baseline?fixture=baseline",
       "width": 390,
       "height": 844,
-      "sha256": "fb61cfa7367dfc0e776554e6bed1e0a18f8d4370668ac0d6323f00af517d063f"
+      "sha256": "e58cb645a3582c5b7f91faf261c81ca9e812aeb36ba314e90a80104748aa0d58"
     },
     {
       "file": "agents-settings-desktop.png",
       "route": "settings/agents?fixture=settings",
       "width": 1440,
       "height": 1000,
-      "sha256": "85db337f48bc56649cf12d435867b668f665d2faf60af7a0561f861323ba53e4"
+      "sha256": "074b7528972b2c6dbf8c797854755721c989f46324213f0104a22f14e37c18a4"
     },
     {
       "file": "agents-settings-mobile.png",
       "route": "settings/agents?fixture=settings",
       "width": 390,
       "height": 844,
-      "sha256": "6811ed3b981d9cd98a673d41c4e53535b9b7a5c947a22864530daaef2f53fa33"
+      "sha256": "cc82aa3fe49dc5413ce6a5d00a46e24ba18419a486be5fd11f138d80d04a36f3"
     },
     {
       "file": "agents-settings-empty-desktop.png",
       "route": "settings/agents?fixture=empty",
       "width": 1440,
       "height": 1000,
-      "sha256": "5b86ab665a4950d22933e1eff83a399e10c5856cec71304049c760f66be61b8b"
+      "sha256": "77c08bcbb9660c353adb33a57fd4c23a657211fed078ca9c1c7b3c5e952eb82e"
     },
     {
       "file": "agents-settings-empty-mobile.png",
       "route": "settings/agents?fixture=empty",
       "width": 390,
       "height": 844,
-      "sha256": "5afb5df9f5e3be9ba2197018e90a66878bfed5496fe1d84e673d617faec0c9c7"
+      "sha256": "e34ad54fbf03d414ecce950550dd8d0d56de8f075e74d4b41cdd7416b23b2a7e"
     },
     {
       "file": "agents-settings-stale-desktop.png",
       "route": "settings/agents?fixture=stale",
       "width": 1440,
       "height": 1000,
-      "sha256": "42d04b867caee76100be6dd6ad6360add34b90fabebdbb7ef21ce38dcb9d5226"
+      "sha256": "c9a696fb7fd145cebb891ba381a356883f13e2dfbe1994c3d5a9add41adc9916"
     },
     {
       "file": "agents-settings-stale-mobile.png",
       "route": "settings/agents?fixture=stale",
       "width": 390,
       "height": 844,
-      "sha256": "7dec4ebfaa2af4749f86886b5a02a5e7f1cdb8a5686bef9d245407dd69ed1d9f"
+      "sha256": "f6611fc09813caf88ab7671095067c9671583047049079b29976edc0febef13d"
+    },
+    {
+      "file": "project-health-desktop.png",
+      "route": "health?fixture=health",
+      "width": 1440,
+      "height": 1000,
+      "sha256": "96c9b39d278d0ee5a1cb01e89385078d016c88ce8fb0bc2dc1e672fb4b7d9f74"
+    },
+    {
+      "file": "project-health-mobile.png",
+      "route": "health?fixture=health",
+      "width": 390,
+      "height": 844,
+      "sha256": "722e949bfefc26bf5a5f9ede792f55128acb437810d8300fc36a00ecf79eee59"
+    },
+    {
+      "file": "project-health-empty-desktop.png",
+      "route": "health?fixture=empty",
+      "width": 1440,
+      "height": 1000,
+      "sha256": "05e008839f613c0124b65868a499a67ce43147e641aebabde4303a6cbb3ba6c1"
+    },
+    {
+      "file": "project-health-empty-mobile.png",
+      "route": "health?fixture=empty",
+      "width": 390,
+      "height": 844,
+      "sha256": "6fb062081cbda79d12ee6384461f85855969a90b078a1dfb9d14e0f127134eef"
+    },
+    {
+      "file": "project-health-stale-desktop.png",
+      "route": "health?fixture=stale",
+      "width": 1440,
+      "height": 1000,
+      "sha256": "2dd8dd3084d129ed2e5b0b8749cce971685dd7d5348f0832d713d611ac7f74a1"
+    },
+    {
+      "file": "project-health-stale-mobile.png",
+      "route": "health?fixture=stale",
+      "width": 390,
+      "height": 844,
+      "sha256": "f7a92a53af6b9e2be70c6d7be5d8500c40015cf04401fa3ede26cc2cd90c3e2f"
     }
   ],
   "baselineReview": {
-    "reviewedBy": "devin",
-    "reason": "Update Agents & Subscriptions baseline after requiring explicit billing consent (#27)",
-    "updatedAt": "2026-12-25T12:46:11.566Z"
+    "reviewedBy": "developer",
+    "reason": "Add Project Health & WIP overview screen and shared topbar navigation item for issue #48",
+    "updatedAt": "2026-12-25T13:17:10.206Z"
   }
 }

@@ -100,13 +100,14 @@ function verificationRow(overrides = {}) {
   };
 }
 
-function poolWith({ plans = [], approvals = [], timeline = [], planDetail = null, triageDetail = null, implementation = null, verification = null, review = null, approvalDetail = null } = {}) {
+function poolWith({ plans = [], approvals = [], projects = [], timeline = [], planDetail = null, triageDetail = null, implementation = null, verification = null, review = null, approvalDetail = null } = {}) {
   const calls = [];
   return {
     calls,
     async query(sql, values = []) {
       const text = String(sql);
       calls.push({ sql: text, values });
+      if (text.includes('FROM project_lifecycle')) return { rows: projects };
       if (text.includes('FROM task_plans tp')) return { rows: plans };
       if (text.includes('FROM pr_approval_runs') && text.includes("status = 'awaiting-decision'")) return { rows: approvals };
       if (text.includes('FROM lead_events_with_archive')) return { rows: timeline };
@@ -417,4 +418,199 @@ test('duplicate stale and invalid Lead results are returned for the dashboard to
     assert.equal(response.statusCode, 200);
     assert.deepEqual(response.json(), { status, current });
   }
+});
+
+test('health endpoint aggregates project-filtered Task counts, overdue decisions, stalled Runs and delivery rates', async () => {
+  const { inMemoryTaskPrReportStore } = await import('../dist/task-pr-report-store.js');
+  const overduePr = prRow({
+    jira_key: 'BETA-42',
+    run: 2,
+    rounds: [{
+      ...prRow().rounds[0],
+      requestedAt: '2026-12-15T09:00:00.000Z',
+    }],
+  });
+  const recentPlan = planRow({
+    jira_key: 'ALPHA-101',
+    run: 1,
+    created_at: new Date('2026-12-16T10:30:00.000Z'),
+  });
+
+  const reportStore = inMemoryTaskPrReportStore([
+    {
+      jiraKey: 'BETA-42',
+      run: 2,
+      workflowId: 'lead/BETA-42/2',
+      executionId: '5f341c33-ff90-4ece-9382-d3efb39d4f49',
+      leadEvents: [
+        { jiraKey: 'BETA-42', run: 2, workflowId: 'lead/BETA-42/2', executionId: '5f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 1, step: 'intake', outcome: 'succeeded', occurredAt: '2026-12-15T08:00:00.000Z', durationMs: 100, detail: 'ok' },
+        { jiraKey: 'BETA-42', run: 2, workflowId: 'lead/BETA-42/2', executionId: '5f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 8, step: 'human-approval', outcome: 'started', occurredAt: '2026-12-15T09:00:00.000Z', durationMs: null, detail: 'awaiting' },
+      ],
+      triageDecisions: [],
+      budgetReservations: [],
+      routingSessions: [],
+      routingInterventions: [],
+      implementation: { status: 'succeeded', pullRequest: { number: 73, url: 'https://example.test/pr/73', title: 'Reviewed implementation', branch: 'pc-erwin/beta-42/run-2' } },
+      verification: { status: 'verified', currentRound: 1, rounds: [{ round: 1, assessment: { status: 'passed', failures: [] } }] },
+      independentReview: { status: 'approved', currentRound: 1, rounds: [{ round: 1, review: { status: 'approved', findings: [] } }] },
+      prApproval: null,
+      humanDecisionRequests: [],
+      humanDecisions: [],
+      budgetDecisions: [],
+      postMerge: null,
+      cancellation: null,
+      memoryProposals: [],
+      skillInvocations: [],
+    },
+    {
+      jiraKey: 'ALPHA-95',
+      run: 1,
+      workflowId: 'lead/ALPHA-95/1',
+      executionId: '6f341c33-ff90-4ece-9382-d3efb39d4f49',
+      leadEvents: [
+        { jiraKey: 'ALPHA-95', run: 1, workflowId: 'lead/ALPHA-95/1', executionId: '6f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 1, step: 'intake', outcome: 'succeeded', occurredAt: '2026-12-15T10:00:00.000Z', durationMs: 100, detail: 'ok' },
+        { jiraKey: 'ALPHA-95', run: 1, workflowId: 'lead/ALPHA-95/1', executionId: '6f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 11, step: 'close', outcome: 'succeeded', occurredAt: '2026-12-15T11:00:00.000Z', durationMs: 50, detail: 'closed' },
+      ],
+      triageDecisions: [],
+      budgetReservations: [],
+      routingSessions: [],
+      routingInterventions: [],
+      implementation: { status: 'succeeded', pullRequest: { number: 68, url: 'https://example.test/pr/68', title: 'Isolate queue', branch: 'pc-erwin/alpha-95/run-1' } },
+      verification: {
+        status: 'verified',
+        currentRound: 2,
+        rounds: [
+          { round: 1, assessment: { status: 'retry', failures: [{ name: 'test', kind: 'deterministic', cause: 'assertion', detail: 'failed' }] } },
+          { round: 2, assessment: { status: 'passed', failures: [] } },
+        ],
+        supervisorEscalation: { reason: 'retry-limit', detail: 'Escalated once', surfacedAt: '2026-12-15T10:30:00.000Z' },
+      },
+      independentReview: null,
+      prApproval: null,
+      humanDecisionRequests: [],
+      humanDecisions: [],
+      budgetDecisions: [],
+      postMerge: { status: 'succeeded', pullRequest: { number: 68, url: 'https://example.test/pr/68', title: 'Isolate queue', branch: 'pc-erwin/alpha-95/run-1' }, mergeCommitSha: 'abc1234', mergedAt: '2026-12-15T10:55:00.000Z' },
+      cancellation: null,
+      memoryProposals: [],
+      skillInvocations: [],
+    },
+    {
+      jiraKey: 'ALPHA-108',
+      run: 1,
+      workflowId: 'lead/ALPHA-108/1',
+      executionId: '7f341c33-ff90-4ece-9382-d3efb39d4f49',
+      leadEvents: [
+        { jiraKey: 'ALPHA-108', run: 1, workflowId: 'lead/ALPHA-108/1', executionId: '7f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 5, step: 'implement', outcome: 'started', occurredAt: '2026-12-16T11:18:00.000Z', durationMs: null, detail: 'running' },
+      ],
+      triageDecisions: [],
+      budgetReservations: [],
+      routingSessions: [],
+      routingInterventions: [],
+      implementation: null,
+      verification: null,
+      independentReview: null,
+      prApproval: null,
+      humanDecisionRequests: [],
+      humanDecisions: [],
+      budgetDecisions: [],
+      postMerge: null,
+      cancellation: null,
+      memoryProposals: [],
+      skillInvocations: [],
+    },
+  ]);
+
+  const stuckWorkStore = {
+    async listActive() {
+      return [{
+        incidentId: 'inc-alpha-108',
+        jiraKey: 'ALPHA-108',
+        run: 1,
+        workflowId: 'lead/ALPHA-108/1',
+        executionId: '7f341c33-ff90-4ece-9382-d3efb39d4f49',
+        step: 'implement',
+        activityId: 'implement-1',
+        activityType: 'runImplementation',
+        status: 'alerting',
+        reason: 'delayed-heartbeat',
+        lastHeartbeatAt: '2026-12-16T11:48:00.000Z',
+        activityStartedAt: '2026-12-16T11:18:00.000Z',
+        heartbeatAgeMs: 12 * 60 * 1000,
+        elapsedMs: 42 * 60 * 1000,
+        firstDetectedAt: '2026-12-16T11:48:00.000Z',
+        lastEvaluatedAt: '2026-12-16T12:00:00.000Z',
+        lastAlertedAt: '2026-12-16T11:48:00.000Z',
+        alertCount: 2,
+        suppressedCount: 0,
+        recoveredAt: null,
+        recoveryDetail: null,
+        diagnosticLinks: {},
+        detail: 'No heartbeat for 12m',
+        createdAt: '2026-12-16T11:48:00.000Z',
+        updatedAt: '2026-12-16T12:00:00.000Z',
+      }];
+    },
+  };
+
+  const app = await dashboardApp({
+    pool: poolWith({
+      plans: [recentPlan],
+      approvals: [overduePr],
+      projects: [
+        { project_key: 'ALPHA', repository: 'acme/alpha', lifecycle_status: 'active', intake_enabled: true },
+        { project_key: 'BETA', repository: 'acme/beta', lifecycle_status: 'active', intake_enabled: true },
+      ],
+    }),
+    reportStore,
+    stuckWorkStore,
+  });
+
+  const allRes = await app.inject({ method: 'GET', url: '/api/dashboard/health' });
+  assert.equal(allRes.statusCode, 200);
+  const all = allRes.json();
+  assert.equal(all.generatedAt, '2026-12-16T12:00:00.000Z');
+  assert.deepEqual(all.projects, ['ALPHA', 'BETA']);
+  assert.equal(all.waitingDecisions.length, 2);
+  assert.equal(all.waitingDecisions.find((item) => item.jiraKey === 'BETA-42').overdue, true);
+  assert.equal(all.waitingDecisions.find((item) => item.jiraKey === 'ALPHA-101').overdue, false);
+  assert.equal(all.stalledRuns.length, 1);
+  assert.equal(all.stalledRuns[0].jiraKey, 'ALPHA-108');
+  assert.equal(all.stalledRuns[0].taskHref, '/dashboard/tasks/ALPHA-108/1');
+  assert.equal(all.deliveryRates.firstPassCi.numerator, 1);
+  assert.equal(all.deliveryRates.firstPassCi.denominator, 2);
+  assert.equal(all.deliveryRates.merge.numerator, 1);
+  assert.equal(all.deliveryRates.merge.denominator, 1);
+  assert.equal(all.deliveryRates.escalation.numerator, 1);
+  assert.equal(all.deliveryRates.escalation.denominator, 3);
+  assert.equal(all.taskCounts.totalTasks, 3);
+  assert.equal(all.taskCounts.byStatus['Awaiting Human'], 1);
+  assert.equal(all.taskCounts.byStatus['In Progress'], 1);
+  assert.equal(all.taskCounts.byStatus.Done, 1);
+
+  const betaRes = await app.inject({ method: 'GET', url: '/api/dashboard/health?project=BETA' });
+  assert.equal(betaRes.statusCode, 200);
+  const beta = betaRes.json();
+  assert.equal(beta.selectedProject, 'BETA');
+  assert.deepEqual(beta.projects, ['ALPHA', 'BETA']);
+  assert.equal(beta.waitingDecisions.length, 1);
+  assert.equal(beta.waitingDecisions[0].jiraKey, 'BETA-42');
+  assert.equal(beta.waitingDecisions[0].overdue, true);
+  assert.equal(beta.stalledRuns.length, 0);
+  assert.equal(beta.deliveryRates.firstPassCi.numerator, 1);
+  assert.equal(beta.deliveryRates.firstPassCi.denominator, 1);
+  assert.equal(beta.taskCounts.totalTasks, 1);
+
+  const foreignOrigin = await app.inject({
+    method: 'GET',
+    url: '/api/dashboard/health',
+    headers: { origin: 'https://evil.example' },
+  });
+  assert.equal(foreignOrigin.statusCode, 403);
+
+  const invalidProject = await app.inject({
+    method: 'GET',
+    url: '/api/dashboard/health?project=bad-project',
+  });
+  assert.equal(invalidProject.statusCode, 400);
 });

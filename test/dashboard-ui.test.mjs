@@ -321,3 +321,76 @@ test('agents settings validators check connect subscription and routing PR input
     null,
   );
 });
+
+test('project health fixtures use fixed synthetic data and support project filtering and states', async () => {
+  const {
+    OVERDUE_DECISION_THRESHOLD_MS,
+    HEALTH_STALE_THRESHOLD_MS,
+    fixtureProjectHealth,
+    isHealthSnapshotStale,
+    formatRatePercent,
+    healthFixtureModeCopy,
+  } = await import('../dist/dashboard-health-contract.js');
+  const { fixtureNow } = await import('../dist/dashboard-ui-contract.js');
+  const { TASK_STATUSES } = await import('../dist/dashboard-baseline.js');
+
+  assert.equal(OVERDUE_DECISION_THRESHOLD_MS, 24 * 60 * 60 * 1000);
+  assert.equal(HEALTH_STALE_THRESHOLD_MS, 5 * 60 * 1000);
+
+  const all = fixtureProjectHealth('health');
+  assert.equal(all.generatedAt, fixtureNow);
+  assert.equal(all.selectedProject, null);
+  assert.deepEqual(all.projects, ['ALPHA', 'BETA']);
+  assert.equal(isHealthSnapshotStale(all.generatedAt, Date.parse(fixtureNow)), false);
+
+  for (const status of TASK_STATUSES) {
+    assert.equal(typeof all.taskCounts.byStatus[status], 'number');
+  }
+  assert.equal(all.taskCounts.totalTasks, 7);
+  assert.equal(all.taskCounts.activeWip, 4);
+  assert.equal(all.waitingDecisions.length, 2);
+  assert.equal(all.waitingDecisions.filter((item) => item.overdue).length, 1);
+  assert.equal(all.waitingDecisions.find((item) => item.overdue)?.jiraKey, 'BETA-42');
+  assert.equal(all.stalledRuns.length, 1);
+  assert.equal(all.stalledRuns[0].jiraKey, 'ALPHA-108');
+  assert.equal(all.stalledRuns[0].reason, 'delayed-heartbeat');
+
+  assert.equal(all.deliveryRates.firstPassCi.numerator, 1);
+  assert.equal(all.deliveryRates.firstPassCi.denominator, 4);
+  assert.equal(formatRatePercent(all.deliveryRates.firstPassCi.rate), '25%');
+  assert.equal(all.deliveryRates.merge.numerator, 2);
+  assert.equal(all.deliveryRates.merge.denominator, 3);
+  assert.equal(formatRatePercent(all.deliveryRates.merge.rate), '67%');
+  assert.equal(all.deliveryRates.escalation.numerator, 3);
+  assert.equal(all.deliveryRates.escalation.denominator, 7);
+  assert.equal(formatRatePercent(all.deliveryRates.escalation.rate), '43%');
+
+  const beta = fixtureProjectHealth('health', 'BETA');
+  assert.equal(beta.selectedProject, 'BETA');
+  assert.deepEqual(beta.projects, ['ALPHA', 'BETA']);
+  assert.equal(beta.taskCounts.totalTasks, 3);
+  assert.equal(beta.waitingDecisions.length, 1);
+  assert.equal(beta.waitingDecisions[0].jiraKey, 'BETA-42');
+  assert.equal(beta.waitingDecisions[0].overdue, true);
+  assert.equal(beta.stalledRuns.length, 0);
+  assert.equal(beta.deliveryRates.firstPassCi.numerator, 1);
+  assert.equal(beta.deliveryRates.firstPassCi.denominator, 2);
+  assert.equal(formatRatePercent(beta.deliveryRates.firstPassCi.rate), '50%');
+  assert.equal(beta.deliveryRates.merge.numerator, 1);
+  assert.equal(beta.deliveryRates.merge.denominator, 1);
+  assert.equal(formatRatePercent(beta.deliveryRates.merge.rate), '100%');
+
+  const empty = fixtureProjectHealth('empty');
+  assert.equal(empty.taskCounts.totalTasks, 0);
+  assert.equal(empty.waitingDecisions.length, 0);
+  assert.equal(empty.stalledRuns.length, 0);
+  assert.equal(empty.deliveryOutcomes.length, 0);
+  assert.equal(formatRatePercent(empty.deliveryRates.firstPassCi.rate), '—');
+
+  const stale = fixtureProjectHealth('stale');
+  assert.equal(isHealthSnapshotStale(stale.generatedAt, Date.parse(fixtureNow)), true);
+  assert.match(healthFixtureModeCopy.loading.title, /loading/i);
+  assert.match(healthFixtureModeCopy.empty.title, /no project/i);
+  assert.match(healthFixtureModeCopy.error.title, /unavailable/i);
+  assert.match(healthFixtureModeCopy.stale.title, /stale/i);
+});

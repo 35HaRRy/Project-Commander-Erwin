@@ -228,10 +228,24 @@ legend { margin-bottom: .25rem; padding: 0; color: var(--muted); font-size: var(
 .cell-stack { display: grid; gap: .125rem; white-space: normal; min-width: 10rem; }
 .cell-stack small { color: var(--muted); font-size: var(--text-xs); }
 
+.health-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
+.health-stale-banner { align-items: center; justify-content: space-between; gap: var(--space-2); }
+.health-stale-body { flex: 1 1 auto; }
+.health-kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-2); }
+.health-kpi-card { display: grid; align-content: start; gap: .375rem; padding: var(--space-3); }
+.health-kpi-card.is-alert { border-color: var(--danger-line); }
+.health-kpi-label { color: var(--muted); font-size: var(--text-xs); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.health-kpi-value { color: var(--text); font-size: 1.75rem; line-height: 1.1; }
+.status-breakdown-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-2); }
+.status-count-tile { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2); border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--bg); }
+.status-count-tile strong { color: var(--text); font-size: var(--text-md); }
+
 .viewport-mobile .page { width: min(100%, 480px); margin: 0 auto; }
 
 @media (max-width: 960px) {
   .role-editor-grid { grid-template-columns: minmax(0, 1fr); }
+  .health-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .status-breakdown-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 640px) {
@@ -239,7 +253,8 @@ legend { margin-bottom: .25rem; padding: 0; color: var(--muted); font-size: var(
   .page { padding: var(--space-2); }
   .card { padding: var(--space-3); }
   .project-filter { width: 100%; }
-  .timing-grid, .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .timing-grid, .form-grid, .health-kpi-grid, .status-breakdown-grid { grid-template-columns: minmax(0, 1fr); }
+  .health-stale-banner { flex-wrap: wrap; }
   .card-actions { flex-direction: column-reverse; }
   .card-actions > * { width: 100%; }
   .timeline li { grid-template-columns: auto minmax(0, 1fr); align-items: start; }

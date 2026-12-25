@@ -121,10 +121,17 @@ export async function launchChromePage() {
 
 export async function untilBrowser(page, expression, description, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
+  let lastError = null;
   do {
-    if (await page.evaluate(expression)) return;
+    try {
+      if (await page.evaluate(expression)) return;
+      lastError = null;
+    } catch (error) {
+      lastError = error;
+    }
     await delay(100);
   } while (Date.now() < deadline);
+  if (lastError) throw lastError;
   const text = await page.evaluate('document.body?.innerText ?? ""').catch(() => '');
   assert.fail(`Timed out waiting for ${description}. Browser text: ${text.slice(0, 1000)}`);
 }

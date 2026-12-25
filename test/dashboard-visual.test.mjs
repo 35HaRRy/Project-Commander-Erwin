@@ -29,6 +29,12 @@ const expected = {
   'agents-settings-empty-mobile.png': [390, 844],
   'agents-settings-stale-desktop.png': [1440, 1000],
   'agents-settings-stale-mobile.png': [390, 844],
+  'project-health-desktop.png': [1440, 1000],
+  'project-health-mobile.png': [390, 844],
+  'project-health-empty-desktop.png': [1440, 1000],
+  'project-health-empty-mobile.png': [390, 844],
+  'project-health-stale-desktop.png': [1440, 1000],
+  'project-health-stale-mobile.png': [390, 844],
 };
 
 function pngSize(file) {

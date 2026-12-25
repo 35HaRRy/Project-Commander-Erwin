@@ -243,16 +243,18 @@ function resolveCanonicalRunStatus(
       currentStep: pendingDecision.kind === 'pr' ? 'human-approval' : 'plan',
     };
   }
-  const terminalBase = baseStatus.status === 'Done' || baseStatus.status === 'Cancelled' || baseStatus.status === 'Failed';
+  const doneOrCancelled = baseStatus.status === 'Done' || baseStatus.status === 'Cancelled';
   const blocked = evidence.verification?.status === 'blocked' || evidence.independentReview?.status === 'blocked';
   const waiting = !blocked && verificationIsWaiting(evidence.verification);
-  const status: TaskStatus = terminalBase
+  const status: TaskStatus = doneOrCancelled
     ? baseStatus.status
     : blocked
       ? 'Blocked'
-      : waiting
-        ? 'Waiting'
-        : baseStatus.status;
+      : baseStatus.status === 'Failed'
+        ? 'Failed'
+        : waiting
+          ? 'Waiting'
+          : baseStatus.status;
   return { status, currentStep: baseStatus.currentStep };
 }
 

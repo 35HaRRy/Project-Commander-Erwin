@@ -614,3 +614,46 @@ test('health endpoint aggregates project-filtered Task counts, overdue decisions
   });
   assert.equal(invalidProject.statusCode, 400);
 });
+
+test('health endpoint classifies blocked verification/review Runs as Blocked in active WIP even after failed step events', async () => {
+  const { inMemoryTaskPrReportStore } = await import('../dist/task-pr-report-store.js');
+  const reportStore = inMemoryTaskPrReportStore([
+    {
+      jiraKey: 'ALPHA-201',
+      run: 1,
+      workflowId: 'lead/ALPHA-201/1',
+      executionId: '8f341c33-ff90-4ece-9382-d3efb39d4f49',
+      leadEvents: [
+        { jiraKey: 'ALPHA-201', run: 1, workflowId: 'lead/ALPHA-201/1', executionId: '8f341c33-ff90-4ece-9382-d3efb39d4f49', stepNumber: 6, step: 'verify', outcome: 'failed', occurredAt: '2026-12-16T11:00:00.000Z', durationMs: 100, detail: 'blocked after retries' },
+      ],
+      triageDecisions: [],
+      budgetReservations: [],
+      routingSessions: [],
+      routingInterventions: [],
+      implementation: null,
+      verification: { status: 'blocked', currentRound: 3, rounds: [] },
+      independentReview: null,
+      prApproval: null,
+      humanDecisionRequests: [],
+      humanDecisions: [],
+      budgetDecisions: [],
+      postMerge: null,
+      cancellation: null,
+      memoryProposals: [],
+      skillInvocations: [],
+    },
+  ]);
+
+  const app = await dashboardApp({
+    pool: poolWith(),
+    reportStore,
+    stuckWorkStore: { async listActive() { return []; } },
+  });
+
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/health' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.equal(body.taskCounts.byStatus.Blocked, 1);
+  assert.equal(body.taskCounts.byStatus.Failed, 0);
+  assert.equal(body.taskCounts.activeWip, 1);
+});

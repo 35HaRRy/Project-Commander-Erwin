@@ -225,7 +225,12 @@ test('operator navigates to Agents & Subscriptions, connects, tests, and disconn
     'consent checkbox resets after connecting an account',
   );
 
-  // Test the newly connected account
+  // Test the newly connected account (wait for the refreshed accounts table to render the new row)
+  await untilBrowser(
+    page,
+    `[...document.querySelectorAll('button')].some((el) => el.getAttribute('aria-label') === 'Test claude-second@example.test')`,
+    'Test claude-second@example.test control',
+  );
   await click('Test claude-second@example.test');
   await sees('Tested claude-second@example.test: available');
   assert.equal(state.testedIds.includes('44444444-4444-4444-8444-444444444444'), true);

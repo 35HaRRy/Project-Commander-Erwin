@@ -517,11 +517,17 @@ export async function readDashboardBudgets(options: {
     }
   }
 
-  for (const step of providerStepRows.rows) {
-    if (step.lifecycle_status !== 'blocked') continue;
+  const seenBlockedSteps = new Set<string>();
+  const blockedStepsNewestFirst = [...providerStepRows.rows]
+    .filter((step) => step.lifecycle_status === 'blocked')
+    .sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime());
+
+  for (const step of blockedStepsNewestFirst) {
     const stepKey = `${step.jira_key}:${step.run}:${step.step_number}`;
+    if (seenBlockedSteps.has(stepKey)) continue;
     const resolvedTs = latestResolvedAttemptByStep.get(stepKey);
     if (resolvedTs !== undefined && resolvedTs >= new Date(step.started_at).getTime()) continue;
+    seenBlockedSteps.add(stepKey);
     const provider = providerMap.get(step.assigned_provider) ?? providerMap.get(step.requested_provider) ?? null;
     const taskHref = `/dashboard/tasks/${encodeURIComponent(step.jira_key)}/${step.run}`;
     const isStoppedByPace = step.decision_status === 'stopped-by-pace-decision'
@@ -720,6 +726,9 @@ export async function readDashboardBudgets(options: {
   }
   const dailySpendMicros = dailySubscriptionMicros + dailyApiMicros;
 
+  const activeMonthPeriod = projectAccounts[0]?.currentPeriod
+    ?? globalAccounts[0]?.currentPeriod
+    ?? options.now.toISOString().slice(0, 7);
   const directProjectAccounts = selectedProject
     ? projectAccounts.filter((item) => item.projectKey === selectedProject)
     : projectAccounts;
@@ -727,14 +736,18 @@ export async function readDashboardBudgets(options: {
   const sharedFundedTaskAccounts = selectedProject
     ? selectedTaskAccounts.filter((item) => !item.parentAccountId || !directProjectIds.has(item.parentAccountId))
     : [];
-  const spendSources = selectedProject
+  const currentMonthSharedTaskAccounts = sharedFundedTaskAccounts.filter((item) => item.currentPeriod === activeMonthPeriod);
+  const monthlySpendSources = selectedProject
+    ? [...directProjectAccounts, ...currentMonthSharedTaskAccounts]
+    : (globalAccounts.length > 0 ? globalAccounts : projectAccounts);
+  const reservationSources = selectedProject
     ? [...directProjectAccounts, ...sharedFundedTaskAccounts]
     : (globalAccounts.length > 0 ? globalAccounts : projectAccounts);
 
-  const monthlySpendMicros = spendSources.reduce((sum, item) => sum + item.spentMicros, 0);
-  const monthlySubscriptionMicros = spendSources.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0);
-  const monthlyApiMicros = spendSources.reduce((sum, item) => sum + item.apiSpentMicros, 0);
-  const activeReservedMicros = spendSources.reduce((sum, item) => sum + item.reservedMicros, 0);
+  const monthlySpendMicros = monthlySpendSources.reduce((sum, item) => sum + item.spentMicros, 0);
+  const monthlySubscriptionMicros = monthlySpendSources.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0);
+  const monthlyApiMicros = monthlySpendSources.reduce((sum, item) => sum + item.apiSpentMicros, 0);
+  const activeReservedMicros = reservationSources.reduce((sum, item) => sum + item.reservedMicros, 0);
   const remainingProjectMicros = projectAccounts.length > 0
     ? projectAccounts.reduce((sum, item) => sum + item.remainingMicros, 0)
     : null;

@@ -1450,6 +1450,19 @@ test('budgets project filter retains shared differently-named project and global
         subscription_spent_micros: '5000000',
         api_spent_micros: '0',
       },
+      {
+        account_id: 'task:OPS-11',
+        scope: 'task',
+        parent_account_id: 'project:platform-pool',
+        initial_ceiling_micros: '15000000',
+        ceiling_micros: '15000000',
+        buffer_percent: 0,
+        current_period: '2026-11',
+        reserved_micros: '0',
+        spent_micros: '9000000',
+        subscription_spent_micros: '9000000',
+        api_spent_micros: '0',
+      },
     ],
   });
   const app = await dashboardApp({ pool });
@@ -1462,7 +1475,7 @@ test('budgets project filter retains shared differently-named project and global
   assert.equal(opsBody.spendSummary.remainingProjectMicros, 80_000_000);
   assert.deepEqual(
     opsBody.budgetAccounts.map((a) => a.accountId),
-    ['global:shared-platform', 'project:platform-pool', 'task:OPS-12'],
+    ['global:shared-platform', 'project:platform-pool', 'task:OPS-12', 'task:OPS-11'],
   );
 });
 
@@ -1652,6 +1665,19 @@ test('budgets ignores expired full_until timestamps for retryAfter and keeps pac
         lifecycle_status: 'blocked',
         started_at: new Date('2026-12-16T11:20:00.000Z'),
       },
+      {
+        step_check_id: 303,
+        jira_key: 'ALPHA-120',
+        run: 1,
+        step_number: 1,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '5000',
+        decision_status: 'stopped-by-pace-decision',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:35:00.000Z'),
+      },
     ],
   });
   const app = await dashboardApp({ pool });
@@ -1664,9 +1690,10 @@ test('budgets ignores expired full_until timestamps for retryAfter and keeps pac
   assert.ok(beta60);
   assert.equal(beta60.retryAfter, '2026-12-16T15:00:00.000Z');
 
-  // Step paused for pace approval stays visible as stopped-by-pace-decision timed wait after stop-all-new-work
-  const alpha120 = body.blockedReservations.find((b) => b.jiraKey === 'ALPHA-120');
-  assert.ok(alpha120);
+  // Repeated blocked checks for ALPHA-120 step 1 are deduplicated to one stopped-by-pace-decision wait
+  const alpha120Matches = body.blockedReservations.filter((b) => b.jiraKey === 'ALPHA-120');
+  assert.equal(alpha120Matches.length, 1);
+  const alpha120 = alpha120Matches[0];
   assert.equal(alpha120.waitKind, 'timed-wait');
   assert.equal(alpha120.reasonCode, 'stopped-by-pace-decision');
   assert.equal(alpha120.retryAfter, '2026-12-20T00:00:00.000Z');

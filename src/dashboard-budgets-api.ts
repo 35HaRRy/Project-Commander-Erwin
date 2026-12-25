@@ -249,12 +249,15 @@ export async function readDashboardBudgets(options: {
   const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
   const periodMonth = `${dayStart.getUTCFullYear()}-${String(dayStart.getUTCMonth() + 1).padStart(2, '0')}`;
   const dayUtc = dayStart.toISOString().slice(0, 10);
+  const monthStart = new Date(Date.UTC(dayStart.getUTCFullYear(), dayStart.getUTCMonth(), 1));
+  const nextMonthStart = new Date(Date.UTC(dayStart.getUTCFullYear(), dayStart.getUTCMonth() + 1, 1));
 
   const [
     projectRows,
     accountRows,
     approvedIncreaseRows,
     dailySpendRows,
+    monthlySpendRows,
     budgetEventRows,
     openBudgetRequestRows,
     providerPolicyRows,
@@ -285,6 +288,17 @@ export async function readDashboardBudgets(options: {
           AND settled_at < $2
         GROUP BY split_part(jira_key, '-', 1), billing_mode`,
       [dayStart.toISOString(), dayEnd.toISOString()],
+    ),
+    options.pool.query<DailySpendRow>(
+      `SELECT split_part(jira_key, '-', 1) AS project_key,
+              billing_mode,
+              COALESCE(SUM(actual_cost_micros), 0) AS monthly_micros
+         FROM step_budget_reservations
+        WHERE status = 'settled'
+          AND settled_at >= $1
+          AND settled_at < $2
+        GROUP BY split_part(jira_key, '-', 1), billing_mode`,
+      [monthStart.toISOString(), nextMonthStart.toISOString()],
     ),
     options.pool.query<BudgetEventRow>(
       `SELECT DISTINCT ON (jira_key, run, step_number)
@@ -527,7 +541,6 @@ export async function readDashboardBudgets(options: {
     if (seenBlockedSteps.has(stepKey)) continue;
     const resolvedTs = latestResolvedAttemptByStep.get(stepKey);
     if (resolvedTs !== undefined && resolvedTs >= new Date(step.started_at).getTime()) continue;
-    seenBlockedSteps.add(stepKey);
     const provider = providerMap.get(step.assigned_provider) ?? providerMap.get(step.requested_provider) ?? null;
     const taskHref = `/dashboard/tasks/${encodeURIComponent(step.jira_key)}/${step.run}`;
     const isStoppedByPace = step.decision_status === 'stopped-by-pace-decision'
@@ -538,6 +551,7 @@ export async function readDashboardBudgets(options: {
     const isPaceApproval = step.decision_status === 'paused-for-pace-decision'
       && (!provider || provider.paceStatus === 'awaiting-decision');
     if (step.decision_status === 'paused-for-pace-decision' && !isPaceApproval && !isStoppedByPace) continue;
+    seenBlockedSteps.add(stepKey);
     const estimatedTokens = num(step.estimated_tokens);
     const activeFiveHourFull = provider !== null
       && provider.fiveHourFullUntil !== null
@@ -726,9 +740,6 @@ export async function readDashboardBudgets(options: {
   }
   const dailySpendMicros = dailySubscriptionMicros + dailyApiMicros;
 
-  const activeMonthPeriod = projectAccounts[0]?.currentPeriod
-    ?? globalAccounts[0]?.currentPeriod
-    ?? options.now.toISOString().slice(0, 7);
   const directProjectAccounts = selectedProject
     ? projectAccounts.filter((item) => item.projectKey === selectedProject)
     : projectAccounts;
@@ -736,17 +747,30 @@ export async function readDashboardBudgets(options: {
   const sharedFundedTaskAccounts = selectedProject
     ? selectedTaskAccounts.filter((item) => !item.parentAccountId || !directProjectIds.has(item.parentAccountId))
     : [];
-  const currentMonthSharedTaskAccounts = sharedFundedTaskAccounts.filter((item) => item.currentPeriod === activeMonthPeriod);
-  const monthlySpendSources = selectedProject
-    ? [...directProjectAccounts, ...currentMonthSharedTaskAccounts]
-    : (globalAccounts.length > 0 ? globalAccounts : projectAccounts);
+  const useSettledMonthlySpend = selectedProject !== null && sharedFundedTaskAccounts.length > 0;
   const reservationSources = selectedProject
     ? [...directProjectAccounts, ...sharedFundedTaskAccounts]
     : (globalAccounts.length > 0 ? globalAccounts : projectAccounts);
 
-  const monthlySpendMicros = monthlySpendSources.reduce((sum, item) => sum + item.spentMicros, 0);
-  const monthlySubscriptionMicros = monthlySpendSources.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0);
-  const monthlyApiMicros = monthlySpendSources.reduce((sum, item) => sum + item.apiSpentMicros, 0);
+  let monthlySubscriptionMicros = 0;
+  let monthlyApiMicros = 0;
+  let monthlySpendMicros = 0;
+  if (useSettledMonthlySpend) {
+    const projectMonthlyRows = monthlySpendRows.rows.filter((row) => row.project_key === selectedProject);
+    for (const row of projectMonthlyRows) {
+      const amount = num((row as unknown as { monthly_micros?: string | number; total_micros?: string | number }).monthly_micros ?? row.total_micros ?? 0);
+      if (row.billing_mode === 'api') monthlyApiMicros += amount;
+      else monthlySubscriptionMicros += amount;
+    }
+    monthlySpendMicros = monthlySubscriptionMicros + monthlyApiMicros;
+  } else {
+    const monthlySpendSources = selectedProject
+      ? directProjectAccounts
+      : (globalAccounts.length > 0 ? globalAccounts : projectAccounts);
+    monthlySpendMicros = monthlySpendSources.reduce((sum, item) => sum + item.spentMicros, 0);
+    monthlySubscriptionMicros = monthlySpendSources.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0);
+    monthlyApiMicros = monthlySpendSources.reduce((sum, item) => sum + item.apiSpentMicros, 0);
+  }
   const activeReservedMicros = reservationSources.reduce((sum, item) => sum + item.reservedMicros, 0);
   const remainingProjectMicros = projectAccounts.length > 0
     ? projectAccounts.reduce((sum, item) => sum + item.remainingMicros, 0)

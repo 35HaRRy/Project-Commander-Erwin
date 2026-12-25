@@ -114,6 +114,7 @@ function poolWith({
   approvalDetail = null,
   budgetAccounts = [],
   dailySpendRows = [],
+  monthlySpendRows = [],
   budgetEvents = [],
   openBudgetDecisions = [],
   approvedTaskIncreases = [],
@@ -153,6 +154,7 @@ function poolWith({
         assert.ok(text.includes("action = 'approve-increase'"), 'task_budget_decisions query must filter action = approve-increase');
         return { rows: approvedTaskIncreases };
       }
+      if (text.includes('FROM step_budget_reservations') && text.includes('monthly_micros')) return { rows: monthlySpendRows };
       if (text.includes('FROM step_budget_reservations')) return { rows: dailySpendRows };
       if (text.includes('FROM budget_events')) return { rows: budgetEvents };
       if (text.includes('FROM provider_capacity_policies')) return { rows: providerPolicies };
@@ -1464,13 +1466,18 @@ test('budgets project filter retains shared differently-named project and global
         api_spent_micros: '0',
       },
     ],
+    monthlySpendRows: [
+      { project_key: 'OPS', billing_mode: 'subscription', monthly_micros: '7000000' },
+      { project_key: 'CORE', billing_mode: 'subscription', monthly_micros: '33000000' },
+    ],
   });
   const app = await dashboardApp({ pool });
 
   const opsRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets?project=OPS' });
   assert.equal(opsRes.statusCode, 200);
   const opsBody = opsRes.json();
-  assert.equal(opsBody.spendSummary.monthlySpendMicros, 5_000_000);
+  // Uses settled current-month reservations for OPS ($7), excluding CORE ($33) and prior-month spend
+  assert.equal(opsBody.spendSummary.monthlySpendMicros, 7_000_000);
   assert.equal(opsBody.spendSummary.remainingGlobalMicros, 200_000_000);
   assert.equal(opsBody.spendSummary.remainingProjectMicros, 80_000_000);
   assert.deepEqual(
@@ -1698,4 +1705,68 @@ test('budgets ignores expired full_until timestamps for retryAfter and keeps pac
   assert.equal(alpha120.reasonCode, 'stopped-by-pace-decision');
   assert.equal(alpha120.retryAfter, '2026-12-20T00:00:00.000Z');
   assert.equal(alpha120.pendingDecisionHref, null);
+});
+
+test('budgets does not let a cleared pace pause hide an active quota wait for the same step', async () => {
+  const pool = poolWith({
+    providerPolicies: [
+      {
+        provider: 'claude-code',
+        billing_choice: 'subscription',
+        quota_source: 'provider-reading',
+        last_reading_at: new Date('2026-12-16T11:55:00.000Z'),
+        five_hour_limit_tokens: '500000',
+        five_hour_used_tokens: '100000',
+        five_hour_reset_at: new Date('2026-12-16T15:00:00.000Z'),
+        five_hour_full_until: null,
+        weekly_limit_tokens: '1000000',
+        weekly_used_tokens: '800000',
+        week_started_at: new Date('2026-12-13T00:00:00.000Z'),
+        weekly_reset_at: new Date('2026-12-20T00:00:00.000Z'),
+        weekly_full_until: null,
+        interactive_reserve_percent: 20,
+        pace_buffer_percent: 10,
+        pace_status: 'decided',
+        active_pace_decision: 'continue-past-pace',
+        pace_decided_by: 'operator@example.test',
+        pace_decided_at: new Date('2026-12-16T11:45:00.000Z'),
+      },
+    ],
+    providerSteps: [
+      {
+        step_check_id: 401,
+        jira_key: 'ALPHA-130',
+        run: 1,
+        step_number: 2,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '5000',
+        decision_status: 'limit-blocked',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:40:00.000Z'),
+      },
+      {
+        step_check_id: 402,
+        jira_key: 'ALPHA-130',
+        run: 1,
+        step_number: 2,
+        requested_provider: 'claude-code',
+        assigned_provider: 'claude-code',
+        billing_choice: 'subscription',
+        estimated_tokens: '5000',
+        decision_status: 'paused-for-pace-decision',
+        lifecycle_status: 'blocked',
+        started_at: new Date('2026-12-16T11:42:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  const alpha130 = body.blockedReservations.find((b) => b.jiraKey === 'ALPHA-130');
+  assert.ok(alpha130);
+  assert.equal(alpha130.reasonCode, 'interactive-reserve-reached');
+  assert.equal(alpha130.retryAfter, '2026-12-20T00:00:00.000Z');
 });

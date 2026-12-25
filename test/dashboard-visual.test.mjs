@@ -41,6 +41,12 @@ const expected = {
   'budgets-quotas-empty-mobile.png': [390, 844],
   'budgets-quotas-stale-desktop.png': [1440, 1000],
   'budgets-quotas-stale-mobile.png': [390, 844],
+  'run-reports-desktop.png': [1440, 1000],
+  'run-reports-mobile.png': [390, 844],
+  'run-reports-empty-desktop.png': [1440, 1000],
+  'run-reports-empty-mobile.png': [390, 844],
+  'run-reports-stale-desktop.png': [1440, 1000],
+  'run-reports-stale-mobile.png': [390, 844],
 };
 
 function pngSize(file) {

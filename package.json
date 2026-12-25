@@ -43,7 +43,7 @@
     "test:agent-task-proposals": "npm run build && node --test test/agent-task-proposals.test.mjs",
     "build:dashboard": "vite build",
     "dev:dashboard": "vite",
-    "test:dashboard": "npm run build && npm run build:dashboard && node --test test/dashboard-api.test.mjs test/dashboard-ui.test.mjs test/dashboard-static.test.mjs test/dashboard-behavior.test.mjs test/dashboard-agents-behavior.test.mjs test/dashboard-health-behavior.test.mjs test/dashboard-budgets-behavior.test.mjs",
+    "test:dashboard": "npm run build && npm run build:dashboard && node --test test/dashboard-api.test.mjs test/dashboard-ui.test.mjs test/dashboard-static.test.mjs test/dashboard-behavior.test.mjs test/dashboard-agents-behavior.test.mjs test/dashboard-health-behavior.test.mjs test/dashboard-budgets-behavior.test.mjs test/dashboard-reports-behavior.test.mjs",
     "test:dashboard-compose": "node --test test/dashboard-compose.test.mjs",
     "capture:dashboard": "node scripts/capture-dashboard.mjs",
     "test:dashboard-visual": "node --test test/dashboard-visual.test.mjs",

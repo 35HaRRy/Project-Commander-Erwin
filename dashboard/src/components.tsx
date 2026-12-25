@@ -1,5 +1,10 @@
-import type { ReactNode } from 'react';
-import type { DashboardGate } from '../../src/dashboard-ui-contract';
+import { useEffect, useId, useRef, type FormEvent, type ReactNode } from 'react';
+import {
+  decisionOutcomeMessage,
+  type DashboardAction,
+  type DashboardGate,
+} from '../../src/dashboard-ui-contract';
+import type { DecisionOutcome } from './api';
 
 const iconPaths = {
   alert: 'M12 3 2 20h20L12 3Zm0 7v4m0 3v.01',
@@ -16,7 +21,9 @@ const iconPaths = {
   shield: 'M12 3 5 6v5c0 5 3 8 7 10 4-2 7-5 7-10V6l-7-3Zm-3 9 2 2 4-4',
 } as const;
 
-export function Icon({ name }: { name: keyof typeof iconPaths }) {
+export type IconName = keyof typeof iconPaths;
+
+export function Icon({ name }: { name: IconName }) {
   return (
     <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">
       <path d={iconPaths[name]} />
@@ -24,7 +31,48 @@ export function Icon({ name }: { name: keyof typeof iconPaths }) {
   );
 }
 
-export function Shell({ children, queueHref }: { children: ReactNode; queueHref: string }) {
+export function formatDisplayTime(value: string): string {
+  return value.replace('T', ' ').replace('.000Z', ' UTC').replace('Z', ' UTC');
+}
+
+export interface NavItem {
+  id: string;
+  label: string;
+  href: string;
+  active?: boolean;
+  badge?: string | number;
+}
+
+export function Navigation({ items, ariaLabel = 'Dashboard navigation' }: { items: readonly NavItem[]; ariaLabel?: string }) {
+  return (
+    <nav className="main-nav" aria-label={ariaLabel}>
+      {items.map((item) => (
+        <a
+          key={item.id}
+          className={`nav-link${item.active ? ' active' : ''}`}
+          href={item.href}
+          aria-current={item.active ? 'page' : undefined}
+        >
+          <span>{item.label}</span>
+          {item.badge !== undefined && <span className="nav-badge">{item.badge}</span>}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
+export function Shell({
+  children,
+  queueHref,
+  navItems,
+  subtitle = 'Supervision dashboard',
+}: {
+  children: ReactNode;
+  queueHref: string;
+  navItems?: readonly NavItem[];
+  subtitle?: string;
+}) {
+  const resolvedNav = navItems ?? [{ id: 'queue', label: 'Human queue', href: queueHref, active: true }];
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -32,12 +80,10 @@ export function Shell({ children, queueHref }: { children: ReactNode; queueHref:
           <span className="brand-mark">PE</span>
           <span>
             <strong>PC Erwin</strong>
-            <small>Supervision dashboard</small>
+            <small>{subtitle}</small>
           </span>
         </a>
-        <nav className="main-nav" aria-label="Dashboard navigation">
-          <a className="nav-link active" href={queueHref}>Human queue</a>
-        </nav>
+        <Navigation items={resolvedNav} />
       </header>
       {children}
     </div>
@@ -71,6 +117,16 @@ export function Badge({ tone = 'neutral', children }: { tone?: Tone; children: R
   return <span className={`badge ${tone}`}>{children}</span>;
 }
 
+export function StatusLabel({ status, tone, icon }: { status: string; tone?: Tone; icon?: IconName }) {
+  const resolvedTone = tone ?? statusTone(status);
+  return (
+    <span className={`badge ${resolvedTone}`} data-status-label={status} data-tone={resolvedTone}>
+      {icon && <Icon name={icon} />}
+      {status}
+    </span>
+  );
+}
+
 export function gateLabel(gate: DashboardGate): string {
   return gate === 'plan-approval' ? 'Plan approval' : 'PR approval';
 }
@@ -84,7 +140,7 @@ export function GateBadge({ gate }: { gate: DashboardGate }) {
   );
 }
 
-export function EvidenceCard({ icon, title, meta, children }: { icon: keyof typeof iconPaths; title: string; meta?: ReactNode; children: ReactNode }) {
+export function EvidenceCard({ icon, title, meta, children }: { icon: IconName; title: string; meta?: ReactNode; children: ReactNode }) {
   return (
     <section className="card evidence-card">
       <header className="card-heading">
@@ -94,4 +150,338 @@ export function EvidenceCard({ icon, title, meta, children }: { icon: keyof type
       {children}
     </section>
   );
+}
+
+export interface DataTableColumn<T> {
+  key: string;
+  header: string;
+  render: (row: T) => ReactNode;
+  align?: 'left' | 'right';
+  mono?: boolean;
+}
+
+export interface DataTableProps<T> {
+  columns: readonly DataTableColumn<T>[];
+  rows: readonly T[];
+  rowKey: (row: T) => string;
+  caption?: string;
+  ariaLabel?: string;
+  emptyTitle?: string;
+  emptyBody?: string;
+  loading?: boolean;
+  highlightRow?: (row: T) => boolean;
+}
+
+export function DataTable<T>({
+  columns,
+  rows,
+  rowKey,
+  caption,
+  ariaLabel,
+  emptyTitle = 'No rows available',
+  emptyBody = 'There are no records matching the current view.',
+  loading = false,
+  highlightRow,
+}: DataTableProps<T>) {
+  if (loading) {
+    return (
+      <div className="table-wrap">
+        <div className="table-empty" aria-live="polite">
+          <span className="spinner" aria-hidden="true" />
+          <strong>Loading rows…</strong>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="table-wrap">
+      <table className="data-table" aria-label={ariaLabel}>
+        {caption && <caption className="visually-hidden">{caption}</caption>}
+        <thead>
+          <tr>
+            {columns.map((column) => (
+              <th key={column.key} scope="col" className={column.align === 'right' ? 'align-right' : undefined}>
+                {column.header}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.length === 0 ? (
+            <tr className="empty-row">
+              <td colSpan={columns.length}>
+                <div className="table-empty">
+                  <strong>{emptyTitle}</strong>
+                  <p>{emptyBody}</p>
+                </div>
+              </td>
+            </tr>
+          ) : (
+            rows.map((row) => (
+              <tr key={rowKey(row)} className={highlightRow?.(row) ? 'is-highlighted' : undefined}>
+                {columns.map((column) => {
+                  const classes = [
+                    column.align === 'right' ? 'align-right' : '',
+                    column.mono ? 'mono' : '',
+                  ].filter(Boolean).join(' ') || undefined;
+                  return (
+                    <td key={column.key} className={classes}>
+                      {column.render(row)}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+export function OutcomeNotice({ result }: { result: DecisionOutcome }) {
+  return (
+    <div className={`outcome ${result.status}`} role="status">
+      <Icon name={result.status === 'accepted' ? 'check' : 'alert'} />
+      <div>
+        <strong>{decisionOutcomeMessage(result)}</strong>
+        {result.current && (
+          <p>
+            {result.current.action} by {result.current.actor} at {formatDisplayTime(result.current.decidedAt)}
+            {result.current.reason ? ` — ${result.current.reason}` : ''}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export interface ApprovalDialogProps {
+  variant?: 'panel' | 'dialog';
+  open?: boolean;
+  titlePrefix?: string;
+  subjectLabel: string;
+  description: string;
+  actor: string;
+  onActorChange: (value: string) => void;
+  actorPlaceholder?: string;
+  action: DashboardAction;
+  onActionChange: (value: DashboardAction) => void;
+  reason: string;
+  onReasonChange: (value: string) => void;
+  maxReasonLength?: number;
+  error?: string | null;
+  submitting?: boolean;
+  disabled?: boolean;
+  result?: DecisionOutcome | null;
+  onSubmit: (event: FormEvent) => void;
+  onReload?: () => void;
+  onClose?: () => void;
+  secondaryAction?: ReactNode;
+  titleId?: string;
+}
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+    (element) => element.offsetParent !== null || element === document.activeElement,
+  );
+}
+
+export function ApprovalDialog({
+  variant = 'panel',
+  open = true,
+  titlePrefix = 'Decision required:',
+  subjectLabel,
+  description,
+  actor,
+  onActorChange,
+  actorPlaceholder = 'Supervisor used to start the Run',
+  action,
+  onActionChange,
+  reason,
+  onReasonChange,
+  maxReasonLength = 500,
+  error = null,
+  submitting = false,
+  disabled = false,
+  result = null,
+  onSubmit,
+  onReload,
+  onClose,
+  secondaryAction,
+  titleId,
+}: ApprovalDialogProps) {
+  const generatedId = useId();
+  const resolvedTitleId = titleId ?? `approval-title-${generatedId}`;
+  const reasonId = `rejection-reason-${generatedId}`;
+  const hintId = `rejection-reason-hint-${generatedId}`;
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (variant !== 'dialog' || !open) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const initialFocusables = getFocusableElements(dialog);
+    (initialFocusables[0] ?? dialog).focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (onCloseRef.current) {
+          event.preventDefault();
+          onCloseRef.current();
+        }
+        return;
+      }
+      if (event.key !== 'Tab') return;
+
+      const focusables = getFocusableElements(dialog);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !dialog.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (previousFocus && previousFocus.isConnected) previousFocus.focus();
+    };
+  }, [variant, open]);
+
+  if (variant === 'dialog' && !open) return null;
+
+  const answeredElsewhere = result?.status === 'duplicate' || result?.status === 'stale';
+  const controlsDisabled = disabled || submitting || answeredElsewhere || result?.status === 'accepted';
+
+  const content = (
+    <section
+      ref={dialogRef}
+      className={`card decision-panel${variant === 'dialog' ? ' approval-dialog' : ''}`}
+      aria-labelledby={resolvedTitleId}
+      role={variant === 'dialog' ? 'dialog' : undefined}
+      aria-modal={variant === 'dialog' ? true : undefined}
+      tabIndex={variant === 'dialog' ? -1 : undefined}
+    >
+      <div className={variant === 'dialog' ? 'split dialog-header' : undefined}>
+        <h2 id={resolvedTitleId}>
+          <Icon name="shield" />
+          {titlePrefix} <span className="accent">{subjectLabel}</span>
+        </h2>
+        {variant === 'dialog' && onClose && (
+          <button type="button" className="secondary-button dialog-close" onClick={onClose} aria-label="Close approval dialog">
+            <Icon name="cross" />Close
+          </button>
+        )}
+      </div>
+      <p>{description}</p>
+      {result && <OutcomeNotice result={result} />}
+      <form onSubmit={onSubmit} className="decision-form">
+        <label className="field">
+          Supervisor actor
+          <input
+            name="actor"
+            value={actor}
+            onChange={(event) => onActorChange(event.target.value)}
+            placeholder={actorPlaceholder}
+            disabled={controlsDisabled}
+            required
+          />
+        </label>
+        <fieldset disabled={controlsDisabled}>
+          <legend>Decision action</legend>
+          <div className="action-choice">
+            <label className="approve">
+              <input
+                type="radio"
+                name={`action-${generatedId}`}
+                value="approve"
+                checked={action === 'approve'}
+                onChange={() => onActionChange('approve')}
+                disabled={controlsDisabled}
+              />
+              <Icon name="check" />Approve
+            </label>
+            <label className="reject">
+              <input
+                type="radio"
+                name={`action-${generatedId}`}
+                value="reject"
+                checked={action === 'reject'}
+                onChange={() => onActionChange('reject')}
+                disabled={controlsDisabled}
+              />
+              <Icon name="cross" />Reject
+            </label>
+          </div>
+        </fieldset>
+        {action === 'reject' && (
+          <div className="field">
+            <label htmlFor={reasonId}>Rejection reason</label>
+            <textarea
+              id={reasonId}
+              value={reason}
+              onChange={(event) => onReasonChange(event.target.value)}
+              rows={3}
+              maxLength={maxReasonLength}
+              placeholder="Explain what must be corrected"
+              disabled={controlsDisabled}
+              aria-required="true"
+              aria-describedby={hintId}
+            />
+            <p id={hintId} className="split">
+              <span>Required for rejections</span>
+              <span>{reason.length}/{maxReasonLength}</span>
+            </p>
+          </div>
+        )}
+        {error && <p className="form-error" role="alert"><Icon name="alert" />{error}</p>}
+        <div className="card-actions">
+          {secondaryAction}
+          {answeredElsewhere && onReload && (
+            <button type="button" className="secondary-button" onClick={onReload}>Load current state</button>
+          )}
+          <button type="submit" className={`primary-button ${action}`} disabled={controlsDisabled}>
+            {submitting ? 'Submitting…' : action === 'approve' ? 'Submit approval' : 'Submit rejection'}
+          </button>
+        </div>
+      </form>
+    </section>
+  );
+
+  if (variant === 'dialog') {
+    return (
+      <div
+        className="dialog-backdrop"
+        onClick={(event) => {
+          if (event.target === event.currentTarget && onClose) onClose();
+        }}
+      >
+        {content}
+      </div>
+    );
+  }
+
+  return content;
 }

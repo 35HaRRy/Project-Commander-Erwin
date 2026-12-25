@@ -9,5 +9,5 @@
     "types": ["vite/client"],
     "noEmit": true
   },
-  "include": ["vite.config.ts", "dashboard/src", "src/dashboard-ui-contract.ts"]
+  "include": ["vite.config.ts", "dashboard/src", "src/dashboard-ui-contract.ts", "src/dashboard-baseline.ts"]
 }

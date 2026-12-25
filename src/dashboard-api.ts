@@ -267,9 +267,12 @@ async function readPendingTaskBudgetDecision(
   const requestedAt = new Date(row.requested_at).toISOString();
   const parts = row.revision.split('-');
   const increaseMicros = parts.length >= 2 ? Number(parts[1]) : Number.NaN;
-  const increaseText = Number.isFinite(increaseMicros) && increaseMicros > 0
-    ? ` (+$${(increaseMicros / 1_000_000).toFixed(2)})`
-    : '';
+  const formattedIncrease = Number.isFinite(increaseMicros) && increaseMicros > 0
+    ? (increaseMicros % 10_000 === 0
+      ? `$${(increaseMicros / 1_000_000).toFixed(2)}`
+      : `$${(increaseMicros / 1_000_000).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')}`)
+    : null;
+  const increaseText = formattedIncrease ? ` (+${formattedIncrease})` : '';
   return {
     kind: 'budget',
     jiraKey: row.jira_key,

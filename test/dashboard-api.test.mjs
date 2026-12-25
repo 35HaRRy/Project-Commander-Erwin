@@ -1554,3 +1554,26 @@ test('budgets prefers five-hour retry time when both five-hour and weekly reserv
   // Expired pace wait after weekly_reset_at is omitted instead of linking to a hidden form
   assert.equal(body.blockedReservations.find((b) => b.jiraKey === 'ALPHA-99'), undefined);
 });
+
+test('task detail formats fractional-cent task-budget increases without rounding to $0.00', async () => {
+  const pool = poolWith({
+    openBudgetDecisions: [
+      {
+        jira_key: 'ALPHA-115',
+        run: 1,
+        execution_id: '7a9d35b1-7f4e-4d1c-91a6-57cc9a9f3e21',
+        gate: 'task-budget',
+        revision: '3-2500-15000000',
+        decision_round: 1,
+        requested_at: new Date('2026-12-16T11:50:00.000Z'),
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+  const res = await app.inject({ method: 'GET', url: '/api/dashboard/tasks/ALPHA-115/1' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.ok(body.pendingDecision);
+  assert.equal(body.pendingDecision.title, 'Task budget increase approval (+$0.0025)');
+  assert.match(body.pendingDecision.reason, /\+\$0\.0025/);
+});

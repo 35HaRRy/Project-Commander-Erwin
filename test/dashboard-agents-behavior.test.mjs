@@ -208,13 +208,22 @@ test('operator navigates to Agents & Subscriptions, connects, tests, and disconn
 
   await untilBrowser(page, `document.querySelector('input[name="operatorActor"]')?.value === 'supervisor@example.test'`, 'prefilled supervisor actor');
 
-  // Connect a new subscription account
+  // Connect a new subscription account (explicitly confirming subscription terms)
   await fill('input[name="connectAlias"]', 'claude-second@example.test');
   await fill('input[name="connectConfigHome"]', '/tmp/erwin-claude-second');
+  await page.evaluate(`
+    [...document.querySelectorAll('form[aria-label="Connect subscription account"] input[type="checkbox"]')][0]?.click()
+  `);
+  await fill('input[name="automationReference"]', 'Reviewed provider subscription automation terms');
   await click('Connect subscription');
   await sees('Connected claude-second@example.test (claude-code): state is available.');
   assert.equal(state.connectedPayloads.length, 1);
   assert.equal(state.connectedPayloads[0].accountAlias, 'claude-second@example.test');
+  assert.equal(
+    await page.evaluate(`[...document.querySelectorAll('form[aria-label="Connect subscription account"] input[type="checkbox"]')][0]?.checked`),
+    false,
+    'consent checkbox resets after connecting an account',
+  );
 
   // Test the newly connected account
   await click('Test claude-second@example.test');

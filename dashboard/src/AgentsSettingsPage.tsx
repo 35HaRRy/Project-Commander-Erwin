@@ -172,8 +172,8 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
   const [connectCommand, setConnectCommand] = useState('');
   const [connectWorkspace, setConnectWorkspace] = useState('/tmp');
   const [billingChoice, setBillingChoice] = useState<DashboardBillingChoice>('subscription');
-  const [automationConfirmed, setAutomationConfirmed] = useState(true);
-  const [automationReference, setAutomationReference] = useState('Reviewed provider subscription automation terms');
+  const [automationConfirmed, setAutomationConfirmed] = useState(false);
+  const [automationReference, setAutomationReference] = useState('');
   const [paidApiOptIn, setPaidApiOptIn] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [connectSubmitting, setConnectSubmitting] = useState(false);
@@ -388,6 +388,9 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
       });
       setConnectAlias('');
       setConnectConfigHome('');
+      setAutomationConfirmed(false);
+      setAutomationReference('');
+      setPaidApiOptIn(false);
       setAccountNotice({
         tone: account.connectionState === 'available' ? 'accepted' : 'invalid',
         text: `Connected ${account.accountAlias} (${account.provider}): state is ${account.connectionState}.`,
@@ -1005,6 +1008,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
                     name="automationReference"
                     value={automationReference}
                     onChange={(event) => setAutomationReference(event.target.value)}
+                    placeholder="Reviewed provider subscription automation terms"
                     disabled={controlsLocked || connectSubmitting}
                   />
                 </label>

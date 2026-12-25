@@ -191,7 +191,7 @@ legend { margin-bottom: .25rem; padding: 0; color: var(--muted); font-size: var(
 .table-wrap { max-width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--bg); }
 .data-table { width: 100%; border-collapse: collapse; text-align: left; font-size: var(--text-sm); }
 .data-table th { padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--line); color: var(--muted); background: var(--panel); font-size: var(--text-xs); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; }
-.data-table td { padding: var(--space-2); border-bottom: 1px solid var(--line); color: var(--text-soft); vertical-align: middle; }
+.data-table td { padding: var(--space-2); border-bottom: 1px solid var(--line); color: var(--text-soft); vertical-align: middle; white-space: nowrap; }
 .data-table tbody tr:last-child td { border-bottom: 0; }
 .data-table tbody tr.is-highlighted { background: var(--accent-surface); }
 .data-table .align-right { text-align: right; }

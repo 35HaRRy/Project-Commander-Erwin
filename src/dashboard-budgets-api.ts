@@ -157,8 +157,10 @@ function extractJiraKeyFromAccount(row: BudgetAccountRow): string | null {
     : row.account_id;
 }
 
-function projectBudgetAccount(row: BudgetAccountRow): DashboardBudgetAccount {
-  const ceilingMicros = num(row.ceiling_micros);
+function projectBudgetAccount(row: BudgetAccountRow, approvedIncreaseMicros = 0): DashboardBudgetAccount {
+  const baseCeilingMicros = num(row.ceiling_micros);
+  const approvedIncrease = row.scope === 'task' ? approvedIncreaseMicros : 0;
+  const ceilingMicros = baseCeilingMicros + approvedIncrease;
   const initialCeilingMicros = num(row.initial_ceiling_micros);
   const spentMicros = num(row.spent_micros);
   const reservedMicros = num(row.reserved_micros);
@@ -254,6 +256,7 @@ export async function readDashboardBudgets(options: {
   const [
     projectRows,
     accountRows,
+    approvedIncreaseRows,
     dailySpendRows,
     budgetEventRows,
     openBudgetRequestRows,
@@ -268,6 +271,12 @@ export async function readDashboardBudgets(options: {
               subscription_spent_micros, api_spent_micros
          FROM budget_accounts
         ORDER BY CASE scope WHEN 'global' THEN 0 WHEN 'project' THEN 1 ELSE 2 END, account_id ASC`,
+    ),
+    options.pool.query<{ task_account_id: string; approved_increase_micros: string | number }>(
+      `SELECT task_account_id, COALESCE(SUM(approved_increase_micros), 0)::bigint AS approved_increase_micros
+         FROM task_budget_decisions
+        WHERE decision = 'approve'
+        GROUP BY task_account_id`,
     ),
     options.pool.query<DailySpendRow>(
       `SELECT split_part(jira_key, '-', 1) AS project_key,
@@ -354,7 +363,14 @@ export async function readDashboardBudgets(options: {
     ),
   ]);
 
-  const allAccounts = accountRows.rows.map(projectBudgetAccount);
+  const approvedIncreaseByTaskAccount = new Map<string, number>();
+  for (const row of approvedIncreaseRows.rows) {
+    approvedIncreaseByTaskAccount.set(row.task_account_id, num(row.approved_increase_micros));
+  }
+  const allAccounts = accountRows.rows.map((row) => projectBudgetAccount(
+    row,
+    approvedIncreaseByTaskAccount.get(row.account_id) ?? 0,
+  ));
   const selectedProject = options.project ?? null;
 
   const runningByProvider = new Map<string, number>();
@@ -636,8 +652,22 @@ export async function readDashboardBudgets(options: {
     ...options.queueItems.map((item) => item.projectKey),
   ])].sort();
 
+  const projectAccounts = selectedProject
+    ? allAccounts.filter((item) => item.scope === 'project' && item.projectKey === selectedProject)
+    : allAccounts.filter((item) => item.scope === 'project');
+  const parentGlobalIds = new Set(
+    projectAccounts
+      .map((item) => item.parentAccountId)
+      .filter((id): id is string => Boolean(id)),
+  );
+  const globalAccounts = selectedProject
+    ? allAccounts.filter((item) => item.scope === 'global' && parentGlobalIds.has(item.accountId))
+    : allAccounts.filter((item) => item.scope === 'global');
   const filteredAccounts = selectedProject
-    ? allAccounts.filter((item) => item.scope === 'global' || item.projectKey === selectedProject)
+    ? [
+      ...globalAccounts,
+      ...allAccounts.filter((item) => item.scope !== 'global' && item.projectKey === selectedProject),
+    ]
     : allAccounts;
   const filteredBlocked = selectedProject
     ? allBlockedReservations.filter((item) => item.projectKey === selectedProject)
@@ -657,25 +687,33 @@ export async function readDashboardBudgets(options: {
   }
   const dailySpendMicros = dailySubscriptionMicros + dailyApiMicros;
 
-  const globalAccount = filteredAccounts.find((item) => item.scope === 'global') ?? null;
-  const projectAccounts = filteredAccounts.filter((item) => item.scope === 'project');
   const monthlySpendMicros = selectedProject
     ? projectAccounts.reduce((sum, item) => sum + item.spentMicros, 0)
-    : (globalAccount?.spentMicros ?? projectAccounts.reduce((sum, item) => sum + item.spentMicros, 0));
+    : (globalAccounts.length > 0
+      ? globalAccounts.reduce((sum, item) => sum + item.spentMicros, 0)
+      : projectAccounts.reduce((sum, item) => sum + item.spentMicros, 0));
   const monthlySubscriptionMicros = selectedProject
     ? projectAccounts.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0)
-    : (globalAccount?.subscriptionSpentMicros ?? projectAccounts.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0));
+    : (globalAccounts.length > 0
+      ? globalAccounts.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0)
+      : projectAccounts.reduce((sum, item) => sum + item.subscriptionSpentMicros, 0));
   const monthlyApiMicros = selectedProject
     ? projectAccounts.reduce((sum, item) => sum + item.apiSpentMicros, 0)
-    : (globalAccount?.apiSpentMicros ?? projectAccounts.reduce((sum, item) => sum + item.apiSpentMicros, 0));
+    : (globalAccounts.length > 0
+      ? globalAccounts.reduce((sum, item) => sum + item.apiSpentMicros, 0)
+      : projectAccounts.reduce((sum, item) => sum + item.apiSpentMicros, 0));
   const activeReservedMicros = selectedProject
     ? projectAccounts.reduce((sum, item) => sum + item.reservedMicros, 0)
-    : (globalAccount?.reservedMicros ?? projectAccounts.reduce((sum, item) => sum + item.reservedMicros, 0));
+    : (globalAccounts.length > 0
+      ? globalAccounts.reduce((sum, item) => sum + item.reservedMicros, 0)
+      : projectAccounts.reduce((sum, item) => sum + item.reservedMicros, 0));
   const remainingProjectMicros = projectAccounts.length > 0
     ? projectAccounts.reduce((sum, item) => sum + item.remainingMicros, 0)
     : null;
-  const remainingGlobalMicros = globalAccount ? globalAccount.remainingMicros : null;
-  const newTasksAllowed = (globalAccount?.newTasksAllowed ?? true)
+  const remainingGlobalMicros = globalAccounts.length > 0
+    ? globalAccounts.reduce((sum, item) => sum + item.remainingMicros, 0)
+    : null;
+  const newTasksAllowed = globalAccounts.every((item) => item.newTasksAllowed)
     && projectAccounts.every((item) => item.newTasksAllowed);
 
   const recentNotifications: DashboardCapacityNotification[] = notificationRows.rows.map((row) => ({

@@ -1295,3 +1295,89 @@ test('budgets hides retried blocked steps, reports zero remaining on full provid
   assert.equal(weeklyBlock.reasonCode, 'interactive-reserve-reached');
   assert.equal(weeklyBlock.retryAfter, '2026-12-19T06:00:00.000Z');
 });
+
+test('budgets includes approved Task increases in effective balance and sums/matches multiple global accounts accurately', async () => {
+  const pool = poolWith({
+    budgetAccounts: [
+      {
+        account_id: 'global:east',
+        scope: 'global',
+        parent_account_id: null,
+        initial_ceiling_micros: '100000000',
+        ceiling_micros: '100000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '0',
+        spent_micros: '30000000',
+        subscription_spent_micros: '30000000',
+        api_spent_micros: '0',
+      },
+      {
+        account_id: 'global:west',
+        scope: 'global',
+        parent_account_id: null,
+        initial_ceiling_micros: '200000000',
+        ceiling_micros: '200000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '10000000',
+        spent_micros: '50000000',
+        subscription_spent_micros: '40000000',
+        api_spent_micros: '10000000',
+      },
+      {
+        account_id: 'project:WEST',
+        scope: 'project',
+        parent_account_id: 'global:west',
+        initial_ceiling_micros: '80000000',
+        ceiling_micros: '80000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '10000000',
+        spent_micros: '50000000',
+        subscription_spent_micros: '40000000',
+        api_spent_micros: '10000000',
+      },
+      {
+        account_id: 'task:WEST-9',
+        scope: 'task',
+        parent_account_id: 'project:WEST',
+        initial_ceiling_micros: '10000000',
+        ceiling_micros: '10000000',
+        buffer_percent: 0,
+        current_period: '2026-12',
+        reserved_micros: '0',
+        spent_micros: '10000000',
+        subscription_spent_micros: '10000000',
+        api_spent_micros: '0',
+      },
+    ],
+    approvedTaskIncreases: [
+      { task_account_id: 'task:WEST-9', approved_increase_micros: '5000000' },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+
+  // All projects: sums BOTH global:east ($30) + global:west ($50) = $80 spent, $70 + $140 = $210 remaining
+  const allRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets' });
+  assert.equal(allRes.statusCode, 200);
+  const allBody = allRes.json();
+  assert.equal(allBody.spendSummary.monthlySpendMicros, 80_000_000);
+  assert.equal(allBody.spendSummary.remainingGlobalMicros, 210_000_000);
+
+  // BUG_0007: task:WEST-9 includes its $5 approved increase (effective ceiling $15, remaining $5, not exhausted)
+  const taskAccount = allBody.budgetAccounts.find((a) => a.accountId === 'task:WEST-9');
+  assert.equal(taskAccount.ceilingMicros, 15_000_000);
+  assert.equal(taskAccount.remainingMicros, 5_000_000);
+  assert.equal(taskAccount.exhausted, false);
+
+  // BUG_0008: filtering to WEST matches global:west ($140 remaining), NOT global:east ($70 remaining)
+  const westRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets?project=WEST' });
+  assert.equal(westRes.statusCode, 200);
+  const westBody = westRes.json();
+  assert.equal(westBody.spendSummary.remainingGlobalMicros, 140_000_000);
+  assert.deepEqual(
+    westBody.budgetAccounts.filter((a) => a.scope === 'global').map((a) => a.accountId),
+    ['global:west'],
+  );
+});

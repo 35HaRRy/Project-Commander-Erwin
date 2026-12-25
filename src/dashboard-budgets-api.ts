@@ -139,9 +139,6 @@ function extractProjectKeyFromAccount(row: BudgetAccountRow): string | null {
       : row.account_id;
   }
   if (row.scope === 'task') {
-    if (row.parent_account_id?.startsWith('project:')) {
-      return row.parent_account_id.slice('project:'.length);
-    }
     const stripped = row.account_id.startsWith('task:')
       ? row.account_id.slice('task:'.length)
       : row.account_id;
@@ -652,21 +649,32 @@ export async function readDashboardBudgets(options: {
     ...options.queueItems.map((item) => item.projectKey),
   ])].sort();
 
-  const projectAccounts = selectedProject
-    ? allAccounts.filter((item) => item.scope === 'project' && item.projectKey === selectedProject)
-    : allAccounts.filter((item) => item.scope === 'project');
-  const parentGlobalIds = new Set(
-    projectAccounts
+  const selectedTaskAccounts = selectedProject
+    ? allAccounts.filter((item) => item.scope === 'task' && item.projectKey === selectedProject)
+    : allAccounts.filter((item) => item.scope === 'task');
+  const selectedProjectIds = new Set([
+    ...allAccounts
+      .filter((item) => item.scope === 'project' && (!selectedProject || item.projectKey === selectedProject))
+      .map((item) => item.accountId),
+    ...selectedTaskAccounts
       .map((item) => item.parentAccountId)
       .filter((id): id is string => Boolean(id)),
-  );
+  ]);
+  const projectAccounts = selectedProject
+    ? allAccounts.filter((item) => item.scope === 'project' && selectedProjectIds.has(item.accountId))
+    : allAccounts.filter((item) => item.scope === 'project');
+  const parentGlobalIds = new Set([
+    ...projectAccounts.map((item) => item.parentAccountId),
+    ...selectedTaskAccounts.map((item) => item.parentAccountId),
+  ].filter((id): id is string => Boolean(id)));
   const globalAccounts = selectedProject
     ? allAccounts.filter((item) => item.scope === 'global' && parentGlobalIds.has(item.accountId))
     : allAccounts.filter((item) => item.scope === 'global');
   const filteredAccounts = selectedProject
     ? [
       ...globalAccounts,
-      ...allAccounts.filter((item) => item.scope !== 'global' && item.projectKey === selectedProject),
+      ...projectAccounts,
+      ...selectedTaskAccounts,
     ]
     : allAccounts;
   const filteredBlocked = selectedProject

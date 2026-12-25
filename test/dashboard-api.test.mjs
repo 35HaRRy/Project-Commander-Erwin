@@ -1385,3 +1385,60 @@ test('budgets includes approved Task increases in effective balance and sums/mat
     ['global:west'],
   );
 });
+
+test('budgets project filter retains shared differently-named project and global budgets funding its tasks', async () => {
+  const pool = poolWith({
+    budgetAccounts: [
+      {
+        account_id: 'global:shared-platform',
+        scope: 'global',
+        parent_account_id: null,
+        initial_ceiling_micros: '300000000',
+        ceiling_micros: '300000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '0',
+        spent_micros: '100000000',
+        subscription_spent_micros: '100000000',
+        api_spent_micros: '0',
+      },
+      {
+        account_id: 'project:platform-pool',
+        scope: 'project',
+        parent_account_id: 'global:shared-platform',
+        initial_ceiling_micros: '120000000',
+        ceiling_micros: '120000000',
+        buffer_percent: 10,
+        current_period: '2026-12',
+        reserved_micros: '0',
+        spent_micros: '40000000',
+        subscription_spent_micros: '40000000',
+        api_spent_micros: '0',
+      },
+      {
+        account_id: 'task:OPS-12',
+        scope: 'task',
+        parent_account_id: 'project:platform-pool',
+        initial_ceiling_micros: '15000000',
+        ceiling_micros: '15000000',
+        buffer_percent: 0,
+        current_period: '2026-12',
+        reserved_micros: '0',
+        spent_micros: '5000000',
+        subscription_spent_micros: '5000000',
+        api_spent_micros: '0',
+      },
+    ],
+  });
+  const app = await dashboardApp({ pool });
+
+  const opsRes = await app.inject({ method: 'GET', url: '/api/dashboard/budgets?project=OPS' });
+  assert.equal(opsRes.statusCode, 200);
+  const opsBody = opsRes.json();
+  assert.equal(opsBody.spendSummary.remainingGlobalMicros, 200_000_000);
+  assert.equal(opsBody.spendSummary.remainingProjectMicros, 80_000_000);
+  assert.deepEqual(
+    opsBody.budgetAccounts.map((a) => a.accountId),
+    ['global:shared-platform', 'project:platform-pool', 'task:OPS-12'],
+  );
+});

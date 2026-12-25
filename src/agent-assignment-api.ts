@@ -279,6 +279,7 @@ export async function registerAgentAssignments(
         type: 'object',
         additionalProperties: false,
         properties: {
+          scopeType: { type: 'string', enum: ['global', 'project'] },
           projectKey: projectKeySchema,
           project: { type: 'object' },
           overrides: { type: 'object' },
@@ -289,14 +290,41 @@ export async function registerAgentAssignments(
   }, async (request, reply) => {
     try {
       if (!isObject(request.body)) throw inputError('Preview body must be an object.');
-      const projectKey = request.body.projectKey === undefined ? undefined : parseProjectKey(request.body.projectKey);
+      const scopeType = request.body.scopeType === 'global' ? 'global' : 'project';
+      const projectKey = scopeType === 'global' || request.body.projectKey === undefined
+        ? undefined
+        : parseProjectKey(request.body.projectKey);
       const overrides = request.body.overrides === undefined
         ? undefined
-        : parseAssignments(request.body.overrides, 'project');
+        : parseAssignments(request.body.overrides, scopeType);
       const project = parseProjectPolicy(request.body.project);
       const implementerActualProvider = request.body.implementerActualProvider === undefined
         ? undefined
         : requiredString(request.body.implementerActualProvider, 'implementerActualProvider', 100).toLowerCase();
+      if (scopeType === 'global') {
+        const candidateGlobal = overrides ? { versionId: 'preview', assignments: overrides } : (await store.activeVersionSnapshots()).global;
+        const effective = resolveEffectiveAssignments(candidateGlobal, null);
+        const baseValidation = await validateExecutableAssignments(store, effective, { implementerActualProvider });
+        const issues = [...baseValidation.issues];
+        for (const projectVersion of await store.activeProjectVersionSnapshots()) {
+          const projectEffective = resolveEffectiveAssignments(candidateGlobal, {
+            versionId: projectVersion.versionId,
+            assignments: projectVersion.assignments,
+          });
+          const projectValidation = await validateExecutableAssignments(store, projectEffective, {
+            project: projectVersion.projectPolicy ?? undefined,
+          });
+          issues.push(...projectValidation.issues.map((issue) => ({
+            ...issue,
+            detail: `[${projectVersion.projectKey}] ${issue.detail}`,
+          })));
+        }
+        return {
+          projectKey: null,
+          assignments: publicAssignments(effective),
+          validation: { status: issues.length ? 'invalid' : 'valid', issues },
+        };
+      }
       const effective = await resolveStored(projectKey, overrides);
       const validation = await validateExecutableAssignments(store, effective, { project, implementerActualProvider });
       return {

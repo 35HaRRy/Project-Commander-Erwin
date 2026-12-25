@@ -51,6 +51,12 @@ const captures = [
   ['state-stale-mobile.png', 'tasks/BETA-42/2?fixture=stale', 390, 844],
   ['baseline-components-desktop.png', 'baseline?fixture=baseline', 1440, 1000],
   ['baseline-components-mobile.png', 'baseline?fixture=baseline', 390, 844],
+  ['agents-settings-desktop.png', 'settings/agents?fixture=settings', 1440, 1000],
+  ['agents-settings-mobile.png', 'settings/agents?fixture=settings', 390, 844],
+  ['agents-settings-empty-desktop.png', 'settings/agents?fixture=empty', 1440, 1000],
+  ['agents-settings-empty-mobile.png', 'settings/agents?fixture=empty', 390, 844],
+  ['agents-settings-stale-desktop.png', 'settings/agents?fixture=stale', 1440, 1000],
+  ['agents-settings-stale-mobile.png', 'settings/agents?fixture=stale', 390, 844],
 ];
 
 mkdirSync(outputDir, { recursive: true });

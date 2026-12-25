@@ -23,6 +23,12 @@ const expected = {
   'state-stale-mobile.png': [390, 844],
   'baseline-components-desktop.png': [1440, 1000],
   'baseline-components-mobile.png': [390, 844],
+  'agents-settings-desktop.png': [1440, 1000],
+  'agents-settings-mobile.png': [390, 844],
+  'agents-settings-empty-desktop.png': [1440, 1000],
+  'agents-settings-empty-mobile.png': [390, 844],
+  'agents-settings-stale-desktop.png': [1440, 1000],
+  'agents-settings-stale-mobile.png': [390, 844],
 };
 
 function pngSize(file) {
@@ -211,6 +217,8 @@ test('dashboard captures are reproducible at fixed desktop and mobile viewport s
     assert.ok(compareVisualBlocks(altered, reference).changedRatio > 0.02, 'block comparison detects a material visual difference');
     assert.notEqual(hash(join(first, 'queue-desktop.png')), hash(join(first, 'task-detail-desktop.png')));
     assert.notEqual(hash(join(first, 'queue-desktop.png')), hash(join(first, 'queue-mobile.png')));
+    assert.notEqual(hash(join(first, 'agents-settings-desktop.png')), hash(join(first, 'agents-settings-mobile.png')));
+    assert.notEqual(hash(join(first, 'agents-settings-desktop.png')), hash(join(first, 'queue-desktop.png')));
   } finally {
     rmSync(first, { recursive: true, force: true });
     rmSync(second, { recursive: true, force: true });

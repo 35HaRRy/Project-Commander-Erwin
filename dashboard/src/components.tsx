@@ -18,6 +18,7 @@ const iconPaths = {
   filter: 'M3 5h18l-7 8v6l-4-2v-4L3 5Z',
   pull: 'M6 9v12M6 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Zm12 12a3 3 0 1 0 0 6 3 3 0 0 0 0-6Zm0 0V9a3 3 0 0 0-3-3h-3',
   retry: 'M20 11a8 8 0 1 0-2 6m2-12v6h-6',
+  settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4-1.5a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z',
   shield: 'M12 3 5 6v5c0 5 3 8 7 10 4-2 7-5 7-10V6l-7-3Zm-3 9 2 2 4-4',
 } as const;
 
@@ -106,9 +107,9 @@ export function StateView({ kind, title, body, action }: { kind: 'loading' | 'em
 export type Tone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
 
 export function statusTone(status: string): Tone {
-  if (['succeeded', 'verified', 'approved', 'Done'].includes(status)) return 'success';
-  if (['failed', 'rejected', 'blocked', 'Failed', 'Blocked'].includes(status)) return 'danger';
-  if (['Awaiting Human', 'Waiting'].includes(status)) return 'warning';
+  if (['succeeded', 'verified', 'approved', 'Done', 'available', 'valid', 'active'].includes(status)) return 'success';
+  if (['failed', 'rejected', 'blocked', 'Failed', 'Blocked', 'unavailable', 'invalid'].includes(status)) return 'danger';
+  if (['Awaiting Human', 'Waiting', 'pending-approval'].includes(status)) return 'warning';
   if (['started', 'In Progress'].includes(status)) return 'accent';
   return 'neutral';
 }

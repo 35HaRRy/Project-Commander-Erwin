@@ -178,3 +178,146 @@ test('baseline manifest accepts either a completed AI Studio adaptation or an ex
   assert.equal(missingReview.valid, false);
   assert.ok(missingReview.errors.some((error) => /baselineReview/i.test(error)));
 });
+
+test('agents and subscriptions fixtures use fixed synthetic data and time for reproducible captures', async () => {
+  const {
+    fixtureAgentsSettings,
+    agentsSettingsModeCopy,
+    agentsEffectiveTimingCopy,
+  } = await import('../dist/dashboard-agents-contract.js');
+  const { fixtureNow } = await import('../dist/dashboard-ui-contract.js');
+
+  const populated = fixtureAgentsSettings('settings');
+  assert.equal(populated.generatedAt, fixtureNow);
+  assert.equal(populated.accounts.length, 3);
+  assert.equal(populated.accounts.filter((account) => account.connectionState === 'available').length, 2);
+  assert.equal(populated.accounts.filter((account) => account.connectionState === 'disconnected').length, 1);
+  assert.equal(populated.decisionTable.setupRequired, false);
+  assert.equal(populated.effective.assignments.planner.source, 'default');
+  assert.equal(populated.effective.assignments.implementer.source, 'project');
+  assert.equal(populated.effective.assignments.reviewer.source, 'default');
+  assert.equal(populated.effective.validation.status, 'valid');
+  assert.equal(populated.changes.length, 2);
+  assert.match(populated.changes[0].pullRequest.url, /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+$/);
+
+  const empty = fixtureAgentsSettings('empty');
+  assert.equal(empty.accounts.length, 0);
+  assert.equal(empty.decisionTable.setupRequired, true);
+  assert.equal(empty.decisionTable.setup.missingDefaults.length, 3);
+  assert.equal(empty.changes.length, 0);
+
+  const stale = fixtureAgentsSettings('stale');
+  assert.ok(stale.staleNotice);
+  assert.match(stale.staleNotice.title, /stale|changed/i);
+
+  assert.match(agentsSettingsModeCopy.loading.title, /loading/i);
+  assert.match(agentsSettingsModeCopy.empty.title, /no subscription/i);
+  assert.match(agentsSettingsModeCopy.error.title, /unavailable/i);
+  assert.match(agentsEffectiveTimingCopy.disconnect, /immediately/i);
+  assert.match(agentsEffectiveTimingCopy.routingChange, /new(?:ly started)? Runs/i);
+});
+
+test('agents settings validators check connect subscription and routing PR inputs', async () => {
+  const {
+    validateConnectSubscriptionInput,
+    validateRoutingPullRequestInput,
+    parseGithubPrNumber,
+  } = await import('../dist/dashboard-agents-contract.js');
+
+  assert.equal(parseGithubPrNumber('https://github.com/35HaRRy/Project-Commander-Erwin/pull/123'), 123);
+  assert.equal(parseGithubPrNumber('https://example.test/pull/123'), null);
+
+  assert.match(
+    validateConnectSubscriptionInput({
+      actor: '',
+      provider: 'claude-code',
+      accountAlias: 'claude@example.test',
+      configHome: '/tmp/claude',
+      billingChoice: 'subscription',
+      automationConfirmed: true,
+      automationReference: 'Terms confirmed',
+      paidApiOptIn: false,
+    }) ?? '',
+    /actor/i,
+  );
+  assert.match(
+    validateConnectSubscriptionInput({
+      actor: 'operator@example.test',
+      provider: 'claude-code',
+      accountAlias: 'claude@example.test',
+      configHome: 'relative/path',
+      billingChoice: 'subscription',
+      automationConfirmed: true,
+      automationReference: 'Terms confirmed',
+      paidApiOptIn: false,
+    }) ?? '',
+    /absolute/i,
+  );
+  assert.match(
+    validateConnectSubscriptionInput({
+      actor: 'operator@example.test',
+      provider: 'claude-code',
+      accountAlias: 'claude@example.test',
+      configHome: '/tmp/claude',
+      billingChoice: 'subscription',
+      automationConfirmed: false,
+      automationReference: '',
+      paidApiOptIn: false,
+    }) ?? '',
+    /automation terms/i,
+  );
+  assert.match(
+    validateConnectSubscriptionInput({
+      actor: 'operator@example.test',
+      provider: 'claude-code',
+      accountAlias: 'claude@example.test',
+      configHome: '/tmp/claude',
+      billingChoice: 'paid-api',
+      automationConfirmed: false,
+      automationReference: '',
+      paidApiOptIn: false,
+    }) ?? '',
+    /paid API/i,
+  );
+  assert.equal(
+    validateConnectSubscriptionInput({
+      actor: 'operator@example.test',
+      provider: 'claude-code',
+      accountAlias: 'claude@example.test',
+      configHome: '/tmp/claude',
+      billingChoice: 'subscription',
+      automationConfirmed: true,
+      automationReference: 'Terms confirmed',
+      paidApiOptIn: false,
+    }),
+    null,
+  );
+
+  assert.match(
+    validateRoutingPullRequestInput({
+      actor: 'operator@example.test',
+      scopeType: 'project',
+      projectKey: 'bad-key',
+      pullRequestUrl: 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/42',
+    }) ?? '',
+    /project key/i,
+  );
+  assert.match(
+    validateRoutingPullRequestInput({
+      actor: 'operator@example.test',
+      scopeType: 'project',
+      projectKey: 'PILOT',
+      pullRequestUrl: 'not-a-url',
+    }) ?? '',
+    /GitHub pull request/i,
+  );
+  assert.equal(
+    validateRoutingPullRequestInput({
+      actor: 'operator@example.test',
+      scopeType: 'project',
+      projectKey: 'PILOT',
+      pullRequestUrl: 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/42',
+    }),
+    null,
+  );
+});

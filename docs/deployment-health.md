@@ -35,9 +35,4 @@ Set `DEPLOY_PROVIDER_URL`, `DEPLOY_SMOKE_URL`, and `DEPLOY_ROLLBACK_URL` (HTTPS,
 
 ## Database migration
 
-Fresh Compose volumes apply `db/032-deployments.sql` automatically. For an existing PostgreSQL volume, apply the migration once before starting the upgraded API:
-
-```sh
-docker compose exec -T postgres psql -U erwin -d erwin -v ON_ERROR_STOP=1 \
-  -f /docker-entrypoint-initdb.d/032-deployments.sql
-```
+The `migrate` Compose service applies `db/032-deployments.sql` automatically on startup, to fresh and existing PostgreSQL volumes alike. See [schema migrations](local-simulation.md#schema-migrations).

@@ -37,4 +37,4 @@ curl -fsS http://127.0.0.1:3000/runs/DEMO-123/1/independent-review
 
 The endpoint returns HTTP 404 until a native independent review record exists. Activity retries resume incomplete correction and CI verification work before dispatching the next fresh reviewer session. Simulated runs continue to simulate the lifecycle step because no real Claude Code PR exists to review.
 
-For an existing local simulation database, apply `015-independent-review.sql` before starting the updated stack; fresh volumes run it automatically.
+Compose applies `015-independent-review.sql` automatically through the `migrate` service.

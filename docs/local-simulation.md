@@ -16,6 +16,14 @@ The smoke check uses a fresh synthetic Jira key, submits two concurrent requests
 
 The API is at `http://127.0.0.1:3000` and n8n is at `http://127.0.0.1:5678`. PostgreSQL and Temporal have no published host ports. The bundled database credentials are for local use only.
 
+## Schema migrations
+
+The one-shot `migrate` service runs `node dist/migrate.js` as the `erwin` database owner after PostgreSQL is healthy, and `worker`, `api`, `maintenance-worker` and `maintenance-api` start only after it exits successfully. It applies every pending `db/NNN-name.sql` file in filename order, one transaction per file, and records each in `schema_migrations` with its SHA-256 checksum and applied time. Re-running it changes nothing. The application roles get no DDL rights and no access to `schema_migrations`.
+
+The run stops with a non-zero exit, and the dependent services stay down, when a migration fails or when an already-applied file was edited or removed. Add a new numbered file instead of editing an applied one, and leave `BEGIN`/`COMMIT` out of it because the runner already wraps each file in a transaction. `docker compose logs migrate` shows what was applied or what stopped it.
+
+Volumes created before this service existed were initialized through `/docker-entrypoint-initdb.d/`. On its first run against such a volume, `migrate` records the files whose objects already exist as applied, then applies the rest, without deleting data. No manual `psql` step is needed after pulling new migrations: `docker compose up --build --wait` applies them.
+
 On a fresh volume, `GET /agent-assignment-decision-table` initially reports `setupRequired: true` because no subscription accounts are connected. `npm test` first connects the fake Claude Code and Codex adapters as local test subscriptions; manual smoke testing should either do the same through `POST /subscription-accounts` or expect assignment validation to fail closed.
 
 ## Inspect the timeline
@@ -41,22 +49,6 @@ curl -fsS http://127.0.0.1:3000/tasks/DEMO-123/budget
 ```
 
 The response shows the task, project and global ceilings, reserved and spent micro-USD, committed total, 80% warning state, per-step reservations, recorded budget decisions, and historical 80% warnings. A Task-level shortfall blocks dispatch until the supervisor explicitly approves or refuses an increase through the human-decision path; parent project/global ceilings remain hard limits. Simulation input may override ceilings, token usage, price, the approval evidence link and the requested approval increase under the optional `budget` field. When actual usage is configured, the amount reserved covers the larger of the estimate and that known actual usage so parent ceilings cannot be exceeded by a declared cost; each reservation reports `estimatedCostMicros` separately from `reservedCostMicros` and settled `actualCostMicros`. The defaults are deliberately small simulated values and do not represent a real provider invoice.
-
-For an existing local simulation database, apply new table migrations before starting the updated stack. Fresh volumes run them automatically:
-
-```sh
-docker compose up -d --wait postgres
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
-  -f /docker-entrypoint-initdb.d/006-budgets.sql
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
-  -f /docker-entrypoint-initdb.d/008-run-cancellation.sql
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
-  -f /docker-entrypoint-initdb.d/009-native-implementation.sql
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
-  -f /docker-entrypoint-initdb.d/012-verification-loop.sql
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
-  -f /docker-entrypoint-initdb.d/014-agent-assignments.sql
-```
 
 ## Cancel a Run or stop all workflows
 

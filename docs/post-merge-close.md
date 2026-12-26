@@ -38,11 +38,6 @@ Local simulation remains unchanged when no confirmed durable merge record exists
 
 ## Database migration
 
-Fresh Compose volumes apply `db/024-post-merge.sql` automatically. For an existing PostgreSQL volume, apply the migration once before starting the upgraded API:
-
-```sh
-docker compose exec -T postgres psql -U erwin -d erwin -v ON_ERROR_STOP=1 \
-  -f /docker-entrypoint-initdb.d/024-post-merge.sql
-```
+The `migrate` Compose service applies `db/024-post-merge.sql` automatically on startup, to fresh and existing PostgreSQL volumes alike. See [schema migrations](local-simulation.md#schema-migrations).
 
 Until it is applied, `/health` reports the API as unhealthy because post-merge evidence and human decision request timing cannot be durably recorded.

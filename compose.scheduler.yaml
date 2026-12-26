@@ -1,4 +1,0 @@
-services:
-  postgres:
-    volumes:
-      - ./db/016-task-scheduling.sql:/docker-entrypoint-initdb.d/016-task-scheduling.sql:ro

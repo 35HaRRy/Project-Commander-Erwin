@@ -94,9 +94,4 @@ Planner, Implementer, CI-correction and independent-review execution resolve the
 
 Execution fails closed when the pin is absent, the pinned account was disconnected or lost validated capability evidence, the account provider does not match the pin, the row is absent from the executable decision table, or the agent cannot select/confirm the pinned model. It does not silently fall back to another account, provider, model or ambient adapter configuration. Infrastructure errors can still retry through Temporal; semantic assignment mismatches are non-retryable.
 
-For an existing local simulation database, apply migration 014 before starting the updated stack; fresh volumes run it automatically. Drain or terminate native Runs started before assignment pinning existed before deploying this version: those histories have no pinned account evidence, and the execution activities intentionally fail closed instead of silently returning to ambient adapter settings.
-
-```sh
-docker compose up -d --wait postgres
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin   -f /docker-entrypoint-initdb.d/014-agent-assignments.sql
-```
+Compose applies migration 014 automatically through the `migrate` service. Drain or terminate native Runs started before assignment pinning existed before deploying this version: those histories have no pinned account evidence, and the execution activities intentionally fail closed instead of silently returning to ambient adapter settings.

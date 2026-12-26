@@ -30,12 +30,6 @@ The Compose API image does not embed provider CLI adapters. For a real provider 
 
 `DELETE /subscription-accounts/:accountId?actor=...` removes an unreferenced account record. If a Run pinned the account, the account is disconnected instead of hard-deleted so the pinned assignment remains available for fallback and escalation. The removal decision remains in `control_actions` even when the account row itself is removed.
 
-## Applying migration 011 to an existing Compose volume
+## Migration 011
 
-Fresh Compose volumes apply `db/011-subscription-accounts.sql` automatically. For an existing volume, recreate the services with the new mount and apply the idempotent migration once:
-
-```sh
-docker compose up -d postgres
-docker compose exec -T postgres psql -U erwin -d erwin -f /docker-entrypoint-initdb.d/011-subscription-accounts.sql
-docker compose up -d
-```
+`db/011-subscription-accounts.sql` creates the subscription account, validation and Run reference tables. The `migrate` Compose service applies it automatically on startup, to fresh and existing volumes alike. See [schema migrations](local-simulation.md#schema-migrations).

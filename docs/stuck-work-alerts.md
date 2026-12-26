@@ -48,9 +48,4 @@ Each alert includes:
 
 ## Database migration
 
-Fresh Compose volumes apply `db/034-stuck-work.sql` automatically. For an existing PostgreSQL volume, apply the migration once before starting the upgraded API:
-
-```sh
-docker compose exec -T postgres psql -U erwin -d erwin -v ON_ERROR_STOP=1 \
-  -f /docker-entrypoint-initdb.d/034-stuck-work.sql
-```
+The `migrate` Compose service applies `db/034-stuck-work.sql` automatically on startup, to fresh and existing PostgreSQL volumes alike. See [schema migrations](local-simulation.md#schema-migrations).

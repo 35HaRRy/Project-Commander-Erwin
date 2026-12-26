@@ -31,9 +31,4 @@ Under [ADR-0003](architecture/0003-memory-single-writer-consolidation.md) and [A
 
 ## Database migration
 
-Fresh Compose volumes apply `db/029-retro-memory-proposals.sql` automatically. For an existing PostgreSQL volume, apply it once before starting the upgraded API:
-
-```sh
-docker compose exec -T postgres psql -U erwin -d erwin -v ON_ERROR_STOP=1 \
-  -f /docker-entrypoint-initdb.d/029-retro-memory-proposals.sql
-```
+The `migrate` Compose service applies `db/029-retro-memory-proposals.sql` automatically on startup, to fresh and existing PostgreSQL volumes alike. See [schema migrations](local-simulation.md#schema-migrations).

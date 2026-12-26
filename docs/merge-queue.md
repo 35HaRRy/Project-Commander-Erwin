@@ -52,7 +52,7 @@ Run cancellation reconciliation reads the current pull request before cleanup, e
 
 ## Fixture verification
 
-For an existing PostgreSQL volume, apply `db/021-merge-queue.sql` before starting the API; fresh Compose volumes run it through initdb.
+Compose applies `db/021-merge-queue.sql` automatically through the `migrate` service before the API starts.
 
 `npm run test:merge-queue` uses local GitHub API fixtures. It verifies capability/protection classification, exact-head enqueueing, combined-check waiting states, merged evidence, conflict recovery order, stale-head rejection, retargeted-base handling, queue removal recovery, cancellation dequeueing and uncertain-enqueue/dequeue reconciliation. It does not use a real merge queue or real credentials.
 

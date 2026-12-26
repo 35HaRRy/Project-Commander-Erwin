@@ -1,7 +1,5 @@
 include:
   - compose.maintenance.yaml
-  - compose.project-lifecycle.yaml
-  - compose.scheduler.yaml
   - compose.acceptance-tests.yaml
 
 services:
@@ -13,40 +11,24 @@ services:
       POSTGRES_DB: erwin
     volumes:
       - postgres-data:/var/lib/postgresql
-      - ./db/015-independent-review.sql:/docker-entrypoint-initdb.d/015-independent-review.sql:ro
-      - ./db/017-pr-approval.sql:/docker-entrypoint-initdb.d/017-pr-approval.sql:ro
-      - ./db/021-merge-queue.sql:/docker-entrypoint-initdb.d/021-merge-queue.sql:ro
-      - ./db/023-serialized-merge.sql:/docker-entrypoint-initdb.d/023-serialized-merge.sql:ro
-      - ./db/001-events.sql:/docker-entrypoint-initdb.d/001-events.sql:ro
-      - ./db/002-jira-runs.sql:/docker-entrypoint-initdb.d/002-jira-runs.sql:ro
-      - ./db/003-triage-decisions.sql:/docker-entrypoint-initdb.d/003-triage-decisions.sql:ro
-      - ./db/004-human-decisions.sql:/docker-entrypoint-initdb.d/004-human-decisions.sql:ro
-      - ./db/005-lead-event-duration.sql:/docker-entrypoint-initdb.d/005-lead-event-duration.sql:ro
-      - ./db/006-budgets.sql:/docker-entrypoint-initdb.d/006-budgets.sql:ro
-      - ./db/007-clarity-task-plans.sql:/docker-entrypoint-initdb.d/007-clarity-task-plans.sql:ro
-      - ./db/008-run-cancellation.sql:/docker-entrypoint-initdb.d/008-run-cancellation.sql:ro
-      - ./db/009-native-implementation.sql:/docker-entrypoint-initdb.d/009-native-implementation.sql:ro
-      - ./db/011-subscription-accounts.sql:/docker-entrypoint-initdb.d/011-subscription-accounts.sql:ro
-      - ./db/012-verification-loop.sql:/docker-entrypoint-initdb.d/012-verification-loop.sql:ro
-      - ./db/014-agent-assignments.sql:/docker-entrypoint-initdb.d/014-agent-assignments.sql:ro
-      - ./db/020-subagent-execution.sql:/docker-entrypoint-initdb.d/020-subagent-execution.sql:ro
-      - ./db/022-agent-task-proposals.sql:/docker-entrypoint-initdb.d/022-agent-task-proposals.sql:ro
-      - ./db/024-post-merge.sql:/docker-entrypoint-initdb.d/024-post-merge.sql:ro
-      - ./db/026-shared-budgets.sql:/docker-entrypoint-initdb.d/026-shared-budgets.sql:ro
-      - ./db/027-provider-capacity.sql:/docker-entrypoint-initdb.d/027-provider-capacity.sql:ro
-      - ./db/029-retro-memory-proposals.sql:/docker-entrypoint-initdb.d/029-retro-memory-proposals.sql:ro
-      - ./db/030-provider-routing.sql:/docker-entrypoint-initdb.d/030-provider-routing.sql:ro
-      - ./db/031-memory-consolidation.sql:/docker-entrypoint-initdb.d/031-memory-consolidation.sql:ro
-      - ./db/032-deployments.sql:/docker-entrypoint-initdb.d/032-deployments.sql:ro
-      - ./db/033-incident-triage.sql:/docker-entrypoint-initdb.d/033-incident-triage.sql:ro
-      - ./db/034-stuck-work.sql:/docker-entrypoint-initdb.d/034-stuck-work.sql:ro
-      - ./db/035-task-pr-reports.sql:/docker-entrypoint-initdb.d/035-task-pr-reports.sql:ro
-      - ./db/036-role-scorecards.sql:/docker-entrypoint-initdb.d/036-role-scorecards.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s
       timeout: 3s
       retries: 30
+
+  migrate:
+    build: .
+    image: erwin-simulation:local
+    command: ["node", "dist/migrate.js"]
+    environment:
+      MIGRATION_DATABASE_URL: postgresql://erwin:local-postgres@postgres:5432/erwin
+      MIGRATIONS_DIRECTORY: /app/db
+    volumes:
+      - ./db:/app/db:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   temporal:
     image: temporalio/auto-setup:1.29.1
@@ -114,6 +96,8 @@ services:
       DEPLOY_ROLLBACK_URL: ${DEPLOY_ROLLBACK_URL:-}
       DEPLOY_PROVIDER_TOKEN: ${DEPLOY_PROVIDER_TOKEN:-}
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       temporal:
         condition: service_healthy
 
@@ -163,6 +147,8 @@ services:
       STUCK_WORK_CHECK_INTERVAL_MS: ${STUCK_WORK_CHECK_INTERVAL_MS:-}
       STUCK_WORK_SUPERVISOR_ID: ${STUCK_WORK_SUPERVISOR_ID:-}
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       temporal:
         condition: service_healthy
       github-stub:

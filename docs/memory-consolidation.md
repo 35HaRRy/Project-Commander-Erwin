@@ -38,9 +38,4 @@ Under [ADR-0003](architecture/0003-memory-single-writer-consolidation.md), worke
 
 ## Database Migration
 
-Fresh Compose volumes apply `db/031-memory-consolidation.sql` automatically. For an existing PostgreSQL volume, apply it once before starting the upgraded services:
-
-```sh
-docker compose exec -T postgres psql -U erwin -d erwin -v ON_ERROR_STOP=1 \
-  -f /docker-entrypoint-initdb.d/031-memory-consolidation.sql
-```
+The `migrate` Compose service applies `db/031-memory-consolidation.sql` automatically on startup, to fresh and existing PostgreSQL volumes alike. See [schema migrations](local-simulation.md#schema-migrations).

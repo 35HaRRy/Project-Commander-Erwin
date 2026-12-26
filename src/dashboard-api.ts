@@ -2,6 +2,9 @@ import { timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
 import type { TaskStatus } from './dashboard-baseline';
+import { readDashboardBudgets } from './dashboard-budgets-api';
+import { readDashboardReports } from './dashboard-reports-api';
+import { monthPattern } from './role-scorecard';
 import {
   buildProjectSummaries,
   computeDeliveryRates,
@@ -21,21 +24,23 @@ import { pgIndependentReviewStore } from './independent-review-store';
 import { pgTaskPlanStore } from './planner-store';
 import type { PrApprovalRoundRecord } from './pr-approval';
 import { pgPrApprovalStore } from './pr-approval-store';
+import { ProviderCapacityInputError, weeklyPaceDecisions, type WeeklyPaceDecision } from './provider-capacity';
+import { pgProviderCapacityStore } from './provider-capacity-store';
 import type { StuckWorkStore } from './stuck-work-monitor';
 import { pgStuckWorkStore } from './stuck-work-store';
-import { buildRunReport, type RunEvidenceInput } from './task-pr-report';
+import { buildRunReport, type ReportOutcome, type RunEvidenceInput } from './task-pr-report';
 import { pgTaskPrReportStore, type TaskPrReportStore } from './task-pr-report-store';
 import { pgTriageStore } from './triage-store';
 import { pgVerificationStore } from './verification-store';
 
 export interface DashboardQueueItem {
-  kind: 'plan' | 'pr';
+  kind: 'plan' | 'pr' | 'budget';
   jiraKey: string;
   run: number;
   projectKey: string;
   workflowId: string;
   executionId: string;
-  gate: 'plan-approval' | 'pr-approval';
+  gate: 'plan-approval' | 'pr-approval' | 'task-budget';
   revision: string;
   decisionRound: number;
   reason: string;
@@ -214,6 +219,78 @@ async function readDashboardQueue(pool: Pool, now: Date): Promise<DashboardQueue
     generatedAt: now.toISOString(),
     projects: [...new Set(items.map((item) => item.projectKey))].sort(),
     items,
+  };
+}
+
+interface TaskBudgetDecisionRequestRow {
+  jira_key: string;
+  run: number;
+  execution_id: string;
+  gate: string;
+  revision: string;
+  decision_round: number;
+  requested_at: Date | string;
+}
+
+async function readPendingTaskBudgetDecision(
+  pool: Pool,
+  key: { jiraKey: string; run: number },
+  now: Date,
+): Promise<DashboardQueueItem | null> {
+  const result = await pool.query<TaskBudgetDecisionRequestRow>(
+    `SELECT hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate, hdr.revision, hdr.decision_round, hdr.requested_at
+       FROM human_decision_requests hdr
+      WHERE hdr.jira_key = $1
+        AND hdr.run = $2
+        AND hdr.gate = 'task-budget'
+        AND NOT EXISTS (
+          SELECT 1
+            FROM human_decisions hd
+           WHERE hd.execution_id = hdr.execution_id
+             AND hd.gate = hdr.gate
+             AND hd.revision = hdr.revision
+             AND hd.decision_round = hdr.decision_round
+        )
+        AND NOT EXISTS (
+          SELECT 1
+            FROM lead_events_with_archive terminal
+           WHERE terminal.jira_key = hdr.jira_key
+             AND terminal.run = hdr.run
+             AND terminal.execution_id = hdr.execution_id
+             AND terminal.outcome IN ('failed', 'rejected', 'cancelled', 'succeeded')
+             AND terminal.occurred_at >= hdr.requested_at
+        )
+      ORDER BY hdr.requested_at DESC
+      LIMIT 1`,
+    [key.jiraKey, key.run],
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  const requestedAt = new Date(row.requested_at).toISOString();
+  const parts = row.revision.split('-');
+  const increaseMicros = parts.length >= 2 ? Number(parts[1]) : Number.NaN;
+  const formattedIncrease = Number.isFinite(increaseMicros) && increaseMicros > 0
+    ? (increaseMicros % 10_000 === 0
+      ? `$${(increaseMicros / 1_000_000).toFixed(2)}`
+      : `$${(increaseMicros / 1_000_000).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')}`)
+    : null;
+  const increaseText = formattedIncrease ? ` (+${formattedIncrease})` : '';
+  return {
+    kind: 'budget',
+    jiraKey: row.jira_key,
+    run: Number(row.run),
+    projectKey: projectKey(row.jira_key),
+    workflowId: `lead/${row.jira_key}/${row.run}`,
+    executionId: row.execution_id,
+    gate: 'task-budget',
+    revision: row.revision,
+    decisionRound: Number(row.decision_round),
+    reason: `Task budget limit reached; approve the requested increase${increaseText} or refuse it.`,
+    evidenceUrl: `/dashboard/budgets?project=${encodeURIComponent(projectKey(row.jira_key))}`,
+    requestedAt,
+    waitingMs: Math.max(0, now.getTime() - Date.parse(requestedAt)),
+    actions: ['approve', 'reject'],
+    title: `Task budget increase approval${increaseText}`,
   };
 }
 
@@ -589,6 +666,108 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
     });
   });
 
+  app.get<{ Querystring: { project?: string; month?: string; outcome?: ReportOutcome } }>('/api/dashboard/reports', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          project: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{0,39}$' },
+          month: { type: 'string', pattern: monthPattern },
+          outcome: { type: 'string', enum: ['merged', 'rejected', 'failed', 'cancelled', 'in-progress'] },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    if (!validDashboardBrowserSource(request)) {
+      return reply.code(403).send({ message: 'Dashboard data must be read from the local dashboard origin' });
+    }
+    return readDashboardReports({
+      pool: options.pool,
+      reportStore,
+      now: now(),
+      project: request.query.project,
+      month: request.query.month,
+      outcome: request.query.outcome,
+    });
+  });
+
+  app.get<{ Querystring: { project?: string } }>('/api/dashboard/budgets', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { project: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{0,39}$' } },
+      },
+    },
+  }, async (request, reply) => {
+    if (!validDashboardBrowserSource(request)) {
+      return reply.code(403).send({ message: 'Dashboard data must be read from the local dashboard origin' });
+    }
+    const currentNow = now();
+    const queue = await readDashboardQueue(options.pool, currentNow);
+    return readDashboardBudgets({
+      pool: options.pool,
+      now: currentNow,
+      project: request.query.project,
+      queueItems: queue.items,
+    });
+  });
+
+  app.post<{
+    Body: { provider: string; decision: WeeklyPaceDecision; actor: string; reason?: string };
+  }>('/api/dashboard/budgets/pace-decision', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['provider', 'decision', 'actor'],
+        additionalProperties: false,
+        properties: {
+          provider: { type: 'string', minLength: 1, maxLength: 100, pattern: '^[a-z0-9][a-z0-9:_-]*$' },
+          decision: { type: 'string', enum: [...weeklyPaceDecisions] },
+          actor: { type: 'string', minLength: 1, maxLength: 200, pattern: '\\S' },
+          reason: { type: 'string', maxLength: 500 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    if (options.decisionToken && !tokenMatches(request.headers['x-dashboard-token'], options.decisionToken)) {
+      return reply.code(403).send({ message: 'The dashboard credential is missing or incorrect' });
+    }
+    if (!validDashboardBrowserSource(request)) {
+      return reply.code(403).send({ message: 'Dashboard decisions must come from the local dashboard origin' });
+    }
+    try {
+      const currentNow = now();
+      const policyRows = await options.pool.query<{ pace_status: string; weekly_reset_at: Date | string }>(
+        'SELECT pace_status, weekly_reset_at FROM provider_capacity_policies WHERE provider = $1',
+        [request.body.provider],
+      );
+      const current = policyRows.rows[0];
+      if (!current) {
+        return reply.code(404).send({ message: `Provider capacity policy not found for ${request.body.provider}` });
+      }
+      if (current.pace_status !== 'awaiting-decision' || currentNow.getTime() >= new Date(current.weekly_reset_at).getTime()) {
+        return reply.code(409).send({
+          message: 'Weekly pace decision is no longer pending (weekly window already reset or already decided). Refresh to view current status.',
+        });
+      }
+      const result = await pgProviderCapacityStore(options.pool).recordPaceDecision({
+        provider: request.body.provider,
+        decision: request.body.decision,
+        actor: request.body.actor.trim(),
+        ...(request.body.reason?.trim() ? { reason: request.body.reason.trim() } : {}),
+        now: currentNow.toISOString(),
+      });
+      return reply.code(200).send(result);
+    } catch (error) {
+      if (error instanceof ProviderCapacityInputError) {
+        return reply.code(400).send({ message: error.message });
+      }
+      throw error;
+    }
+  });
+
   app.get<{ Params: { jiraKey: string; run: string } }>('/api/dashboard/tasks/:jiraKey/:run', {
     schema: { params: runParamsSchema },
   }, async (request, reply) => {
@@ -600,7 +779,8 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       return reply.code(400).send({ message: 'Run number exceeds the supported integer range' });
     }
     const key = { jiraKey: request.params.jiraKey, run: runNumber };
-    const [timeline, plan, triage, implementation, verification, independentReview, prApproval, queue] = await Promise.all([
+    const currentNow = now();
+    const [timeline, plan, triage, implementation, verification, independentReview, prApproval, queue, pendingBudget] = await Promise.all([
       readTimeline(options.pool, key),
       pgTaskPlanStore(options.pool).readPlan(key),
       pgTriageStore(options.pool).readRunTriage(key),
@@ -608,12 +788,15 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       pgVerificationStore(options.pool).read(key),
       pgIndependentReviewStore(options.pool).read(key),
       pgPrApprovalStore(options.pool).read(key),
-      readDashboardQueue(options.pool, now()),
+      readDashboardQueue(options.pool, currentNow),
+      readPendingTaskBudgetDecision(options.pool, key, currentNow),
     ]);
-    if (!timeline.length && !plan && !prApproval) {
+    if (!timeline.length && !plan && !prApproval && !pendingBudget) {
       return reply.code(404).send({ message: 'No dashboard Task detail found for this Run' });
     }
-    const pendingDecision = queue.items.find((item) => item.jiraKey === key.jiraKey && item.run === key.run) ?? null;
+    const pendingDecision = queue.items.find((item) => item.jiraKey === key.jiraKey && item.run === key.run)
+      ?? pendingBudget
+      ?? null;
     const baseStatus = latestTimelineStatus(timeline);
     const terminalBase = ['Done', 'Cancelled', 'Failed'].includes(baseStatus.status);
     const blocked = verification?.status === 'blocked' || independentReview?.status === 'blocked';
@@ -622,7 +805,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       : blocked ? 'Blocked'
       : waiting ? 'Waiting'
       : baseStatus.status;
-    const firstIdentity = plan ?? prApproval ?? timeline[0];
+    const firstIdentity = plan ?? prApproval ?? timeline[0] ?? pendingBudget;
     return {
       jiraKey: key.jiraKey,
       run: key.run,
@@ -630,8 +813,14 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       workflowId: firstIdentity && 'workflowId' in firstIdentity ? firstIdentity.workflowId : null,
       executionId: firstIdentity && 'executionId' in firstIdentity ? firstIdentity.executionId : null,
       status: pendingDecision ? 'Awaiting Human' : lifecycleStatus,
-      currentStep: pendingDecision?.kind === 'pr' ? 'human-approval' : pendingDecision?.kind === 'plan' ? 'plan' : baseStatus.currentStep,
-      generatedAt: now().toISOString(),
+      currentStep: pendingDecision?.kind === 'pr'
+        ? 'human-approval'
+        : pendingDecision?.kind === 'plan'
+          ? 'plan'
+          : pendingDecision?.kind === 'budget'
+            ? (baseStatus.currentStep ?? 'budget-approval')
+            : baseStatus.currentStep,
+      generatedAt: currentNow.toISOString(),
       pendingDecision,
       timeline,
       plan,

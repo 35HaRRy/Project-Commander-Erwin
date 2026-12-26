@@ -129,13 +129,16 @@ export function StatusLabel({ status, tone, icon }: { status: string; tone?: Ton
 }
 
 export function gateLabel(gate: DashboardGate): string {
-  return gate === 'plan-approval' ? 'Plan approval' : 'PR approval';
+  if (gate === 'plan-approval') return 'Plan approval';
+  if (gate === 'task-budget') return 'Task budget approval';
+  return 'PR approval';
 }
 
 export function GateBadge({ gate }: { gate: DashboardGate }) {
+  const icon: IconName = gate === 'plan-approval' ? 'document' : gate === 'task-budget' ? 'shield' : 'pull';
   return (
     <span className={`badge gate ${gate}`}>
-      <Icon name={gate === 'plan-approval' ? 'document' : 'pull'} />
+      <Icon name={icon} />
       {gateLabel(gate)}
     </span>
   );

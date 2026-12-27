@@ -285,11 +285,22 @@ export function ProjectHealthPage({
     setActiveView('attention');
   };
 
-  const jumpToRunsByStatus = (status: TaskStatus | 'ALL') => {
-    setRunsSubTab('all');
-    setRunsStatusFilter(status);
+  const jumpToRuns = (options: {
+    subTab?: HealthRunsSubTab;
+    status?: TaskStatus | 'ALL';
+    sortKey?: HealthRunsSortKey;
+  }) => {
+    setRunsSubTab(options.subTab ?? 'all');
+    setRunsStatusFilter(options.status ?? 'ALL');
     setRunsSearchQuery('');
+    if (options.sortKey) {
+      setRunsSortKey(options.sortKey);
+    }
     setActiveView('runs');
+  };
+
+  const jumpToRunsByStatus = (status: TaskStatus | 'ALL') => {
+    jumpToRuns({ subTab: 'all', status });
   };
 
   const scopeRepositories = data
@@ -496,7 +507,7 @@ export function ProjectHealthPage({
       subtext: `${data.deliveryRates.firstPassCi.numerator} of ${data.deliveryRates.firstPassCi.denominator} verified Runs`,
       alert: false,
       subTone: 'muted' as const,
-      onClick: () => jumpToRunsByStatus('ALL'),
+      onClick: () => jumpToRuns({ subTab: 'all', status: 'ALL' }),
     },
     {
       label: 'Merge rate',
@@ -504,7 +515,7 @@ export function ProjectHealthPage({
       subtext: `${data.deliveryRates.merge.numerator} of ${data.deliveryRates.merge.denominator} completed Runs`,
       alert: false,
       subTone: 'muted' as const,
-      onClick: () => jumpToRunsByStatus('Done'),
+      onClick: () => jumpToRuns({ subTab: 'completed', status: 'ALL' }),
     },
     {
       label: 'Escalation rate',
@@ -512,7 +523,7 @@ export function ProjectHealthPage({
       subtext: `${data.deliveryRates.escalation.numerator} of ${data.deliveryRates.escalation.denominator} total Runs`,
       alert: false,
       subTone: 'muted' as const,
-      onClick: () => jumpToRunsByStatus('Blocked'),
+      onClick: () => jumpToRuns({ subTab: 'all', status: 'ALL', sortKey: 'escalations' }),
     },
   ] : [];
 

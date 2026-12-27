@@ -263,6 +263,8 @@ export function ProjectHealthPage({
     && data.stalledRuns.length === 0
     && data.deliveryOutcomes.length === 0,
   );
+  const showProjectsComparison = Boolean(data && activeView === 'projects' && data.projectSummaries.length > 0);
+  const showEmptyState = isEmpty && !showProjectsComparison;
   const overdueDecisions = data ? data.waitingDecisions.filter((item) => item.overdue) : [];
   const verdict = data ? computeHealthVerdict(data) : null;
   const attentionTotal = data ? data.waitingDecisions.length + data.stalledRuns.length : 0;
@@ -607,7 +609,7 @@ export function ProjectHealthPage({
         </div>
       </header>
 
-      {state.status === 'ready' && data && !isEmpty && (
+      {state.status === 'ready' && data && !showEmptyState && (
         <div className="health-view-bar">
           <div className="health-tablist" role="tablist" aria-label="Project health views">
             {viewTabs.map((tab) => {
@@ -690,7 +692,7 @@ export function ProjectHealthPage({
         </section>
       )}
 
-      {state.status === 'ready' && data && isEmpty && (
+      {state.status === 'ready' && data && showEmptyState && (
         <StateView
           kind="empty"
           title={healthFixtureModeCopy.empty.title}
@@ -991,7 +993,7 @@ export function ProjectHealthPage({
         </section>
       )}
 
-      {state.status === 'ready' && data && !isEmpty && activeView === 'projects' && (
+      {state.status === 'ready' && data && (!isEmpty || showProjectsComparison) && activeView === 'projects' && (
         <section className="health-subview" aria-label="Projects overview">
           <div className="health-subview-header">
             <div>

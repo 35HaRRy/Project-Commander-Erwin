@@ -210,7 +210,7 @@ test('navigates to Reports & Scorecards, explores progressive views, traces cost
   await page.evaluate(`window.history.back()`);
   await untilBrowser(
     page,
-    `window.location.search.includes('project=ALPHA') && !document.querySelector('#run-evidence-inspector') && !document.body.innerText.includes('Project filter reset from ALPHA to All') && Boolean(document.querySelector('button[aria-label="Inspect run ALPHA-108#1"]'))`,
+    `window.location.search.includes('project=ALPHA') && document.body.innerText.includes('2 runs · $6.05') && !document.querySelector('#run-evidence-inspector') && !document.body.innerText.includes('Project filter reset from ALPHA to All') && Boolean(document.querySelector('button[aria-label="Inspect run ALPHA-108#1"]'))`,
     'browser back restores ALPHA filter and clears trace notice',
   );
 

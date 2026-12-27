@@ -212,7 +212,13 @@ test('operator navigates to Agents & Subscriptions, connects, tests, and disconn
   await click('+ Connect subscription');
   await untilBrowser(page, `Boolean(document.querySelector('[role="dialog"] form[aria-label="Connect subscription account"]'))`, 'connect subscription drawer');
   await fill('input[name="connectAlias"]', 'claude-second@example.test');
+  await page.evaluate(`document.querySelector('input[name="connectConfigHome"]')?.focus()`);
   await fill('input[name="connectConfigHome"]', '/tmp/erwin-claude-second');
+  assert.equal(
+    await page.evaluate(`document.activeElement?.getAttribute('name')`),
+    'connectConfigHome',
+    'typing into configHome must not steal focus back to Account alias',
+  );
   await page.evaluate(`
     [...document.querySelectorAll('form[aria-label="Connect subscription account"] input[type="checkbox"]')][0]?.click()
   `);
@@ -222,13 +228,28 @@ test('operator navigates to Agents & Subscriptions, connects, tests, and disconn
   assert.equal(state.connectedPayloads.length, 1);
   assert.equal(state.connectedPayloads[0].accountAlias, 'claude-second@example.test');
 
-  // Reopen drawer to verify consent checkbox reset after connecting, then close it
+  // Reopen drawer, opt in to paid API, cancel, and verify consent resets on reopen
   await click('+ Connect subscription');
   await untilBrowser(page, `Boolean(document.querySelector('[role="dialog"]'))`, 'reopened connect drawer');
   assert.equal(
     await page.evaluate(`[...document.querySelectorAll('form[aria-label="Connect subscription account"] input[type="checkbox"]')][0]?.checked`),
     false,
     'consent checkbox resets after connecting an account',
+  );
+  await page.evaluate(`
+    [...document.querySelectorAll('[role="dialog"] button')].find((el) => el.textContent.includes('Paid API billing'))?.click()
+  `);
+  await page.evaluate(`
+    [...document.querySelectorAll('form[aria-label="Connect subscription account"] input[type="checkbox"]')][0]?.click()
+  `);
+  await click('Cancel');
+  await untilBrowser(page, `!document.querySelector('[role="dialog"]')`, 'canceled connect drawer');
+  await click('+ Connect subscription');
+  await untilBrowser(page, `Boolean(document.querySelector('[role="dialog"]'))`, 'reopened after cancel');
+  assert.equal(
+    await page.evaluate(`[...document.querySelectorAll('form[aria-label="Connect subscription account"] input[type="checkbox"]')][0]?.checked`),
+    false,
+    'paid API consent resets after canceling the drawer',
   );
   await click('Close connect subscription drawer');
   await untilBrowser(page, `!document.querySelector('[role="dialog"]')`, 'closed connect drawer');
@@ -280,6 +301,11 @@ test('operator previews a project override, rejects a same-provider Reviewer, re
   // Restore inheritance for Reviewer -> returns to default codex and valid state
   await click('Restore inheritance for Reviewer');
   await sees('Assignment validation passed');
+  assert.equal(
+    await page.evaluate(`document.querySelector('select[name="agent-reviewer"]')?.value`),
+    'codex',
+    'restored Reviewer card displays inherited codex binding',
+  );
 
   // Preview a valid project override on Implementer (Opus)
   await select('select[name="model-implementer"]', 'Opus');

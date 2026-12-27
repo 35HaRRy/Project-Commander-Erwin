@@ -188,7 +188,7 @@ export function BudgetsQuotasPage({
   navigate: (path: string, query?: URLSearchParams) => void;
 }) {
   const fixture = query.get('fixture');
-  const [project, setProject] = useState(query.get('project') || '');
+  const project = query.get('project') || '';
   const [reloadTick, setReloadTick] = useState(0);
   const [state, setState] = useState<LoadState<DashboardBudgetsQuotas>>(loadingState);
   const [config, setConfig] = useState<{ supervisor: string | null; decisionToken: string | null }>({
@@ -278,7 +278,6 @@ export function BudgetsQuotasPage({
   }, [data, paceProvider]);
 
   function selectProject(nextProject: string) {
-    setProject(nextProject);
     const next = new URLSearchParams(query);
     if (nextProject) next.set('project', nextProject);
     else next.delete('project');

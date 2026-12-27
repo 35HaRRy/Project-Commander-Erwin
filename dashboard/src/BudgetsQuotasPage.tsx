@@ -1280,7 +1280,7 @@ export function BudgetsQuotasPage({
                           <WeeklyQuotaTrack provider={activePaceTarget} />
                         </div>
 
-                        {activePaceTarget.paceStatus === 'decided' && (
+                        {activePaceTarget.paceStatus === 'decided' ? (
                           <div className="notice info" role="status" data-testid={`pace-decided-${activePaceTarget.provider}`}>
                             <Icon name="check" />
                             <div className="notice-body">
@@ -1292,98 +1292,102 @@ export function BudgetsQuotasPage({
                               </p>
                             </div>
                           </div>
-                        )}
+                        ) : activePaceTarget.paceStatus === 'awaiting-decision' ? (
+                          <div className="pace-decision-form">
+                            <div className="pace-decision-heading">
+                              <Icon name="shield" />
+                              <strong>Weekly pace exceeded — select operator decision</strong>
+                            </div>
 
-                        <div className="pace-decision-form">
-                          <div className="pace-decision-heading">
-                            <Icon name="shield" />
-                            <strong>
-                              {activePaceTarget.paceStatus === 'awaiting-decision'
-                                ? 'Weekly pace exceeded — select operator decision'
-                                : 'Update weekly pace decision'}
-                            </strong>
-                          </div>
+                            <div className="budgets-pace-options" role="radiogroup" aria-label={`Weekly pace choices for ${activePaceTarget.provider}`}>
+                              {PACE_DECISION_OPTIONS.map((option) => (
+                                <label
+                                  key={option.value}
+                                  className={`budgets-pace-option ${form.decision === option.value ? 'is-selected' : ''}`}
+                                >
+                                  <input
+                                    type="radio"
+                                    name={`pace-decision-${activePaceTarget.provider}`}
+                                    value={option.value}
+                                    checked={form.decision === option.value}
+                                    onChange={() =>
+                                      updatePaceForm(activePaceTarget.provider, {
+                                        decision: option.value,
+                                        notice: null,
+                                      })
+                                    }
+                                  />
+                                  <span className="budgets-pace-option-body">
+                                    <strong>{option.label}</strong>
+                                    <small className="muted">{option.description}</small>
+                                  </span>
+                                </label>
+                              ))}
+                            </div>
 
-                          <div className="budgets-pace-options" role="radiogroup" aria-label={`Weekly pace choices for ${activePaceTarget.provider}`}>
-                            {PACE_DECISION_OPTIONS.map((option) => (
-                              <label
-                                key={option.value}
-                                className={`budgets-pace-option ${form.decision === option.value ? 'is-selected' : ''}`}
-                              >
+                            <div className="form-grid">
+                              <label className="field">
+                                <span>Supervisor</span>
                                 <input
-                                  type="radio"
-                                  name={`pace-decision-${activePaceTarget.provider}`}
-                                  value={option.value}
-                                  checked={form.decision === option.value}
-                                  onChange={() =>
+                                  type="text"
+                                  aria-label={`Supervisor for ${activePaceTarget.provider} pace decision`}
+                                  placeholder="e.g. lead-dev"
+                                  value={form.actor}
+                                  onChange={(e) =>
                                     updatePaceForm(activePaceTarget.provider, {
-                                      decision: option.value,
+                                      actor: e.target.value,
                                       notice: null,
                                     })
                                   }
                                 />
-                                <span className="budgets-pace-option-body">
-                                  <strong>{option.label}</strong>
-                                  <small className="muted">{option.description}</small>
-                                </span>
                               </label>
-                            ))}
-                          </div>
-
-                          <div className="form-grid">
-                            <label className="field">
-                              <span>Supervisor</span>
-                              <input
-                                type="text"
-                                aria-label={`Supervisor for ${activePaceTarget.provider} pace decision`}
-                                placeholder="e.g. lead-dev"
-                                value={form.actor}
-                                onChange={(e) =>
-                                  updatePaceForm(activePaceTarget.provider, {
-                                    actor: e.target.value,
-                                    notice: null,
-                                  })
-                                }
-                              />
-                            </label>
-                            <label className="field">
-                              <span>Reason (optional)</span>
-                              <input
-                                type="text"
-                                aria-label={`Reason for ${activePaceTarget.provider} pace decision`}
-                                placeholder="Why this pace decision applies"
-                                value={form.reason}
-                                onChange={(e) =>
-                                  updatePaceForm(activePaceTarget.provider, {
-                                    reason: e.target.value,
-                                    notice: null,
-                                  })
-                                }
-                              />
-                            </label>
-                          </div>
-
-                          <div className="card-actions">
-                            <button
-                              type="button"
-                              className="primary-button"
-                              disabled={form.submitting}
-                              onClick={() => handlePaceSubmit(activePaceTarget.provider)}
-                            >
-                              {form.submitting ? 'Saving...' : 'Record pace decision'}
-                            </button>
-                          </div>
-
-                          {form.notice && (
-                            <div className={`notice ${form.notice.tone}`} role="status">
-                              <Icon name={form.notice.tone === 'success' ? 'check' : 'alert'} />
-                              <div className="notice-body">
-                                <strong>{form.notice.title}</strong>
-                                <p>{form.notice.message}</p>
-                              </div>
+                              <label className="field">
+                                <span>Reason (optional)</span>
+                                <input
+                                  type="text"
+                                  aria-label={`Reason for ${activePaceTarget.provider} pace decision`}
+                                  placeholder="Why this pace decision applies"
+                                  value={form.reason}
+                                  onChange={(e) =>
+                                    updatePaceForm(activePaceTarget.provider, {
+                                      reason: e.target.value,
+                                      notice: null,
+                                    })
+                                  }
+                                />
+                              </label>
                             </div>
-                          )}
-                        </div>
+
+                            <div className="card-actions">
+                              <button
+                                type="button"
+                                className="primary-button"
+                                disabled={form.submitting}
+                                onClick={() => handlePaceSubmit(activePaceTarget.provider)}
+                              >
+                                {form.submitting ? 'Saving...' : 'Record pace decision'}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="health-empty-inline" role="status">
+                            <Icon name="check" />
+                            <div>
+                              <strong>Operating within weekly pace allowance</strong>
+                              <p>No weekly pace decision is pending for {activePaceTarget.provider}.</p>
+                            </div>
+                          </div>
+                        )}
+
+                        {form.notice && (
+                          <div className={`notice ${form.notice.tone}`} role="status">
+                            <Icon name={form.notice.tone === 'success' ? 'check' : 'alert'} />
+                            <div className="notice-body">
+                              <strong>{form.notice.title}</strong>
+                              <p>{form.notice.message}</p>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })()}

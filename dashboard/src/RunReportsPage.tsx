@@ -229,14 +229,37 @@ function RunEvidenceDrawer({
   onSubTabChange: (tab: InspectorSubTab) => void;
   onClose: () => void;
 }) {
+  const drawerRef = useRef<HTMLElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!run) return;
     const prevFocus = document.activeElement as HTMLElement | null;
     closeRef.current?.focus();
+    const focusableSelector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (event.key !== 'Tab' || !drawerRef.current) return;
+      const focusables = [...drawerRef.current.querySelectorAll<HTMLElement>(focusableSelector)];
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (event.shiftKey) {
+        if (!active || active === first || !drawerRef.current.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!active || active === last || !drawerRef.current.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
@@ -253,6 +276,7 @@ function RunEvidenceDrawer({
   return (
     <div className="reports-drawer-backdrop" onClick={onClose}>
       <aside
+        ref={drawerRef}
         id="run-evidence-inspector"
         role="dialog"
         aria-modal="true"

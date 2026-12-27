@@ -107,6 +107,16 @@ test('navigates to Reports & Scorecards, explores progressive views, traces cost
     'ALPHA-108 selected in run inspector drawer',
   );
 
+  // Verify keyboard focus trap keeps Shift+Tab inside the open drawer
+  const focusStaysInDrawer = await page.evaluate(`(() => {
+    const drawer = document.querySelector('#run-evidence-inspector');
+    const closeBtn = drawer?.querySelector('button[aria-label="Close run inspector"]');
+    closeBtn?.focus();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+    return Boolean(drawer && document.activeElement && drawer.contains(document.activeElement) && document.activeElement !== closeBtn);
+  })()`);
+  assert.equal(focusStaysInDrawer, true);
+
   // Close drawer, then trace costly PR from scorecard to BETA-42#2
   await page.evaluate(`(() => {
     const closeBtn = document.querySelector('#run-evidence-inspector button[aria-label="Close run inspector"]');

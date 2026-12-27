@@ -216,6 +216,8 @@ function ConnectSubscriptionDrawer({
 }: ConnectSubscriptionDrawerProps) {
   const drawerRef = useRef<HTMLDivElement>(null);
   const firstInputRef = useRef<HTMLInputElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -225,7 +227,7 @@ function ConnectSubscriptionDrawer({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== 'Tab' || !drawerRef.current) return;
@@ -251,7 +253,7 @@ function ConnectSubscriptionDrawer({
       window.removeEventListener('keydown', onKeyDown);
       previousFocus?.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

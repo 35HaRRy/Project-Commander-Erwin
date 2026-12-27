@@ -818,6 +818,18 @@ test('run reports AI Studio helpers compute lead-time split, scorecard swap pair
   assert.equal(fallbackSplit.otherPct, 0);
   assert.equal(fallbackSplit.otherMs, 0);
 
+  // Post-merge work can make durationMs exceed leadTimeMs; denominator uses the full measured span so human wait is not crushed
+  const postMergeSplit = computeRunTimeSplit({
+    leadTimeMs: 3_600_000,
+    durationMs: 4_800_000,
+    agentWorkingTimeMs: 3_000_000,
+    humanWaitingTimeMs: 1_800_000,
+  });
+  assert.equal(postMergeSplit.agentPct, 62.5);
+  assert.equal(postMergeSplit.humanPct, 37.5);
+  assert.equal(postMergeSplit.otherPct, 0);
+  assert.equal(postMergeSplit.otherMs, 0);
+
   const zeroSplit = computeRunTimeSplit({
     leadTimeMs: 0,
     durationMs: 0,

@@ -246,7 +246,7 @@ export interface RunTimeSplit {
 export function computeRunTimeSplit(
   run: Pick<DashboardRunReportSummary, 'leadTimeMs' | 'durationMs' | 'agentWorkingTimeMs' | 'humanWaitingTimeMs'>,
 ): RunTimeSplit {
-  const totalMs = Math.max(0, run.leadTimeMs ?? run.durationMs);
+  const totalMs = Math.max(0, run.leadTimeMs ?? 0, run.durationMs);
   if (totalMs <= 0) {
     return {
       agentPct: 0,

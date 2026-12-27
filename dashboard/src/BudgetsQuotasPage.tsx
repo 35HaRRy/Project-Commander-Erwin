@@ -204,6 +204,13 @@ export function BudgetsQuotasPage({
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [budgetScopeTab, setBudgetScopeTab] = useState<BudgetsScopeFilterTab>('all');
   const [paceForms, setPaceForms] = useState<Record<string, PaceFormState>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (fixture) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [fixture]);
 
   useEffect(() => {
     if (fixture) return;
@@ -439,8 +446,8 @@ export function BudgetsQuotasPage({
 
   if (!data) return null;
 
-  const referenceNowMs = fixture ? Date.parse(fixtureNow) : Date.now();
-  const stale = isBudgetsSnapshotStale(data.generatedAt, referenceNowMs);
+  const referenceNowMs = fixture ? Date.parse(fixtureNow) : nowMs;
+  const stale = isBudgetsSnapshotStale(data.generatedAt, referenceNowMs, data.staleThresholdMs);
   const staleAgeMs = Math.max(0, referenceNowMs - Date.parse(data.generatedAt));
   const isEmpty =
     data.budgetAccounts.length === 0 &&

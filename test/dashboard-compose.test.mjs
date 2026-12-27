@@ -326,6 +326,12 @@ test('browser-driven Agents & Subscriptions screen exercises real Fastify accoun
 
   await fill('input[name="operatorActor"]', 'dashboard-supervisor@example.test');
 
+  // Switch to the Role assignments tab before previewing overrides
+  await page.evaluate(`
+    [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Role assignments'))?.click()
+  `);
+  await untilBrowser(page, `Boolean(document.querySelector('input[name="override-reviewer"]'))`, 'Role assignments tab editor');
+
   // Preview a same-provider Reviewer override against real Fastify -> rejected
   await page.evaluate(`document.querySelector('input[name="override-reviewer"]').click()`);
   await select('select[name="agent-reviewer"]', 'claude-code');

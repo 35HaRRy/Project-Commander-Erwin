@@ -235,6 +235,133 @@ export function formatReportPercent(rate: number | null | undefined): string {
   return `${Math.round(rate * 100)}%`;
 }
 
+export interface RunTimeSplit {
+  agentPct: number;
+  humanPct: number;
+  otherPct: number;
+  otherMs: number;
+  otherLabel: string;
+}
+
+export function computeRunTimeSplit(
+  run: Pick<DashboardRunReportSummary, 'leadTimeMs' | 'durationMs' | 'agentWorkingTimeMs' | 'humanWaitingTimeMs'>,
+): RunTimeSplit {
+  const totalMs = Math.max(0, run.leadTimeMs ?? run.durationMs);
+  if (totalMs <= 0) {
+    return {
+      agentPct: 0,
+      humanPct: 0,
+      otherPct: 0,
+      otherMs: 0,
+      otherLabel: formatReportDuration(0),
+    };
+  }
+  const agentMs = Math.max(0, run.agentWorkingTimeMs);
+  const humanMs = Math.max(0, run.humanWaitingTimeMs);
+  const agentPctRaw = Math.min(100, (agentMs / totalMs) * 100);
+  const humanPctRaw = Math.min(100 - agentPctRaw, (humanMs / totalMs) * 100);
+  const otherMs = Math.max(0, totalMs - agentMs - humanMs);
+  const otherPctRaw = Math.max(0, 100 - agentPctRaw - humanPctRaw);
+  return {
+    agentPct: Math.round(agentPctRaw * 10) / 10,
+    humanPct: Math.round(humanPctRaw * 10) / 10,
+    otherPct: Math.round(otherPctRaw * 10) / 10,
+    otherMs,
+    otherLabel: formatReportDuration(otherMs),
+  };
+}
+
+export interface ScorecardSwapPair {
+  primaryChange: RoleRoutingReview | null;
+  currentRow: DashboardScorecardRowView | null;
+  proposedRow: DashboardScorecardRowView | null;
+  stableRows: DashboardScorecardRowView[];
+  costDeltaPercent: number | null;
+  ciDeltaPoints: number | null;
+}
+
+export function resolveScorecardSwapPair(scorecard: DashboardRoleScorecardView | null): ScorecardSwapPair {
+  if (!scorecard) {
+    return {
+      primaryChange: null,
+      currentRow: null,
+      proposedRow: null,
+      stableRows: [],
+      costDeltaPercent: null,
+      ciDeltaPoints: null,
+    };
+  }
+
+  const candidateChanges = scorecard.proposal?.changes ?? scorecard.routingReview;
+  const primaryChange = candidateChanges.find((change) => change.proposed !== null) ?? null;
+  if (!primaryChange || !primaryChange.proposed) {
+    return {
+      primaryChange: null,
+      currentRow: null,
+      proposedRow: null,
+      stableRows: [...scorecard.rows],
+      costDeltaPercent: null,
+      ciDeltaPoints: null,
+    };
+  }
+
+  const matchesAssignment = (
+    row: DashboardScorecardRowView,
+    role: string,
+    target: { agent: string; model: string },
+  ) => row.role === role && row.provider === target.agent && row.model === target.model;
+
+  const currentRow = scorecard.rows.find((row) => matchesAssignment(row, primaryChange.role, primaryChange.current)) ?? null;
+  const proposedRow = scorecard.rows.find((row) => matchesAssignment(row, primaryChange.role, primaryChange.proposed!)) ?? null;
+  const stableRows = scorecard.rows.filter((row) => row !== currentRow && row !== proposedRow);
+
+  const costDeltaPercent =
+    currentRow?.costPerMergedPrMicros && proposedRow?.costPerMergedPrMicros !== null && proposedRow?.costPerMergedPrMicros !== undefined
+      ? Math.round(((proposedRow.costPerMergedPrMicros - currentRow.costPerMergedPrMicros) / currentRow.costPerMergedPrMicros) * 100)
+      : null;
+
+  const ciDeltaPoints =
+    currentRow?.firstPassCi.rate !== null && currentRow?.firstPassCi.rate !== undefined
+    && proposedRow?.firstPassCi.rate !== null && proposedRow?.firstPassCi.rate !== undefined
+      ? Math.round((proposedRow.firstPassCi.rate - currentRow.firstPassCi.rate) * 100)
+      : null;
+
+  return {
+    primaryChange,
+    currentRow,
+    proposedRow,
+    stableRows,
+    costDeltaPercent,
+    ciDeltaPoints,
+  };
+}
+
+export function computeUsageSharePercent(bucketCostMicros: number, totalCostMicros: number): number {
+  if (!Number.isFinite(bucketCostMicros) || !Number.isFinite(totalCostMicros) || totalCostMicros <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, Math.round((bucketCostMicros / totalCostMicros) * 100)));
+}
+
+export interface CrossProjectTraceResolution {
+  nextProject: string;
+  nextRunKey: string;
+  didResetFilter: boolean;
+}
+
+export function resolveCrossProjectTrace(
+  selectedProject: string,
+  matched: Pick<DashboardScorecardMatchedRun, 'runKey' | 'projectKey' | 'inCurrentFilter'>,
+): CrossProjectTraceResolution {
+  const normalizedProject = selectedProject.trim();
+  const outOfScope = Boolean(normalizedProject) && (!matched.inCurrentFilter || matched.projectKey !== normalizedProject);
+  return {
+    nextProject: outOfScope ? '' : normalizedProject,
+    nextRunKey: matched.runKey,
+    didResetFilter: outOfScope,
+  };
+}
+
 export function projectRunReportSummary(report: RunReport): DashboardRunReportSummary {
   const stats = report.taskStatistics;
   const pr = report.prReport;

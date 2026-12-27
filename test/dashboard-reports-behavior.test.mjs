@@ -44,7 +44,7 @@ async function startReportsDashboard(t) {
   return { state, page, baseUrl, sees };
 }
 
-test('navigates to Reports & Scorecards, traces costly PR from scorecard to Run, inspects human wait and review rounds, filters project, and follows routing change', async (t) => {
+test('navigates to Reports & Scorecards, explores progressive views, traces costly PR from scorecard to Run, inspects human wait and review rounds, filters project, and follows routing change', async (t) => {
   const { state, page, baseUrl, sees } = await startReportsDashboard(t);
   await page.navigate(`${baseUrl}/dashboard/`);
   await sees('Human queue');
@@ -54,12 +54,49 @@ test('navigates to Reports & Scorecards, traces costly PR from scorecard to Run,
     link?.click();
   })()`);
 
+  // Overview shows KPI strip, routing proposal hero, and Runs in scope
   await sees('Run reports & role scorecards');
-  await sees('Monthly role scorecard (2026-11)');
   await sees('Proposed routing change');
   await sees('PR #204');
+  await sees('Runs in scope');
 
-  // Click a different run first so clicking the scorecard trace button proves selection changes
+  // Switch to Runs & Usage and verify sub-tabs
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Runs & Usage'));
+    tab?.click();
+  })()`);
+  await sees('Task statistics & Run reports');
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Usage by role'));
+    tab?.click();
+  })()`);
+  await sees('Usage by role');
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Usage by model'));
+    tab?.click();
+  })()`);
+  await sees('Usage by model');
+
+  // Switch to Role Scorecard, verify Performance matrix & Model comparison
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Role Scorecard'));
+    tab?.click();
+  })()`);
+  await sees('Monthly role scorecard (2026-11)');
+
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('vs.') || el.textContent.includes('Model comparison'));
+    tab?.click();
+  })()`);
+  await sees('Current default');
+  await sees('Proposed');
+
+  // Switch back to Performance matrix and trace ALPHA-108#1 first to prove selection changes
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Performance matrix'));
+    tab?.click();
+  })()`);
+  await sees('Monthly role scorecard (2026-11)');
   await page.evaluate(`(() => {
     const button = document.querySelector('button[aria-label="Inspect run ALPHA-108#1"]');
     button?.click();
@@ -67,10 +104,16 @@ test('navigates to Reports & Scorecards, traces costly PR from scorecard to Run,
   await untilBrowser(
     page,
     `document.querySelector('#run-evidence-inspector')?.innerText.includes('ALPHA-108 · Run 1')`,
-    'ALPHA-108 selected in run inspector',
+    'ALPHA-108 selected in run inspector drawer',
   );
 
-  // Trace costly PR from scorecard back to BETA-42#2
+  // Close drawer, then trace costly PR from scorecard to BETA-42#2
+  await page.evaluate(`(() => {
+    const closeBtn = document.querySelector('#run-evidence-inspector button[aria-label="Close run inspector"]');
+    closeBtn?.click();
+  })()`);
+  await untilBrowser(page, `!document.querySelector('#run-evidence-inspector')`, 'drawer closed');
+
   await page.evaluate(`(() => {
     const button = document.querySelector('button[aria-label="Inspect run BETA-42#2"]');
     button?.click();
@@ -82,32 +125,67 @@ test('navigates to Reports & Scorecards, traces costly PR from scorecard to Run,
       return text.includes('BETA-42 · Run 2')
         && text.includes('$9.80')
         && text.includes('3h 30m')
-        && text.includes('3 rounds')
-        && text.includes('PR #73');
+        && text.includes('3 rounds');
     })()`,
-    'BETA-42#2 cost, human waiting time, review rounds, and PR #73 evidence',
+    'BETA-42#2 cost, human waiting time, and review rounds in Summary & time tab',
   );
 
-  // Follow the proposed routing change link href
+  // Inspect PR & findings tab and Step usage tab inside drawer
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('#run-evidence-inspector [role="tab"]')].find((el) => el.textContent.includes('PR & findings'));
+    tab?.click();
+  })()`);
+  await untilBrowser(
+    page,
+    `document.querySelector('#run-evidence-inspector')?.innerText.includes('PR #73')`,
+    'BETA-42#2 PR #73 evidence in drawer',
+  );
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('#run-evidence-inspector [role="tab"]')].find((el) => el.textContent.includes('Step usage'));
+    tab?.click();
+  })()`);
+  await untilBrowser(
+    page,
+    `document.querySelector('#run-evidence-inspector')?.innerText.toLowerCase().includes('implementer')`,
+    'BETA-42#2 step usage in drawer',
+  );
+
+  // Close drawer and follow proposed routing change tab & settings href
+  await page.evaluate(`(() => {
+    const closeBtn = document.querySelector('#run-evidence-inspector button[aria-label="Close run inspector"]');
+    closeBtn?.click();
+  })()`);
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Routing Change'));
+    tab?.click();
+  })()`);
+  await sees('Proposed routing change');
+  await sees('PR #204');
   const routingHref = await page.evaluate(`(() => {
     const link = [...document.querySelectorAll('a')].find((el) => el.textContent.includes('Open routing settings'));
     return link?.getAttribute('href') ?? null;
   })()`);
   assert.equal(routingHref, '/dashboard/settings/agents');
 
-  // Filter by project ALPHA
+  // Return to Role Scorecard, filter by project ALPHA, then cross-project trace BETA-42#2
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Role Scorecard'));
+    tab?.click();
+  })()`);
+  await sees('Monthly role scorecard (2026-11)');
+
   await page.evaluate(`(() => {
     const button = [...document.querySelectorAll('.project-filter button')].find((el) => el.textContent.trim() === 'ALPHA');
     button?.click();
   })()`);
   await untilBrowser(
     page,
-    `window.location.search.includes('project=ALPHA') && document.querySelector('#run-evidence-inspector')?.innerText.includes('ALPHA-108 · Run 1')`,
+    `window.location.search.includes('project=ALPHA')`,
     'ALPHA-filtered run reports',
   );
   assert.ok(state.requests.some((req) => req.project === 'ALPHA'));
 
-  // Cross-project scorecard trace: clicking BETA-42#2 while filtered to ALPHA clears filter and opens BETA-42#2
+  // Cross-project scorecard trace: clicking BETA-42#2 while filtered to ALPHA clears filter and opens BETA-42#2 drawer
   await page.evaluate(`(() => {
     const button = document.querySelector('button[aria-label="Inspect run BETA-42#2"]');
     button?.click();
@@ -118,20 +196,48 @@ test('navigates to Reports & Scorecards, traces costly PR from scorecard to Run,
     'cross-project scorecard trace to BETA-42#2',
   );
 
-  // Browser Back restores ALPHA-filtered view and ALPHA-108#1 in inspector
+  // Browser Back restores ALPHA-filtered view with drawer closed
   await page.evaluate(`window.history.back()`);
   await untilBrowser(
     page,
-    `window.location.search.includes('project=ALPHA') && document.querySelector('#run-evidence-inspector')?.innerText.includes('ALPHA-108 · Run 1')`,
-    'browser back restores ALPHA-108#1',
+    `window.location.search.includes('project=ALPHA') && !document.querySelector('#run-evidence-inspector')`,
+    'browser back restores ALPHA filter',
   );
 
-  // Trace to Task detail from inspector
+  // Open ALPHA-108#1 and trace to Task detail from drawer footer
+  await page.evaluate(`(() => {
+    const button = document.querySelector('button[aria-label="Inspect run ALPHA-108#1"]');
+    button?.click();
+  })()`);
+  await untilBrowser(
+    page,
+    `document.querySelector('#run-evidence-inspector')?.innerText.includes('ALPHA-108 · Run 1')`,
+    'ALPHA-108#1 drawer open',
+  );
   await page.evaluate(`(() => {
     const link = document.querySelector('#run-evidence-inspector a[href*="/dashboard/tasks/"]');
     link?.click();
   })()`);
   await sees('Task detail');
+});
+
+test('renders Reports & Scorecards with zero horizontal overflow at 390px mobile across all views', async (t) => {
+  const { page, baseUrl, sees } = await startReportsDashboard(t);
+  await page.setViewport(390, 844);
+  await page.navigate(`${baseUrl}/dashboard/reports`);
+  await sees('Proposed routing change');
+
+  for (const tabLabel of ['Overview', 'Runs & Usage', 'Role Scorecard', 'Routing Change']) {
+    await page.evaluate(`(() => {
+      const tab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes(${JSON.stringify(tabLabel)}));
+      tab?.click();
+    })()`);
+    await untilBrowser(
+      page,
+      `document.documentElement.scrollWidth <= window.innerWidth + 1`,
+      `no horizontal overflow on ${tabLabel} at 390px`,
+    );
+  }
 });
 
 test('renders loading, empty, stale, and error states with retry recovery', async (t) => {
@@ -144,7 +250,7 @@ test('renders loading, empty, stale, and error states with retry recovery', asyn
   await sees('Loading run reports and role scorecards');
   release();
   state.releaseReports = null;
-  await sees('Monthly role scorecard (2026-11)');
+  await sees('Proposed routing change');
 
   // Empty state
   state.mode = 'empty';
@@ -169,6 +275,6 @@ test('renders loading, empty, stale, and error states with retry recovery', asyn
     const button = [...document.querySelectorAll('button')].find((el) => el.textContent.includes('Retry'));
     button?.click();
   })()`);
-  await sees('Monthly role scorecard (2026-11)');
+  await sees('Proposed routing change');
   await sees('$9.80');
 });

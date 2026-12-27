@@ -785,4 +785,88 @@ test('budgets workspace geometry and sub-tab filtering helpers match AI Studio s
   );
 });
 
+test('run reports AI Studio helpers compute lead-time split, scorecard swap pair, usage shares, and cross-project traces', async () => {
+  const {
+    computeRunTimeSplit,
+    computeUsageSharePercent,
+    fixtureRunReportsScorecards,
+    resolveCrossProjectTrace,
+    resolveScorecardSwapPair,
+  } = await import('../dist/dashboard-reports-contract.js');
+
+  const all = fixtureRunReportsScorecards('reports');
+  const costly = all.runs.find((run) => run.runKey === 'BETA-42#2');
+  assert.ok(costly);
+
+  // Lead-time split (4.5M agent, 12.6M human out of 24.6M lead time => 7.5M = 2h 5m other)
+  const split = computeRunTimeSplit(costly);
+  assert.equal(split.agentPct, 18.3);
+  assert.equal(split.humanPct, 51.2);
+  assert.equal(split.otherPct, 30.5);
+  assert.equal(split.otherMs, 7_500_000);
+  assert.equal(split.otherLabel, '2h 5m');
+
+  // Fallback to durationMs when leadTimeMs is null and safe zero handling
+  const fallbackSplit = computeRunTimeSplit({
+    leadTimeMs: null,
+    durationMs: 1000,
+    agentWorkingTimeMs: 400,
+    humanWaitingTimeMs: 800,
+  });
+  assert.equal(fallbackSplit.agentPct, 40);
+  assert.equal(fallbackSplit.humanPct, 60);
+  assert.equal(fallbackSplit.otherPct, 0);
+  assert.equal(fallbackSplit.otherMs, 0);
+
+  const zeroSplit = computeRunTimeSplit({
+    leadTimeMs: 0,
+    durationMs: 0,
+    agentWorkingTimeMs: 0,
+    humanWaitingTimeMs: 0,
+  });
+  assert.equal(zeroSplit.agentPct, 0);
+  assert.equal(zeroSplit.humanPct, 0);
+  assert.equal(zeroSplit.otherPct, 0);
+
+  // Scorecard swap pair resolution
+  const swap = resolveScorecardSwapPair(all.scorecard);
+  assert.equal(swap.primaryChange?.role, 'implementer');
+  assert.equal(swap.currentRow?.model, 'Opus');
+  assert.equal(swap.proposedRow?.model, 'Sonnet');
+  assert.equal(swap.stableRows.length, 2);
+  assert.equal(swap.costDeltaPercent, -59);
+  assert.equal(swap.ciDeltaPoints, 19);
+
+  const emptySwap = resolveScorecardSwapPair(null);
+  assert.equal(emptySwap.currentRow, null);
+  assert.equal(emptySwap.proposedRow, null);
+  assert.deepEqual(emptySwap.stableRows, []);
+
+  // Usage share percentages
+  assert.equal(computeUsageSharePercent(10_300_000, 15_850_000), 65);
+  assert.equal(computeUsageSharePercent(100, 0), 0);
+  assert.equal(computeUsageSharePercent(200, 100), 100);
+
+  // Cross-project scorecard trace resolution
+  const alpha = fixtureRunReportsScorecards('reports', 'ALPHA');
+  const alphaImplementer = alpha.scorecard.rows.find((row) => row.role === 'implementer' && row.model === 'Opus');
+  const betaMatch = alphaImplementer.matchedRuns.find((item) => item.runKey === 'BETA-42#2');
+  assert.ok(betaMatch);
+  assert.deepEqual(resolveCrossProjectTrace('ALPHA', betaMatch), {
+    nextProject: '',
+    nextRunKey: 'BETA-42#2',
+    didResetFilter: true,
+  });
+
+  const alphaSonnet = alpha.scorecard.rows.find((row) => row.role === 'implementer' && row.model === 'Sonnet');
+  const alphaMatch = alphaSonnet.matchedRuns.find((item) => item.runKey === 'ALPHA-108#1');
+  assert.ok(alphaMatch);
+  assert.deepEqual(resolveCrossProjectTrace('ALPHA', alphaMatch), {
+    nextProject: 'ALPHA',
+    nextRunKey: 'ALPHA-108#1',
+    didResetFilter: false,
+  });
+});
+
+
 

@@ -242,6 +242,71 @@ export function budgetBlockReasonLabel(reason: DashboardBlockedReservationReason
   }
 }
 
+export interface WeeklyQuotaBarGeometry {
+  usedPct: number;
+  pacePct: number;
+  agentCapPct: number;
+  reservePct: number;
+  isPastPace: boolean;
+}
+
+export type BudgetsWaitFilterTab = 'all' | 'human-approval' | 'timed-wait';
+export type BudgetsScopeFilterTab = 'all' | 'attention' | 'global' | 'project' | 'task';
+export type BudgetsDecisionFilterTab = 'all' | 'budget-approval' | 'pace-decision' | 'task-gate';
+
+function clampPercentage(numerator: number, denominator: number): number {
+  if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0) return 0;
+  return Math.max(0, Math.min(100, (numerator / denominator) * 100));
+}
+
+export function computeWeeklyQuotaBarGeometry(
+  quota: Pick<
+    DashboardProviderQuota,
+    | 'weeklyLimitTokens'
+    | 'weeklyUsedTokens'
+    | 'allowedPaceTokens'
+    | 'agentWeeklyLimitTokens'
+    | 'interactiveReserveTokens'
+  >,
+): WeeklyQuotaBarGeometry {
+  const total = quota.weeklyLimitTokens;
+  if (!Number.isFinite(total) || total <= 0) {
+    return { usedPct: 0, pacePct: 0, agentCapPct: 0, reservePct: 0, isPastPace: false };
+  }
+  return {
+    usedPct: clampPercentage(quota.weeklyUsedTokens, total),
+    pacePct: clampPercentage(quota.allowedPaceTokens, total),
+    agentCapPct: clampPercentage(quota.agentWeeklyLimitTokens, total),
+    reservePct: clampPercentage(quota.interactiveReserveTokens, total),
+    isPastPace: quota.weeklyUsedTokens > quota.allowedPaceTokens,
+  };
+}
+
+export function filterBlockedReservationsByWaitKind(
+  rows: readonly DashboardBlockedReservation[],
+  filter: BudgetsWaitFilterTab,
+): DashboardBlockedReservation[] {
+  if (filter === 'all') return [...rows];
+  return rows.filter((row) => row.waitKind === filter);
+}
+
+export function filterBudgetAccountsByScopeTab(
+  rows: readonly DashboardBudgetAccount[],
+  tab: BudgetsScopeFilterTab,
+): DashboardBudgetAccount[] {
+  if (tab === 'all') return [...rows];
+  if (tab === 'attention') return rows.filter((row) => row.exhausted || row.bufferReached);
+  return rows.filter((row) => row.scope === tab);
+}
+
+export function filterPendingDecisionsByKind(
+  rows: readonly DashboardBudgetPendingDecision[],
+  kind: BudgetsDecisionFilterTab,
+): DashboardBudgetPendingDecision[] {
+  if (kind === 'all') return [...rows];
+  return rows.filter((row) => row.kind === kind);
+}
+
 export function isBudgetsSnapshotStale(
   generatedAt: string,
   nowMs: number = Date.now(),

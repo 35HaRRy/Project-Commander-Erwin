@@ -33,6 +33,8 @@ async function startBudgetsDashboard(t) {
             paceStatus: 'decided',
             activePaceDecision: decided.decision,
             paceDecisionActor: decided.actor,
+            paceDecisionReason: decided.reason ?? null,
+            paceDecidedAt: new Date().toISOString(),
             waitKind: 'none',
           };
         }),
@@ -63,11 +65,16 @@ async function startBudgetsDashboard(t) {
   await page.setViewport(1440, 1000);
   const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
   const sees = (text) => untilBrowser(page, `document.body.innerText.includes(${JSON.stringify(text)})`, JSON.stringify(text));
-  return { state, page, baseUrl, sees };
+  const clickTab = (label) =>
+    page.evaluate(`(() => {
+      const tab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.trim().startsWith(${JSON.stringify(label)}));
+      tab?.click();
+    })()`);
+  return { state, page, baseUrl, sees, clickTab };
 }
 
 test('navigates to Budgets & Quotas, compares measured vs estimated quota, inspects blocked reservations, distinguishes timed wait from approval, filters project, and opens pending decision', async (t) => {
-  const { state, page, baseUrl, sees } = await startBudgetsDashboard(t);
+  const { state, page, baseUrl, sees, clickTab } = await startBudgetsDashboard(t);
   await page.navigate(`${baseUrl}/dashboard/`);
   await sees('Human queue');
 
@@ -82,21 +89,29 @@ test('navigates to Budgets & Quotas, compares measured vs estimated quota, inspe
   await sees('$148.50');
   await sees('$89.50');
 
-  // Compare measured vs estimated quota
+  // Compare measured vs estimated quota on Overview
   await sees('Measured');
   await sees('Estimated');
   await sees('Measured from provider reading');
   await sees('Estimated from local token accounting');
 
-  // Inspect default blocked reservation (approval-required budget block)
+  // Open Quotas & Pace view and verify visual markers + provider comparison
+  await clickTab('Quotas & Pace');
+  await untilBrowser(page, `Boolean(document.querySelector('[data-testid="budgets-view-quotas"]'))`, 'Quotas & Pace view');
+  await sees('Self-resolving timed wait');
+  await sees('Open pace decision');
+
+  // Switch to Blocked Waits and inspect default approval-required block (ALPHA-108)
+  await clickTab('Blocked Waits');
+  await untilBrowser(page, `Boolean(document.querySelector('[data-testid="reservation-inspector"]'))`, 'Blocked Waits inspector');
   await sees('ALPHA-108');
   await sees('Approval required');
-  await sees('Human approval required');
+  await sees('Human approval required — blocked until an operator decides');
 
   // Inspect the timed wait reservation (BETA-42 on codex)
   await page.evaluate(`(() => {
-    const row = [...document.querySelectorAll('tbody tr')].find((tr) => tr.textContent.includes('BETA-42') && tr.textContent.includes('Timed wait'));
-    row?.querySelector('button')?.click();
+    const item = [...document.querySelectorAll('[role="option"]')].find((el) => el.textContent.includes('BETA-42') && el.textContent.includes('Timed wait'));
+    item?.click();
   })()`);
   await untilBrowser(
     page,
@@ -104,11 +119,29 @@ test('navigates to Budgets & Quotas, compares measured vs estimated quota, inspe
     'timed wait inspection details',
   );
 
-  // Record a weekly pace decision for claude-code
+  // Open Decisions -> Weekly pace and record a weekly pace decision for claude-code
+  await clickTab('Decisions');
+  await untilBrowser(page, `Boolean(document.querySelector('[data-testid="budgets-view-decisions"]'))`, 'Decisions view');
+  await clickTab('Weekly pace');
+  await untilBrowser(page, `Boolean(document.querySelector('#pace-decision-claude-code'))`, 'Weekly pace form');
+
+  // Verify empty actor validation first
   await page.evaluate(`(() => {
-    const select = document.querySelector('select[aria-label="Weekly pace action for claude-code"]');
-    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'postpone-low-priority');
-    select.dispatchEvent(new Event('change', { bubbles: true }));
+    const input = document.querySelector('input[aria-label="Supervisor for claude-code pace decision"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const button = [...document.querySelectorAll('button')].find((el) => el.textContent.includes('Record pace decision'));
+    button?.click();
+  })()`);
+  await sees('Decision incomplete');
+
+  // Select postpone-low-priority radio option, enter supervisor actor, and submit
+  await page.evaluate(`(() => {
+    const radio = document.querySelector('input[type="radio"][value="postpone-low-priority"]');
+    radio?.click();
+    const input = document.querySelector('input[aria-label="Supervisor for claude-code pace decision"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'lead-dev');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
     const button = [...document.querySelectorAll('button')].find((el) => el.textContent.includes('Record pace decision'));
     button?.click();
   })()`);
@@ -116,12 +149,23 @@ test('navigates to Budgets & Quotas, compares measured vs estimated quota, inspe
   assert.equal(state.paceDecisions.length, 1);
   assert.equal(state.paceDecisions[0].provider, 'claude-code');
   assert.equal(state.paceDecisions[0].decision, 'postpone-low-priority');
+  assert.equal(state.paceDecisions[0].actor, 'lead-dev');
 
-  // Switch project to BETA and verify filtered spend & blocked reservations
+  // Check Budgets hierarchy tab + Attention scope filter
+  await clickTab('Budgets');
+  await untilBrowser(page, `Boolean(document.querySelector('[data-testid="budgets-view-budgets"]'))`, 'Budgets view');
   await page.evaluate(`(() => {
-    const select = document.querySelector('select[aria-label="Filter budgets by project"]');
-    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'BETA');
-    select.dispatchEvent(new Event('change', { bubbles: true }));
+    const btn = [...document.querySelectorAll('[aria-label="Budget account scope filter"] button')].find((el) => el.textContent.startsWith('Attention'));
+    btn?.click();
+  })()`);
+  await sees('project:ALPHA');
+  await sees('task:ALPHA-108');
+
+  // Switch back to Overview and filter project to BETA via segmented control
+  await clickTab('Overview');
+  await page.evaluate(`(() => {
+    const btn = [...document.querySelectorAll('[aria-label="Project scope"] button')].find((el) => el.textContent.trim() === 'BETA');
+    btn?.click();
   })()`);
   await untilBrowser(page, `window.location.search.includes('project=BETA')`, 'project=BETA URL');
   await sees('$11.40');
@@ -129,13 +173,28 @@ test('navigates to Budgets & Quotas, compares measured vs estimated quota, inspe
   await sees('$54.00');
   assert.equal(await page.evaluate(`document.body.innerText.includes('ALPHA-108')`), false);
 
-  // Open the relevant pending decision directly from Pending decisions table
+  // Open the relevant pending decision directly from Overview Needs attention panel
   await page.evaluate(`(() => {
     const link = [...document.querySelectorAll('a')].find((el) => el.href.includes('/dashboard/tasks/BETA-42/2') && el.textContent.includes('Open pending decision'));
     link?.click();
   })()`);
   await untilBrowser(page, `window.location.pathname === '/dashboard/tasks/BETA-42/2'`, 'Task detail route');
   await sees('Approved without blocking findings.');
+});
+
+test('renders Budgets & Quotas with zero horizontal overflow at 390px mobile across all views', async (t) => {
+  const { page, baseUrl, sees, clickTab } = await startBudgetsDashboard(t);
+  await page.setViewport(390, 844);
+  await page.navigate(`${baseUrl}/dashboard/budgets`);
+  await sees('Budgets & Provider Quotas');
+  await sees('$36.20');
+
+  for (const tabLabel of ['Overview', 'Quotas & Pace', 'Decisions', 'Blocked Waits', 'Budgets']) {
+    await clickTab(tabLabel);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const overflow = await page.evaluate(`document.documentElement.scrollWidth - window.innerWidth`);
+    assert.ok(overflow <= 0, `Expected zero horizontal overflow at 390px on ${tabLabel}, got ${overflow}px`);
+  }
 });
 
 test('exercises loading, empty, stale with refresh, and error with retry states on Budgets & Quotas', async (t) => {

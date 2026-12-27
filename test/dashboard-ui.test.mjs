@@ -699,3 +699,90 @@ test('project health verdict and delivery outcome filtering/sorting helpers matc
   );
 });
 
+test('budgets workspace geometry and sub-tab filtering helpers match AI Studio semantics', async () => {
+  const {
+    computeWeeklyQuotaBarGeometry,
+    filterBlockedReservationsByWaitKind,
+    filterBudgetAccountsByScopeTab,
+    filterPendingDecisionsByKind,
+    fixtureBudgetsQuotas,
+  } = await import('../dist/dashboard-budgets-contract.js');
+
+  const all = fixtureBudgetsQuotas('budgets');
+  const claude = all.providerQuotas.find((p) => p.provider === 'claude-code');
+  const codex = all.providerQuotas.find((p) => p.provider === 'codex');
+
+  const claudeGeom = computeWeeklyQuotaBarGeometry(claude);
+  assert.equal(claudeGeom.usedPct, 62);
+  assert.equal(claudeGeom.pacePct, 52);
+  assert.equal(claudeGeom.agentCapPct, 80);
+  assert.equal(claudeGeom.reservePct, 20);
+  assert.equal(claudeGeom.isPastPace, true);
+
+  const codexGeom = computeWeeklyQuotaBarGeometry(codex);
+  assert.equal(Math.round(codexGeom.usedPct), 43);
+  assert.equal(codexGeom.pacePct, 52);
+  assert.equal(codexGeom.agentCapPct, 80);
+  assert.equal(codexGeom.reservePct, 20);
+  assert.equal(codexGeom.isPastPace, false);
+
+  // Zero-limit and over-limit clamping
+  const zeroGeom = computeWeeklyQuotaBarGeometry({
+    ...claude,
+    weeklyLimitTokens: 0,
+    weeklyUsedTokens: 100,
+    allowedPaceTokens: 50,
+    agentWeeklyLimitTokens: 0,
+    interactiveReserveTokens: 0,
+  });
+  assert.equal(zeroGeom.usedPct, 0);
+  assert.equal(zeroGeom.pacePct, 0);
+  assert.equal(zeroGeom.reservePct, 0);
+
+  // Blocked reservations wait-kind filtering
+  assert.equal(filterBlockedReservationsByWaitKind(all.blockedReservations, 'all').length, 3);
+  assert.deepEqual(
+    filterBlockedReservationsByWaitKind(all.blockedReservations, 'human-approval').map((r) => r.jiraKey),
+    ['ALPHA-108', 'ALPHA-101'],
+  );
+  assert.deepEqual(
+    filterBlockedReservationsByWaitKind(all.blockedReservations, 'timed-wait').map((r) => r.jiraKey),
+    ['BETA-42'],
+  );
+
+  // Budget accounts scope-tab filtering
+  assert.equal(filterBudgetAccountsByScopeTab(all.budgetAccounts, 'all').length, 5);
+  assert.deepEqual(
+    filterBudgetAccountsByScopeTab(all.budgetAccounts, 'attention').map((a) => a.accountId),
+    ['project:ALPHA', 'task:ALPHA-108'],
+  );
+  assert.deepEqual(
+    filterBudgetAccountsByScopeTab(all.budgetAccounts, 'global').map((a) => a.accountId),
+    ['global:stage1'],
+  );
+  assert.deepEqual(
+    filterBudgetAccountsByScopeTab(all.budgetAccounts, 'project').map((a) => a.accountId),
+    ['project:ALPHA', 'project:BETA'],
+  );
+  assert.deepEqual(
+    filterBudgetAccountsByScopeTab(all.budgetAccounts, 'task').map((a) => a.accountId),
+    ['task:ALPHA-108', 'task:BETA-42'],
+  );
+
+  // Pending decisions kind filtering
+  assert.equal(filterPendingDecisionsByKind(all.pendingDecisions, 'all').length, 3);
+  assert.deepEqual(
+    filterPendingDecisionsByKind(all.pendingDecisions, 'pace-decision').map((d) => d.id),
+    ['pace-decision:claude-code'],
+  );
+  assert.deepEqual(
+    filterPendingDecisionsByKind(all.pendingDecisions, 'budget-approval').map((d) => d.id),
+    ['budget-approval:ALPHA-108:1'],
+  );
+  assert.deepEqual(
+    filterPendingDecisionsByKind(all.pendingDecisions, 'task-gate').map((d) => d.id),
+    ['task-gate:BETA-42:2:pr-approval'],
+  );
+});
+
+

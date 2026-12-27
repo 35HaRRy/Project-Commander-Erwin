@@ -572,6 +572,7 @@ export function BudgetsQuotasPage({
                 : row.scope === 'project'
                   ? `Project ${row.projectKey}`
                   : `Task ${row.jiraKey} (${row.projectKey})`}
+              {row.parentAccountId ? ` · under ${row.parentAccountId}` : ''}
             </small>
           </div>
         );

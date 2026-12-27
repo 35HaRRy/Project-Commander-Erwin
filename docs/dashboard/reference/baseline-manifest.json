@@ -268,47 +268,47 @@
       "route": "reports?fixture=reports",
       "width": 1440,
       "height": 1000,
-      "sha256": "45e496582b309eb1147959128ffa6758e75c24819640d7cc7394a49785d8cb1c"
+      "sha256": "30981dd896d18f5330eb34cf14a4048dda92663e3672d066bf2faf41af9a4ddc"
     },
     {
       "file": "run-reports-mobile.png",
       "route": "reports?fixture=reports",
       "width": 390,
       "height": 844,
-      "sha256": "7c74516e250ba425f75218f49e1cd43b8edeccfe4f06f2769058c548520c4a2e"
+      "sha256": "7f98c9279fade8eb8f158f10be7573cae343cdae8212b8b25f77a30196a1899c"
     },
     {
       "file": "run-reports-empty-desktop.png",
       "route": "reports?fixture=empty",
       "width": 1440,
       "height": 1000,
-      "sha256": "633119e6c37230a959d7e2d681bb1b46a4d8259c9ae0d66f1a73f4d67482788d"
+      "sha256": "85f1150dd2e53826d730fc3aed9b096e3a1d8f0216a41cd98fef62158cda517c"
     },
     {
       "file": "run-reports-empty-mobile.png",
       "route": "reports?fixture=empty",
       "width": 390,
       "height": 844,
-      "sha256": "ac7e23bfb425f2b2abddbe3c31a7ab56718a1f73653fc96c2b1412286e226d21"
+      "sha256": "24f786f1e460808ae2f68fc5b49dc93d43477205894b8b4e0502cfeb9828b0c0"
     },
     {
       "file": "run-reports-stale-desktop.png",
       "route": "reports?fixture=stale",
       "width": 1440,
       "height": 1000,
-      "sha256": "c3d1a981cb06639525c69ad54504d51bd54114c38d8c9bff6bb43ba6d3d04bd3"
+      "sha256": "428a30475a874916f5a3afa4e14e3c78933c9d079be4c52ff04cf0b9446143d5"
     },
     {
       "file": "run-reports-stale-mobile.png",
       "route": "reports?fixture=stale",
       "width": 390,
       "height": 844,
-      "sha256": "44da58f42b9bc30b8a5d30224c50e2c3dc8b8a3e9966cbfb8614714b71c608c2"
+      "sha256": "f24fbec61317d173b7e7fa1560ae1fcd84afa50b1a6b9f2e4ad45f5c608e3b52"
     }
   ],
   "baselineReview": {
-    "reviewedBy": "developer",
-    "reason": "Adapt Budgets & Provider Quotas screen from developer-selected AI Studio design (#53, 35HaRRy/pc-erwin@671683f)",
-    "updatedAt": "2026-12-27T17:44:22.119Z"
+    "reviewedBy": "devin",
+    "reason": "Adapt Run Reports & Role Scorecards screen from AI Studio design (issue #56)",
+    "updatedAt": "2026-12-27T19:10:57.481Z"
   }
 }

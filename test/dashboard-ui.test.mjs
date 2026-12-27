@@ -902,5 +902,44 @@ test('run reports AI Studio helpers compute lead-time split, scorecard swap pair
   });
 });
 
+test('agents and subscriptions AI Studio workspace helpers parse views, summarize counts, and format account models', async () => {
+  const {
+    fixtureAgentsSettings,
+    formatAccountModelNames,
+    parseAgentsViewTab,
+    summarizeAgentsWorkspace,
+  } = await import('../dist/dashboard-agents-contract.js');
+
+  assert.equal(parseAgentsViewTab(null), 'subscriptions');
+  assert.equal(parseAgentsViewTab(''), 'subscriptions');
+  assert.equal(parseAgentsViewTab('unknown'), 'subscriptions');
+  assert.equal(parseAgentsViewTab('subscriptions'), 'subscriptions');
+  assert.equal(parseAgentsViewTab('roles'), 'roles');
+  assert.equal(parseAgentsViewTab('history'), 'history');
+
+  const populated = fixtureAgentsSettings('settings');
+  assert.deepEqual(summarizeAgentsWorkspace(populated), {
+    availableCount: 2,
+    totalCount: 3,
+    overrideCount: 1,
+    pendingPrCount: 1,
+    totalPrCount: 2,
+  });
+
+  const empty = fixtureAgentsSettings('empty');
+  assert.deepEqual(summarizeAgentsWorkspace(empty), {
+    availableCount: 0,
+    totalCount: 0,
+    overrideCount: 0,
+    pendingPrCount: 0,
+    totalPrCount: 0,
+  });
+
+  assert.equal(formatAccountModelNames(populated.accounts[0]), 'Opus, Sonnet, Haiku');
+  assert.equal(formatAccountModelNames(populated.accounts[1]), 'gpt-5.1-codex');
+  assert.equal(formatAccountModelNames(populated.accounts[2]), '0 models');
+});
+
+
 
 

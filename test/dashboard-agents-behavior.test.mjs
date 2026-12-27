@@ -208,7 +208,9 @@ test('operator navigates to Agents & Subscriptions, connects, tests, and disconn
 
   await untilBrowser(page, `document.querySelector('input[name="operatorActor"]')?.value === 'supervisor@example.test'`, 'prefilled supervisor actor');
 
-  // Connect a new subscription account (explicitly confirming subscription terms)
+  // Connect a new subscription account via the slide-over drawer (explicitly confirming subscription terms)
+  await click('+ Connect subscription');
+  await untilBrowser(page, `Boolean(document.querySelector('[role="dialog"] form[aria-label="Connect subscription account"]'))`, 'connect subscription drawer');
   await fill('input[name="connectAlias"]', 'claude-second@example.test');
   await fill('input[name="connectConfigHome"]', '/tmp/erwin-claude-second');
   await page.evaluate(`
@@ -219,11 +221,17 @@ test('operator navigates to Agents & Subscriptions, connects, tests, and disconn
   await sees('Connected claude-second@example.test (claude-code): state is available.');
   assert.equal(state.connectedPayloads.length, 1);
   assert.equal(state.connectedPayloads[0].accountAlias, 'claude-second@example.test');
+
+  // Reopen drawer to verify consent checkbox reset after connecting, then close it
+  await click('+ Connect subscription');
+  await untilBrowser(page, `Boolean(document.querySelector('[role="dialog"]'))`, 'reopened connect drawer');
   assert.equal(
     await page.evaluate(`[...document.querySelectorAll('form[aria-label="Connect subscription account"] input[type="checkbox"]')][0]?.checked`),
     false,
     'consent checkbox resets after connecting an account',
   );
+  await click('Close connect subscription drawer');
+  await untilBrowser(page, `!document.querySelector('[role="dialog"]')`, 'closed connect drawer');
 
   // Test the newly connected account (wait for the refreshed accounts table to render the new row)
   await untilBrowser(
@@ -250,8 +258,13 @@ test('operator navigates to Agents & Subscriptions, connects, tests, and disconn
 test('operator previews a project override, rejects a same-provider Reviewer, restores inheritance, and follows the routing PR', async (t) => {
   const { state, page, baseUrl, sees, click, fill, select } = await startAgentsDashboard(t);
   await page.navigate(`${baseUrl}settings/agents`);
-  await sees('Role assignments and override preview');
   await untilBrowser(page, `document.querySelector('input[name="operatorActor"]')?.value === 'supervisor@example.test'`, 'prefilled actor');
+
+  // Switch to Role assignments tab
+  await page.evaluate(`
+    [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Role assignments'))?.click()
+  `);
+  await sees('Effective role assignments (PILOT)');
 
   // Override Reviewer to same provider (claude-code / anthropic) as Implementer -> must be rejected
   await page.evaluate(`document.querySelector('input[name="override-reviewer"]').click()`);
@@ -290,7 +303,17 @@ test('operator previews a project override, rejects a same-provider Reviewer, re
   `);
   assert.equal(prHref, 'https://github.com/35HaRRy/Project-Commander-Erwin/pull/207');
 
-  // Restore all inherited roles
+  // Verify the submitted routing PR also appears in Routing PR history with timing copy
+  await page.evaluate(`
+    [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Routing PR history'))?.click()
+  `);
+  await sees('Override PILOT implementer to Opus');
+  await sees('Takes effect for new Runs after human PR approval and activation');
+
+  // Switch back to Role assignments and restore all inherited roles
+  await page.evaluate(`
+    [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Role assignments'))?.click()
+  `);
   await click('Restore all inherited');
   await untilBrowser(page, `!document.querySelector('button[aria-label^="Restore inheritance"]')`, 'all roles restored to inherited');
 });
@@ -311,9 +334,13 @@ test('settings screen handles error retry and 409 stale conflict recovery', asyn
   await click('Test claude-primary@example.test');
   await sees('Settings changed in another session');
   await sees('Disconnected accounts must be reconnected before testing');
-  assert.equal(await page.evaluate(`document.querySelector('input[name="connectAlias"]').disabled`), true);
+  assert.equal(await page.evaluate(`document.querySelector('input[name="operatorActor"]').disabled`), true);
+  assert.equal(
+    await page.evaluate(`[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === '+ Connect subscription')?.disabled`),
+    true,
+  );
 
   state.staleTestConflict = false;
   await click('Load current state');
-  await untilBrowser(page, `!document.querySelector('input[name="connectAlias"]').disabled`, 'unlocked controls after reload');
+  await untilBrowser(page, `!document.querySelector('input[name="operatorActor"]').disabled`, 'unlocked controls after reload');
 });

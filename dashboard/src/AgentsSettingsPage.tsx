@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   agentsEffectiveTimingCopy,
   agentsSettingsModeCopy,
@@ -6,11 +6,15 @@ import {
   DASHBOARD_ASSIGNMENT_ROLES,
   DASHBOARD_ROLE_LABELS,
   fixtureAgentsSettings,
+  formatAccountModelNames,
+  parseAgentsViewTab,
   parseGithubPrNumber,
+  summarizeAgentsWorkspace,
   validateConnectSubscriptionInput,
   validateRoutingPullRequestInput,
   type DashboardAgentProvider,
   type DashboardAgentsSettingsSnapshot,
+  type DashboardAgentsViewTab,
   type DashboardAssignmentChange,
   type DashboardAssignmentRole,
   type DashboardBillingChoice,
@@ -37,7 +41,6 @@ import {
 import {
   Badge,
   DataTable,
-  EvidenceCard,
   formatDisplayTime,
   Icon,
   StateView,
@@ -58,6 +61,15 @@ interface RoleDraft {
 }
 
 type RoleDraftMap = Record<DashboardAssignmentRole, RoleDraft>;
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
 
 function draftsFromEffective(
   assignments: Record<DashboardAssignmentRole, DashboardEffectiveRoleAssignment>,
@@ -149,8 +161,294 @@ function initialProjectKey(query: URLSearchParams): string {
   return PROJECT_KEY_PATTERN.test(candidate) ? candidate : 'PILOT';
 }
 
+interface ConnectSubscriptionDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  controlsLocked: boolean;
+  connectProvider: DashboardAgentProvider;
+  onConnectProviderChange: (provider: DashboardAgentProvider) => void;
+  connectAlias: string;
+  onConnectAliasChange: (value: string) => void;
+  connectConfigHome: string;
+  onConnectConfigHomeChange: (value: string) => void;
+  connectCommand: string;
+  onConnectCommandChange: (value: string) => void;
+  connectWorkspace: string;
+  onConnectWorkspaceChange: (value: string) => void;
+  billingChoice: DashboardBillingChoice;
+  onBillingChoiceChange: (choice: DashboardBillingChoice) => void;
+  automationConfirmed: boolean;
+  onAutomationConfirmedChange: (checked: boolean) => void;
+  automationReference: string;
+  onAutomationReferenceChange: (value: string) => void;
+  paidApiOptIn: boolean;
+  onPaidApiOptInChange: (checked: boolean) => void;
+  connectError: string | null;
+  connectSubmitting: boolean;
+  onSubmit: (event: FormEvent) => void;
+}
+
+function ConnectSubscriptionDrawer({
+  open,
+  onClose,
+  controlsLocked,
+  connectProvider,
+  onConnectProviderChange,
+  connectAlias,
+  onConnectAliasChange,
+  connectConfigHome,
+  onConnectConfigHomeChange,
+  connectCommand,
+  onConnectCommandChange,
+  connectWorkspace,
+  onConnectWorkspaceChange,
+  billingChoice,
+  onBillingChoiceChange,
+  automationConfirmed,
+  onAutomationConfirmedChange,
+  automationReference,
+  onAutomationReferenceChange,
+  paidApiOptIn,
+  onPaidApiOptInChange,
+  connectError,
+  connectSubmitting,
+  onSubmit,
+}: ConnectSubscriptionDrawerProps) {
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const firstInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    firstInputRef.current?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      if (event.key !== 'Tab' || !drawerRef.current) return;
+      const focusable = [...drawerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+        (element) => element.offsetParent !== null,
+      );
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey) {
+        if (document.activeElement === first || !drawerRef.current.contains(document.activeElement)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !drawerRef.current.contains(document.activeElement)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      previousFocus?.focus();
+    };
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  return (
+    <div className="agents-drawer-backdrop" onClick={onClose}>
+      <div
+        ref={drawerRef}
+        className="agents-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="connect-drawer-title"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="agents-drawer-header">
+          <div>
+            <h2 id="connect-drawer-title">Connect subscription account</h2>
+            <p className="muted">Register an authorized ACP provider subscription or paid API endpoint.</p>
+          </div>
+          <button
+            type="button"
+            className="secondary-button action-button-sm"
+            onClick={onClose}
+            aria-label="Close connect subscription drawer"
+          >
+            <Icon name="cross" />
+          </button>
+        </header>
+
+        <form
+          className="agents-drawer-body decision-form"
+          onSubmit={onSubmit}
+          aria-label="Connect subscription account"
+        >
+          {connectError && (
+            <p className="form-error" role="alert">
+              <Icon name="alert" />
+              {connectError}
+            </p>
+          )}
+
+          <label className="field">
+            Provider agent
+            <select
+              name="connectProvider"
+              value={connectProvider}
+              onChange={(event) => onConnectProviderChange(event.target.value as DashboardAgentProvider)}
+              disabled={controlsLocked || connectSubmitting}
+            >
+              {DASHBOARD_AGENT_PROVIDERS.map((provider) => (
+                <option key={provider} value={provider}>
+                  {provider === 'claude-code' ? 'claude-code (Anthropic ACP v1)' : 'codex (OpenAI Codex ACP v1)'}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="field">
+            Account alias
+            <input
+              ref={firstInputRef}
+              name="connectAlias"
+              value={connectAlias}
+              onChange={(event) => onConnectAliasChange(event.target.value)}
+              placeholder="claude-team@example.test"
+              disabled={controlsLocked || connectSubmitting}
+            />
+          </label>
+
+          <div className="form-grid">
+            <label className="field">
+              Isolated configHome (absolute path)
+              <input
+                name="connectConfigHome"
+                value={connectConfigHome}
+                onChange={(event) => onConnectConfigHomeChange(event.target.value)}
+                placeholder={`/tmp/erwin-${connectProvider}-account`}
+                disabled={controlsLocked || connectSubmitting}
+              />
+            </label>
+            <label className="field">
+              Adapter command (optional)
+              <input
+                name="connectCommand"
+                value={connectCommand}
+                onChange={(event) => onConnectCommandChange(event.target.value)}
+                placeholder={connectProvider === 'claude-code' ? 'claude-agent-acp' : 'codex-acp'}
+                disabled={controlsLocked || connectSubmitting}
+              />
+            </label>
+          </div>
+
+          <label className="field">
+            Workspace sandbox root (optional)
+            <input
+              name="connectWorkspace"
+              value={connectWorkspace}
+              onChange={(event) => onConnectWorkspaceChange(event.target.value)}
+              placeholder="/tmp"
+              disabled={controlsLocked || connectSubmitting}
+            />
+          </label>
+
+          <div className="agents-billing-group">
+            <span className="agents-field-label">Billing authorization</span>
+            <div className="agents-billing-grid" role="group" aria-label="Billing authorization">
+              <button
+                type="button"
+                className={`agents-billing-option${billingChoice === 'subscription' ? ' is-selected' : ''}`}
+                aria-pressed={billingChoice === 'subscription'}
+                disabled={controlsLocked || connectSubmitting}
+                onClick={() => onBillingChoiceChange('subscription')}
+              >
+                <strong>Personal subscription</strong>
+                <span>ACP authorized plan</span>
+              </button>
+              <button
+                type="button"
+                className={`agents-billing-option${billingChoice === 'paid-api' ? ' is-selected' : ''}`}
+                aria-pressed={billingChoice === 'paid-api'}
+                disabled={controlsLocked || connectSubmitting}
+                onClick={() => onBillingChoiceChange('paid-api')}
+              >
+                <strong>Paid API billing</strong>
+                <span>Explicit environment opt-in</span>
+              </button>
+            </div>
+          </div>
+
+          {billingChoice === 'subscription' ? (
+            <div className="inset agents-consent-box">
+              <label className="checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={automationConfirmed}
+                  onChange={(event) => onAutomationConfirmedChange(event.target.checked)}
+                  disabled={controlsLocked || connectSubmitting}
+                />
+                Confirm provider subscription automation terms
+              </label>
+              <label className="field">
+                Automation terms reference
+                <input
+                  name="automationReference"
+                  value={automationReference}
+                  onChange={(event) => onAutomationReferenceChange(event.target.value)}
+                  placeholder="Reviewed provider subscription automation terms"
+                  disabled={controlsLocked || connectSubmitting}
+                />
+              </label>
+            </div>
+          ) : (
+            <div className="inset agents-consent-box is-warning">
+              <label className="checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={paidApiOptIn}
+                  onChange={(event) => onPaidApiOptInChange(event.target.checked)}
+                  disabled={controlsLocked || connectSubmitting}
+                />
+                Explicitly opt in to paid API billing (credentials come only from allowlisted process environment)
+              </label>
+            </div>
+          )}
+
+          <div className="agents-timing-callout">
+            <strong>When changes take effect:</strong> {agentsEffectiveTimingCopy.disconnect}
+          </div>
+
+          <footer className="agents-drawer-footer">
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={onClose}
+              disabled={connectSubmitting}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="primary-button"
+              disabled={controlsLocked || connectSubmitting}
+            >
+              {connectSubmitting ? 'Connecting…' : 'Connect subscription'}
+            </button>
+          </footer>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
   const fixture = query.get('fixture');
+  const queryView = query.get('view');
+  const [activeTab, setActiveTab] = useState<DashboardAgentsViewTab>(() => parseAgentsViewTab(queryView));
+  const [connectDrawerOpen, setConnectDrawerOpen] = useState(false);
+
   const [reloadIndex, setReloadIndex] = useState(0);
   const [scopeType, setScopeType] = useState<'global' | 'project'>('project');
   const [projectKey, setProjectKey] = useState(() => initialProjectKey(query));
@@ -165,7 +463,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
   const [actor, setActor] = useState(() => (fixture ? 'supervisor@example.test' : ''));
   const [staleNotice, setStaleNotice] = useState<DashboardStaleNotice | null>(null);
 
-  // Connect subscription form state
+  // Connect subscription drawer form state
   const [connectProvider, setConnectProvider] = useState<DashboardAgentProvider>('claude-code');
   const [connectAlias, setConnectAlias] = useState('');
   const [connectConfigHome, setConnectConfigHome] = useState('');
@@ -200,6 +498,12 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
   const [changeError, setChangeError] = useState<string | null>(null);
   const [changeSubmitting, setChangeSubmitting] = useState(false);
   const [createdChange, setCreatedChange] = useState<DashboardAssignmentChange | null>(null);
+
+  useEffect(() => {
+    if (queryView) {
+      setActiveTab(parseAgentsViewTab(queryView));
+    }
+  }, [queryView]);
 
   useEffect(() => {
     if (fixture) return;
@@ -285,6 +589,16 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
     setReloadIndex((value) => value + 1);
   }, []);
 
+  const handleLoadProject = useCallback(() => {
+    const normalized = projectKey.trim().toUpperCase();
+    if (!PROJECT_KEY_PATTERN.test(normalized)) {
+      setProjectKeyError('Project key must be 2–20 uppercase letters, digits, or underscores starting with a letter (e.g. PILOT).');
+      return;
+    }
+    setProjectKeyError(null);
+    setActiveProjectKey(normalized);
+  }, [projectKey]);
+
   const noPermittedProviders = scopeType === 'project' && !permittedAnthropic && !permittedOpenai;
   const projectKeyUnloaded = scopeType === 'project' && projectKey.trim().toUpperCase() !== activeProjectKey.trim().toUpperCase();
 
@@ -340,7 +654,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
     } finally {
       setPreviewBusy(false);
     }
-  }, [fixture, state.status, activeProjectKey, scopeType, currentProjectPolicy, fallbackImplementerProvider]);
+  }, [fixture, state.status, activeProjectKey, scopeType, currentProjectPolicy, fallbackImplementerProvider, projectKey, projectKeyUnloaded, noPermittedProviders]);
 
   const handleConnectSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -391,6 +705,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
       setAutomationConfirmed(false);
       setAutomationReference('');
       setPaidApiOptIn(false);
+      setConnectDrawerOpen(false);
       setAccountNotice({
         tone: account.connectionState === 'available' ? 'accepted' : 'invalid',
         text: `Connected ${account.accountAlias} (${account.provider}): state is ${account.connectionState}.`,
@@ -582,10 +897,10 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
 
   if (state.status === 'loading') {
     return (
-      <main className="page settings-page">
+      <main className="page settings-page agents-page">
         <header className="page-heading">
           <h1>Agents &amp; Subscriptions</h1>
-          <p>Manage provider connections, role assignments, and routing PR approvals.</p>
+          <p>Provider connections, role policies, and human-approved routing PRs.</p>
         </header>
         <StateView kind="loading" title={agentsSettingsModeCopy.loading.title} body={agentsSettingsModeCopy.loading.body} />
       </main>
@@ -594,10 +909,10 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
 
   if (state.status === 'error') {
     return (
-      <main className="page settings-page">
+      <main className="page settings-page agents-page">
         <header className="page-heading">
           <h1>Agents &amp; Subscriptions</h1>
-          <p>Manage provider connections, role assignments, and routing PR approvals.</p>
+          <p>Provider connections, role policies, and human-approved routing PRs.</p>
         </header>
         <StateView
           kind="error"
@@ -610,57 +925,79 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
   }
 
   const snapshot = state.data;
-  const connectedCount = snapshot.accounts.filter((account) => account.connectionState === 'available').length;
+  const summary = summarizeAgentsWorkspace(snapshot);
   const controlsLocked = Boolean(staleNotice);
   const validation = snapshot.effective.validation;
-  const hasProjectOverride = DASHBOARD_ASSIGNMENT_ROLES.some(
-    (role) => snapshot.effective.assignments[role].source === 'project',
-  );
+  const hasProjectOverride = summary.overrideCount > 0;
 
   const accountColumns: readonly DataTableColumn<DashboardSubscriptionAccount>[] = [
     {
       key: 'alias',
-      header: 'Account',
-      render: (account) => (
-        <div className="cell-stack">
-          <strong className="mono">{account.accountAlias}</strong>
-          <div className="badge-row">
-            <Badge tone="accent">{account.provider}</Badge>
-            <Badge>{account.billing.choice}</Badge>
+      header: 'Account & provider',
+      render: (account) => {
+        const acpVersion = account.capabilities.acp?.protocolVersion;
+        return (
+          <div className="cell-stack">
+            <strong className="mono">{account.accountAlias}</strong>
+            <div className="badge-row">
+              <Badge tone="accent">{account.provider}</Badge>
+              <span className="muted mono">ACP {acpVersion ? `v${acpVersion}` : 'unverified'}</span>
+            </div>
           </div>
-        </div>
-      ),
+        );
+      },
+    },
+    {
+      key: 'billing',
+      header: 'Billing & auth',
+      render: (account) => {
+        const authStatus = account.capabilities.authentication?.status ?? 'unknown';
+        return (
+          <div className="cell-stack">
+            <span>{account.billing.choice.replace('-', ' ')}</span>
+            <small className={authStatus === 'verified' ? 'agents-tone-success mono' : 'muted mono'}>{authStatus}</small>
+          </div>
+        );
+      },
     },
     {
       key: 'state',
       header: 'State',
-      render: (account) => <StatusLabel status={account.connectionState} />,
+      render: (account) => (
+        <div className="cell-stack">
+          <StatusLabel status={account.connectionState} />
+          {account.connectionState === 'disconnected' && account.disconnectActor && (
+            <small className="muted">
+              By {account.disconnectActor}{account.disconnectReason ? ` · ${account.disconnectReason}` : ''}
+            </small>
+          )}
+        </div>
+      ),
     },
     {
-      key: 'capabilities',
-      header: 'Capabilities & quota',
+      key: 'models',
+      header: 'ACP models',
+      mono: true,
+      render: (account) => formatAccountModelNames(account),
+    },
+    {
+      key: 'quota',
+      header: 'Quota & pins',
       render: (account) => {
-        const authStatus = account.capabilities.authentication?.status ?? 'unknown';
-        const acpVersion = account.capabilities.acp?.protocolVersion;
-        const modelCount = account.capabilities.acp?.availableModels?.length ?? 0;
         const quotaDetail = account.capabilities.quotaVisibility?.detail ?? 'ACP v1 quota not exposed';
         return (
           <div className="cell-stack">
-            <span>Auth: <strong>{authStatus}</strong> · ACP {acpVersion ? `v${acpVersion}` : 'unverified'} · {modelCount} models</span>
             <small>{quotaDetail}</small>
+            <small className="muted">{account.runReferences.length} pinned Run{account.runReferences.length === 1 ? '' : 's'}</small>
           </div>
         );
       },
     },
     {
       key: 'validated',
-      header: 'Validated & pins',
-      render: (account) => (
-        <div className="cell-stack">
-          <span>{account.validation.validatedAt ? formatDisplayTime(account.validation.validatedAt) : 'Not validated'}</span>
-          <small>{account.runReferences.length} pinned Run{account.runReferences.length === 1 ? '' : 's'}</small>
-        </div>
-      ),
+      header: 'Validated',
+      mono: true,
+      render: (account) => (account.validation.validatedAt ? formatDisplayTime(account.validation.validatedAt) : 'Not validated'),
     },
     {
       key: 'actions',
@@ -694,7 +1031,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
             )}
             <button
               type="button"
-              className="secondary-button action-button-sm"
+              className="secondary-button action-button-sm agents-danger-button"
               disabled={controlsLocked || disconnected || busy}
               onClick={() => void handleDisconnectAccount(account)}
               aria-label={`Disconnect ${account.accountAlias}`}
@@ -707,90 +1044,52 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
     },
   ];
 
-  const effectiveRows = DASHBOARD_ASSIGNMENT_ROLES.map((role) => snapshot.effective.assignments[role]);
-  const effectiveColumns: readonly DataTableColumn<DashboardEffectiveRoleAssignment>[] = [
-    {
-      key: 'role',
-      header: 'Role',
-      render: (row) => <strong>{DASHBOARD_ROLE_LABELS[row.role]}</strong>,
-    },
-    {
-      key: 'agent',
-      header: 'Agent',
-      mono: true,
-      render: (row) => row.agent,
-    },
-    {
-      key: 'model',
-      header: 'Model',
-      mono: true,
-      render: (row) => row.model,
-    },
-    {
-      key: 'provider',
-      header: 'Provider',
-      mono: true,
-      render: (row) => row.modelProvider,
-    },
-    {
-      key: 'account',
-      header: 'Account alias',
-      mono: true,
-      render: (row) => row.accountAlias ?? <span className="muted">Unassigned</span>,
-    },
-    {
-      key: 'source',
-      header: 'Source',
-      render: (row) => (
-        <div className="inline-actions">
-          <Badge tone={sourceBadgeTone(row.source)}>{row.source}</Badge>
-          {row.source === 'project' && scopeType === 'project' && (
-            <button
-              type="button"
-              className="secondary-button action-button-sm"
-              disabled={controlsLocked || previewBusy}
-              onClick={() => handleRestoreRoleInheritance(row.role)}
-              aria-label={`Restore inheritance for ${DASHBOARD_ROLE_LABELS[row.role]}`}
-            >
-              Restore inheritance
-            </button>
-          )}
-        </div>
-      ),
-    },
-  ];
-
   const changeColumns: readonly DataTableColumn<DashboardAssignmentChange>[] = [
     {
       key: 'scope',
-      header: 'Scope',
-      mono: true,
-      render: (change) => (change.scopeType === 'project' ? `project: ${change.projectKey}` : 'global'),
-    },
-    {
-      key: 'status',
-      header: 'Status',
-      render: (change) => <StatusLabel status={change.status} />,
+      header: 'Scope & status',
+      render: (change) => (
+        <div className="cell-stack">
+          <strong className="mono">{change.scopeType === 'project' ? `project: ${change.projectKey}` : 'global'}</strong>
+          <div className="badge-row">
+            <StatusLabel status={change.status} />
+            {change.status === 'active' && change.approval?.approvedBy && (
+              <small className="muted">by {change.approval.approvedBy}</small>
+            )}
+          </div>
+        </div>
+      ),
     },
     {
       key: 'assignments',
       header: 'Role changes',
-      render: (change) => <div className="cell-stack"><span>{formatChangeAssignments(change)}</span></div>,
+      mono: true,
+      render: (change) => formatChangeAssignments(change),
     },
     {
       key: 'pr',
-      header: 'Routing PR',
+      header: 'Pull request',
       render: (change) => (
-        <a href={change.pullRequest.url} target="_blank" rel="noreferrer">
-          PR #{change.pullRequest.number}
-          <Icon name="external" />
-        </a>
+        <div className="cell-stack">
+          <a href={change.pullRequest.url} target="_blank" rel="noreferrer">
+            PR #{change.pullRequest.number}
+            <Icon name="external" />
+          </a>
+          {change.pullRequest.title && <small className="muted">{change.pullRequest.title}</small>}
+        </div>
       ),
     },
     {
       key: 'timing',
       header: 'Takes effect',
-      render: (change) => <div className="cell-stack"><span>{effectiveTimingForChange(change)}</span></div>,
+      render: (change) => <span>{effectiveTimingForChange(change)}</span>,
+    },
+    {
+      key: 'created',
+      header: 'Created',
+      align: 'right',
+      mono: true,
+      render: (change) => formatDisplayTime(change.createdAt),
     },
   ];
 
@@ -818,15 +1117,108 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
     return [...aliases];
   };
 
+  const tabs: readonly { id: DashboardAgentsViewTab; label: string; count: number; highlight?: boolean }[] = [
+    { id: 'subscriptions', label: 'Subscription accounts', count: summary.availableCount },
+    { id: 'roles', label: 'Role assignments', count: summary.overrideCount, highlight: summary.overrideCount > 0 },
+    { id: 'history', label: 'Routing PR history', count: summary.totalPrCount, highlight: summary.pendingPrCount > 0 },
+  ];
+
   return (
-    <main className="page settings-page">
-      <header className="page-heading">
-        <h1>
-          Agents &amp; Subscriptions
-          <span className="count">{connectedCount} connected</span>
-        </h1>
-        <p>Connect provider subscriptions, preview role assignment overrides, and submit routing changes through human-approved PRs.</p>
+    <main className="page settings-page agents-page">
+      <header className="agents-header">
+        <div className="page-heading">
+          <h1>
+            Agents &amp; Subscriptions
+            <span className="count">{summary.availableCount} connected</span>
+          </h1>
+          <p>Provider connections, role policies, and human-approved routing PRs.</p>
+        </div>
+
+        <div className="agents-header-controls">
+          <div className="agents-project-box">
+            <label htmlFor="agents-project-input" className="mono muted">Project:</label>
+            <input
+              id="agents-project-input"
+              name="projectKey"
+              value={projectKey}
+              onChange={(event) => {
+                setProjectKey(event.target.value.toUpperCase());
+                setProjectKeyError(null);
+              }}
+              placeholder="PILOT"
+              aria-label="Project scope Jira key"
+              disabled={controlsLocked}
+            />
+            <button
+              type="button"
+              className="secondary-button action-button-sm"
+              disabled={controlsLocked || !projectKey.trim()}
+              onClick={handleLoadProject}
+            >
+              Load
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className="secondary-button action-button-sm"
+            onClick={reloadAll}
+            aria-label="Refresh subscriptions"
+          >
+            <Icon name="retry" />
+            Refresh
+          </button>
+        </div>
       </header>
+
+      {projectKeyError && (
+        <p className="form-error" role="alert">
+          <Icon name="alert" />
+          {projectKeyError}
+        </p>
+      )}
+      {!projectKeyError && projectKeyUnloaded && (
+        <p className="form-error" role="status">
+          <Icon name="alert" />
+          Click Load to switch from {activeProjectKey} before previewing or submitting.
+        </p>
+      )}
+
+      <div className="agents-view-bar">
+        <div className="agents-tablist" role="tablist" aria-label="Agents and subscriptions views">
+          {tabs.map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                className={`agents-tab${isActive ? ' is-active' : ''}`}
+                onClick={() => setActiveTab(tab.id)}
+              >
+                <span>{tab.label}</span>
+                {tab.count > 0 && (
+                  <span className={`agents-tab-count mono${tab.highlight ? ' is-highlight' : ''}`}>
+                    {tab.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <label className="agents-actor-control">
+          <span className="muted">Operator actor</span>
+          <input
+            name="operatorActor"
+            value={actor}
+            onChange={(event) => setActor(event.target.value)}
+            placeholder="operator@example.test"
+            disabled={controlsLocked}
+          />
+        </label>
+      </div>
 
       {staleNotice && (
         <div className="outcome stale" role="status">
@@ -844,19 +1236,6 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
         </div>
       )}
 
-      <EvidenceCard icon="clock" title="When changes take effect">
-        <div className="timing-grid">
-          <div className="inset">
-            <strong>Disconnecting a subscription</strong>
-            <p>{agentsEffectiveTimingCopy.disconnect}</p>
-          </div>
-          <div className="inset">
-            <strong>Role assignment routing changes</strong>
-            <p>{agentsEffectiveTimingCopy.routingChange}</p>
-          </div>
-        </div>
-      </EvidenceCard>
-
       {snapshot.decisionTable.setupRequired && (
         <div className="outcome" role="status">
           <Icon name="alert" />
@@ -872,523 +1251,518 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
         </div>
       )}
 
-      <EvidenceCard
-        icon="settings"
-        title="Subscription accounts"
-        meta={<Badge tone={connectedCount > 0 ? 'success' : 'warning'}>{connectedCount} available / {snapshot.accounts.length} total</Badge>}
-      >
-        <label className="field">
-          Operator actor (recorded in audit log for connect, sign-in, disconnect, and routing PR changes)
-          <input
-            name="operatorActor"
-            value={actor}
-            onChange={(event) => setActor(event.target.value)}
-            placeholder="operator@example.test"
-            disabled={controlsLocked}
-          />
-        </label>
-
-        {accountNotice && (
-          <div className={`outcome ${accountNotice.tone}`} role="status">
-            <Icon name={accountNotice.tone === 'accepted' ? 'check' : 'alert'} />
-            <div><strong>{accountNotice.text}</strong></div>
+      <section className="agents-timing-strip" aria-label="When changes take effect">
+        <div className="agents-timing-cell">
+          <div className="agents-timing-title">
+            <Icon name="clock" />
+            <strong>When changes take effect · Disconnect</strong>
           </div>
-        )}
+          <p>{agentsEffectiveTimingCopy.disconnect}</p>
+        </div>
+        <div className="agents-timing-cell">
+          <div className="agents-timing-title">
+            <Icon name="pull" />
+            <strong>When changes take effect · Routing PR</strong>
+          </div>
+          <p>{agentsEffectiveTimingCopy.routingChange}</p>
+        </div>
+      </section>
 
-        <DataTable
-          ariaLabel="Connected subscription accounts"
-          caption="Connected subscription accounts"
-          columns={accountColumns}
-          rows={snapshot.accounts}
-          rowKey={(account) => account.accountId}
-          emptyTitle={agentsSettingsModeCopy.empty.title}
-          emptyBody={agentsSettingsModeCopy.empty.body}
-        />
-
-        <form className="inset decision-form" onSubmit={(event) => void handleConnectSubmit(event)} aria-label="Connect subscription account">
-          <h3>Connect or reconnect a subscription</h3>
-          <div className="form-grid">
-            <label className="field">
-              Provider
-              <select
-                name="connectProvider"
-                value={connectProvider}
-                onChange={(event) => setConnectProvider(event.target.value as DashboardAgentProvider)}
-                disabled={controlsLocked || connectSubmitting}
+      {activeTab === 'subscriptions' && (
+        <section className="agents-subview" aria-label="Subscription accounts">
+          <div className="agents-subview-header">
+            <div>
+              <h2>Subscription accounts</h2>
+              <p>Manage authorized ACP provider subscriptions, billing compliance, and isolated adapter configurations.</p>
+            </div>
+            <div className="inline-actions">
+              <Badge tone={summary.availableCount > 0 ? 'success' : 'warning'}>
+                {summary.availableCount} available / {summary.totalCount} total
+              </Badge>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={controlsLocked}
+                onClick={() => {
+                  setConnectError(null);
+                  setConnectDrawerOpen(true);
+                }}
               >
-                {DASHBOARD_AGENT_PROVIDERS.map((provider) => (
-                  <option key={provider} value={provider}>{provider}</option>
-                ))}
-              </select>
-            </label>
-            <label className="field">
-              Account alias
-              <input
-                name="connectAlias"
-                value={connectAlias}
-                onChange={(event) => setConnectAlias(event.target.value)}
-                placeholder="claude-team@example.test"
-                disabled={controlsLocked || connectSubmitting}
-              />
-            </label>
-            <label className="field">
-              Isolated configHome (absolute path)
-              <input
-                name="connectConfigHome"
-                value={connectConfigHome}
-                onChange={(event) => setConnectConfigHome(event.target.value)}
-                placeholder={`/tmp/erwin-${connectProvider}-account`}
-                disabled={controlsLocked || connectSubmitting}
-              />
-            </label>
-            <label className="field">
-              Adapter command (optional)
-              <input
-                name="connectCommand"
-                value={connectCommand}
-                onChange={(event) => setConnectCommand(event.target.value)}
-                placeholder={connectProvider === 'claude-code' ? 'claude-agent-acp' : 'codex-acp'}
-                disabled={controlsLocked || connectSubmitting}
-              />
-            </label>
-            <label className="field">
-              Workspace (optional)
-              <input
-                name="connectWorkspace"
-                value={connectWorkspace}
-                onChange={(event) => setConnectWorkspace(event.target.value)}
-                placeholder="/tmp"
-                disabled={controlsLocked || connectSubmitting}
-              />
-            </label>
-            <label className="field">
-              Billing choice
-              <select
-                name="billingChoice"
-                value={billingChoice}
-                onChange={(event) => setBillingChoice(event.target.value as DashboardBillingChoice)}
-                disabled={controlsLocked || connectSubmitting}
-              >
-                <option value="subscription">Personal subscription</option>
-                <option value="paid-api">Paid API (explicit opt-in)</option>
-              </select>
-            </label>
-            {billingChoice === 'subscription' ? (
-              <>
-                <div className="full-width checkbox-row">
-                  <label className="checkbox-field">
-                    <input
-                      type="checkbox"
-                      checked={automationConfirmed}
-                      onChange={(event) => setAutomationConfirmed(event.target.checked)}
-                      disabled={controlsLocked || connectSubmitting}
-                    />
-                    Confirm provider subscription automation terms
-                  </label>
-                </div>
-                <label className="field full-width">
-                  Automation terms reference
-                  <input
-                    name="automationReference"
-                    value={automationReference}
-                    onChange={(event) => setAutomationReference(event.target.value)}
-                    placeholder="Reviewed provider subscription automation terms"
-                    disabled={controlsLocked || connectSubmitting}
-                  />
-                </label>
-              </>
-            ) : (
-              <div className="full-width checkbox-row">
-                <label className="checkbox-field">
-                  <input
-                    type="checkbox"
-                    checked={paidApiOptIn}
-                    onChange={(event) => setPaidApiOptIn(event.target.checked)}
-                    disabled={controlsLocked || connectSubmitting}
-                  />
-                  Explicitly opt in to paid API billing (credentials come only from allowlisted process environment)
-                </label>
-              </div>
-            )}
+                + Connect subscription
+              </button>
+            </div>
           </div>
-          {connectError && <p className="form-error" role="alert"><Icon name="alert" />{connectError}</p>}
-          <div className="card-actions">
-            <button type="submit" className="primary-button" disabled={controlsLocked || connectSubmitting}>
-              {connectSubmitting ? 'Connecting…' : 'Connect subscription'}
-            </button>
-          </div>
-        </form>
-      </EvidenceCard>
 
-      <EvidenceCard
-        icon="shield"
-        title="Role assignments and override preview"
-        meta={<StatusLabel status={validation.status} />}
-      >
-        <div className="form-grid">
-          <label className="field">
-            Assignment scope
-            <select
-              name="assignmentScope"
-              value={scopeType}
-              onChange={(event) => {
-                const nextScope = event.target.value as 'global' | 'project';
-                setScopeType(nextScope);
-                if (state.status === 'ready') {
-                  setDrafts(draftsFromEffective(state.data.effective.assignments, nextScope));
-                }
-              }}
-              disabled={controlsLocked}
-            >
-              <option value="project">Project override</option>
-              <option value="global">Global defaults</option>
-            </select>
-          </label>
-          {scopeType === 'project' && (
-            <label className="field">
-              Project key
-              <div className="inline-actions">
-                <input
-                  name="projectKey"
-                  value={projectKey}
+          {accountNotice && (
+            <div className={`outcome ${accountNotice.tone}`} role="status">
+              <Icon name={accountNotice.tone === 'accepted' ? 'check' : 'alert'} />
+              <div><strong>{accountNotice.text}</strong></div>
+            </div>
+          )}
+
+          {snapshot.accounts.length === 0 ? (
+            <section className="card agents-empty-card" aria-live="polite">
+              <span className="state-icon"><Icon name="alert" /></span>
+              <h3>{agentsSettingsModeCopy.empty.title}</h3>
+              <p>{agentsSettingsModeCopy.empty.body}</p>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={controlsLocked}
+                onClick={() => {
+                  setConnectError(null);
+                  setConnectDrawerOpen(true);
+                }}
+              >
+                Connect first subscription
+              </button>
+            </section>
+          ) : (
+            <DataTable
+              ariaLabel="Connected subscription accounts"
+              caption="Connected subscription accounts"
+              columns={accountColumns}
+              rows={snapshot.accounts}
+              rowKey={(account) => account.accountId}
+              emptyTitle={agentsSettingsModeCopy.empty.title}
+              emptyBody={agentsSettingsModeCopy.empty.body}
+            />
+          )}
+        </section>
+      )}
+
+      {activeTab === 'roles' && (
+        <section className="agents-subview" aria-label="Role assignments">
+          <div className="agents-subview-header">
+            <div>
+              <h2>
+                Effective role assignments ({scopeType === 'project' ? activeProjectKey : 'Global defaults'})
+              </h2>
+              <p>Configure Planner, Implementer, and Reviewer bindings. Changes require a human-approved routing PR.</p>
+            </div>
+            <div className="inline-actions">
+              <label className="agents-scope-select">
+                <span className="muted">Scope</span>
+                <select
+                  name="assignmentScope"
+                  value={scopeType}
                   onChange={(event) => {
-                    setProjectKey(event.target.value.toUpperCase());
-                    setProjectKeyError(null);
+                    const nextScope = event.target.value as 'global' | 'project';
+                    setScopeType(nextScope);
+                    if (state.status === 'ready') {
+                      setDrafts(draftsFromEffective(state.data.effective.assignments, nextScope));
+                    }
                   }}
-                  placeholder="PILOT"
                   disabled={controlsLocked}
-                />
+                >
+                  <option value="project">Project override</option>
+                  <option value="global">Global defaults</option>
+                </select>
+              </label>
+              {scopeType === 'project' && hasProjectOverride && (
                 <button
                   type="button"
                   className="secondary-button"
-                  disabled={controlsLocked || !projectKey.trim()}
-                  onClick={() => {
-                    const normalized = projectKey.trim().toUpperCase();
-                    if (!PROJECT_KEY_PATTERN.test(normalized)) {
-                      setProjectKeyError('Project key must be 2–20 uppercase letters, digits, or underscores starting with a letter (e.g. PILOT).');
-                      return;
-                    }
-                    setProjectKeyError(null);
-                    setActiveProjectKey(normalized);
-                  }}
+                  disabled={controlsLocked || previewBusy}
+                  onClick={handleRestoreAllInheritance}
                 >
-                  Load project
+                  Restore all inherited
                 </button>
-              </div>
-              {projectKeyError && <p className="form-error" role="alert"><Icon name="alert" />{projectKeyError}</p>}
-              {!projectKeyError && projectKeyUnloaded && (
-                <p className="form-error" role="status"><Icon name="alert" />Click Load project to switch from {activeProjectKey} before previewing or submitting.</p>
               )}
-            </label>
-          )}
-        </div>
-
-        {scopeType === 'project' && (
-          <div className="inset">
-            <div className="checkbox-row">
-              <label className="checkbox-field">
-                <input
-                  type="checkbox"
-                  checked={confidential}
-                  onChange={(event) => {
-                    setConfidential(event.target.checked);
-                    setPolicyTouched(true);
-                  }}
-                  disabled={controlsLocked}
-                />
-                Confidential project (blocks free models)
-              </label>
-              <label className="checkbox-field">
-                <input
-                  type="checkbox"
-                  checked={permittedAnthropic}
-                  onChange={(event) => {
-                    setPermittedAnthropic(event.target.checked);
-                    setPolicyTouched(true);
-                  }}
-                  disabled={controlsLocked}
-                />
-                Permit anthropic
-              </label>
-              <label className="checkbox-field">
-                <input
-                  type="checkbox"
-                  checked={permittedOpenai}
-                  onChange={(event) => {
-                    setPermittedOpenai(event.target.checked);
-                    setPolicyTouched(true);
-                  }}
-                  disabled={controlsLocked}
-                />
-                Permit openai
-              </label>
-            </div>
-            {noPermittedProviders && (
-              <p className="form-error" role="alert"><Icon name="alert" />Select at least one permitted provider for this project.</p>
-            )}
-            <label className="field">
-              Fallback Implementer provider check (optional independence validation)
-              <select
-                name="fallbackImplementerProvider"
-                value={fallbackImplementerProvider}
-                onChange={(event) => setFallbackImplementerProvider(event.target.value)}
-                disabled={controlsLocked}
-              >
-                <option value="">Use effective Implementer provider</option>
-                <option value="anthropic">anthropic</option>
-                <option value="openai">openai</option>
-              </select>
-            </label>
-          </div>
-        )}
-
-        <DataTable
-          ariaLabel="Effective role assignments"
-          caption="Effective role assignments"
-          columns={effectiveColumns}
-          rows={effectiveRows}
-          rowKey={(row) => row.role}
-          highlightRow={(row) => row.source === 'project'}
-        />
-
-        {validation.status === 'valid' ? (
-          <div className="outcome accepted" role="status">
-            <Icon name="check" />
-            <div>
-              <strong>Assignment validation passed</strong>
-              <p>Every role is executable from the decision table and Reviewer uses an independent provider from Implementer.</p>
             </div>
           </div>
-        ) : (
-          <div className="outcome invalid" role="alert">
-            <Icon name="alert" />
-            <div>
-              <strong>Assignment validation rejected</strong>
-              <ul className="validation-list">
-                {validation.issues.map((issue, index) => (
-                  <li key={`${issue.code}-${issue.role ?? 'all'}-${index}`}>
-                    <span className="mono">{issue.code}</span>
-                    {issue.role ? ` (${DASHBOARD_ROLE_LABELS[issue.role]})` : ''}: {issue.detail}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          </div>
-        )}
 
-        <div className="role-editor-grid">
-          {DASHBOARD_ASSIGNMENT_ROLES.map((role) => {
-            const draft = drafts[role];
-            const modelChoices = evaluatedModelNames(draft.agent);
-            const accountChoices = accountsForAgent(draft.agent);
-            const roleDisabled = controlsLocked || (scopeType === 'project' && !draft.override);
-            return (
-              <div className="role-editor-card" key={role} data-role-editor={role}>
-                <div className="split">
-                  <strong>{DASHBOARD_ROLE_LABELS[role]}</strong>
-                  {scopeType === 'project' && (
-                    <label className="checkbox-field">
-                      <input
-                        type="checkbox"
-                        name={`override-${role}`}
-                        checked={draft.override}
-                        onChange={(event) => {
-                          const checked = event.target.checked;
-                          setDrafts((current) => ({
-                            ...current,
-                            [role]: { ...current[role], override: checked },
-                          }));
-                        }}
-                        disabled={controlsLocked}
-                      />
-                      Override
-                    </label>
-                  )}
-                </div>
-                <label className="field">
-                  Agent
-                  <select
-                    name={`agent-${role}`}
-                    value={draft.agent}
-                    onChange={(event) => {
-                      const nextAgent = event.target.value as DashboardAgentProvider;
-                      const nextModels = evaluatedModelNames(nextAgent);
-                      const nextAccounts = accountsForAgent(nextAgent);
-                      setDrafts((current) => ({
-                        ...current,
-                        [role]: {
-                          ...current[role],
-                          agent: nextAgent,
-                          model: nextModels[0] ?? current[role].model,
-                          accountAlias: nextAccounts[0] ?? '',
-                        },
-                      }));
-                    }}
-                    disabled={roleDisabled}
-                  >
-                    {DASHBOARD_AGENT_PROVIDERS.map((provider) => (
-                      <option key={provider} value={provider}>{provider}</option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field">
-                  Model
-                  <select
-                    name={`model-${role}`}
-                    value={draft.model}
-                    onChange={(event) => {
-                      const nextModel = event.target.value;
-                      setDrafts((current) => ({
-                        ...current,
-                        [role]: { ...current[role], model: nextModel },
-                      }));
-                    }}
-                    disabled={roleDisabled}
-                  >
-                    {!modelChoices.includes(draft.model) && <option value={draft.model}>{draft.model}</option>}
-                    {modelChoices.map((modelName) => {
-                      const entry = snapshot.models.find((item) => item.model === modelName);
-                      return (
-                        <option key={modelName} value={modelName}>
-                          {modelName}{entry && !entry.evaluated ? ' (unevaluated)' : ''}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </label>
-                <label className="field">
-                  Account alias
-                  <select
-                    name={`account-${role}`}
-                    value={draft.accountAlias}
-                    onChange={(event) => {
-                      const nextAlias = event.target.value;
-                      setDrafts((current) => ({
-                        ...current,
-                        [role]: { ...current[role], accountAlias: nextAlias },
-                      }));
-                    }}
-                    disabled={roleDisabled}
-                  >
-                    {!accountChoices.includes(draft.accountAlias) && (
-                      <option value={draft.accountAlias}>{draft.accountAlias || 'Select connected account'}</option>
-                    )}
-                    {accountChoices.map((alias) => (
-                      <option key={alias} value={alias}>{alias}</option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-            );
-          })}
-        </div>
-
-        {previewError && <p className="form-error" role="alert"><Icon name="alert" />{previewError}</p>}
-
-        <div className="card-actions">
-          {scopeType === 'project' && hasProjectOverride && (
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={controlsLocked || previewBusy}
-              onClick={handleRestoreAllInheritance}
-            >
-              Restore all inherited
-            </button>
-          )}
-          <button
-            type="button"
-            className="primary-button"
-            disabled={controlsLocked || previewBusy || projectKeyUnloaded || noPermittedProviders}
-            onClick={() => void runPreview(drafts)}
-          >
-            {previewBusy ? 'Previewing…' : 'Preview override'}
-          </button>
-        </div>
-      </EvidenceCard>
-
-      <EvidenceCard icon="pull" title="Routing PR submission and history">
-        <form className="inset decision-form" onSubmit={(event) => void handleSubmitRoutingChange(event)} aria-label="Submit routing PR change">
-          <h3>Submit validated routing change through a human-approved PR</h3>
-          <div className="form-grid">
-            <label className="field full-width">
-              GitHub pull request URL
-              <input
-                name="pullRequestUrl"
-                value={prUrl}
-                onChange={(event) => setPrUrl(event.target.value)}
-                placeholder="https://github.com/35HaRRy/Project-Commander-Erwin/pull/123"
-                disabled={controlsLocked || changeSubmitting}
-              />
-            </label>
-            <label className="field">
-              Pull request title (optional)
-              <input
-                name="pullRequestTitle"
-                value={prTitle}
-                onChange={(event) => setPrTitle(event.target.value)}
-                placeholder="Update PILOT Implementer routing"
-                disabled={controlsLocked || changeSubmitting}
-              />
-            </label>
-            <label className="field">
-              Change summary (optional)
-              <input
-                name="changeSummary"
-                value={changeSummary}
-                onChange={(event) => setChangeSummary(event.target.value)}
-                placeholder="Reason for updating role assignments"
-                disabled={controlsLocked || changeSubmitting}
-              />
-            </label>
-          </div>
-          {changeError && <p className="form-error" role="alert"><Icon name="alert" />{changeError}</p>}
-          {createdChange && (
+          {validation.status === 'valid' ? (
             <div className="outcome accepted" role="status">
               <Icon name="check" />
               <div>
-                <strong>Routing change recorded as pending PR approval</strong>
-                <p>
-                  Version <span className="mono">{createdChange.versionId.slice(0, 8)}</span>
-                  {createdChange.approvalMarker ? <> · Marker <span className="mono">{createdChange.approvalMarker}</span></> : null}
-                  {createdChange.approvalArtifact ? <> · Commit <span className="mono">{createdChange.approvalArtifact.path}</span></> : null}.
-                  {' '}Takes effect for newly started Runs after human PR approval and activation.
-                </p>
-                {createdChange.approvalArtifact?.content && (
-                  <pre className="plan-text" aria-label="Routing PR approval artifact JSON">
-                    {createdChange.approvalArtifact.content}
-                  </pre>
-                )}
-                <p>
-                  <a href={createdChange.pullRequest.url} target="_blank" rel="noreferrer">
-                    Follow routing PR #{createdChange.pullRequest.number}
-                    <Icon name="external" />
-                  </a>
-                </p>
+                <strong>Assignment validation passed</strong>
+                <p>Every role is executable from the decision table and Reviewer uses an independent provider from Implementer.</p>
+              </div>
+            </div>
+          ) : (
+            <div className="outcome invalid" role="alert">
+              <Icon name="alert" />
+              <div>
+                <strong>Assignment validation rejected</strong>
+                <ul className="validation-list">
+                  {validation.issues.map((issue, index) => (
+                    <li key={`${issue.code}-${issue.role ?? 'all'}-${index}`}>
+                      <span className="mono">{issue.code}</span>
+                      {issue.role ? ` (${DASHBOARD_ROLE_LABELS[issue.role]})` : ''}: {issue.detail}
+                    </li>
+                  ))}
+                </ul>
               </div>
             </div>
           )}
+
+          <div className="role-editor-grid">
+            {DASHBOARD_ASSIGNMENT_ROLES.map((role) => {
+              const draft = drafts[role];
+              const effective = snapshot.effective.assignments[role];
+              const isOverridden = effective.source === 'project';
+              const modelChoices = evaluatedModelNames(draft.agent);
+              const accountChoices = accountsForAgent(draft.agent);
+              const roleDisabled = controlsLocked || (scopeType === 'project' && !draft.override);
+
+              return (
+                <article
+                  className={`role-editor-card agents-role-card${isOverridden ? ' is-overridden' : ''}`}
+                  key={role}
+                  data-role-editor={role}
+                >
+                  <div className="split">
+                    <div className="badge-row">
+                      <strong className="mono">{DASHBOARD_ROLE_LABELS[role]}</strong>
+                      <Badge tone={sourceBadgeTone(effective.source)}>
+                        {effective.source}
+                        {effective.sourceVersionId ? ` (${effective.sourceVersionId.slice(0, 8)})` : ''}
+                      </Badge>
+                    </div>
+                    {scopeType === 'project' && (
+                      <label className="checkbox-field">
+                        <input
+                          type="checkbox"
+                          name={`override-${role}`}
+                          checked={draft.override}
+                          onChange={(event) => {
+                            const checked = event.target.checked;
+                            setDrafts((current) => ({
+                              ...current,
+                              [role]: { ...current[role], override: checked },
+                            }));
+                          }}
+                          disabled={controlsLocked}
+                        />
+                        Override
+                      </label>
+                    )}
+                  </div>
+
+                  <label className="field">
+                    Agent
+                    <select
+                      name={`agent-${role}`}
+                      value={draft.agent}
+                      onChange={(event) => {
+                        const nextAgent = event.target.value as DashboardAgentProvider;
+                        const nextModels = evaluatedModelNames(nextAgent);
+                        const nextAccounts = accountsForAgent(nextAgent);
+                        setDrafts((current) => ({
+                          ...current,
+                          [role]: {
+                            ...current[role],
+                            agent: nextAgent,
+                            model: nextModels[0] ?? current[role].model,
+                            accountAlias: nextAccounts[0] ?? '',
+                          },
+                        }));
+                      }}
+                      disabled={roleDisabled}
+                    >
+                      {DASHBOARD_AGENT_PROVIDERS.map((provider) => (
+                        <option key={provider} value={provider}>{provider}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="field">
+                    Model
+                    <select
+                      name={`model-${role}`}
+                      value={draft.model}
+                      onChange={(event) => {
+                        const nextModel = event.target.value;
+                        setDrafts((current) => ({
+                          ...current,
+                          [role]: { ...current[role], model: nextModel },
+                        }));
+                      }}
+                      disabled={roleDisabled}
+                    >
+                      {!modelChoices.includes(draft.model) && <option value={draft.model}>{draft.model}</option>}
+                      {modelChoices.map((modelName) => {
+                        const entry = snapshot.models.find((item) => item.model === modelName);
+                        return (
+                          <option key={modelName} value={modelName}>
+                            {modelName}{entry && !entry.evaluated ? ' (unevaluated)' : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+
+                  <label className="field">
+                    Account alias
+                    <select
+                      name={`account-${role}`}
+                      value={draft.accountAlias}
+                      onChange={(event) => {
+                        const nextAlias = event.target.value;
+                        setDrafts((current) => ({
+                          ...current,
+                          [role]: { ...current[role], accountAlias: nextAlias },
+                        }));
+                      }}
+                      disabled={roleDisabled}
+                    >
+                      {!accountChoices.includes(draft.accountAlias) && (
+                        <option value={draft.accountAlias}>{draft.accountAlias || 'Select connected account'}</option>
+                      )}
+                      {accountChoices.map((alias) => (
+                        <option key={alias} value={alias}>{alias}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <footer className="agents-role-card-footer">
+                    <span className="mono muted">Provider: {effective.modelProvider}</span>
+                    {isOverridden && scopeType === 'project' ? (
+                      <button
+                        type="button"
+                        className="secondary-button action-button-sm"
+                        disabled={controlsLocked || previewBusy}
+                        onClick={() => handleRestoreRoleInheritance(role)}
+                        aria-label={`Restore inheritance for ${DASHBOARD_ROLE_LABELS[role]}`}
+                      >
+                        Restore inheritance
+                      </button>
+                    ) : (
+                      <span className="muted">Inherited default</span>
+                    )}
+                  </footer>
+                </article>
+              );
+            })}
+          </div>
+
+          {previewError && (
+            <p className="form-error" role="alert">
+              <Icon name="alert" />
+              {previewError}
+            </p>
+          )}
+
           <div className="card-actions">
             <button
-              type="submit"
+              type="button"
               className="primary-button"
-              disabled={controlsLocked || changeSubmitting || validation.status !== 'valid' || projectKeyUnloaded || noPermittedProviders}
+              disabled={controlsLocked || previewBusy || projectKeyUnloaded || noPermittedProviders}
+              onClick={() => void runPreview(drafts)}
             >
-              {changeSubmitting ? 'Submitting…' : 'Submit routing PR change'}
+              {previewBusy ? 'Previewing…' : 'Preview override'}
             </button>
           </div>
-        </form>
 
-        <DataTable
-          ariaLabel="Routing PR changes"
-          caption="Routing PR changes"
-          columns={changeColumns}
-          rows={snapshot.changes}
-          rowKey={(change) => change.versionId}
-          emptyTitle="No routing PR changes recorded"
-          emptyBody="Preview an assignment change and submit it with a GitHub pull request to start human approval."
-        />
-      </EvidenceCard>
+          {scopeType === 'project' && (
+            <section className="card agents-policy-card">
+              <h3>Project policy restrictions ({activeProjectKey})</h3>
+              <div className="checkbox-row">
+                <label className="checkbox-field">
+                  <input
+                    type="checkbox"
+                    checked={confidential}
+                    onChange={(event) => {
+                      setConfidential(event.target.checked);
+                      setPolicyTouched(true);
+                    }}
+                    disabled={controlsLocked}
+                  />
+                  Confidential project (blocks free models)
+                </label>
+                <label className="checkbox-field">
+                  <input
+                    type="checkbox"
+                    checked={permittedAnthropic}
+                    onChange={(event) => {
+                      setPermittedAnthropic(event.target.checked);
+                      setPolicyTouched(true);
+                    }}
+                    disabled={controlsLocked}
+                  />
+                  Permit anthropic
+                </label>
+                <label className="checkbox-field">
+                  <input
+                    type="checkbox"
+                    checked={permittedOpenai}
+                    onChange={(event) => {
+                      setPermittedOpenai(event.target.checked);
+                      setPolicyTouched(true);
+                    }}
+                    disabled={controlsLocked}
+                  />
+                  Permit openai
+                </label>
+              </div>
+              {noPermittedProviders && (
+                <p className="form-error" role="alert">
+                  <Icon name="alert" />
+                  Select at least one permitted provider for this project.
+                </p>
+              )}
+              <label className="field">
+                Fallback Implementer provider check (optional independence validation)
+                <select
+                  name="fallbackImplementerProvider"
+                  value={fallbackImplementerProvider}
+                  onChange={(event) => setFallbackImplementerProvider(event.target.value)}
+                  disabled={controlsLocked}
+                >
+                  <option value="">Use effective Implementer provider</option>
+                  <option value="anthropic">anthropic</option>
+                  <option value="openai">openai</option>
+                </select>
+              </label>
+            </section>
+          )}
+
+          <section className="card">
+            <header className="card-heading">
+              <h2><Icon name="pull" />Submit routing PR for role changes</h2>
+              <StatusLabel status={validation.status} />
+            </header>
+
+            <form
+              className="decision-form"
+              onSubmit={(event) => void handleSubmitRoutingChange(event)}
+              aria-label="Submit routing PR change"
+            >
+              <div className="form-grid">
+                <label className="field">
+                  GitHub pull request URL
+                  <input
+                    name="pullRequestUrl"
+                    value={prUrl}
+                    onChange={(event) => setPrUrl(event.target.value)}
+                    placeholder="https://github.com/35HaRRy/Project-Commander-Erwin/pull/123"
+                    disabled={controlsLocked || changeSubmitting}
+                  />
+                </label>
+                <label className="field">
+                  Pull request title (optional)
+                  <input
+                    name="pullRequestTitle"
+                    value={prTitle}
+                    onChange={(event) => setPrTitle(event.target.value)}
+                    placeholder={`Update ${activeProjectKey} Implementer routing`}
+                    disabled={controlsLocked || changeSubmitting}
+                  />
+                </label>
+                <label className="field full-width">
+                  Change summary (optional)
+                  <input
+                    name="changeSummary"
+                    value={changeSummary}
+                    onChange={(event) => setChangeSummary(event.target.value)}
+                    placeholder="Reason for updating role assignments"
+                    disabled={controlsLocked || changeSubmitting}
+                  />
+                </label>
+              </div>
+
+              <div className="agents-timing-callout">
+                <strong>When changes take effect:</strong> {agentsEffectiveTimingCopy.routingChange}
+              </div>
+
+              {changeError && (
+                <p className="form-error" role="alert">
+                  <Icon name="alert" />
+                  {changeError}
+                </p>
+              )}
+
+              {createdChange && (
+                <div className="outcome accepted" role="status">
+                  <Icon name="check" />
+                  <div>
+                    <strong>Routing change recorded as pending PR approval</strong>
+                    <p>
+                      Version <span className="mono">{createdChange.versionId.slice(0, 8)}</span>
+                      {createdChange.approvalMarker ? <> · Marker <span className="mono">{createdChange.approvalMarker}</span></> : null}
+                      {createdChange.approvalArtifact ? <> · Commit <span className="mono">{createdChange.approvalArtifact.path}</span></> : null}.
+                      {' '}Takes effect for newly started Runs after human PR approval and activation.
+                    </p>
+                    {createdChange.approvalArtifact?.content && (
+                      <pre className="plan-text" aria-label="Routing PR approval artifact JSON">
+                        {createdChange.approvalArtifact.content}
+                      </pre>
+                    )}
+                    <p>
+                      <a href={createdChange.pullRequest.url} target="_blank" rel="noreferrer">
+                        Follow routing PR #{createdChange.pullRequest.number}
+                        <Icon name="external" />
+                      </a>
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <div className="card-actions">
+                <button
+                  type="submit"
+                  className="primary-button"
+                  disabled={controlsLocked || changeSubmitting || validation.status !== 'valid' || projectKeyUnloaded || noPermittedProviders}
+                >
+                  {changeSubmitting ? 'Submitting…' : 'Submit routing PR change'}
+                </button>
+              </div>
+            </form>
+          </section>
+        </section>
+      )}
+
+      {activeTab === 'history' && (
+        <section className="agents-subview" aria-label="Routing PR history">
+          <div className="agents-subview-header">
+            <div>
+              <h2>Routing PR history</h2>
+              <p>Audit trail of role assignment change requests, approval markers, and activation timings.</p>
+            </div>
+            <Badge tone={summary.pendingPrCount > 0 ? 'warning' : 'neutral'}>
+              {summary.pendingPrCount} pending / {summary.totalPrCount} total
+            </Badge>
+          </div>
+
+          <DataTable
+            ariaLabel="Routing PR changes"
+            caption="Routing PR changes"
+            columns={changeColumns}
+            rows={snapshot.changes}
+            rowKey={(change) => change.versionId}
+            emptyTitle="No routing PR changes recorded"
+            emptyBody="Preview an assignment change in Role assignments and submit it with a GitHub pull request to start human approval."
+          />
+        </section>
+      )}
+
+      <ConnectSubscriptionDrawer
+        open={connectDrawerOpen}
+        onClose={() => setConnectDrawerOpen(false)}
+        controlsLocked={controlsLocked}
+        connectProvider={connectProvider}
+        onConnectProviderChange={setConnectProvider}
+        connectAlias={connectAlias}
+        onConnectAliasChange={setConnectAlias}
+        connectConfigHome={connectConfigHome}
+        onConnectConfigHomeChange={setConnectConfigHome}
+        connectCommand={connectCommand}
+        onConnectCommandChange={setConnectCommand}
+        connectWorkspace={connectWorkspace}
+        onConnectWorkspaceChange={setConnectWorkspace}
+        billingChoice={billingChoice}
+        onBillingChoiceChange={setBillingChoice}
+        automationConfirmed={automationConfirmed}
+        onAutomationConfirmedChange={setAutomationConfirmed}
+        automationReference={automationReference}
+        onAutomationReferenceChange={setAutomationReference}
+        paidApiOptIn={paidApiOptIn}
+        onPaidApiOptInChange={setPaidApiOptIn}
+        connectError={connectError}
+        connectSubmitting={connectSubmitting}
+        onSubmit={(event) => void handleConnectSubmit(event)}
+      />
     </main>
   );
 }

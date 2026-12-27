@@ -142,42 +142,42 @@
       "route": "settings/agents?fixture=settings",
       "width": 1440,
       "height": 1000,
-      "sha256": "58c8349439767246b27cdbdecb6e35483e43506a83b06d314093c07f5e705cd1"
+      "sha256": "155d92fce1f5d07ea9518793e7d5cb20237a58dc1a2da0b686d72b9f9088f6f7"
     },
     {
       "file": "agents-settings-mobile.png",
       "route": "settings/agents?fixture=settings",
       "width": 390,
       "height": 844,
-      "sha256": "591eb8e011819e0899d376c458e820625020b2e5ad835ee614d152c74cf79f10"
+      "sha256": "ba6cb1f01ea44da02eb700ac2f331d11e02fe89cb261bc722baa57719870d95f"
     },
     {
       "file": "agents-settings-empty-desktop.png",
       "route": "settings/agents?fixture=empty",
       "width": 1440,
       "height": 1000,
-      "sha256": "491dbde046237e4b609a27048597eec7203af6eb2e0775e6362c63f401999e95"
+      "sha256": "60d3d6ab81332340a8106d2059cbb6e6168130f14c2ca00f2c60252e64cd103a"
     },
     {
       "file": "agents-settings-empty-mobile.png",
       "route": "settings/agents?fixture=empty",
       "width": 390,
       "height": 844,
-      "sha256": "ee186617861669cc03c918d2745ce00688b393be5de12e7ab67cd10dcb9f632b"
+      "sha256": "0367b2a9a4e4890f4f3366bbfc8008ebeb40d2dff8832cfa5a656ee81187a92b"
     },
     {
       "file": "agents-settings-stale-desktop.png",
       "route": "settings/agents?fixture=stale",
       "width": 1440,
       "height": 1000,
-      "sha256": "9f7d8caa8936ff186c851eadab809c2bcb2392353dbc7b120a11eb877287601a"
+      "sha256": "b46162db647138714a1caea2e89ffb28dd4bb7c269dcd2c520a986038766311e"
     },
     {
       "file": "agents-settings-stale-mobile.png",
       "route": "settings/agents?fixture=stale",
       "width": 390,
       "height": 844,
-      "sha256": "7befcd14a71e3ec3554801a4d469b080c729f025ede11492df149edbcf273a73"
+      "sha256": "6aa8a73923efa391babf7e9810bc8ce35e224a61f925528e1b5e774a52974a12"
     },
     {
       "file": "project-health-desktop.png",
@@ -308,7 +308,7 @@
   ],
   "baselineReview": {
     "reviewedBy": "devin",
-    "reason": "Adapt Run Reports & Role Scorecards screen from AI Studio design (issue #56)",
-    "updatedAt": "2026-12-27T19:10:57.481Z"
+    "reason": "Adapt Agents & Subscriptions screen from AI Studio design (issue #29)",
+    "updatedAt": "2026-12-27T20:36:49.408Z"
   }
 }

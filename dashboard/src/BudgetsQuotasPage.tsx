@@ -70,6 +70,12 @@ function ratioPercent(numerator: number, denominator: number): number {
   return Math.max(0, Math.min(100, Math.round((numerator / denominator) * 100)));
 }
 
+function isFutureTimestamp(iso: string | null, nowMs: number): iso is string {
+  if (!iso) return false;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) && parsed > nowMs;
+}
+
 function accountStatusBadge(account: DashboardBudgetAccount) {
   if (account.exhausted) return <Badge tone="danger">Exhausted</Badge>;
   if (account.bufferReached) return <Badge tone="warning">Buffer reached</Badge>;
@@ -928,7 +934,9 @@ export function BudgetsQuotasPage({
                           <div className="budgets-provider-row-foot">
                             <span className="mono muted">
                               5h window: {formatTokens(provider.fiveHourUsedTokens)} / {formatTokens(provider.fiveHourLimitTokens)} ({formatTokens(provider.remainingFiveHourTokens)} left)
-                              {provider.fiveHourFullUntil ? ` · Auto-wait until ${formatDisplayTime(provider.fiveHourFullUntil)}` : ''}
+                              {isFutureTimestamp(provider.fiveHourFullUntil, referenceNowMs)
+                                ? ` · Auto-wait until ${formatDisplayTime(provider.fiveHourFullUntil)}`
+                                : ''}
                             </span>
                             <button
                               type="button"
@@ -1137,7 +1145,7 @@ export function BudgetsQuotasPage({
                           />
                         </div>
                         <small className="muted mono">
-                          {provider.fiveHourFullUntil
+                          {isFutureTimestamp(provider.fiveHourFullUntil, referenceNowMs)
                             ? `Auto-wait until ${formatDisplayTime(provider.fiveHourFullUntil)} (no approval needed)`
                             : `Resets ${formatDisplayTime(provider.fiveHourResetAt)}`}
                         </small>

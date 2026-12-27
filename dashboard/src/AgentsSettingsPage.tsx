@@ -591,6 +591,14 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
     setReloadIndex((value) => value + 1);
   }, []);
 
+  const handleCloseConnectDrawer = useCallback(() => {
+    setConnectDrawerOpen(false);
+    setAutomationConfirmed(false);
+    setAutomationReference('');
+    setPaidApiOptIn(false);
+    setConnectError(null);
+  }, []);
+
   const handleLoadProject = useCallback(() => {
     const normalized = projectKey.trim().toUpperCase();
     if (!PROJECT_KEY_PATTERN.test(normalized)) {
@@ -1758,7 +1766,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
 
       <ConnectSubscriptionDrawer
         open={connectDrawerOpen}
-        onClose={() => setConnectDrawerOpen(false)}
+        onClose={handleCloseConnectDrawer}
         controlsLocked={controlsLocked}
         connectProvider={connectProvider}
         onConnectProviderChange={setConnectProvider}

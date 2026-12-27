@@ -202,6 +202,7 @@ export function ProjectHealthPage({
   const [projectsSubTab, setProjectsSubTab] = useState<HealthProjectsSubTab>('cards');
   const [runsSubTab, setRunsSubTab] = useState<HealthRunsSubTab>('all');
   const [runsStatusFilter, setRunsStatusFilter] = useState<TaskStatus | 'ALL'>('ALL');
+  const [runsLatestOnly, setRunsLatestOnly] = useState(false);
   const [runsSearchQuery, setRunsSearchQuery] = useState('');
   const [runsSortKey, setRunsSortKey] = useState<HealthRunsSortKey>('updated');
   const [hoveredStatus, setHoveredStatus] = useState<TaskStatus | null>(null);
@@ -274,11 +275,12 @@ export function ProjectHealthPage({
         subTab: runsSubTab,
         statusFilter: runsStatusFilter,
         query: runsSearchQuery,
+        latestRunOnly: runsLatestOnly,
       }),
       runsSortKey,
     )
     : [];
-  const hasRunFilters = runsSubTab !== 'all' || runsStatusFilter !== 'ALL' || runsSearchQuery.trim() !== '';
+  const hasRunFilters = runsSubTab !== 'all' || runsStatusFilter !== 'ALL' || runsLatestOnly || runsSearchQuery.trim() !== '';
 
   const jumpToAttention = (subTab: HealthAttentionSubTab) => {
     setAttentionSubTab(subTab);
@@ -289,9 +291,11 @@ export function ProjectHealthPage({
     subTab?: HealthRunsSubTab;
     status?: TaskStatus | 'ALL';
     sortKey?: HealthRunsSortKey;
+    latestRunOnly?: boolean;
   }) => {
     setRunsSubTab(options.subTab ?? 'all');
     setRunsStatusFilter(options.status ?? 'ALL');
+    setRunsLatestOnly(Boolean(options.latestRunOnly));
     setRunsSearchQuery('');
     if (options.sortKey) {
       setRunsSortKey(options.sortKey);
@@ -300,7 +304,7 @@ export function ProjectHealthPage({
   };
 
   const jumpToRunsByStatus = (status: TaskStatus | 'ALL') => {
-    jumpToRuns({ subTab: 'all', status });
+    jumpToRuns({ subTab: 'all', status, latestRunOnly: status !== 'ALL' });
   };
 
   const scopeRepositories = data
@@ -1140,6 +1144,7 @@ export function ProjectHealthPage({
                   className={`health-tab${runsSubTab === tab.id ? ' is-active' : ''}`}
                   onClick={() => {
                     setRunsSubTab(tab.id);
+                    setRunsLatestOnly(false);
                     if (runsStatusFilter !== 'ALL') setRunsStatusFilter('ALL');
                   }}
                 >
@@ -1160,11 +1165,15 @@ export function ProjectHealthPage({
               onChange={(event) => setRunsSearchQuery(event.target.value)}
             />
             <div className="inline-actions">
+              {runsLatestOnly && <Badge tone="info">Latest Run per Task</Badge>}
               <select
                 className="health-select"
                 aria-label="Filter by status"
                 value={runsStatusFilter}
-                onChange={(event) => setRunsStatusFilter(event.target.value as TaskStatus | 'ALL')}
+                onChange={(event) => {
+                  setRunsLatestOnly(false);
+                  setRunsStatusFilter(event.target.value as TaskStatus | 'ALL');
+                }}
               >
                 <option value="ALL">All statuses</option>
                 {TASK_STATUSES.map((status) => (
@@ -1189,6 +1198,7 @@ export function ProjectHealthPage({
                   onClick={() => {
                     setRunsSubTab('all');
                     setRunsStatusFilter('ALL');
+                    setRunsLatestOnly(false);
                     setRunsSearchQuery('');
                   }}
                 >

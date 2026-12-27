@@ -280,10 +280,22 @@ export function filterDeliveryOutcomes(
     subTab: HealthRunsSubTab;
     statusFilter: TaskStatus | 'ALL';
     query: string;
+    latestRunOnly?: boolean;
   },
 ): DashboardDeliveryOutcomeRow[] {
+  let source = rows;
+  if (options.latestRunOnly) {
+    const latestByTask = new Map<string, DashboardDeliveryOutcomeRow>();
+    for (const row of rows) {
+      const existing = latestByTask.get(row.jiraKey);
+      if (!existing || row.run > existing.run) {
+        latestByTask.set(row.jiraKey, row);
+      }
+    }
+    source = [...latestByTask.values()];
+  }
   const normalizedQuery = options.query.trim().toLowerCase();
-  return rows.filter((row) => {
+  return source.filter((row) => {
     if (!matchesRunsSubTab(row, options.subTab)) return false;
     if (options.statusFilter !== 'ALL' && row.status !== options.statusFilter) return false;
     if (!normalizedQuery) return true;

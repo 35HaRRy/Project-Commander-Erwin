@@ -674,5 +674,28 @@ test('project health verdict and delivery outcome filtering/sorting helpers matc
   const byEscalations = sortDeliveryOutcomes(allHealth.deliveryOutcomes, 'escalations');
   assert.equal(byEscalations[0].escalationCount, 1);
   assert.equal(byEscalations.at(-1).escalationCount, 0);
+
+  const reopenedRows = [
+    { ...allHealth.deliveryOutcomes[0], jiraKey: 'ALPHA-50', run: 1, status: 'Failed', outcome: 'failed' },
+    { ...allHealth.deliveryOutcomes[0], jiraKey: 'ALPHA-50', run: 2, status: 'Done', outcome: 'merged' },
+  ];
+  assert.deepEqual(
+    filterDeliveryOutcomes(reopenedRows, {
+      subTab: 'all',
+      statusFilter: 'Failed',
+      query: '',
+      latestRunOnly: true,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    filterDeliveryOutcomes(reopenedRows, {
+      subTab: 'all',
+      statusFilter: 'Done',
+      query: '',
+      latestRunOnly: true,
+    }).map((row) => row.run),
+    [2],
+  );
 });
 

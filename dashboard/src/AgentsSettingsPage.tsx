@@ -606,6 +606,7 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
       return;
     }
     setProjectKeyError(null);
+    setScopeType('project');
     setActiveProjectKey(normalized);
   }, [projectKey]);
 

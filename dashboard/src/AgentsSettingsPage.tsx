@@ -643,6 +643,23 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
         ...(fallbackImplementerProvider ? { implementerActualProvider: fallbackImplementerProvider } : {}),
       });
       setState((current) => (current.status === 'ready' ? { ...current, data: { ...current.data, effective: result } } : current));
+      if (scopeType === 'project') {
+        setDrafts((current) => {
+          const synced: RoleDraftMap = { ...current };
+          for (const role of DASHBOARD_ASSIGNMENT_ROLES) {
+            if (!nextDrafts[role].override) {
+              const effectiveRole = result.assignments[role];
+              synced[role] = {
+                override: false,
+                agent: effectiveRole.agent,
+                model: effectiveRole.model,
+                accountAlias: effectiveRole.accountAlias ?? '',
+              };
+            }
+          }
+          return synced;
+        });
+      }
     } catch (error) {
       if (error instanceof AgentsApiError && error.status === 409) {
         setStaleNotice({

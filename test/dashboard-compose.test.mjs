@@ -531,6 +531,8 @@ test('budgets and provider quotas screen renders real Fastify spend, measured vs
   await untilBrowser(page, `Boolean(document.body?.innerText?.includes('Budgets & Provider Quotas'))`, 'budgets heading');
   await untilBrowser(page, `Boolean(document.body?.innerText?.includes('$4.50') && document.body?.innerText?.includes('$42.00'))`, 'daily and monthly spend rendered');
   await untilBrowser(page, `Boolean(document.body?.innerText?.includes('Measured') && document.body?.innerText?.includes('Estimated'))`, 'measured vs estimated rendered');
+  await page.evaluate(`Array.from(document.querySelectorAll('[role="tab"]')).find((el) => el.textContent?.includes('Blocked Waits'))?.click()`);
+  await untilBrowser(page, `Boolean(document.querySelector('[data-testid="budgets-view-waits"]'))`, 'blocked waits tab rendered');
   await untilBrowser(page, `Boolean(document.body?.innerText?.includes(${JSON.stringify(taskJiraKey)}) && document.body?.innerText?.includes('Approval required'))`, 'approval block rendered');
   await untilBrowser(page, `Boolean(document.body?.innerText?.includes(${JSON.stringify(waitJiraKey)}) && document.body?.innerText?.includes('Timed wait'))`, 'timed wait rendered');
 });

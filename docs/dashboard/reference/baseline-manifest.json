@@ -226,42 +226,42 @@
       "route": "budgets?fixture=budgets",
       "width": 1440,
       "height": 1000,
-      "sha256": "8e14cb212b2576aea5a1f08b8faf748a69a2dae334b91395bdcbdbd86d93a2d7"
+      "sha256": "2fcfda8193e2937313c9ebde248512aaff6473e2581aec17ada1fc45c957032e"
     },
     {
       "file": "budgets-quotas-mobile.png",
       "route": "budgets?fixture=budgets",
       "width": 390,
       "height": 844,
-      "sha256": "3548ad314f10965acc318e7fbed54eaf516ef6348526956b2ad19eb95fa02b60"
+      "sha256": "215f04cddbca1ac4b337119cd63e8947b3ff70eb4b67dd6cdb073e72e4083d1b"
     },
     {
       "file": "budgets-quotas-empty-desktop.png",
       "route": "budgets?fixture=empty",
       "width": 1440,
       "height": 1000,
-      "sha256": "b3109ff3e45a4365cc88a1fa6c1e9f459b16a4ec0dff7b1d6c6e76a95cbef2a7"
+      "sha256": "d8b69b222345d704b3d85a683fafb876b90ea221d0a987274d55ead243a51014"
     },
     {
       "file": "budgets-quotas-empty-mobile.png",
       "route": "budgets?fixture=empty",
       "width": 390,
       "height": 844,
-      "sha256": "f3c7bc6553755d1a5fe693630b1a64a5d9ce8ddb77868e6f47ff39e2dff305a9"
+      "sha256": "dda58a8ee9af5709567df931beb04639ee8eacbffefdee4fc1b5d8b2400e6e60"
     },
     {
       "file": "budgets-quotas-stale-desktop.png",
       "route": "budgets?fixture=stale",
       "width": 1440,
       "height": 1000,
-      "sha256": "8af7a6dc0e48e2de5864ba4a73a7a6d82ed447c573c957fb2284146e4cd54600"
+      "sha256": "04868a1da5b979f840db6bd1ddebe0394024111762abff02ab28f1d914331890"
     },
     {
       "file": "budgets-quotas-stale-mobile.png",
       "route": "budgets?fixture=stale",
       "width": 390,
       "height": 844,
-      "sha256": "4758597d73565954f2616b4fa3d1806acbe7589fc2682d14b3a0e132879499d3"
+      "sha256": "8f79ead5889360251e448ba813455d73eb70befdf879b21f303f220ecd8a4cba"
     },
     {
       "file": "run-reports-desktop.png",
@@ -308,7 +308,7 @@
   ],
   "baselineReview": {
     "reviewedBy": "developer",
-    "reason": "Adapt Project Health & WIP overview from approved AI Studio Pulse reference (issue #50)",
-    "updatedAt": "2026-12-27T17:09:30.121Z"
+    "reason": "Adapt Budgets & Provider Quotas screen from developer-selected AI Studio design (#53, 35HaRRy/pc-erwin@671683f)",
+    "updatedAt": "2026-12-27T17:44:22.119Z"
   }
 }

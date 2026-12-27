@@ -837,6 +837,28 @@ test('run reports AI Studio helpers compute lead-time split, scorecard swap pair
   assert.equal(swap.costDeltaPercent, -59);
   assert.equal(swap.ciDeltaPoints, 19);
 
+  // Live scorecards store catalog provider names (e.g. 'anthropic') while routing proposals carry harness agent names ('claude-code')
+  const liveScorecard = {
+    ...all.scorecard,
+    rows: all.scorecard.rows.map((row) => ({
+      ...row,
+      provider: row.provider === 'claude-code' ? 'anthropic' : row.provider,
+    })),
+    proposal: {
+      ...all.scorecard.proposal,
+      changes: all.scorecard.proposal.changes.map((change) => ({
+        ...change,
+        evidence: { current: null, proposed: null },
+      })),
+    },
+  };
+  const liveSwap = resolveScorecardSwapPair(liveScorecard);
+  assert.equal(liveSwap.currentRow?.model, 'Opus');
+  assert.equal(liveSwap.currentRow?.provider, 'anthropic');
+  assert.equal(liveSwap.proposedRow?.model, 'Sonnet');
+  assert.equal(liveSwap.costDeltaPercent, -59);
+  assert.equal(liveSwap.ciDeltaPoints, 19);
+
   const emptySwap = resolveScorecardSwapPair(null);
   assert.equal(emptySwap.currentRow, null);
   assert.equal(emptySwap.proposedRow, null);

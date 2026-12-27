@@ -308,11 +308,26 @@ export function resolveScorecardSwapPair(scorecard: DashboardRoleScorecardView |
   const matchesAssignment = (
     row: DashboardScorecardRowView,
     role: string,
-    target: { agent: string; model: string },
-  ) => row.role === role && row.provider === target.agent && row.model === target.model;
+    target: { agent: string; tier?: string; model: string },
+    evidenceRow?: { role: string; tier: string; model: string; provider: string } | null,
+  ) => {
+    if (evidenceRow) {
+      return row.role === evidenceRow.role
+        && row.tier === evidenceRow.tier
+        && row.model === evidenceRow.model
+        && row.provider === evidenceRow.provider;
+    }
+    return row.role === role
+      && row.model === target.model
+      && (!target.tier || row.tier === target.tier);
+  };
 
-  const currentRow = scorecard.rows.find((row) => matchesAssignment(row, primaryChange.role, primaryChange.current)) ?? null;
-  const proposedRow = scorecard.rows.find((row) => matchesAssignment(row, primaryChange.role, primaryChange.proposed!)) ?? null;
+  const currentRow = scorecard.rows.find((row) =>
+    matchesAssignment(row, primaryChange.role, primaryChange.current, primaryChange.evidence.current),
+  ) ?? null;
+  const proposedRow = scorecard.rows.find((row) =>
+    matchesAssignment(row, primaryChange.role, primaryChange.proposed!, primaryChange.evidence.proposed),
+  ) ?? null;
   const stableRows = scorecard.rows.filter((row) => row !== currentRow && row !== proposedRow);
 
   const costDeltaPercent =

@@ -184,42 +184,42 @@
       "route": "health?fixture=health",
       "width": 1440,
       "height": 1000,
-      "sha256": "472734da05922e538c220c7092360a50be910fae1e277b2d3c6b0e882f4aa1c4"
+      "sha256": "84dbc9d8552da0dc4b7ed041eab461c5e3d49d1afd3a27dc993817a7d4287aa9"
     },
     {
       "file": "project-health-mobile.png",
       "route": "health?fixture=health",
       "width": 390,
       "height": 844,
-      "sha256": "6c9ff2974f71905a60056703b681057d71b761c1ea28cc47138b29f4b6761fa5"
+      "sha256": "0f947bf8657ffc484d874ec6a9f98c67b7ec8e477061f00007baaeb871baaa3e"
     },
     {
       "file": "project-health-empty-desktop.png",
       "route": "health?fixture=empty",
       "width": 1440,
       "height": 1000,
-      "sha256": "5bce925bfcc0416577d389e5ec9f4dbf81ea287e3b28a2050a6e74f76e0ebf5a"
+      "sha256": "fffadad71e39698ba236d5cae116d35bdd9c3115e1d68ebe4d65277c210bcca6"
     },
     {
       "file": "project-health-empty-mobile.png",
       "route": "health?fixture=empty",
       "width": 390,
       "height": 844,
-      "sha256": "a92c2ce09a9c94d25c7fe0251de2c63602096abf624b37579959ab28f2aaa48a"
+      "sha256": "d0c1a5ff210f0cfc38051bb2b9e1eae8e2c44b5282d27db85f240f186ee6d89a"
     },
     {
       "file": "project-health-stale-desktop.png",
       "route": "health?fixture=stale",
       "width": 1440,
       "height": 1000,
-      "sha256": "9de013600d3959c779345d7e6e5f9e1b279cdb7dab42f4b3999308285a9c2202"
+      "sha256": "d4c69a06c0b575e69c8cdfa059cf37c0a0b965c14377546d2b3181b5585fab61"
     },
     {
       "file": "project-health-stale-mobile.png",
       "route": "health?fixture=stale",
       "width": 390,
       "height": 844,
-      "sha256": "629598f18b909e3912fe453be4834190fc773fa0b19b7c8b61928bdffa155742"
+      "sha256": "2538d6aa3005c98f5ba5b2e79a46b6bed289e55df6e75d695da711518d5f7cf3"
     },
     {
       "file": "budgets-quotas-desktop.png",
@@ -308,7 +308,7 @@
   ],
   "baselineReview": {
     "reviewedBy": "developer",
-    "reason": "Add Run Reports & Role Scorecards screen and shared navigation item (#54)",
-    "updatedAt": "2026-12-25T20:47:16.134Z"
+    "reason": "Adapt Project Health & WIP overview from approved AI Studio Pulse reference (issue #50)",
+    "updatedAt": "2026-12-27T17:09:30.121Z"
   }
 }

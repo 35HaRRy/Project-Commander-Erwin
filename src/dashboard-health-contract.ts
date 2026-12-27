@@ -198,6 +198,129 @@ export function stalledReasonLabel(reason: StalledRunReason): string {
   return 'Step elapsed timeout';
 }
 
+export type HealthViewTab = 'overview' | 'attention' | 'projects' | 'runs';
+export type HealthAttentionSubTab = 'all' | 'decisions' | 'stalls';
+export type HealthProjectsSubTab = 'cards' | 'compare';
+export type HealthRunsSubTab = 'all' | 'wip' | 'attention' | 'completed';
+export type HealthRunsSortKey = 'updated' | 'jiraKey' | 'escalations' | 'status';
+
+export interface HealthVerdict {
+  tone: 'danger' | 'warning' | 'success';
+  label: string;
+  headline: string;
+  detail: string;
+}
+
+function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+export function computeHealthVerdict(
+  data: Pick<DashboardProjectHealth, 'waitingDecisions' | 'stalledRuns'>,
+): HealthVerdict {
+  const overdueCount = data.waitingDecisions.filter((item) => item.overdue).length;
+  const stalledCount = data.stalledRuns.length;
+
+  if (overdueCount > 0 && stalledCount > 0) {
+    const urgentTotal = overdueCount + stalledCount;
+    return {
+      tone: 'danger',
+      label: 'Attention required',
+      headline: `${pluralize(urgentTotal, 'urgent item')} need review`,
+      detail: `${pluralize(overdueCount, 'overdue decision')} and ${pluralize(stalledCount, 'stalled workflow')} are blocking smooth delivery.`,
+    };
+  }
+  if (overdueCount > 0) {
+    return {
+      tone: 'danger',
+      label: 'Attention required',
+      headline: `${pluralize(overdueCount, 'overdue human decision')}`,
+      detail: `All active orchestration workflows are healthy, while ${overdueCount === 1 ? 'one approval has' : `${overdueCount} approvals have`} passed the 24h threshold.`,
+    };
+  }
+  if (stalledCount > 0) {
+    return {
+      tone: 'warning',
+      label: 'Watch closely',
+      headline: `${pluralize(stalledCount, 'stalled workflow')} detected`,
+      detail: 'All pending decisions remain within SLA. Inspect the delayed heartbeat incident to unblock implementation.',
+    };
+  }
+  return {
+    tone: 'success',
+    label: 'All clear',
+    headline: 'Delivery flow is healthy',
+    detail: 'No overdue decisions or stalled workflows are reported in the active project scope.',
+  };
+}
+
+function matchesRunsSubTab(row: DashboardDeliveryOutcomeRow, subTab: HealthRunsSubTab): boolean {
+  if (subTab === 'wip') return ACTIVE_WIP_STATUSES.includes(row.status);
+  if (subTab === 'attention') {
+    return row.status === 'Blocked' || row.status === 'Failed' || row.status === 'Awaiting Human';
+  }
+  if (subTab === 'completed') return row.outcome !== 'in-progress';
+  return true;
+}
+
+export function computeHealthRunsSubTabCounts(
+  rows: readonly DashboardDeliveryOutcomeRow[],
+): Record<HealthRunsSubTab, number> {
+  return {
+    all: rows.length,
+    wip: rows.filter((row) => matchesRunsSubTab(row, 'wip')).length,
+    attention: rows.filter((row) => matchesRunsSubTab(row, 'attention')).length,
+    completed: rows.filter((row) => matchesRunsSubTab(row, 'completed')).length,
+  };
+}
+
+export function filterDeliveryOutcomes(
+  rows: readonly DashboardDeliveryOutcomeRow[],
+  options: {
+    subTab: HealthRunsSubTab;
+    statusFilter: TaskStatus | 'ALL';
+    query: string;
+  },
+): DashboardDeliveryOutcomeRow[] {
+  const normalizedQuery = options.query.trim().toLowerCase();
+  return rows.filter((row) => {
+    if (!matchesRunsSubTab(row, options.subTab)) return false;
+    if (options.statusFilter !== 'ALL' && row.status !== options.statusFilter) return false;
+    if (!normalizedQuery) return true;
+    const haystack = [
+      row.jiraKey,
+      `run ${row.run}`,
+      row.projectKey,
+      row.status,
+      row.currentStep ?? '',
+      row.outcome,
+      row.pullRequestNumber ? `#${row.pullRequestNumber}` : '',
+      row.pullRequestTitle ?? '',
+      row.ciPassedFirstTime === true ? 'first pass' : row.ciPassedFirstTime === false ? 'retried' : '',
+    ].join(' ').toLowerCase();
+    return haystack.includes(normalizedQuery);
+  });
+}
+
+export function sortDeliveryOutcomes(
+  rows: readonly DashboardDeliveryOutcomeRow[],
+  sortKey: HealthRunsSortKey,
+): DashboardDeliveryOutcomeRow[] {
+  const copy = [...rows];
+  if (sortKey === 'jiraKey') {
+    return copy.sort((a, b) => a.jiraKey.localeCompare(b.jiraKey) || b.run - a.run);
+  }
+  if (sortKey === 'escalations') {
+    return copy.sort(
+      (a, b) => b.escalationCount - a.escalationCount || (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''),
+    );
+  }
+  if (sortKey === 'status') {
+    return copy.sort((a, b) => a.status.localeCompare(b.status) || a.jiraKey.localeCompare(b.jiraKey));
+  }
+  return copy.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
+}
+
 export const healthFixtureModeCopy = {
   loading: {
     title: 'Loading project health',

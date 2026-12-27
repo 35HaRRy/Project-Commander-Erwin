@@ -1167,7 +1167,7 @@ export function ProjectHealthPage({
               onChange={(event) => setRunsSearchQuery(event.target.value)}
             />
             <div className="inline-actions">
-              {runsLatestOnly && <Badge tone="info">Latest Run per Task</Badge>}
+              {runsLatestOnly && <Badge tone="accent">Latest Run per Task</Badge>}
               <select
                 className="health-select"
                 aria-label="Filter by status"

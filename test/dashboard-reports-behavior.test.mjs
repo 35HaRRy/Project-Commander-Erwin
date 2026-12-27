@@ -206,12 +206,12 @@ test('navigates to Reports & Scorecards, explores progressive views, traces cost
     'cross-project scorecard trace to BETA-42#2',
   );
 
-  // Browser Back restores ALPHA-filtered view with drawer closed
+  // Browser Back restores ALPHA-filtered view with drawer closed and clears stale filter-reset notice
   await page.evaluate(`window.history.back()`);
   await untilBrowser(
     page,
-    `window.location.search.includes('project=ALPHA') && !document.querySelector('#run-evidence-inspector')`,
-    'browser back restores ALPHA filter',
+    `window.location.search.includes('project=ALPHA') && !document.querySelector('#run-evidence-inspector') && !document.body.innerText.includes('Project filter reset from ALPHA to All') && Boolean(document.querySelector('button[aria-label="Inspect run ALPHA-108#1"]'))`,
+    'browser back restores ALPHA filter and clears trace notice',
   );
 
   // Open ALPHA-108#1 and trace to Task detail from drawer footer

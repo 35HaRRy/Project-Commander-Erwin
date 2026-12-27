@@ -860,7 +860,13 @@ export function RunReportsPage({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [inspectorSubTab, setInspectorSubTab] = useState<InspectorSubTab>('summary');
   const [snapshotOpen, setSnapshotOpen] = useState(false);
-  const [traceNotice, setTraceNotice] = useState<string | null>(null);
+  const [traceNotice, setTraceNotice] = useState<{ runKey: string; message: string } | null>(null);
+
+  useEffect(() => {
+    if (traceNotice && (project !== '' || requestedRunKey !== traceNotice.runKey)) {
+      setTraceNotice(null);
+    }
+  }, [project, requestedRunKey, traceNotice]);
 
   useEffect(() => {
     let cancelled = false;
@@ -949,7 +955,10 @@ export function RunReportsPage({
     const resolution = resolveCrossProjectTrace(project, matched);
     setInspectorSubTab('summary');
     if (resolution.didResetFilter) {
-      setTraceNotice(`Project filter reset from ${project} to All to inspect ${resolution.nextRunKey}.`);
+      setTraceNotice({
+        runKey: resolution.nextRunKey,
+        message: `Project filter reset from ${project} to All to inspect ${resolution.nextRunKey}.`,
+      });
       updateQuery({ project: resolution.nextProject, run: resolution.nextRunKey });
     } else {
       setTraceNotice(null);
@@ -1317,12 +1326,12 @@ export function RunReportsPage({
         </div>
       )}
 
-      {traceNotice && (
+      {traceNotice && project === '' && requestedRunKey === traceNotice.runKey && (
         <div className="outcome reports-trace-banner" role="status">
           <Icon name="filter" />
           <div className="health-stale-body">
             <strong>Project filter updated</strong>
-            <p>{traceNotice}</p>
+            <p>{traceNotice.message}</p>
           </div>
           <button
             type="button"

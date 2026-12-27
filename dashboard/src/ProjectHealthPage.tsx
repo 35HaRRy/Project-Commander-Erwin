@@ -1,16 +1,25 @@
 import { useEffect, useState } from 'react';
-import { TASK_STATUSES } from '../../src/dashboard-baseline';
+import { TASK_STATUSES, type TaskStatus } from '../../src/dashboard-baseline';
 import {
+  computeHealthRunsSubTabCounts,
+  computeHealthVerdict,
+  filterDeliveryOutcomes,
   fixtureProjectHealth,
   formatRatePercent,
   healthFixtureModeCopy,
   isHealthSnapshotStale,
+  sortDeliveryOutcomes,
   stalledReasonLabel,
   type DashboardDeliveryOutcomeRow,
   type DashboardHealthDecisionItem,
   type DashboardProjectHealth,
   type DashboardProjectSummary,
   type DashboardStalledRun,
+  type HealthAttentionSubTab,
+  type HealthProjectsSubTab,
+  type HealthRunsSortKey,
+  type HealthRunsSubTab,
+  type HealthViewTab,
 } from '../../src/dashboard-health-contract';
 import { fixtureNow, formatElapsed } from '../../src/dashboard-ui-contract';
 import {
@@ -22,6 +31,7 @@ import {
   Icon,
   StateView,
   StatusLabel,
+  statusTone,
   type DataTableColumn,
 } from './components';
 import { readProjectHealth } from './health-api';
@@ -55,10 +65,123 @@ function outcomeLabel(outcome: DashboardDeliveryOutcomeRow['outcome']): string {
   return `${outcome.slice(0, 1).toUpperCase()}${outcome.slice(1)}`;
 }
 
-function firstPassBadge(value: boolean | null) {
-  if (value === true) return <Badge tone="success">First pass</Badge>;
-  if (value === false) return <Badge tone="warning">Retried</Badge>;
+function firstPassCell(row: DashboardDeliveryOutcomeRow) {
+  if (row.ciPassedFirstTime === true) {
+    return (
+      <div className="cell-stack">
+        <Badge tone="success">First pass</Badge>
+        {row.ciRuns > 0 && <small className="mono">{row.ciRuns} run · {row.ciFailures} fail</small>}
+      </div>
+    );
+  }
+  if (row.ciPassedFirstTime === false) {
+    return (
+      <div className="cell-stack">
+        <Badge tone="warning">Retried</Badge>
+        {row.ciRuns > 0 && <small className="mono">{row.ciRuns} runs · {row.ciFailures} fail</small>}
+      </div>
+    );
+  }
   return <span className="muted">—</span>;
+}
+
+function statusSwatchClass(status: TaskStatus): string {
+  const tone = statusTone(status);
+  if (status === 'Waiting') return 'swatch-warning-soft';
+  if (status === 'Failed') return 'swatch-danger-soft';
+  return `swatch-${tone}`;
+}
+
+function DecisionItemCard({
+  decision,
+  query,
+}: {
+  decision: DashboardHealthDecisionItem;
+  query: URLSearchParams;
+}) {
+  return (
+    <article className={`health-attention-item${decision.overdue ? ' is-overdue' : ''}`}>
+      <div className="health-attention-main">
+        <div className="health-meta-row">
+          <strong className="mono">{decision.jiraKey}</strong>
+          <span className="mono muted">Run {decision.run}</span>
+          <Badge><span className="mono">{decision.projectKey}</span></Badge>
+          <GateBadge gate={decision.gate} />
+          {decision.overdue
+            ? <Badge tone="danger">Overdue</Badge>
+            : <Badge tone="warning">Within SLA</Badge>}
+        </div>
+        <h3 className="health-attention-title">{decision.title}</h3>
+        <p className="health-attention-copy">{decision.reason}</p>
+        <div className="health-meta-foot mono">
+          <span>Requested {formatDisplayTime(decision.requestedAt)}</span>
+          <span aria-hidden="true">·</span>
+          <span>
+            Elapsed{' '}
+            <strong className={decision.overdue ? 'tone-danger' : 'tone-soft'}>
+              {formatElapsed(decision.waitingMs)}
+            </strong>
+          </span>
+        </div>
+      </div>
+      <div className="health-attention-action">
+        <a
+          className="primary-button action-button-sm"
+          href={buildTaskHref(decision.taskHref, query)}
+          aria-label={`Open Task ${decision.jiraKey} run ${decision.run}`}
+        >
+          Open Task<Icon name="chevron" />
+        </a>
+      </div>
+    </article>
+  );
+}
+
+function StalledItemCard({
+  stall,
+  query,
+}: {
+  stall: DashboardStalledRun;
+  query: URLSearchParams;
+}) {
+  return (
+    <article className="health-attention-item is-overdue">
+      <div className="health-attention-main">
+        <div className="health-meta-row">
+          <strong className="mono">{stall.jiraKey}</strong>
+          <span className="mono muted">Run {stall.run}</span>
+          <Badge><span className="mono">{stall.projectKey}</span></Badge>
+          <Badge tone="danger">{stalledReasonLabel(stall.reason)}</Badge>
+        </div>
+        <p className="health-attention-copy is-primary">{stall.detail}</p>
+        <div className="health-meta-foot mono">
+          <span>{stall.workflowId}</span>
+          <span aria-hidden="true">·</span>
+          <span>{stall.step} ({stall.activityType})</span>
+        </div>
+        <div className="health-meta-foot mono">
+          <span>
+            Heartbeat age <strong className="tone-danger">{formatElapsed(stall.heartbeatAgeMs)}</strong>
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>Elapsed <strong className="tone-soft">{formatElapsed(stall.elapsedMs)}</strong></span>
+          <span aria-hidden="true">·</span>
+          <span>Alerts {stall.alertCount}</span>
+          <span aria-hidden="true">·</span>
+          <span>First detected {formatDisplayTime(stall.firstDetectedAt)}</span>
+        </div>
+      </div>
+      <div className="health-attention-action">
+        <a
+          className="primary-button action-button-sm"
+          href={buildTaskHref(stall.taskHref, query)}
+          aria-label={`Open stalled Task ${stall.jiraKey} run ${stall.run}`}
+        >
+          Open Task<Icon name="chevron" />
+        </a>
+      </div>
+    </article>
+  );
 }
 
 export function ProjectHealthPage({
@@ -73,6 +196,16 @@ export function ProjectHealthPage({
   const [state, setState] = useState<LoadState<DashboardProjectHealth>>(() => loadingState());
   const [reloadIndex, setReloadIndex] = useState(0);
   const [clockMs, setClockMs] = useState(() => Date.now());
+
+  const [activeView, setActiveView] = useState<HealthViewTab>('overview');
+  const [attentionSubTab, setAttentionSubTab] = useState<HealthAttentionSubTab>('all');
+  const [projectsSubTab, setProjectsSubTab] = useState<HealthProjectsSubTab>('cards');
+  const [runsSubTab, setRunsSubTab] = useState<HealthRunsSubTab>('all');
+  const [runsStatusFilter, setRunsStatusFilter] = useState<TaskStatus | 'ALL'>('ALL');
+  const [runsLatestOnly, setRunsLatestOnly] = useState(false);
+  const [runsSearchQuery, setRunsSearchQuery] = useState('');
+  const [runsSortKey, setRunsSortKey] = useState<HealthRunsSortKey>('updated');
+  const [hoveredStatus, setHoveredStatus] = useState<TaskStatus | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -130,93 +263,61 @@ export function ProjectHealthPage({
     && data.stalledRuns.length === 0
     && data.deliveryOutcomes.length === 0,
   );
+  const showProjectsComparison = Boolean(data && activeView === 'projects' && data.projectSummaries.length > 0);
+  const showEmptyState = isEmpty && !showProjectsComparison;
   const overdueDecisions = data ? data.waitingDecisions.filter((item) => item.overdue) : [];
+  const verdict = data ? computeHealthVerdict(data) : null;
+  const attentionTotal = data ? data.waitingDecisions.length + data.stalledRuns.length : 0;
+  const runsSubTabCounts = data
+    ? computeHealthRunsSubTabCounts(data.deliveryOutcomes)
+    : { all: 0, wip: 0, attention: 0, completed: 0 };
+  const visibleRuns = data
+    ? sortDeliveryOutcomes(
+      filterDeliveryOutcomes(data.deliveryOutcomes, {
+        subTab: runsSubTab,
+        statusFilter: runsStatusFilter,
+        query: runsSearchQuery,
+        latestRunOnly: runsLatestOnly,
+      }),
+      runsSortKey,
+    )
+    : [];
+  const hasRunFilters = runsSubTab !== 'all' || runsStatusFilter !== 'ALL' || runsLatestOnly || runsSearchQuery.trim() !== '';
 
-  const decisionColumns: readonly DataTableColumn<DashboardHealthDecisionItem>[] = [
-    {
-      key: 'task',
-      header: 'Task',
-      render: (row) => (
-        <div className="cell-stack">
-          <strong className="mono">{row.jiraKey}</strong>
-          <small>Run {row.run} · {row.title}</small>
-        </div>
-      ),
-    },
-    { key: 'gate', header: 'Gate', render: (row) => <GateBadge gate={row.gate} /> },
-    { key: 'project', header: 'Project', render: (row) => <Badge><span className="mono">{row.projectKey}</span></Badge> },
-    {
-      key: 'wait',
-      header: 'Elapsed wait',
-      render: (row) => (
-        <div className="inline-actions">
-          <span className="elapsed">{formatElapsed(row.waitingMs)}</span>
-          {row.overdue ? <Badge tone="danger">Overdue</Badge> : <Badge tone="warning">Within SLA</Badge>}
-        </div>
-      ),
-    },
-    { key: 'requested', header: 'Requested', render: (row) => formatDisplayTime(row.requestedAt) },
-    {
-      key: 'action',
-      header: 'Action',
-      align: 'right',
-      render: (row) => (
-        <a
-          className="secondary-button action-button-sm"
-          href={buildTaskHref(row.taskHref, query)}
-          aria-label={`Open Task ${row.jiraKey} run ${row.run}`}
-        >
-          Open Task<Icon name="chevron" />
-        </a>
-      ),
-    },
-  ];
+  const jumpToAttention = (subTab: HealthAttentionSubTab) => {
+    setAttentionSubTab(subTab);
+    setActiveView('attention');
+  };
 
-  const stalledColumns: readonly DataTableColumn<DashboardStalledRun>[] = [
-    {
-      key: 'task',
-      header: 'Task',
-      render: (row) => (
-        <div className="cell-stack">
-          <strong className="mono">{row.jiraKey}</strong>
-          <small>Run {row.run} · {row.workflowId}</small>
-        </div>
-      ),
-    },
-    { key: 'project', header: 'Project', render: (row) => <Badge><span className="mono">{row.projectKey}</span></Badge> },
-    {
-      key: 'step',
-      header: 'Step',
-      render: (row) => (
-        <div className="cell-stack">
-          <span className="mono">{row.step}</span>
-          <small>{row.activityType}</small>
-        </div>
-      ),
-    },
-    {
-      key: 'reason',
-      header: 'Stall reason',
-      render: (row) => <Badge tone="danger">{stalledReasonLabel(row.reason)}</Badge>,
-    },
-    { key: 'heartbeat', header: 'Heartbeat age', render: (row) => <span className="elapsed">{formatElapsed(row.heartbeatAgeMs)}</span> },
-    { key: 'elapsed', header: 'Elapsed', render: (row) => formatElapsed(row.elapsedMs) },
-    { key: 'alerts', header: 'Alerts', align: 'right', mono: true, render: (row) => row.alertCount },
-    {
-      key: 'action',
-      header: 'Action',
-      align: 'right',
-      render: (row) => (
-        <a
-          className="secondary-button action-button-sm"
-          href={buildTaskHref(row.taskHref, query)}
-          aria-label={`Open stalled Task ${row.jiraKey} run ${row.run}`}
-        >
-          Open Task<Icon name="chevron" />
-        </a>
-      ),
-    },
-  ];
+  const jumpToRuns = (options: {
+    subTab?: HealthRunsSubTab;
+    status?: TaskStatus | 'ALL';
+    sortKey?: HealthRunsSortKey;
+    latestRunOnly?: boolean;
+  }) => {
+    setRunsSubTab(options.subTab ?? 'all');
+    setRunsStatusFilter(options.status ?? 'ALL');
+    setRunsLatestOnly(Boolean(options.latestRunOnly));
+    setRunsSearchQuery('');
+    if (options.sortKey) {
+      setRunsSortKey(options.sortKey);
+    }
+    setActiveView('runs');
+  };
+
+  const jumpToRunsByStatus = (status: TaskStatus | 'ALL') => {
+    jumpToRuns({ subTab: 'all', status, latestRunOnly: status !== 'ALL' });
+  };
+
+  const scopeRepositories = data
+    ? (project
+      ? data.projectSummaries.filter((item) => item.projectKey === project)
+      : data.projectSummaries
+    )
+      .map((item) => item.repository)
+      .filter((repo): repo is string => Boolean(repo))
+      .join(' · ')
+    : '';
 
   const projectSummaryColumns: readonly DataTableColumn<DashboardProjectSummary>[] = [
     {
@@ -224,8 +325,14 @@ export function ProjectHealthPage({
       header: 'Project',
       render: (row) => (
         <div className="cell-stack">
-          <strong className="mono">{row.projectKey}</strong>
-          <small>{row.repository ?? 'Repository unlinked'}</small>
+          <div className="inline-actions">
+            <strong className="mono">{row.projectKey}</strong>
+            {row.lifecycleStatus && <Badge tone="success">{row.lifecycleStatus}</Badge>}
+            {row.intakeEnabled !== null && (
+              <small>intake {row.intakeEnabled ? 'enabled' : 'paused'}</small>
+            )}
+          </div>
+          <small className="mono">{row.repository ?? 'Repository unlinked'}</small>
         </div>
       ),
     },
@@ -236,7 +343,9 @@ export function ProjectHealthPage({
       render: (row) => (
         <div className="inline-actions">
           <span className="mono">{row.waitingDecisions}</span>
-          {row.overdueDecisions > 0 && <Badge tone="danger">{row.overdueDecisions} overdue</Badge>}
+          {row.overdueDecisions > 0
+            ? <Badge tone="danger">{row.overdueDecisions} overdue</Badge>
+            : <Badge tone="success">0 overdue</Badge>}
         </div>
       ),
     },
@@ -249,9 +358,42 @@ export function ProjectHealthPage({
           : <Badge tone="success">Healthy</Badge>
       ),
     },
-    { key: 'ci', header: 'First-pass CI', align: 'right', mono: true, render: (row) => formatRatePercent(row.deliveryRates.firstPassCi.rate) },
-    { key: 'merge', header: 'Merge rate', align: 'right', mono: true, render: (row) => formatRatePercent(row.deliveryRates.merge.rate) },
-    { key: 'escalation', header: 'Escalation', align: 'right', mono: true, render: (row) => formatRatePercent(row.deliveryRates.escalation.rate) },
+    {
+      key: 'ci',
+      header: 'First-pass CI',
+      align: 'right',
+      mono: true,
+      render: (row) => (
+        <div className="cell-stack align-right">
+          <span>{formatRatePercent(row.deliveryRates.firstPassCi.rate)}</span>
+          <small>{row.deliveryRates.firstPassCi.numerator} of {row.deliveryRates.firstPassCi.denominator}</small>
+        </div>
+      ),
+    },
+    {
+      key: 'merge',
+      header: 'Merge rate',
+      align: 'right',
+      mono: true,
+      render: (row) => (
+        <div className="cell-stack align-right">
+          <span>{formatRatePercent(row.deliveryRates.merge.rate)}</span>
+          <small>{row.deliveryRates.merge.numerator} of {row.deliveryRates.merge.denominator}</small>
+        </div>
+      ),
+    },
+    {
+      key: 'escalation',
+      header: 'Escalation',
+      align: 'right',
+      mono: true,
+      render: (row) => (
+        <div className="cell-stack align-right">
+          <span>{formatRatePercent(row.deliveryRates.escalation.rate)}</span>
+          <small>{row.deliveryRates.escalation.numerator} of {row.deliveryRates.escalation.denominator}</small>
+        </div>
+      ),
+    },
     {
       key: 'switch',
       header: 'Scope',
@@ -261,7 +403,7 @@ export function ProjectHealthPage({
         return (
           <button
             type="button"
-            className="secondary-button action-button-sm"
+            className={selected ? 'primary-button action-button-sm' : 'secondary-button action-button-sm'}
             onClick={() => updateProject(selected ? '' : row.projectKey)}
           >
             {selected ? 'Show all' : `Filter ${row.projectKey}`}
@@ -284,7 +426,7 @@ export function ProjectHealthPage({
     },
     { key: 'project', header: 'Project', render: (row) => <Badge><span className="mono">{row.projectKey}</span></Badge> },
     { key: 'status', header: 'Status', render: (row) => <StatusLabel status={row.status} /> },
-    { key: 'ci', header: 'First-pass CI', render: (row) => firstPassBadge(row.ciPassedFirstTime) },
+    { key: 'ci', header: 'First-pass CI', render: (row) => firstPassCell(row) },
     { key: 'outcome', header: 'Outcome', render: (row) => <Badge tone={outcomeTone(row.outcome)}>{outcomeLabel(row.outcome)}</Badge> },
     {
       key: 'escalations',
@@ -326,35 +468,193 @@ export function ProjectHealthPage({
     },
   ];
 
+  const totalForBar = Math.max(1, data?.taskCounts.totalTasks ?? 1);
+
+  const viewTabs: ReadonlyArray<{ id: HealthViewTab; label: string; count?: number; urgent?: boolean }> = [
+    { id: 'overview', label: 'Overview' },
+    {
+      id: 'attention',
+      label: 'Attention',
+      count: attentionTotal,
+      urgent: overdueDecisions.length > 0 || (data?.stalledRuns.length ?? 0) > 0,
+    },
+    { id: 'projects', label: 'Projects', count: data?.projectSummaries.length ?? projects.length },
+    { id: 'runs', label: 'Runs', count: data?.deliveryOutcomes.length ?? 0 },
+  ];
+
+  const kpiItems = data ? [
+    {
+      label: 'Active WIP',
+      value: String(data.taskCounts.activeWip),
+      subtext: `${data.taskCounts.totalTasks} Tasks across ${data.taskCounts.totalRuns} Runs`,
+      alert: false,
+      subTone: 'muted' as const,
+      onClick: () => jumpToRunsByStatus('ALL'),
+    },
+    {
+      label: 'Waiting decisions',
+      value: String(data.waitingDecisions.length),
+      subtext: overdueDecisions.length > 0 ? `${overdueDecisions.length} overdue (≥ 24h)` : 'None overdue',
+      alert: overdueDecisions.length > 0,
+      subTone: overdueDecisions.length > 0 ? ('danger' as const) : ('success' as const),
+      onClick: () => jumpToAttention('decisions'),
+    },
+    {
+      label: 'Stalled workflows',
+      value: String(data.stalledRuns.length),
+      subtext: data.stalledRuns.length > 0 ? 'Needs attention' : 'No active stalls',
+      alert: data.stalledRuns.length > 0,
+      subTone: data.stalledRuns.length > 0 ? ('danger' as const) : ('success' as const),
+      onClick: () => jumpToAttention('stalls'),
+    },
+    {
+      label: 'First-pass CI',
+      value: formatRatePercent(data.deliveryRates.firstPassCi.rate),
+      subtext: `${data.deliveryRates.firstPassCi.numerator} of ${data.deliveryRates.firstPassCi.denominator} verified Runs`,
+      alert: false,
+      subTone: 'muted' as const,
+      onClick: () => jumpToRuns({ subTab: 'all', status: 'ALL' }),
+    },
+    {
+      label: 'Merge rate',
+      value: formatRatePercent(data.deliveryRates.merge.rate),
+      subtext: `${data.deliveryRates.merge.numerator} of ${data.deliveryRates.merge.denominator} completed Runs`,
+      alert: false,
+      subTone: 'muted' as const,
+      onClick: () => jumpToRuns({ subTab: 'completed', status: 'ALL' }),
+    },
+    {
+      label: 'Escalation rate',
+      value: formatRatePercent(data.deliveryRates.escalation.rate),
+      subtext: `${data.deliveryRates.escalation.numerator} of ${data.deliveryRates.escalation.denominator} total Runs`,
+      alert: false,
+      subTone: 'muted' as const,
+      onClick: () => jumpToRuns({ subTab: 'all', status: 'ALL', sortKey: 'escalations' }),
+    },
+  ] : [];
+
   return (
     <main className="page health-page">
-      <div className="page-header">
-        <div>
+      <header className="health-hero">
+        <div className="health-hero-copy">
+          <div className="health-eyebrow">
+            {verdict && (
+              <>
+                <span className={`health-verdict-label tone-${verdict.tone}`}>{verdict.label}</span>
+                <span aria-hidden="true">·</span>
+              </>
+            )}
+            <span className="mono">{project || 'All projects'}</span>
+            {scopeRepositories && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="mono health-repo-list">{scopeRepositories}</span>
+              </>
+            )}
+            {data && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>Snapshot updated {formatDisplayTime(data.generatedAt)}</span>
+              </>
+            )}
+          </div>
           <h1>Project health &amp; WIP</h1>
-          <p>
-            {data
-              ? `Snapshot updated ${formatDisplayTime(data.generatedAt)} · ${data.selectedProject ? `Project ${data.selectedProject}` : `${data.projects.length} projects`}`
+          <p className="health-hero-headline">
+            {verdict && !isEmpty
+              ? <><strong>{verdict.headline}</strong> — {verdict.detail}</>
               : 'Monitor active work in progress, overdue decisions, stalled workflows, and delivery rates.'}
           </p>
         </div>
-        <div className="inline-actions">
-          <label className="project-filter">
-            <Icon name="filter" />
-            <span>Project</span>
-            <select aria-label="Project" value={project} onChange={(event) => updateProject(event.target.value)}>
-              <option value="">All projects</option>
-              {projects.map((item) => <option key={item} value={item}>{item}</option>)}
-            </select>
-          </label>
+
+        <div className="health-hero-controls">
+          {projects.length <= 5 ? (
+            <div className="health-segmented" role="group" aria-label="Project scope">
+              <button
+                type="button"
+                aria-pressed={project === ''}
+                className={project === '' ? 'is-active' : undefined}
+                onClick={() => updateProject('')}
+              >
+                All projects
+              </button>
+              {projects.map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  aria-pressed={project === item}
+                  className={`mono${project === item ? ' is-active' : ''}`}
+                  onClick={() => updateProject(item)}
+                >
+                  {item}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <label className="project-filter">
+              <Icon name="filter" />
+              <span>Project</span>
+              <select aria-label="Project" value={project} onChange={(event) => updateProject(event.target.value)}>
+                <option value="">All projects</option>
+                {projects.map((item) => <option key={item} value={item}>{item}</option>)}
+              </select>
+            </label>
+          )}
           <button
             type="button"
-            className="secondary-button"
+            className="secondary-button action-button-sm"
             onClick={() => setReloadIndex((value) => value + 1)}
           >
             <Icon name="retry" />Refresh
           </button>
         </div>
-      </div>
+      </header>
+
+      {state.status === 'ready' && data && !showEmptyState && (
+        <div className="health-view-bar">
+          <div className="health-tablist" role="tablist" aria-label="Project health views">
+            {viewTabs.map((tab) => {
+              const selected = activeView === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  className={`health-tab${selected ? ' is-active' : ''}`}
+                  onClick={() => setActiveView(tab.id)}
+                >
+                  <span>{tab.label}</span>
+                  {tab.count !== undefined && (
+                    <span className={`health-tab-count mono${tab.urgent ? ' is-urgent' : ''}`}>
+                      {tab.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          <div className="health-view-actions">
+            {activeView !== 'attention' && attentionTotal > 0 && (
+              <button
+                type="button"
+                className="secondary-button action-button-sm"
+                onClick={() => jumpToAttention('all')}
+              >
+                Open Attention queue<Icon name="chevron" />
+              </button>
+            )}
+            {activeView !== 'projects' && data.projectSummaries.length > 1 && (
+              <button
+                type="button"
+                className="secondary-button action-button-sm"
+                onClick={() => setActiveView('projects')}
+              >
+                Compare projects
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {state.status === 'loading' && (
         <StateView kind="loading" title={healthFixtureModeCopy.loading.title} body={healthFixtureModeCopy.loading.body} />
@@ -392,113 +692,180 @@ export function ProjectHealthPage({
         </section>
       )}
 
-      {state.status === 'ready' && data && isEmpty && (
-        <StateView kind="empty" title={healthFixtureModeCopy.empty.title} body={healthFixtureModeCopy.empty.body} />
+      {state.status === 'ready' && data && showEmptyState && (
+        <StateView
+          kind="empty"
+          title={healthFixtureModeCopy.empty.title}
+          body={healthFixtureModeCopy.empty.body}
+          action={project ? (
+            <button type="button" className="primary-button" onClick={() => updateProject('')}>
+              Show all projects
+            </button>
+          ) : undefined}
+        />
       )}
 
-      {state.status === 'ready' && data && !isEmpty && (
+      {state.status === 'ready' && data && !isEmpty && activeView === 'overview' && (
         <>
-          <section className="health-kpi-grid" aria-label="Project health summary">
-            <article className="card health-kpi-card">
-              <span className="health-kpi-label">Active WIP</span>
-              <strong className="health-kpi-value mono">{data.taskCounts.activeWip}</strong>
-              <p>{data.taskCounts.totalTasks} Tasks across {data.taskCounts.totalRuns} Runs</p>
-            </article>
-            <article className={`card health-kpi-card${overdueDecisions.length > 0 ? ' is-alert' : ''}`}>
-              <span className="health-kpi-label">Waiting decisions</span>
-              <strong className="health-kpi-value mono">{data.waitingDecisions.length}</strong>
-              <div className="inline-actions">
-                {overdueDecisions.length > 0
-                  ? <Badge tone="danger">{overdueDecisions.length} overdue (&ge; 24h)</Badge>
-                  : <Badge tone="success">None overdue</Badge>}
-              </div>
-            </article>
-            <article className={`card health-kpi-card${data.stalledRuns.length > 0 ? ' is-alert' : ''}`}>
-              <span className="health-kpi-label">Stalled workflows</span>
-              <strong className="health-kpi-value mono">{data.stalledRuns.length}</strong>
-              <div className="inline-actions">
-                {data.stalledRuns.length > 0
-                  ? <Badge tone="danger">Needs attention</Badge>
-                  : <Badge tone="success">No active stalls</Badge>}
-              </div>
-            </article>
-            <article className="card health-kpi-card">
-              <span className="health-kpi-label">First-pass CI rate</span>
-              <strong className="health-kpi-value mono">{formatRatePercent(data.deliveryRates.firstPassCi.rate)}</strong>
-              <p>{data.deliveryRates.firstPassCi.numerator} of {data.deliveryRates.firstPassCi.denominator} verified Runs</p>
-            </article>
-            <article className="card health-kpi-card">
-              <span className="health-kpi-label">Merge rate</span>
-              <strong className="health-kpi-value mono">{formatRatePercent(data.deliveryRates.merge.rate)}</strong>
-              <p>{data.deliveryRates.merge.numerator} of {data.deliveryRates.merge.denominator} completed Runs</p>
-            </article>
-            <article className="card health-kpi-card">
-              <span className="health-kpi-label">Escalation rate</span>
-              <strong className="health-kpi-value mono">{formatRatePercent(data.deliveryRates.escalation.rate)}</strong>
-              <p>{data.deliveryRates.escalation.numerator} of {data.deliveryRates.escalation.denominator} total Runs</p>
-            </article>
+          <section className="health-kpi-strip" aria-label="Project health summary">
+            {kpiItems.map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                className={`health-kpi-cell${item.alert ? ' is-alert' : ''}`}
+                onClick={item.onClick}
+              >
+                <span className="health-kpi-label">{item.label}</span>
+                <strong className="health-kpi-value mono">{item.value}</strong>
+                <span className={`health-kpi-sub mono tone-${item.subTone}`}>{item.subtext}</span>
+              </button>
+            ))}
           </section>
 
-          <EvidenceCard
-            icon="document"
-            title="Task status breakdown"
-            meta={<span className="muted">{data.taskCounts.totalTasks} Tasks</span>}
-          >
-            <div className="status-breakdown-grid">
-              {TASK_STATUSES.map((status) => (
-                <div className="status-count-tile" key={status}>
-                  <StatusLabel status={status} />
-                  <strong className="mono">{data.taskCounts.byStatus[status]}</strong>
+          <section className="card health-status-card" aria-label="Task status breakdown">
+            <div className="health-status-head">
+              <div>
+                <h2>Task status breakdown</h2>
+                <p>Select any status to filter Delivery outcomes &amp; Runs.</p>
+              </div>
+              {hoveredStatus ? (
+                <div className="health-status-focus mono">
+                  {hoveredStatus}: <strong>{data.taskCounts.byStatus[hoveredStatus]}</strong> (
+                  {Math.round((data.taskCounts.byStatus[hoveredStatus] / totalForBar) * 100)}%)
                 </div>
-              ))}
+              ) : (
+                <button
+                  type="button"
+                  className="health-inline-link"
+                  onClick={() => jumpToRunsByStatus('ALL')}
+                >
+                  Browse all {data.taskCounts.totalRuns} Runs
+                </button>
+              )}
             </div>
-          </EvidenceCard>
 
-          <EvidenceCard
-            icon="clock"
-            title="Waiting & overdue human decisions"
-            meta={
-              overdueDecisions.length > 0
-                ? <Badge tone="danger">{overdueDecisions.length} overdue</Badge>
-                : <Badge tone="success">On track</Badge>
-            }
-          >
-            <DataTable
-              ariaLabel="Waiting and overdue human decisions"
-              columns={decisionColumns}
-              rows={data.waitingDecisions}
-              rowKey={(row) => `${row.jiraKey}-${row.run}-${row.gate}`}
-              highlightRow={(row) => row.overdue}
-              emptyTitle="No waiting decisions"
-              emptyBody="No Tasks in this project scope are awaiting human approval."
-            />
-          </EvidenceCard>
+            <div
+              className="health-status-bar"
+              role="img"
+              aria-label={TASK_STATUSES.map((s) => `${s}: ${data.taskCounts.byStatus[s]}`).join(', ')}
+            >
+              {TASK_STATUSES.map((status) => {
+                const count = data.taskCounts.byStatus[status];
+                if (count === 0) return null;
+                const pct = (count / totalForBar) * 100;
+                const dimmed = hoveredStatus !== null && hoveredStatus !== status;
+                return (
+                  <button
+                    key={status}
+                    type="button"
+                    aria-label={`${status}: ${count}`}
+                    title={`${status}: ${count}`}
+                    style={{ width: `${pct}%` }}
+                    className={`health-bar-seg ${statusSwatchClass(status)}${dimmed ? ' is-dimmed' : ''}`}
+                    onMouseEnter={() => setHoveredStatus(status)}
+                    onMouseLeave={() => setHoveredStatus(null)}
+                    onFocus={() => setHoveredStatus(status)}
+                    onBlur={() => setHoveredStatus(null)}
+                    onClick={() => jumpToRunsByStatus(status)}
+                  />
+                );
+              })}
+            </div>
 
-          <EvidenceCard
-            icon="alert"
-            title="Stalled workflows"
-            meta={
-              data.stalledRuns.length > 0
-                ? <Badge tone="danger">{data.stalledRuns.length} active</Badge>
-                : <Badge tone="success">0 active</Badge>
-            }
-          >
-            <DataTable
-              ariaLabel="Stalled workflows"
-              columns={stalledColumns}
-              rows={data.stalledRuns}
-              rowKey={(row) => row.incidentId}
-              highlightRow={() => true}
-              emptyTitle="No stalled workflows"
-              emptyBody="All active workflows in this scope are reporting healthy heartbeats."
-            />
-          </EvidenceCard>
+            <div className="health-status-index">
+              {TASK_STATUSES.map((status) => {
+                const count = data.taskCounts.byStatus[status];
+                return (
+                  <button
+                    key={status}
+                    type="button"
+                    className={`health-status-pill${count === 0 ? ' is-zero' : ''}`}
+                    onMouseEnter={() => setHoveredStatus(status)}
+                    onMouseLeave={() => setHoveredStatus(null)}
+                    onClick={() => jumpToRunsByStatus(status)}
+                  >
+                    <span className="health-status-pill-label">
+                      <span className={`health-status-dot ${statusSwatchClass(status)}`} aria-hidden="true" />
+                      <span>{status}</span>
+                    </span>
+                    <strong className="mono">{count}</strong>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="health-attention-grid" aria-label="Immediate attention triage">
+            <EvidenceCard
+              icon="clock"
+              title="Waiting & overdue human decisions"
+              meta={
+                overdueDecisions.length > 0
+                  ? <Badge tone="danger">{overdueDecisions.length} overdue</Badge>
+                  : <Badge tone="success">On track</Badge>
+              }
+            >
+              {data.waitingDecisions.length === 0 ? (
+                <div className="health-empty-inline">
+                  <Icon name="check" />
+                  <span>No waiting decisions in this project scope.</span>
+                </div>
+              ) : (
+                <div className="health-attention-list">
+                  {data.waitingDecisions.map((decision) => (
+                    <DecisionItemCard
+                      key={`${decision.jiraKey}-${decision.run}-${decision.gate}`}
+                      decision={decision}
+                      query={query}
+                    />
+                  ))}
+                </div>
+              )}
+            </EvidenceCard>
+
+            <EvidenceCard
+              icon="alert"
+              title="Stalled workflows"
+              meta={
+                data.stalledRuns.length > 0
+                  ? <Badge tone="danger">{data.stalledRuns.length} active</Badge>
+                  : <Badge tone="success">0 active</Badge>
+              }
+            >
+              {data.stalledRuns.length === 0 ? (
+                <div className="health-empty-inline">
+                  <Icon name="check" />
+                  <div>
+                    <strong>No stalled workflows</strong>
+                    <p>All active workflows in this scope are reporting healthy heartbeats.</p>
+                  </div>
+                </div>
+              ) : (
+                <div className="health-attention-list">
+                  {data.stalledRuns.map((stall) => (
+                    <StalledItemCard key={stall.incidentId} stall={stall} query={query} />
+                  ))}
+                </div>
+              )}
+            </EvidenceCard>
+          </section>
 
           {data.projectSummaries.length > 1 && (
             <EvidenceCard
               icon="shield"
               title="Projects overview"
-              meta={<span className="muted">{data.projectSummaries.length} projects</span>}
+              meta={(
+                <div className="inline-actions">
+                  <span className="muted">{data.projectSummaries.length} projects</span>
+                  <button
+                    type="button"
+                    className="secondary-button action-button-sm"
+                    onClick={() => setActiveView('projects')}
+                  >
+                    Expand
+                  </button>
+                </div>
+              )}
             >
               <DataTable
                 ariaLabel="Projects overview"
@@ -515,18 +882,350 @@ export function ProjectHealthPage({
           <EvidenceCard
             icon="pull"
             title="Delivery outcomes & Runs"
-            meta={<span className="muted">{data.deliveryOutcomes.length} Runs</span>}
+            meta={(
+              <div className="inline-actions">
+                <span className="muted">{data.deliveryOutcomes.length} Runs</span>
+                <button
+                  type="button"
+                  className="secondary-button action-button-sm"
+                  onClick={() => setActiveView('runs')}
+                >
+                  Filter &amp; sort
+                </button>
+              </div>
+            )}
           >
             <DataTable
               ariaLabel="Delivery outcomes and Runs"
               columns={deliveryColumns}
               rows={data.deliveryOutcomes}
               rowKey={(row) => `${row.jiraKey}-${row.run}`}
-              emptyTitle="No delivery outcomes recorded"
-              emptyBody="No Runs have been recorded for the selected project scope."
+              highlightRow={(row) => row.status === 'Blocked' || row.status === 'Failed'}
+              emptyTitle="No delivery outcomes yet"
+              emptyBody="No Task Runs have been recorded for this project scope."
             />
           </EvidenceCard>
         </>
+      )}
+
+      {state.status === 'ready' && data && !isEmpty && activeView === 'attention' && (
+        <section className="health-subview" aria-label="Attention queue">
+          <div className="health-subview-header">
+            <div>
+              <h2>Attention queue</h2>
+              <p>Human approvals awaiting decision (overdue &ge; 24h) and stalled heartbeat incidents.</p>
+            </div>
+            <div className="health-tablist" role="tablist" aria-label="Attention queue categories">
+              {(
+                [
+                  { id: 'all', label: 'All items', count: attentionTotal, urgent: overdueDecisions.length > 0 || data.stalledRuns.length > 0 },
+                  { id: 'decisions', label: 'Decisions', count: data.waitingDecisions.length, urgent: overdueDecisions.length > 0 },
+                  { id: 'stalls', label: 'Stalled', count: data.stalledRuns.length, urgent: data.stalledRuns.length > 0 },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={attentionSubTab === tab.id}
+                  className={`health-tab${attentionSubTab === tab.id ? ' is-active' : ''}`}
+                  onClick={() => setAttentionSubTab(tab.id)}
+                >
+                  <span>{tab.label}</span>
+                  <span className={`health-tab-count mono${tab.urgent ? ' is-urgent' : ''}`}>{tab.count}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {(attentionSubTab === 'all' || attentionSubTab === 'decisions') && (
+            <EvidenceCard
+              icon="clock"
+              title="Waiting & overdue human decisions"
+              meta={<span className="mono muted">{overdueDecisions.length} overdue · {data.waitingDecisions.length} total</span>}
+            >
+              {data.waitingDecisions.length === 0 ? (
+                <div className="health-empty-inline">
+                  <Icon name="check" />
+                  <span>No waiting human decisions in this project scope.</span>
+                </div>
+              ) : (
+                <div className="health-attention-list">
+                  {data.waitingDecisions.map((decision) => (
+                    <DecisionItemCard
+                      key={`${decision.jiraKey}-${decision.run}-${decision.gate}`}
+                      decision={decision}
+                      query={query}
+                    />
+                  ))}
+                </div>
+              )}
+            </EvidenceCard>
+          )}
+
+          {(attentionSubTab === 'all' || attentionSubTab === 'stalls') && (
+            <EvidenceCard
+              icon="alert"
+              title="Stalled workflows"
+              meta={
+                data.stalledRuns.length > 0
+                  ? <Badge tone="danger">Needs attention</Badge>
+                  : <Badge tone="success">Healthy</Badge>
+              }
+            >
+              {data.stalledRuns.length === 0 ? (
+                <div className="health-empty-inline">
+                  <Icon name="check" />
+                  <div>
+                    <strong>No stalled workflows</strong>
+                    <p>All active workflows in this scope are reporting healthy heartbeats.</p>
+                  </div>
+                </div>
+              ) : (
+                <div className="health-attention-list">
+                  {data.stalledRuns.map((stall) => (
+                    <StalledItemCard key={stall.incidentId} stall={stall} query={query} />
+                  ))}
+                </div>
+              )}
+            </EvidenceCard>
+          )}
+        </section>
+      )}
+
+      {state.status === 'ready' && data && (!isEmpty || showProjectsComparison) && activeView === 'projects' && (
+        <section className="health-subview" aria-label="Projects overview">
+          <div className="health-subview-header">
+            <div>
+              <h2>Projects overview</h2>
+              <p>Cross-project WIP, attention flags, and delivery rate comparison.</p>
+            </div>
+            <div className="inline-actions">
+              {project && (
+                <button
+                  type="button"
+                  className="secondary-button action-button-sm"
+                  onClick={() => updateProject('')}
+                >
+                  Show all
+                </button>
+              )}
+              <div className="health-tablist" role="tablist" aria-label="Projects view mode">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={projectsSubTab === 'cards'}
+                  className={`health-tab${projectsSubTab === 'cards' ? ' is-active' : ''}`}
+                  onClick={() => setProjectsSubTab('cards')}
+                >
+                  Cards
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={projectsSubTab === 'compare'}
+                  className={`health-tab${projectsSubTab === 'compare' ? ' is-active' : ''}`}
+                  onClick={() => setProjectsSubTab('compare')}
+                >
+                  Compare table
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {projectsSubTab === 'cards' ? (
+            <div className="health-projects-grid">
+              {data.projectSummaries.map((row) => {
+                const selected = project === row.projectKey;
+                return (
+                  <article key={row.projectKey} className={`card health-project-card${selected ? ' is-selected' : ''}`}>
+                    <div className="health-project-head">
+                      <div>
+                        <div className="health-meta-row">
+                          <strong className="mono health-project-key">{row.projectKey}</strong>
+                          {row.lifecycleStatus && <Badge tone="success">{row.lifecycleStatus}</Badge>}
+                          {row.intakeEnabled !== null && (
+                            <span className="muted">intake {row.intakeEnabled ? 'enabled' : 'paused'}</span>
+                          )}
+                        </div>
+                        <div className="mono muted">{row.repository ?? 'Repository unlinked'}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className={selected ? 'primary-button action-button-sm' : 'secondary-button action-button-sm'}
+                        onClick={() => updateProject(selected ? '' : row.projectKey)}
+                      >
+                        {selected ? 'Show all' : `Filter ${row.projectKey}`}
+                      </button>
+                    </div>
+                    <dl className="health-project-metrics">
+                      <div>
+                        <dt>Active WIP</dt>
+                        <dd className="mono"><strong>{row.activeWip}</strong></dd>
+                        <dd className="mono muted">{row.totalTasks} Tasks</dd>
+                      </div>
+                      <div>
+                        <dt>Waiting / Overdue</dt>
+                        <dd className="mono"><strong>{row.waitingDecisions}</strong></dd>
+                        <dd className={`mono ${row.overdueDecisions > 0 ? 'tone-danger' : 'tone-success'}`}>
+                          {row.overdueDecisions} overdue
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Stalled</dt>
+                        <dd className={`mono ${row.stalledRuns > 0 ? 'tone-danger' : 'tone-success'}`}>
+                          <strong>{row.stalledRuns}</strong>
+                        </dd>
+                        <dd className={row.stalledRuns > 0 ? 'tone-danger' : 'tone-success'}>
+                          {row.stalledRuns > 0 ? `${row.stalledRuns} stalled` : 'On track'}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>First-pass CI</dt>
+                        <dd className="mono"><strong>{formatRatePercent(row.deliveryRates.firstPassCi.rate)}</strong></dd>
+                        <dd className="mono muted">
+                          {row.deliveryRates.firstPassCi.numerator} of {row.deliveryRates.firstPassCi.denominator}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Merge rate</dt>
+                        <dd className="mono"><strong>{formatRatePercent(row.deliveryRates.merge.rate)}</strong></dd>
+                        <dd className="mono muted">
+                          {row.deliveryRates.merge.numerator} of {row.deliveryRates.merge.denominator}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Escalations</dt>
+                        <dd className="mono"><strong>{formatRatePercent(row.deliveryRates.escalation.rate)}</strong></dd>
+                        <dd className="mono muted">
+                          {row.deliveryRates.escalation.numerator} of {row.deliveryRates.escalation.denominator}
+                        </dd>
+                      </div>
+                    </dl>
+                  </article>
+                );
+              })}
+            </div>
+          ) : (
+            <EvidenceCard icon="shield" title="Project comparison" meta={<span className="muted">{data.projectSummaries.length} projects</span>}>
+              <DataTable
+                ariaLabel="Projects overview"
+                columns={projectSummaryColumns}
+                rows={data.projectSummaries}
+                rowKey={(row) => row.projectKey}
+                highlightRow={(row) => project === row.projectKey}
+                emptyTitle="No projects found"
+                emptyBody="Register a project or start a Task Run to see project summaries."
+              />
+            </EvidenceCard>
+          )}
+        </section>
+      )}
+
+      {state.status === 'ready' && data && !isEmpty && activeView === 'runs' && (
+        <section className="health-subview" aria-label="Delivery outcomes and Runs">
+          <div className="health-subview-header">
+            <div>
+              <h2>Delivery outcomes &amp; Runs</h2>
+              <p>Task execution statuses, CI pass posture, pull requests, and escalation counts.</p>
+            </div>
+            <div className="health-tablist" role="tablist" aria-label="Run view filter">
+              {(
+                [
+                  { id: 'all', label: 'All', count: runsSubTabCounts.all },
+                  { id: 'wip', label: 'Active WIP', count: runsSubTabCounts.wip },
+                  { id: 'attention', label: 'Needs review', count: runsSubTabCounts.attention },
+                  { id: 'completed', label: 'Completed', count: runsSubTabCounts.completed },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={runsSubTab === tab.id}
+                  className={`health-tab${runsSubTab === tab.id ? ' is-active' : ''}`}
+                  onClick={() => {
+                    setRunsSubTab(tab.id);
+                    setRunsLatestOnly(false);
+                    if (runsStatusFilter !== 'ALL') setRunsStatusFilter('ALL');
+                  }}
+                >
+                  <span>{tab.label}</span>
+                  <span className="health-tab-count mono">{tab.count}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="health-runs-toolbar">
+            <input
+              type="search"
+              className="health-search-input"
+              aria-label="Filter delivery runs"
+              placeholder="Filter by key, step, or PR..."
+              value={runsSearchQuery}
+              onChange={(event) => setRunsSearchQuery(event.target.value)}
+            />
+            <div className="inline-actions">
+              {runsLatestOnly && <Badge tone="accent">Latest Run per Task</Badge>}
+              <select
+                className="health-select"
+                aria-label="Filter by status"
+                value={runsStatusFilter}
+                onChange={(event) => {
+                  setRunsLatestOnly(false);
+                  setRunsStatusFilter(event.target.value as TaskStatus | 'ALL');
+                }}
+              >
+                <option value="ALL">All statuses</option>
+                {TASK_STATUSES.map((status) => (
+                  <option key={status} value={status}>{status}</option>
+                ))}
+              </select>
+              <select
+                className="health-select"
+                aria-label="Sort runs"
+                value={runsSortKey}
+                onChange={(event) => setRunsSortKey(event.target.value as HealthRunsSortKey)}
+              >
+                <option value="updated">Sort: Latest updated</option>
+                <option value="jiraKey">Sort: Jira key</option>
+                <option value="escalations">Sort: Escalations</option>
+                <option value="status">Sort: Status</option>
+              </select>
+              {hasRunFilters && (
+                <button
+                  type="button"
+                  className="health-inline-link"
+                  onClick={() => {
+                    setRunsSubTab('all');
+                    setRunsStatusFilter('ALL');
+                    setRunsLatestOnly(false);
+                    setRunsSearchQuery('');
+                  }}
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          </div>
+
+          <EvidenceCard
+            icon="pull"
+            title="Matching Runs"
+            meta={<span className="muted">{visibleRuns.length} of {data.deliveryOutcomes.length}</span>}
+          >
+            <DataTable
+              ariaLabel="Delivery outcomes and Runs"
+              columns={deliveryColumns}
+              rows={visibleRuns}
+              rowKey={(row) => `${row.jiraKey}-${row.run}`}
+              highlightRow={(row) => row.status === 'Blocked' || row.status === 'Failed'}
+              emptyTitle="No matching Runs"
+              emptyBody="Adjust your search, status filter, or project scope to see delivery records."
+            />
+          </EvidenceCard>
+        </section>
       )}
     </main>
   );

@@ -621,3 +621,81 @@ test('run reports and role scorecards fixtures support project filtering, scorec
   assert.equal(projected.stepUsage.length, 1);
   assert.equal(projected.stepUsage[0].tokensMeasured, false);
 });
+
+test('project health verdict and delivery outcome filtering/sorting helpers match AI Studio semantics', async () => {
+  const {
+    computeHealthVerdict,
+    computeHealthRunsSubTabCounts,
+    filterDeliveryOutcomes,
+    fixtureProjectHealth,
+    sortDeliveryOutcomes,
+  } = await import('../dist/dashboard-health-contract.js');
+
+  const allHealth = fixtureProjectHealth('health');
+  assert.equal(computeHealthVerdict(allHealth).tone, 'danger');
+  assert.equal(computeHealthVerdict(allHealth).label, 'Attention required');
+  assert.match(computeHealthVerdict(allHealth).headline, /2 urgent items need review/);
+
+  const betaHealth = fixtureProjectHealth('health', 'BETA');
+  assert.equal(computeHealthVerdict(betaHealth).tone, 'danger');
+  assert.match(computeHealthVerdict(betaHealth).headline, /1 overdue human decision/);
+
+  const alphaHealth = fixtureProjectHealth('health', 'ALPHA');
+  assert.equal(computeHealthVerdict(alphaHealth).tone, 'warning');
+  assert.equal(computeHealthVerdict(alphaHealth).label, 'Watch closely');
+  assert.match(computeHealthVerdict(alphaHealth).headline, /1 stalled workflow detected/);
+
+  const emptyHealth = fixtureProjectHealth('empty');
+  assert.equal(computeHealthVerdict(emptyHealth).tone, 'success');
+  assert.equal(computeHealthVerdict(emptyHealth).label, 'All clear');
+  assert.equal(computeHealthVerdict(emptyHealth).headline, 'Delivery flow is healthy');
+
+  const counts = computeHealthRunsSubTabCounts(allHealth.deliveryOutcomes);
+  assert.deepEqual(counts, { all: 7, wip: 4, attention: 4, completed: 3 });
+
+  const blockedOnly = filterDeliveryOutcomes(allHealth.deliveryOutcomes, {
+    subTab: 'all',
+    statusFilter: 'Blocked',
+    query: '',
+  });
+  assert.deepEqual(blockedOnly.map((row) => row.jiraKey), ['BETA-40']);
+
+  const searchedPr = filterDeliveryOutcomes(allHealth.deliveryOutcomes, {
+    subTab: 'all',
+    statusFilter: 'ALL',
+    query: '#73',
+  });
+  assert.deepEqual(searchedPr.map((row) => row.jiraKey), ['BETA-42']);
+
+  const byKey = sortDeliveryOutcomes(allHealth.deliveryOutcomes, 'jiraKey');
+  assert.equal(byKey[0].jiraKey, 'ALPHA-101');
+  assert.equal(byKey.at(-1).jiraKey, 'BETA-42');
+
+  const byEscalations = sortDeliveryOutcomes(allHealth.deliveryOutcomes, 'escalations');
+  assert.equal(byEscalations[0].escalationCount, 1);
+  assert.equal(byEscalations.at(-1).escalationCount, 0);
+
+  const reopenedRows = [
+    { ...allHealth.deliveryOutcomes[0], jiraKey: 'ALPHA-50', run: 1, status: 'Failed', outcome: 'failed' },
+    { ...allHealth.deliveryOutcomes[0], jiraKey: 'ALPHA-50', run: 2, status: 'Done', outcome: 'merged' },
+  ];
+  assert.deepEqual(
+    filterDeliveryOutcomes(reopenedRows, {
+      subTab: 'all',
+      statusFilter: 'Failed',
+      query: '',
+      latestRunOnly: true,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    filterDeliveryOutcomes(reopenedRows, {
+      subTab: 'all',
+      statusFilter: 'Done',
+      query: '',
+      latestRunOnly: true,
+    }).map((row) => row.run),
+    [2],
+  );
+});
+

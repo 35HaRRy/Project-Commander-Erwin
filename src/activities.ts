@@ -151,6 +151,19 @@ export function createActivities(
       await recordStart(pool, run, 1, 'intake', false);
       await recordOutcome(pool, run, 1, 'succeeded', detail, false);
     },
+    async recordRunWorkflowVersion(run: RunIdentity, workflowVersion: string, patchId: string) {
+      await pool.query(
+        `INSERT INTO run_workflow_versions (jira_key, run, workflow_id, execution_id, workflow_version, patch_id, build_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (jira_key, run, execution_id) DO UPDATE SET
+           workflow_id = EXCLUDED.workflow_id,
+           workflow_version = EXCLUDED.workflow_version,
+           patch_id = EXCLUDED.patch_id,
+           build_id = COALESCE(EXCLUDED.build_id, run_workflow_versions.build_id),
+           recorded_at = NOW()`,
+        [run.jiraKey, run.run, run.workflowId, run.executionId, workflowVersion, patchId, process.env.WORKER_BUILD_ID?.trim() || null],
+      );
+    },
     async cleanupCancelledRun(
       run: RunIdentity,
       index: number,

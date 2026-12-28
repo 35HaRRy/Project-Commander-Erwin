@@ -49,6 +49,8 @@ import { createStuckWorkSlackNotifier, pollTemporalStuckWork } from './stuck-wor
 import { pgStuckWorkStore, pgStuckWorkWaitLookup } from './stuck-work-store';
 import { registerRoleScorecardApi } from './role-scorecard-api';
 import { registerTaskPrReportApi } from './task-pr-report-api';
+import { pgJiraReconciliationStore } from './jira-reconciliation-store';
+import { registerJiraReconciliationRoutes } from './jira-reconciliation-api';
 import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -292,6 +294,10 @@ async function main() {
   app.addHook('onClose', async () => clearInterval(stuckWorkTimer));
   await app.register(registerTaskPrReportApi, { pool });
   await app.register(registerRoleScorecardApi, { pool });
+  await app.register(registerJiraReconciliationRoutes, {
+    store: pgJiraReconciliationStore(pool),
+    temporal,
+  });
 
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);

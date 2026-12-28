@@ -387,12 +387,14 @@ export function pgJiraReconciliationStore(
     },
 
     async reserveComment(run) {
-      await pool.query(
-        `INSERT INTO jira_runs (jira_key, run, execution_id)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (jira_key, run) DO NOTHING`,
-        [run.jiraKey, run.run, run.executionId],
-      );
+      if (!run.workflowId.startsWith('jira-lead/')) {
+        await pool.query(
+          `INSERT INTO jira_runs (jira_key, run, execution_id)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (jira_key, run) DO NOTHING`,
+          [run.jiraKey, run.run, run.executionId],
+        );
+      }
       const { rowCount } = await pool.query(
         `UPDATE jira_runs SET comment_reserved = true
          WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND NOT comment_reserved`,

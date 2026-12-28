@@ -162,6 +162,14 @@ export function planIssueReconciliation(input: IssueReconciliationInput): Planne
       return { action: 'skipped-cancelled', reason: 'Run is already cancelled' };
     }
 
+    const pendingJiraAdmission = isRunning
+      && temporalState.workflowId.startsWith('jira-lead/')
+      && temporalState.admittedInDb === false
+      && normalizeStatusName(issue.statusName) === 'ready';
+    if (pendingJiraAdmission) {
+      return { action: 'already-in-sync' };
+    }
+
     const authoritative = deriveAuthoritativeJiraStatus(temporalState);
     const statusDrifted = authoritative !== null
       && normalizeStatusName(issue.statusName) !== normalizeStatusName(authoritative);

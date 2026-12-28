@@ -1479,7 +1479,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   };
   try {
     if (workflowUpgradeV2) {
-      await recordRunWorkflowVersion(identity, WORKFLOW_VERSION_V2, WORKFLOW_UPGRADE_PATCH_ID);
+      await recordRunWorkflowVersion(identity, WORKFLOW_VERSION_V2, WORKFLOW_UPGRADE_PATCH_ID, effectiveInput.task?.description);
     }
     if (effectiveInput.schedulerCapacity) {
       await startScheduledRun(identity, effectiveInput.schedulerCapacity.leaseToken);
@@ -1785,6 +1785,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
   const { workflowId, runId, namespace } = workflowInfo();
   const identity = { ...input, workflowId, executionId: runId };
   const registry = installDecisionHandler(identity);
+  const recoveryController = installRecoveryAndEditHandlers(identity);
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
   const fullDeliveryEnabled = patched('jira-lead-full-delivery');
   const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
@@ -1802,7 +1803,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
       const pilot = await admitJiraRun(identity);
       if (pilot) {
         if (workflowUpgradeV2) {
-          await recordRunWorkflowVersion(identity, WORKFLOW_VERSION_V2, WORKFLOW_UPGRADE_PATCH_ID);
+          await recordRunWorkflowVersion(identity, WORKFLOW_VERSION_V2, WORKFLOW_UPGRADE_PATCH_ID, pilot.task?.description);
         }
         if (assignmentPinsEnabled) {
           try {
@@ -1817,15 +1818,17 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           return;
         }
         await recordJiraIntakeStep(identity, `Jira Task ${identity.jiraKey} admitted and projected to In Progress`);
-        const simulation: Simulation = {
+        let simulation: Simulation = {
           jiraKey: input.jiraKey,
           run: input.run,
           task: pilot.task,
           budget: { projectAccountId: `project:${pilot.projectKey}` },
         };
         const planning: PlanningState = {};
-        for (const [offset, step] of steps.slice(1).entries()) {
-          const stepNumber = offset + 2;
+        let stepIdx = 1;
+        while (stepIdx < steps.length) {
+          const step = steps[stepIdx];
+          const stepNumber = stepIdx + 1;
           currentStepNumber = stepNumber;
           currentStep = step;
           const execution = await runBudgetedStep(
@@ -1856,12 +1859,46 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           if (execution.status === 'rejected') {
             return;
           }
+          if (workflowUpgradeV2 && recoveryController.hasPendingReplan() && stepIdx < steps.indexOf('merge-and-deploy')) {
+            const edit = recoveryController.consumePendingReplan();
+            if (edit) {
+              simulation = {
+                ...simulation,
+                task: { ...simulation.task, description: edit.description },
+              };
+              planning.plan = undefined;
+              planning.planApproval = undefined;
+              planning.implementation = undefined;
+              planning.independentReview = undefined;
+              planning.forceReplan = true;
+              planning.forceReimplement = true;
+              planning.replanGeneration = (planning.replanGeneration ?? 0) + 1;
+              await recordRecoveryEvent({
+                run: identity,
+                eventType: 'replan-executed',
+                stepNumber,
+                step,
+                actor: edit.actor,
+                channel: 'jira',
+                detail: {
+                  eventId: edit.eventId,
+                  descriptionSha256: edit.descriptionSha256,
+                  afterStep: step,
+                },
+              });
+              if (stepIdx >= steps.indexOf('plan')) {
+                stepIdx = restartTargetIndex(stepIdx, true, Boolean(planning.clarity));
+                continue;
+              }
+            }
+          }
           if (step === 'implement' && !planning.implementation?.pullRequest) {
             throw ApplicationFailure.nonRetryable(
               'Jira full delivery requires a native pull request before verification and merge',
               'JiraDeliveryPullRequestRequired',
             );
           }
+          stepIdx++;
         }
         return;
       }

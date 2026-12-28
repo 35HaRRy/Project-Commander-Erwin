@@ -25,6 +25,8 @@ services:
       JIRA_CLOUD_ID: ${JIRA_CLOUD_ID:-}
       TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:-}
       JIRA_PILOT_RECORD: ${JIRA_PILOT_RECORD:-}
+      SLACK_SUPERVISOR_ID: ${SLACK_SUPERVISOR_ID:-}
+      PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-}
     volumes:
       - maintenance-backups:/backups
       - ./docs:/memory-repos/orchestrator:ro

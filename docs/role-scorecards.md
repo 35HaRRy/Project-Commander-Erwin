@@ -54,12 +54,6 @@ The outcome fields are `isRisky` for risk classification, `status` for the clari
 
 ## Existing databases
 
-Fresh volumes apply the migration automatically. For an existing local database:
-
-```sh
-docker compose up -d --wait postgres
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
-  -f /docker-entrypoint-initdb.d/036-role-scorecards.sql
-```
+The `migrate` Compose service applies `db/036-role-scorecards.sql` automatically on startup, to fresh and existing PostgreSQL volumes alike. See [schema migrations](local-simulation.md#schema-migrations).
 
 Run the checks with `npm run test:role-scorecard`.

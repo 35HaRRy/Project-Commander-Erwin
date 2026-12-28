@@ -1,5 +1,13 @@
-CREATE ROLE event_writer LOGIN PASSWORD 'local-event-writer';
-CREATE ROLE event_reader LOGIN PASSWORD 'local-event-reader';
+DO $$
+BEGIN
+    CREATE ROLE event_writer LOGIN PASSWORD 'local-event-writer';
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+    CREATE ROLE event_reader LOGIN PASSWORD 'local-event-reader';
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 CREATE TABLE lead_events (
     jira_key text NOT NULL,

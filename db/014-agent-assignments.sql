@@ -66,9 +66,8 @@ ON CONFLICT (decision_key) DO NOTHING;
 -- activate migration-derived copies with only the unexecutable role overrides removed.
 -- This preserves both the original approval history and unrelated approved overrides
 -- such as a global planner used by projects that already override Implementer and Reviewer.
-BEGIN;
-
-CREATE TEMPORARY TABLE agent_assignment_migration_removed_roles ON COMMIT DROP AS
+-- The migration runner applies this file in one transaction.
+CREATE TEMPORARY TABLE agent_assignment_migration_removed_roles AS
 WITH removed_options(role, agent, model) AS (
     VALUES
         ('implementer'::text, 'codex'::text, 'gpt-5.1-codex'::text),
@@ -109,7 +108,7 @@ SELECT
 FROM agent_assignment_versions versions
 JOIN agent_assignment_migration_removed_roles removed USING (version_id);
 
-COMMIT;
+DROP TABLE agent_assignment_migration_removed_roles;
 
 DELETE FROM agent_assignment_decision_options
 WHERE decision_key IN (

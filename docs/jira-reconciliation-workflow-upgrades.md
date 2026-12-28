@@ -19,6 +19,10 @@ Temporal is the single source of truth for Run state; Jira is the visibility pro
 - `GET /reconciliation/jira/runs/:reconciliationId` — returns a reconciliation run and its per-issue action trail.
 - `GET /runs/:jiraKey/:run/workflow-version` — returns recorded workflow version pins and live Temporal `workflowVersion` query state for a Run.
 
+### Database migration
+
+The `migrate` Compose service applies `db/037-jira-reconciliation.sql` automatically on startup, to fresh and existing PostgreSQL volumes alike. See [schema migrations](local-simulation.md#schema-migrations).
+
 ## Safe Workflow Upgrades
 
 `lead` and `jiraLead` preserve in-flight Runs across workflow upgrades using Temporal deterministic patching (`patched('lead-workflow-v2-upgrade')`) plus optional Worker Deployment build-ID pinning (`WORKER_BUILD_ID`, `WORKER_DEPLOYMENT_NAME`, `WORKER_VERSIONING_BEHAVIOR=PINNED|AUTO_UPGRADE`):

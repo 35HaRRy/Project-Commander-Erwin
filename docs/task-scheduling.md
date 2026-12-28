@@ -81,22 +81,13 @@ A simulated enqueue request names the reservation and the same dispatch input sh
 
 The dispatch input must match the queued Run. `plannedFiles` must contain at least one project-relative file and is authoritative: triage assesses those files, the simulated Planner uses them instead of its synthetic fallback, and a Claude Planner is instructed and validated to return exactly those intended files. Production dispatch is internal to the control plane; no external Jira credential is introduced by this migration.
 
-## Applying migration 016 to an existing Compose volume
+## Migration 016
 
-Fresh Compose volumes apply `db/016-task-scheduling.sql` automatically. For an existing volume, recreate the PostgreSQL service with the new mount and apply the idempotent migration once before starting the upgraded API:
-
-```sh
-docker compose up -d postgres
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
-  -f /docker-entrypoint-initdb.d/016-task-scheduling.sql
-docker compose up -d
-```
-
-Until that migration is applied, `/health` correctly reports the API as unhealthy because the scheduler control plane cannot use its tables.
+`db/016-task-scheduling.sql` creates the scheduler tables. The `migrate` Compose service applies it automatically on startup, to fresh and existing volumes alike. Until it has been applied, `/health` correctly reports the API as unhealthy because the scheduler control plane cannot use its tables.
 
 ## Local validation
 
-Use a fresh volume when validating migrations because PostgreSQL initdb scripts run only for a new data volume:
+To validate migrations from an empty database, start from a fresh volume:
 
 ```sh
 docker compose down --volumes

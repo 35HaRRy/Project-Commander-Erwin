@@ -1,8 +1,4 @@
 services:
-  postgres:
-    volumes:
-      - ./db/010-maintenance-backup-retention.sql:/docker-entrypoint-initdb.d/010-maintenance-backup-retention.sql:ro
-
   maintenance-worker:
     build: .
     image: erwin-simulation:local
@@ -32,8 +28,8 @@ services:
       - ./docs:/memory-repos/orchestrator:ro
       - ./db/010-maintenance-backup-retention.sql:/app/db/010-maintenance-backup-retention.sql:ro
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       temporal:
         condition: service_healthy
 
@@ -54,8 +50,8 @@ services:
     volumes:
       - maintenance-backups:/backups:ro
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       temporal:
         condition: service_healthy
       maintenance-worker:

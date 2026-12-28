@@ -14,13 +14,7 @@ When a Run enters triage, the worker pins the active rule, skill, prompt and rou
 
 An active Run always uses its pinned snapshot for retries and plan-time reassessment. Updating the Stage 1 bundle (via `STAGE1_BUNDLE_PATH` on the worker) affects only new Runs.
 
-For an existing local simulation database, apply the new table migration before starting the updated stack:
-
-```sh
-docker compose up -d --wait postgres
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U erwin -d erwin \
-  -f /docker-entrypoint-initdb.d/003-triage-decisions.sql
-```
+Migration `db/003-triage-decisions.sql` creates both tables. The `migrate` Compose service applies it automatically on startup, to fresh and existing volumes alike.
 
 ## Inspecting a Run's triage
 

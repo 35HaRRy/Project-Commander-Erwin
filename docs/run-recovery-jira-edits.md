@@ -27,7 +27,7 @@ Signed Jira `jira:issue_updated` webhooks (and `POST /tasks/:jiraKey/jira-edits`
 
 ## Schema and Endpoints
 
-- Migration: `db/025-run-recovery-jira-edits.sql` (`run_recovery_checkpoints`, `run_recovery_commands`, `run_recovery_events`, `jira_task_reopens`).
+- Migration: `db/025-run-recovery-jira-edits.sql` (`run_recovery_checkpoints`, `run_recovery_commands`, `run_recovery_events`, `jira_task_reopens`). The `migrate` Compose service applies it automatically on startup, to fresh and existing volumes alike. See [schema migrations](local-simulation.md#schema-migrations).
 - `POST /runs/:jiraKey/:run/recovery`: Issue a recovery command (`continue`, `restart-from-plan`, `cancel`).
 - `GET /runs/:jiraKey/:run/recovery`: Inspect checkpoints, commands, and recovery events for a Run.
 - `GET /tasks/:jiraKey/reopens`: Inspect allocated reopen Run numbers for a Task.

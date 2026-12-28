@@ -26,10 +26,4 @@ When triage marks the Task risk-labelled, every child is marked `requiresReview`
 
 Independent review remains mandatory after verification in both execution modes. Simulated independent-review evidence names the selected mode and states that the final review is mandatory before any PR decision; lifecycle ordering keeps `independent-review` before `human-approval` for native and subagent-driven Runs.
 
-Apply the migration to an existing local database with:
-
-```bash
-docker compose exec -T postgres psql -U erwin -d erwin -v ON_ERROR_STOP=1 -f /docker-entrypoint-initdb.d/020-subagent-execution.sql
-```
-
-Fresh Compose volumes apply it automatically because `compose.yaml` mounts `db/020-subagent-execution.sql` into PostgreSQL initialization.
+The `migrate` Compose service applies it automatically on startup, to fresh and existing volumes alike.

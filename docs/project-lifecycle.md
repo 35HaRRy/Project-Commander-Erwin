@@ -36,7 +36,7 @@ PROJECT_LIFECYCLE_DATABASE_URL=postgresql://erwin:...@host:5432/erwin \
   node dist/project-lifecycle-command.js migrate
 ```
 
-Fresh Docker Compose databases mount `db/013-project-lifecycle.sql` automatically. Existing installations use the `migrate` command or their normal migration process.
+Docker Compose applies `db/013-project-lifecycle.sql` through its `migrate` service. Installations outside Compose use the `migrate` command or their normal migration process.
 
 ## Onboard
 

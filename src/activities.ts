@@ -35,6 +35,7 @@ import { createTestWriterActivities, type TestWriterActivityConfig } from './tes
 import { AgentAssignmentValidationError, pinRunAgentAssignments } from './agent-assignment-store';
 import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 import { createSubagentExecutionActivities } from './subagent-execution-activities';
+import { createRunRecoveryActivities } from './run-recovery-activities';
 import { pgSubagentExecutionStore } from './subagent-execution-store';
 import {
   createAgentTaskProposalNotifier,
@@ -223,6 +224,7 @@ export function createActivities(
       planFixture: SimulatedPlanInput | undefined,
       clarity: { assessment: ReadinessAssessment; decision?: DecisionOutcome },
       requiredFiles?: string[],
+      forceReplan = false,
     ) {
       await recordStart(pool, run, index, 'plan');
       const activity = currentActivityContext();
@@ -263,7 +265,7 @@ export function createActivities(
           plannerInstructions: [...baseStandards.plannerInstructions, ...memoryInstructions],
         }
         : baseStandards;
-      const stored = await planStore.readPlan(run);
+      const stored = forceReplan ? null : await planStore.readPlan(run);
       if (stored) {
         if (stored.plannerMode === 'acp' && plannerConfig.cwd) {
           await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, stored.plan, cancellationSignal);
@@ -323,7 +325,7 @@ export function createActivities(
           action: resolution.action,
           answer: resolution.answer,
         },
-      });
+      }, forceReplan ? { overwrite: true } : undefined);
       if (plannerMode === 'acp' && plannerConfig.cwd && record.planSha256 !== taskPlanSha256(plan)) {
         await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, record.plan, cancellationSignal);
       }
@@ -668,5 +670,6 @@ export function createActivities(
     ...createRetroMemoryActivities(pool),
     consolidateMemoryOnTaskClose: memoryConsolidationActivities.consolidateMemoryOnTaskClose,
     pinRunMemoryContext: memoryConsolidationActivities.pinRunMemoryContext,
+    ...createRunRecoveryActivities(pool),
   };
 }

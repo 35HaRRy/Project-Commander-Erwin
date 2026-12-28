@@ -32,6 +32,7 @@ services:
       - ./db/020-subagent-execution.sql:/docker-entrypoint-initdb.d/020-subagent-execution.sql:ro
       - ./db/022-agent-task-proposals.sql:/docker-entrypoint-initdb.d/022-agent-task-proposals.sql:ro
       - ./db/024-post-merge.sql:/docker-entrypoint-initdb.d/024-post-merge.sql:ro
+      - ./db/025-run-recovery-jira-edits.sql:/docker-entrypoint-initdb.d/025-run-recovery-jira-edits.sql:ro
       - ./db/026-shared-budgets.sql:/docker-entrypoint-initdb.d/026-shared-budgets.sql:ro
       - ./db/027-provider-capacity.sql:/docker-entrypoint-initdb.d/027-provider-capacity.sql:ro
       - ./db/029-retro-memory-proposals.sql:/docker-entrypoint-initdb.d/029-retro-memory-proposals.sql:ro

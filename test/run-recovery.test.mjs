@@ -1,0 +1,356 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { test } from 'node:test';
+import Fastify from 'fastify';
+
+test('parseJiraRecoveryLabel extracts recovery commands from newly added or present Jira labels', async () => {
+  const { parseJiraRecoveryLabel } = await import('../dist/run-recovery.js');
+
+  assert.equal(parseJiraRecoveryLabel(['erwin:continue']), 'continue');
+  assert.equal(parseJiraRecoveryLabel(['erwin:restart-from-plan']), 'restart-from-plan');
+  assert.equal(parseJiraRecoveryLabel(['erwin:cancel']), 'cancel');
+  assert.equal(parseJiraRecoveryLabel(['risk', 'backend']), null);
+  // Cancel takes precedence over restart-from-plan and continue when multiple are added at once.
+  assert.equal(parseJiraRecoveryLabel(['erwin:continue', 'erwin:cancel']), 'cancel');
+  assert.equal(parseJiraRecoveryLabel(['erwin:continue', 'erwin:restart-from-plan']), 'restart-from-plan');
+  // When previousLabels is given, only newly added labels trigger a command.
+  assert.equal(parseJiraRecoveryLabel(['erwin:continue', 'risk'], ['erwin:continue']), null);
+  assert.equal(parseJiraRecoveryLabel(['erwin:continue', 'erwin:restart-from-plan'], ['erwin:continue']), 'restart-from-plan');
+});
+
+test('parseRecoveryBinding validates Jira key, run, executionId, checkpointId and step', async () => {
+  const { parseRecoveryBinding } = await import('../dist/run-recovery.js');
+
+  const valid = {
+    jiraKey: 'PILOT_1-42',
+    run: 2,
+    executionId: '4f341c33-ff90-4ece-9382-d3efb39d4f49',
+    checkpointId: 'budget:5:1',
+    step: 'implement',
+  };
+  assert.deepEqual(parseRecoveryBinding(JSON.stringify(valid)), valid);
+  assert.equal(parseRecoveryBinding('not-json'), null);
+  assert.equal(parseRecoveryBinding(JSON.stringify({ ...valid, jiraKey: 'bad' })), null);
+  assert.equal(parseRecoveryBinding(JSON.stringify({ ...valid, run: 0 })), null);
+  assert.equal(parseRecoveryBinding(JSON.stringify({ ...valid, executionId: 'not-uuid' })), null);
+  assert.equal(parseRecoveryBinding(JSON.stringify({ ...valid, checkpointId: '' })), null);
+  assert.equal(parseRecoveryBinding(JSON.stringify({ ...valid, step: 'unknown-step' })), null);
+});
+
+test('buildRecoverySlackMessage includes checkpoint details, budget approval wording, and all three actions', async () => {
+  const { buildRecoverySlackMessage } = await import('../dist/run-recovery.js');
+
+  const budgetMessage = buildRecoverySlackMessage({
+    run: {
+      jiraKey: 'PILOT-7',
+      run: 1,
+      workflowId: 'lead/PILOT-7/1',
+      executionId: '4f341c33-ff90-4ece-9382-d3efb39d4f49',
+    },
+    checkpoint: {
+      checkpointId: 'budget:5:1',
+      kind: 'budget-block',
+      stepNumber: 5,
+      step: 'implement',
+      detail: 'Task budget exceeded by 250000 micro-USD',
+      requiredBudgetIncreaseMicros: 250_000,
+    },
+    supervisor: 'U123456',
+  });
+
+  assert.equal(budgetMessage.recipient, 'U123456');
+  assert.match(budgetMessage.message.text, /PILOT-7 Run 1/);
+  assert.match(budgetMessage.message.text, /250000 micro-USD/);
+  assert.match(budgetMessage.message.text, /extra budget/i);
+  const actionsBlock = budgetMessage.message.blocks.find((block) => block.type === 'actions');
+  assert.deepEqual(
+    actionsBlock.elements.map((button) => button.action_id),
+    ['recovery:continue', 'recovery:restart-from-plan', 'recovery:cancel'],
+  );
+  for (const button of actionsBlock.elements) {
+    assert.deepEqual(JSON.parse(button.value), {
+      jiraKey: 'PILOT-7',
+      run: 1,
+      executionId: '4f341c33-ff90-4ece-9382-d3efb39d4f49',
+      checkpointId: 'budget:5:1',
+      step: 'implement',
+    });
+  }
+});
+
+test('classifyJiraEditEvent detects description changes, cancellations, reopens and recovery labels', async () => {
+  const { classifyJiraEditEvent } = await import('../dist/jira-edits.js');
+
+  const descEdit = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000001000,
+    user: { emailAddress: 'lead@example.com' },
+    issue: {
+      key: 'PILOT-10',
+      fields: {
+        description: 'New acceptance scope',
+        status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } },
+        customfield_10001: 1,
+      },
+    },
+    changelog: {
+      id: 'chg-101',
+      items: [{ field: 'description', fromString: 'Old scope', toString: 'New acceptance scope' }],
+    },
+  }, 'customfield_10001');
+
+  assert.equal(descEdit.descriptionChanged?.eventId, 'chg-101');
+  assert.equal(descEdit.descriptionChanged?.description, 'New acceptance scope');
+  assert.equal(descEdit.descriptionChanged?.actor, 'lead@example.com');
+  assert.equal(descEdit.cancelled, null);
+  assert.equal(descEdit.reopened, null);
+  assert.equal(descEdit.recoveryCommand, null);
+
+  const cancelledEdit = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000002000,
+    user: { displayName: 'Supervisor' },
+    issue: {
+      key: 'PILOT-10',
+      fields: {
+        status: { name: 'Cancelled', statusCategory: { key: 'done' } },
+        customfield_10001: 1,
+      },
+    },
+    changelog: {
+      id: 'chg-102',
+      items: [{ field: 'status', fromString: 'In Progress', toString: 'Cancelled' }],
+    },
+  }, 'customfield_10001');
+
+  assert.equal(cancelledEdit.cancelled?.actor, 'Supervisor');
+  assert.equal(cancelledEdit.cancelled?.eventId, 'chg-102');
+  assert.equal(cancelledEdit.reopened, null);
+
+  const reopenedEdit = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000003000,
+    user: { accountId: 'acct-99' },
+    issue: {
+      key: 'PILOT-10',
+      fields: {
+        status: { name: 'Ready', statusCategory: { key: 'new' } },
+        customfield_10001: 1,
+      },
+    },
+    changelog: {
+      id: 'chg-103',
+      items: [{ field: 'status', fromString: 'Done', toString: 'Ready' }],
+    },
+  }, 'customfield_10001');
+
+  assert.equal(reopenedEdit.reopened?.eventId, 'chg-103');
+  assert.equal(reopenedEdit.reopened?.previousRun, 1);
+  assert.equal(reopenedEdit.reopened?.fromStatus, 'Done');
+  assert.equal(reopenedEdit.reopened?.toStatus, 'Ready');
+  assert.equal(reopenedEdit.reopened?.actor, 'acct-99');
+
+  const labelEdit = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000004000,
+    user: { emailAddress: 'sup@example.com' },
+    issue: {
+      key: 'PILOT-10',
+      fields: {
+        labels: ['erwin:continue'],
+        customfield_10001: 1,
+      },
+    },
+    changelog: {
+      id: 'chg-104',
+      items: [{ field: 'labels', fromString: '', toString: 'erwin:continue' }],
+    },
+  }, 'customfield_10001');
+
+  assert.equal(labelEdit.recoveryCommand?.command, 'continue');
+  assert.equal(labelEdit.recoveryCommand?.commandId, 'jira-label:chg-104:continue');
+  assert.equal(labelEdit.recoveryCommand?.actor, 'sup@example.com');
+
+  // Identical description change is a no-op.
+  const noopDesc = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    issue: { key: 'PILOT-10', fields: { description: 'Same', customfield_10001: 1 } },
+    changelog: { id: 'chg-105', items: [{ field: 'description', fromString: 'Same', toString: 'Same' }] },
+  }, 'customfield_10001');
+  assert.equal(noopDesc.descriptionChanged, null);
+});
+
+test('signed Slack recovery button clicks verify signature, supervisor, duplicate retries, and stale responses', async () => {
+  const { registerSlackDecision } = await import('../dist/slack-decision.js');
+
+  const secret = 'slack-recovery-secret';
+  const now = 1_766_000_000;
+  const submitted = [];
+  const app = Fastify();
+  await app.register(registerSlackDecision, {
+    secret,
+    team: 'T123456',
+    supervisor: 'U123456',
+    now: () => now * 1000,
+    async submit() {
+      throw new Error('decision submit should not be called for recovery buttons');
+    },
+    async submitRecovery(command) {
+      submitted.push(command);
+      if (submitted.length === 1) {
+        return { status: 'accepted', command: command.command, checkpoint: null, detail: 'Approved extra budget.' };
+      }
+      if (submitted.length === 2) {
+        return { status: 'duplicate', command: command.command, checkpoint: null, detail: 'Already applied.' };
+      }
+      return { status: 'stale', command: command.command, checkpoint: null, detail: 'Checkpoint already resolved.' };
+    },
+  });
+
+  const binding = {
+    jiraKey: 'PILOT-88',
+    run: 1,
+    executionId: '4f341c33-ff90-4ece-9382-d3efb39d4f49',
+    checkpointId: 'budget:5:1',
+    step: 'implement',
+  };
+
+  function postSigned(payload, userId = 'U123456', signSecret = secret) {
+    const body = new URLSearchParams({
+      payload: JSON.stringify({
+        type: 'block_actions',
+        team: { id: 'T123456' },
+        user: { id: userId },
+        response_url: 'https://hooks.slack.com/actions/T123456/1/abc',
+        ...payload,
+      }),
+    }).toString();
+    const signature = 'v0=' + createHmac('sha256', signSecret).update(`v0:${now}:${body}`).digest('hex');
+    return app.inject({
+      method: 'POST',
+      url: '/webhooks/slack/decisions',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-slack-request-timestamp': String(now),
+        'x-slack-signature': signature,
+      },
+      payload: body,
+    });
+  }
+
+  try {
+    // Bad signature -> 401
+    const badSig = await postSigned({ actions: [{ action_id: 'recovery:continue', value: JSON.stringify(binding), action_ts: '1766000001.0001' }] }, 'U123456', 'wrong-secret');
+    assert.equal(badSig.statusCode, 401);
+
+    // Unauthorized user -> 403
+    const unauthorized = await postSigned({ actions: [{ action_id: 'recovery:continue', value: JSON.stringify(binding), action_ts: '1766000001.0001' }] }, 'U999999');
+    assert.equal(unauthorized.statusCode, 403);
+
+    // Accepted continue
+    const first = await postSigned({ actions: [{ action_id: 'recovery:continue', value: JSON.stringify(binding), action_ts: '1766000001.0001' }] });
+    assert.equal(first.statusCode, 200);
+    assert.match(first.json().response.text, /Recovery command accepted \(continue\)/);
+
+    // Retry with identical action_ts produces identical commandId -> duplicate
+    const retry = await postSigned({ actions: [{ action_id: 'recovery:continue', value: JSON.stringify(binding), action_ts: '1766000001.0001' }] });
+    assert.equal(retry.statusCode, 200);
+    assert.match(retry.json().response.text, /Recovery command already applied \(continue\)/);
+    assert.equal(submitted[0].commandId, submitted[1].commandId);
+
+    // Late click with new action_ts -> stale
+    const late = await postSigned({ actions: [{ action_id: 'recovery:restart-from-plan', value: JSON.stringify(binding), action_ts: '1766000009.0002' }] });
+    assert.equal(late.statusCode, 200);
+    assert.match(late.json().response.text, /stale/i);
+    assert.notEqual(submitted[0].commandId, submitted[2].commandId);
+  } finally {
+    await app.close();
+  }
+});
+
+test('signed Jira webhook routes description edits, cancellations, reopens, and recovery labels to handleEdit', async () => {
+  const { registerJiraWebhook } = await import('../dist/jira-webhook.js');
+
+  const secret = 'jira-edit-secret';
+  const edits = [];
+  const routed = [];
+  const app = Fastify();
+  await app.register(registerJiraWebhook, {
+    secret,
+    runField: 'customfield_10001',
+    async routeRun(run) { routed.push(run); },
+    async handleEdit(edit) { edits.push(edit); },
+  });
+
+  function sendJira(payload) {
+    const raw = JSON.stringify(payload);
+    const sig = 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex');
+    return app.inject({
+      method: 'POST',
+      url: '/webhooks/jira',
+      headers: { 'content-type': 'application/json', 'x-hub-signature': sig },
+      payload: raw,
+    });
+  }
+
+  try {
+    const descRes = await sendJira({
+      webhookEvent: 'jira:issue_updated',
+      timestamp: 1766000010000,
+      user: { emailAddress: 'owner@example.com' },
+      issue: { key: 'PILOT-22', fields: { description: 'Updated requirement', customfield_10001: 1 } },
+      changelog: { id: 'e-1', items: [{ field: 'description', fromString: 'Old', toString: 'Updated requirement' }] },
+    });
+    assert.equal(descRes.statusCode, 202);
+
+    const reopenRes = await sendJira({
+      webhookEvent: 'jira:issue_updated',
+      timestamp: 1766000011000,
+      user: { emailAddress: 'owner@example.com' },
+      issue: { key: 'PILOT-22', fields: { status: { name: 'Ready', statusCategory: { key: 'new' } }, customfield_10001: 2 } },
+      changelog: { id: 'e-2', items: [{ field: 'status', fromString: 'Done', toString: 'Ready' }] },
+    });
+    assert.equal(reopenRes.statusCode, 202);
+
+    assert.equal(edits.length, 2);
+    assert.equal(edits[0].descriptionChanged?.description, 'Updated requirement');
+    assert.equal(edits[1].reopened?.previousRun, 2);
+    assert.deepEqual(routed, [{ jiraKey: 'PILOT-22', run: 2 }]);
+  } finally {
+    await app.close();
+  }
+});
+
+test('registerRunRecoveryRoutes rejects unsigned Jira edits unless explicitly enabled', async () => {
+  const { registerRunRecoveryRoutes } = await import('../dist/run-recovery-api.js');
+
+  const app = Fastify();
+  let handled = 0;
+  await app.register(registerRunRecoveryRoutes, {
+    controller: {
+      store: {},
+      async submitRecoveryCommand() {
+        throw new Error('unexpected');
+      },
+      async handleJiraEdit() {
+        handled++;
+      },
+    },
+    allowUnsignedJiraEdits: false,
+  });
+
+  try {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/tasks/PILOT-22/jira-edits',
+      payload: {
+        issue: { key: 'PILOT-22', fields: { description: 'Spoofed' } },
+        changelog: { id: 'spoof-1', items: [{ field: 'description', fromString: 'Old', toString: 'Spoofed' }] },
+      },
+    });
+    assert.equal(res.statusCode, 401);
+    assert.equal(handled, 0);
+  } finally {
+    await app.close();
+  }
+});

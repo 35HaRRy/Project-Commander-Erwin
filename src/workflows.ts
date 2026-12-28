@@ -1037,6 +1037,7 @@ async function runBudgetedStep(
     if (scenario === 'success' && planningEnabled && subagentChildWorkflowsEnabled && step === 'implement'
       && planning.plan?.reassessment.mode === 'subagent-driven') {
       const forceReimplement = planning.forceReimplement === true;
+      planning.forceReimplement = false;
       const execution = await runSubagentExecution(
         input,
         identity,
@@ -1047,7 +1048,6 @@ async function runBudgetedStep(
         forceReimplement,
         planning.replanGeneration,
       );
-      planning.forceReimplement = false;
       const childActualCostMicros = execution.children.reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0);
       await settleCurrentStep(execution.status === 'succeeded' ? 'succeeded' : 'failed', childActualCostMicros);
       return { status: execution.status === 'succeeded' ? 'continue' : 'rejected' };
@@ -1058,10 +1058,10 @@ async function runBudgetedStep(
         ? nativeImplementationPermitted(planning.plan.reassessment.mode, planning.triageOutcome)
         : planning.plan.reassessment.mode === 'native')) {
       const forceReimplement = planning.forceReimplement === true;
+      planning.forceReimplement = false;
       let implementation = forceReimplement
         ? await implementNativeChange(identity, index, input.task, planning.plan, undefined, true)
         : await implementNativeChange(identity, index, input.task, planning.plan);
-      planning.forceReimplement = false;
       if (implementation.status !== 'unavailable') {
         if (implementation.status === 'dependency-approval-required') {
           const initialAgentTaskProposals = implementation.agentTaskProposals ?? [];

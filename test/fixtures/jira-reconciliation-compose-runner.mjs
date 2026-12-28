@@ -59,8 +59,9 @@ function startMockJiraServer(initialState) {
       return;
     }
 
-    if (url.pathname.endsWith('/rest/api/3/search/jql') && req.method === 'POST') {
-      const match = String(body.jql ?? '').match(/project\s*=\s*"([^"]+)"/);
+    if (url.pathname.endsWith('/rest/api/3/search/jql') && (req.method === 'GET' || req.method === 'POST')) {
+      const jql = req.method === 'GET' ? (url.searchParams.get('jql') ?? '') : String(body.jql ?? '');
+      const match = jql.match(/project\s*=\s*"([^"]+)"/);
       const projectKey = match ? match[1] : '';
       const issues = state.issuesByProject.get(projectKey) ?? [];
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -232,7 +233,7 @@ async function runReconciliationTest() {
     const activities = {
       ...createActivities(pool, () => defaultStage1Bundle()),
       recordHumanDecision: decisionStore(pool).recordHumanDecision,
-      notifySupervisor: async () => {},
+      notifyHumanDecision: async () => {},
     };
     worker = await Worker.create({
       connection: workerConnection,
@@ -279,7 +280,7 @@ async function runReconciliationTest() {
 
     await waitFor(async () => {
       const { rows } = await pool.query(
-        'SELECT count(*)::int AS n FROM lead_events WHERE jira_key = $1 AND run = 1',
+        'SELECT count(*)::int AS n FROM human_decision_requests WHERE jira_key = $1 AND run = 1',
         [driftedKey],
       );
       return rows[0].n > 0 ? rows[0].n : null;
@@ -412,7 +413,7 @@ async function runWorkflowUpgradeTest() {
     const activities = {
       ...createActivities(pool, () => defaultStage1Bundle()),
       recordHumanDecision: decisionStore(pool).recordHumanDecision,
-      notifySupervisor: async () => {},
+      notifyHumanDecision: async () => {},
     };
 
     const v1Bundle = await bundleWorkflowCode({
@@ -453,7 +454,7 @@ async function runWorkflowUpgradeTest() {
     await waitFor(async () => {
       const version = await v1Handle.query(workflowVersionQueryName);
       const { rows } = await pool.query(
-        'SELECT count(*)::int AS n FROM lead_events WHERE jira_key = $1 AND run = 1',
+        'SELECT count(*)::int AS n FROM human_decision_requests WHERE jira_key = $1 AND run = 1',
         [v1Key],
       );
       return version.version === WORKFLOW_VERSION_V1 && rows[0].n > 0 ? version : null;

@@ -202,7 +202,7 @@ async function runReconciliationTest() {
             key: driftedKey,
             fields: {
               summary: 'Drifted Active Run',
-              description: 'Status drifted back to Ready',
+              description: '',
               status: { name: 'Ready' },
               labels: [],
               [RUN_FIELD]: 1,
@@ -268,12 +268,6 @@ async function runReconciliationTest() {
       args: [{
         jiraKey: driftedKey,
         run: 1,
-        task: {
-          title: 'Drifted Active Run',
-          description: 'Status drifted back to Ready',
-          acceptanceCriteria: [],
-          labels: [],
-        },
         decision: {
           gate: 'reconcile-drift-gate',
           revision: 'rev-1',

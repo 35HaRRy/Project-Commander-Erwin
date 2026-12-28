@@ -49,28 +49,77 @@ test('navigates to Project health, switches projects, locates overdue decision a
   await new Promise((resolve) => setTimeout(resolve, 150));
 
   await sees('Project health & WIP');
+  await sees('2 urgent items need review');
   await sees('BETA-42');
   await sees('Overdue');
   await sees('ALPHA-108');
   await sees('Delayed heartbeat');
+  await sees('No activity heartbeat received for 12m during isolated sandbox test execution.');
   await sees('25%');
   await sees('67%');
   await sees('43%');
 
-  // Switch project to BETA via the project switcher
+  // Switch project to BETA via the segmented project scope switcher
   await page.evaluate(`(() => {
-    const select = document.querySelector('select[aria-label="Project"]');
-    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'BETA');
-    select.dispatchEvent(new Event('change', { bubbles: true }));
+    const button = [...document.querySelectorAll('[aria-label="Project scope"] button')]
+      .find((el) => el.textContent.trim() === 'BETA');
+    button?.click();
   })()`);
 
   await untilBrowser(page, `window.location.search.includes('project=BETA')`, 'project=BETA URL');
+  await sees('1 overdue human decision');
   await sees('No stalled workflows');
   await sees('50%');
   await sees('100%');
   assert.equal(await page.evaluate(`document.body.innerText.includes('ALPHA-108')`), false);
 
-  // Open the overdue Task directly from the waiting decisions table
+  // Switch back to All projects via the Projects view Compare table
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tablist"][aria-label="Project health views"] [role="tab"]')]
+      .find((el) => el.textContent.includes('Projects'));
+    tab?.click();
+  })()`);
+  await sees('Projects overview');
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tablist"][aria-label="Projects view mode"] [role="tab"]')]
+      .find((el) => el.textContent.includes('Compare table'));
+    tab?.click();
+  })()`);
+  await page.evaluate(`(() => {
+    const button = [...document.querySelectorAll('button')].find((el) => el.textContent.trim() === 'Show all');
+    button?.click();
+  })()`);
+  await untilBrowser(page, `!window.location.search.includes('project=')`, 'cleared project filter');
+
+  // Jump from Overview 8-status breakdown directly into Runs filtered by Blocked
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tablist"][aria-label="Project health views"] [role="tab"]')]
+      .find((el) => el.textContent.includes('Overview'));
+    tab?.click();
+  })()`);
+  await sees('Task status breakdown');
+  await page.evaluate(`(() => {
+    const statusButton = document.querySelector('button[aria-label="Blocked: 1"]');
+    statusButton?.click();
+  })()`);
+  await sees('Delivery outcomes & Runs');
+  await sees('BETA-40');
+  assert.equal(await page.evaluate(`document.body.innerText.includes('ALPHA-95')`), false);
+
+  // Search and clear filters in Runs view
+  await page.evaluate(`(() => {
+    const clear = [...document.querySelectorAll('button')].find((el) => el.textContent.trim() === 'Clear filters');
+    clear?.click();
+  })()`);
+  await sees('ALPHA-95');
+
+  // Switch to Attention view and open the overdue Task directly
+  await page.evaluate(`(() => {
+    const tab = [...document.querySelectorAll('[role="tablist"][aria-label="Project health views"] [role="tab"]')]
+      .find((el) => el.textContent.includes('Attention'));
+    tab?.click();
+  })()`);
+  await sees('Attention queue');
   await page.evaluate(`(() => {
     const link = document.querySelector('a[aria-label="Open Task BETA-42 run 2"]');
     link?.click();
@@ -79,6 +128,13 @@ test('navigates to Project health, switches projects, locates overdue decision a
 
   await untilBrowser(page, `window.location.pathname === '/dashboard/tasks/BETA-42/2'`, 'Task detail route');
   await sees('Approved without blocking findings.');
+
+  // Verify 390px mobile layout has zero horizontal overflow
+  await page.setViewport(390, 844);
+  await page.navigate(`${baseUrl}/dashboard/health`);
+  await sees('Project health & WIP');
+  const overflow = await page.evaluate(`document.documentElement.scrollWidth - window.innerWidth`);
+  assert.ok(overflow <= 0, `Expected zero horizontal overflow at 390px, got ${overflow}px`);
 });
 
 test('exercises loading, empty, error with retry, and stale snapshot states against Fastify', async (t) => {

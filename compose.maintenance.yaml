@@ -14,6 +14,15 @@ services:
       MAINTENANCE_BACKUP_ROOT: /backups
       MAINTENANCE_MEMORY_REPOSITORIES: '[{"name":"orchestrator-docs","path":"/memory-repos/orchestrator"}]'
       MAINTENANCE_MIGRATION_PATH: /app/db/010-maintenance-backup-retention.sql
+      JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:-}
+      JIRA_STEP_FIELD: ${JIRA_STEP_FIELD:-}
+      JIRA_EMAIL: ${JIRA_EMAIL:-}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
+      JIRA_CLOUD_ID: ${JIRA_CLOUD_ID:-}
+      TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:-}
+      JIRA_PILOT_RECORD: ${JIRA_PILOT_RECORD:-}
+      SLACK_SUPERVISOR_ID: ${SLACK_SUPERVISOR_ID:-}
+      PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-}
     volumes:
       - maintenance-backups:/backups
       - ./docs:/memory-repos/orchestrator:ro

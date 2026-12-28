@@ -54,7 +54,7 @@ function renderAdfNode(node: AdfNode): string[] {
   return inline ? [inline] : [];
 }
 
-function descriptionToText(value: unknown): string {
+export function descriptionToText(value: unknown): string {
   if (typeof value === 'string') return value.trim();
   if (value && typeof value === 'object') {
     return renderAdfNode(value as AdfNode).join('\n').trim();
@@ -62,7 +62,7 @@ function descriptionToText(value: unknown): string {
   return '';
 }
 
-function extractAcceptanceCriteria(description: string): string[] {
+export function extractAcceptanceCriteria(description: string): string[] {
   if (!description) return [];
   const lines = description.split(/\r?\n/);
   const criteria: string[] = [];

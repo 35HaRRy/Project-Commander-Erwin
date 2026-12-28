@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { AgentTaskProposalInput, RunIdentity, SimulatedTaskInput } from './contracts';
 import type { DecisionOutcome } from './human-decision';
@@ -60,6 +60,7 @@ export interface NativeImplementationInput {
   dependencyApproval?: DecisionOutcome;
   agentTaskProposalsEnabled?: boolean;
   cancellationSignal?: AbortSignal;
+  resetWorkspace?: boolean;
   resume?: {
     branch?: string | null;
     baseRef?: string | null;
@@ -211,6 +212,15 @@ async function prepareWorkspace(
     if (resolve(top) !== resolve(worktree) || resolve(common) !== resolve(repositoryCommon)) {
       throw new ImplementationError('The existing implementation workspace does not belong to the configured repository.', 'ImplementationWorkspaceInvalid');
     }
+    if (input.resetWorkspace) {
+      const removed = await git(resolve(input.repositoryPath), ['worktree', 'remove', '--force', worktree]);
+      if (removed.code !== 0) {
+        await rm(worktree, { recursive: true, force: true });
+        await git(resolve(input.repositoryPath), ['worktree', 'prune']);
+      }
+    }
+  }
+  if (await pathExists(worktree)) {
     let head = await gitOutput(worktree, ['rev-parse', 'HEAD'], 'The implementation worktree HEAD is not readable');
     if (head !== workspaceRef) {
       const branch = await git(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']);

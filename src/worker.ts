@@ -14,6 +14,7 @@ import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import type { RequiredVerificationCheck } from './verification';
 import { postMergeActivityConfig } from './post-merge-config';
 import { deploymentActivityConfig } from './deployment-config';
+import { workerDeploymentOptionsFromEnv } from './workflow-versioning';
 
 function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stage1Bundle> {
   const path = env.STAGE1_BUNDLE_PATH;
@@ -229,10 +230,12 @@ async function main() {
       evidenceBaseUrl: implementation.evidenceBaseUrl,
       readPilot: readProjectRouting,
     });
+    const workerDeploymentOptions = workerDeploymentOptionsFromEnv(process.env);
     const worker = await Worker.create({
       connection,
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
+      ...(workerDeploymentOptions ? { workerDeploymentOptions } : {}),
       activities: {
         ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMerge, deployment),
         ...jiraActivities(pool, process.env, readLegacyPilot), recordHumanDecision,

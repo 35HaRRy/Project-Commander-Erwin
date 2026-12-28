@@ -95,6 +95,9 @@ services:
       DEPLOY_SMOKE_URL: ${DEPLOY_SMOKE_URL:-}
       DEPLOY_ROLLBACK_URL: ${DEPLOY_ROLLBACK_URL:-}
       DEPLOY_PROVIDER_TOKEN: ${DEPLOY_PROVIDER_TOKEN:-}
+      WORKER_BUILD_ID: ${WORKER_BUILD_ID:-}
+      WORKER_DEPLOYMENT_NAME: ${WORKER_DEPLOYMENT_NAME:-}
+      WORKER_VERSIONING_BEHAVIOR: ${WORKER_VERSIONING_BEHAVIOR:-}
     depends_on:
       migrate:
         condition: service_completed_successfully

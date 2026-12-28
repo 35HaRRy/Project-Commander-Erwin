@@ -1,0 +1,567 @@
+import { ApplicationFailure } from '@temporalio/activity';
+import {
+  WorkflowExecutionAlreadyStartedError,
+  WorkflowIdReusePolicy,
+  WorkflowNotFoundError,
+  type Client,
+} from '@temporalio/client';
+import { jiraDeliverySignal, taskQueue, workflowIdFor, type RunIdentity, type Step } from './contracts';
+import { descriptionToText } from './jira-task-input';
+import {
+  planIssueReconciliation,
+  type CanonicalJiraStatus,
+  type ReconciliationIssueSnapshot,
+  type TemporalRunState,
+  type TemporalWorkflowStatusName,
+} from './jira-reconciliation';
+import type {
+  JiraReconciliationStore,
+  ManagedJiraProject,
+  ReconciliationSummary,
+} from './jira-reconciliation-store';
+import { jiraEditSignalName } from './run-recovery';
+
+export interface JiraReconciliationConfig {
+  runField: string;
+  stepField: string;
+  temporalUi: string;
+  authorization: string;
+  cloudId?: string;
+  namespace?: string;
+  supervisor?: string;
+  evidenceBaseUrl?: string;
+}
+
+export interface JiraReconciliationInput {
+  trigger?: string;
+  scheduleId?: string;
+  workflowId?: string;
+}
+
+export interface JiraReconciliationResult {
+  reconciliationId: string | null;
+  status: 'succeeded' | 'skipped';
+  reason?: string;
+  summary: ReconciliationSummary;
+}
+
+interface JiraSearchIssue {
+  key?: string;
+  fields?: {
+    project?: { key?: string };
+    status?: { name?: string };
+    labels?: unknown;
+    description?: unknown;
+    [field: string]: unknown;
+  };
+}
+
+interface JiraSearchPage {
+  issues?: JiraSearchIssue[];
+  nextPageToken?: string;
+  isLast?: boolean;
+  startAt?: number;
+  total?: number;
+}
+
+interface CommentPage {
+  total: number;
+  comments: {
+    id: string;
+    properties?: { key: string; value: unknown }[];
+  }[];
+}
+
+const commentProperty = 'pc-erwin-run';
+
+class JiraHttpError extends Error {
+  constructor(readonly status: number, readonly retryAfter: string | null) {
+    super(`Jira reconciliation request failed (HTTP ${status})`);
+  }
+}
+
+class JiraConnectionUnavailable extends Error {
+  constructor() {
+    super('Jira reconciliation request failed before connecting');
+  }
+}
+
+function classifyJiraError(error: unknown): never {
+  if (error instanceof JiraHttpError) {
+    if ([408, 429].includes(error.status) || error.status >= 500) {
+      const seconds = Number(error.retryAfter);
+      if (Number.isFinite(seconds) && seconds > 0) {
+        throw ApplicationFailure.create({
+          message: error.message,
+          type: 'JiraTransientOutage',
+          nextRetryDelay: seconds * 1000,
+        });
+      }
+      throw error;
+    }
+    throw ApplicationFailure.nonRetryable(error.message, 'JiraRequestRejected');
+  }
+  throw error;
+}
+
+function isWorkflowNotFound(error: unknown): boolean {
+  if (error instanceof WorkflowNotFoundError) return true;
+  if (error && typeof error === 'object' && 'name' in error && error.name === 'WorkflowNotFoundError') {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /workflow not found|not found/i.test(message);
+}
+
+function extractDescriptionText(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  return descriptionToText(raw);
+}
+
+function emptySummary(): ReconciliationSummary {
+  return {
+    projectsChecked: 0,
+    issuesChecked: 0,
+    intakeStarted: 0,
+    statusCorrected: 0,
+    cancellationsSynced: 0,
+    editsReconciled: 0,
+    skipped: 0,
+    alreadyInSync: 0,
+  };
+}
+
+export function createJiraReconciliationActivities(deps: {
+  config: JiraReconciliationConfig | null;
+  store: Pick<
+    JiraReconciliationStore,
+    | 'listManagedProjects'
+    | 'startRun'
+    | 'finishRun'
+    | 'recordAction'
+    | 'readRunDbState'
+    | 'recordCancellation'
+    | 'recordDescriptionEditSignaled'
+    | 'registerLeadDispatch'
+    | 'reserveComment'
+    | 'releaseComment'
+  >;
+  temporal: Pick<Client, 'workflow'>;
+  send?: typeof fetch;
+}) {
+  const send = deps.send ?? fetch;
+
+  function projectRoot(project: ManagedJiraProject, config: JiraReconciliationConfig): string {
+    const cloudId = project.cloudId ?? config.cloudId;
+    return cloudId ? `https://api.atlassian.com/ex/jira/${cloudId}` : project.baseUrl.replace(/\/$/, '');
+  }
+
+  function jiraRequest(project: ManagedJiraProject, config: JiraReconciliationConfig) {
+    const root = projectRoot(project, config);
+    return async <T = unknown>(
+      path: string,
+      method = 'GET',
+      body?: unknown,
+      allowMissing = false,
+    ): Promise<T> => {
+      const url = new URL(`${root}${path}`);
+      let response: Response;
+      try {
+        response = await send(url, {
+          method,
+          redirect: 'error',
+          signal: AbortSignal.timeout(8_000),
+          headers: {
+            Authorization: config.authorization,
+            Accept: 'application/json',
+            ...(body !== undefined && { 'Content-Type': 'application/json' }),
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+      } catch (error) {
+        const code = (error as { cause?: { code?: string } } | null)?.cause?.code;
+        if (code && ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(code)) {
+          throw new JiraConnectionUnavailable();
+        }
+        throw new Error('Jira reconciliation request failed before a response was received');
+      }
+      if (allowMissing && response.status === 404) return null as T;
+      if (!response.ok) throw new JiraHttpError(response.status, response.headers.get('retry-after'));
+      return (method === 'GET' ? await response.json() : undefined) as T;
+    };
+  }
+
+  async function searchProjectIssues(
+    project: ManagedJiraProject,
+    config: JiraReconciliationConfig,
+  ): Promise<ReconciliationIssueSnapshot[]> {
+    const request = jiraRequest(project, config);
+    const fields = ['project', 'status', 'labels', 'description', config.runField, config.stepField].join(',');
+    const issues: ReconciliationIssueSnapshot[] = [];
+    let nextPageToken: string | undefined;
+
+    for (let pageIndex = 0; pageIndex < 50; pageIndex += 1) {
+      const params = new URLSearchParams({
+        jql: `project = "${project.projectKey}" ORDER BY updated DESC`,
+        fields,
+        maxResults: '100',
+      });
+      if (nextPageToken) params.set('nextPageToken', nextPageToken);
+      const page = await request<JiraSearchPage>(`/rest/api/3/search/jql?${params.toString()}`);
+      for (const raw of page.issues ?? []) {
+        if (typeof raw.key !== 'string') continue;
+        const rawFields = raw.fields ?? {};
+        const labels = Array.isArray(rawFields.labels)
+          ? rawFields.labels.filter((item): item is string => typeof item === 'string')
+          : [];
+        const stepValue = rawFields[config.stepField];
+        issues.push({
+          jiraKey: raw.key,
+          projectKey: rawFields.project?.key ?? project.projectKey,
+          statusName: rawFields.status?.name ?? '',
+          labels,
+          run: rawFields[config.runField],
+          step: typeof stepValue === 'string' && stepValue.trim() ? stepValue.trim() : null,
+          description: extractDescriptionText(rawFields.description),
+        });
+      }
+      if (page.isLast !== false || !page.nextPageToken) break;
+      nextPageToken = page.nextPageToken;
+    }
+
+    return issues;
+  }
+
+  async function describeWorkflowForRun(
+    jiraKey: string,
+    run: number,
+  ): Promise<{ workflowId: string; executionId: string; status: TemporalWorkflowStatusName } | null> {
+    const candidates = [`jira-lead/${jiraKey}/${run}`, workflowIdFor({ jiraKey, run })];
+    for (const candidate of candidates) {
+      try {
+        const desc = await deps.temporal.workflow.getHandle(candidate).describe();
+        return {
+          workflowId: candidate,
+          executionId: desc.runId,
+          status: desc.status.name as TemporalWorkflowStatusName,
+        };
+      } catch (error) {
+        if (!isWorkflowNotFound(error)) throw error;
+      }
+    }
+    return null;
+  }
+
+  async function upsertReconciliationComment(
+    request: ReturnType<typeof jiraRequest>,
+    run: RunIdentity,
+    targetStatus: CanonicalJiraStatus,
+    targetStep: Step | null,
+    config: JiraReconciliationConfig,
+  ): Promise<void> {
+    const namespace = config.namespace ?? 'default';
+    const outputUrl = `${config.temporalUi}/namespaces/${encodeURIComponent(namespace)}/workflows/`
+      + `${encodeURIComponent(run.workflowId)}/${encodeURIComponent(run.executionId)}/history`;
+    const stepLabel = targetStep ?? 'intake';
+    const properties = [{ key: commentProperty, value: { workflowId: run.workflowId } }];
+    const comment = {
+      body: {
+        type: 'doc',
+        version: 1,
+        content: [{
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: `Erwin Run ${run.run} — ${targetStatus} | ${stepLabel} | Reconciled from Temporal. ` },
+            { type: 'text', text: 'Lead Run history', marks: [{ type: 'link', attrs: { href: outputUrl } }] },
+          ],
+        }],
+      },
+      properties,
+    };
+
+    const issuePath = `/rest/api/3/issue/${encodeURIComponent(run.jiraKey)}`;
+    for (let startAt = 0;;) {
+      const page = await request<CommentPage>(`${issuePath}/comment?expand=properties&maxResults=100&startAt=${startAt}`);
+      const match = page.comments.find(({ properties: props }) => props?.some(({ key, value }) =>
+        key === commentProperty && value !== null && typeof value === 'object'
+        && 'workflowId' in value && (value as { workflowId?: unknown }).workflowId === run.workflowId,
+      ));
+      if (match) {
+        await request(`${issuePath}/comment/${encodeURIComponent(match.id)}`, 'PUT', comment);
+        return;
+      }
+      startAt += page.comments.length;
+      if (startAt >= page.total) break;
+      if (!page.comments.length) throw new Error('Jira comment listing did not return every page');
+    }
+
+    // Never create a duplicate comment when a concurrent intake or earlier reconciliation reserved it.
+    if (!await deps.store.reserveComment(run)) {
+      return;
+    }
+    try {
+      await request(`${issuePath}/comment`, 'POST', comment);
+    } catch (error) {
+      if (error instanceof JiraConnectionUnavailable || (error instanceof JiraHttpError && error.status === 429)) {
+        await deps.store.releaseComment(run);
+      }
+      throw error;
+    }
+  }
+
+  async function correctJiraStatus(
+    project: ManagedJiraProject,
+    config: JiraReconciliationConfig,
+    input: {
+      jiraKey: string;
+      run: number;
+      workflowId: string | null;
+      executionId: string | null;
+      toStatus: CanonicalJiraStatus;
+      targetStep: Step | null;
+    },
+  ): Promise<void> {
+    const request = jiraRequest(project, config);
+    const issuePath = `/rest/api/3/issue/${encodeURIComponent(input.jiraKey)}`;
+    const live = await request<JiraSearchIssue | null>(
+      `${issuePath}?fields=status,${config.stepField}`,
+      'GET',
+      undefined,
+      true,
+    );
+    if (!live) return;
+
+    const currentStatus = live.fields?.status?.name ?? '';
+    if (currentStatus.trim().toLowerCase() !== input.toStatus.toLowerCase()) {
+      const { transitions } = await request<{ transitions: { id: string; to: { name: string } }[] }>(`${issuePath}/transitions`);
+      const target = transitions.find(({ to }) => to.name.trim().toLowerCase() === input.toStatus.toLowerCase());
+      if (target) {
+        await request(`${issuePath}/transitions`, 'POST', { transition: { id: target.id } });
+      }
+    }
+
+    if (input.targetStep && live.fields?.[config.stepField] !== input.targetStep) {
+      await request(issuePath, 'PUT', { fields: { [config.stepField]: input.targetStep } });
+    }
+
+    if (input.workflowId && input.executionId) {
+      await upsertReconciliationComment(
+        request,
+        {
+          jiraKey: input.jiraKey,
+          run: input.run,
+          workflowId: input.workflowId,
+          executionId: input.executionId,
+        },
+        input.toStatus,
+        input.targetStep,
+        config,
+      );
+    }
+  }
+
+  return {
+    async reconcileJiraWithTemporal(input: JiraReconciliationInput = {}): Promise<JiraReconciliationResult> {
+      const summary = emptySummary();
+      const trigger = input.trigger ?? 'scheduled-15m';
+      if (!deps.config) {
+        return {
+          reconciliationId: null,
+          status: 'skipped',
+          reason: 'Jira reconciliation is not configured in this environment',
+          summary,
+        };
+      }
+      const config = deps.config;
+      const reconciliationId = await deps.store.startRun({
+        scheduleId: input.scheduleId ?? null,
+        workflowId: input.workflowId ?? null,
+        trigger,
+      });
+
+      try {
+        const projects = await deps.store.listManagedProjects();
+        summary.projectsChecked = projects.length;
+
+        for (const project of projects) {
+          const issues = await searchProjectIssues(project, config);
+          summary.issuesChecked += issues.length;
+
+          for (const issue of issues) {
+            const runNumber = typeof issue.run === 'number' && Number.isInteger(issue.run) && issue.run >= 1
+              ? issue.run
+              : null;
+            let temporalState: TemporalRunState | null = null;
+            let dbState: {
+              admittedExecutionId: string | null;
+              cancelledInDb: boolean;
+              rejectedInDb?: boolean;
+              killSwitchActive: boolean;
+              currentStep: Step | null;
+              openRecoveryCheckpointKind: TemporalRunState['openRecoveryCheckpointKind'];
+              awaitingHuman: boolean;
+              closedMerged: boolean;
+              intakeOnly: boolean;
+              lastKnownDescriptionSha256: string | null;
+            } = {
+              admittedExecutionId: null,
+              cancelledInDb: false,
+              rejectedInDb: false,
+              killSwitchActive: false,
+              currentStep: null,
+              openRecoveryCheckpointKind: null,
+              awaitingHuman: false,
+              closedMerged: false,
+              intakeOnly: false,
+              lastKnownDescriptionSha256: null,
+            };
+
+            if (runNumber !== null) {
+              dbState = await deps.store.readRunDbState(issue.jiraKey, runNumber);
+              const desc = await describeWorkflowForRun(issue.jiraKey, runNumber);
+              if (desc) {
+                temporalState = {
+                  exists: true,
+                  workflowId: desc.workflowId,
+                  executionId: desc.executionId,
+                  workflowStatus: desc.status,
+                  currentStep: dbState.currentStep,
+                  cancelledInDb: dbState.cancelledInDb,
+                  admittedInDb: Boolean(dbState.admittedExecutionId),
+                  rejectedInDb: Boolean(dbState.rejectedInDb),
+                  openRecoveryCheckpointKind: dbState.openRecoveryCheckpointKind,
+                  awaitingHuman: dbState.awaitingHuman,
+                  closedMerged: dbState.closedMerged,
+                  intakeOnly: dbState.intakeOnly,
+                };
+              }
+            }
+
+            const planned = planIssueReconciliation({
+              projectReady: project.ready,
+              issue,
+              temporalState,
+              cancelledInDb: dbState.cancelledInDb,
+              killSwitchActive: dbState.killSwitchActive,
+              admittedExecutionId: dbState.admittedExecutionId,
+              lastKnownDescriptionSha256: dbState.lastKnownDescriptionSha256,
+            });
+
+            if (planned.action === 'intake-started') {
+              const workflowId = `jira-lead/${planned.jiraKey}/${planned.run}`;
+              await deps.store.registerLeadDispatch({ jiraKey: planned.jiraKey, run: planned.run, workflowId });
+              try {
+                await deps.temporal.workflow.signalWithStart('jiraLead', {
+                  args: config.supervisor || config.evidenceBaseUrl
+                    ? [{ jiraKey: planned.jiraKey, run: planned.run }, config.supervisor, config.evidenceBaseUrl]
+                    : [{ jiraKey: planned.jiraKey, run: planned.run }],
+                  taskQueue,
+                  workflowId,
+                  workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
+                  signal: jiraDeliverySignal,
+                });
+              } catch (error) {
+                if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+              }
+              summary.intakeStarted += 1;
+              await deps.store.recordAction(reconciliationId, {
+                projectKey: project.projectKey,
+                jiraKey: planned.jiraKey,
+                run: planned.run,
+                action: 'intake-started',
+                detail: { workflowId },
+              });
+            } else if (planned.action === 'status-corrected') {
+              await correctJiraStatus(project, config, planned);
+              summary.statusCorrected += 1;
+              await deps.store.recordAction(reconciliationId, {
+                projectKey: project.projectKey,
+                jiraKey: planned.jiraKey,
+                run: planned.run,
+                action: 'status-corrected',
+                detail: {
+                  fromStatus: planned.fromStatus,
+                  toStatus: planned.toStatus,
+                  targetStep: planned.targetStep,
+                  workflowId: planned.workflowId,
+                },
+              });
+            } else if (planned.action === 'jira-cancel-synced') {
+              const executionId = temporalState?.executionId ?? '';
+              if (executionId) {
+                await deps.store.recordCancellation({
+                  jiraKey: planned.jiraKey,
+                  run: planned.run,
+                  workflowId: planned.workflowId,
+                  executionId,
+                  actor: 'jira-reconciler',
+                  reason: planned.reason,
+                });
+              }
+              try {
+                await deps.temporal.workflow.getHandle(planned.workflowId).cancel();
+              } catch (error) {
+                if (!isWorkflowNotFound(error)) throw error;
+              }
+              summary.cancellationsSynced += 1;
+              await deps.store.recordAction(reconciliationId, {
+                projectKey: project.projectKey,
+                jiraKey: planned.jiraKey,
+                run: planned.run,
+                action: 'jira-cancel-synced',
+                detail: { workflowId: planned.workflowId, reason: planned.reason },
+              });
+            } else if (planned.action === 'description-edit-synced') {
+              const eventId = `reconcile-desc:${planned.jiraKey}:${planned.run}:${reconciliationId}:${planned.descriptionSha256.slice(0, 12)}`;
+              await deps.temporal.workflow.getHandle(planned.workflowId).signal(jiraEditSignalName, {
+                kind: 'description-changed',
+                eventId,
+                description: planned.description,
+                descriptionSha256: planned.descriptionSha256,
+                actor: 'jira-reconciler',
+                occurredAt: new Date().toISOString(),
+              });
+              await deps.store.recordDescriptionEditSignaled({
+                jiraKey: planned.jiraKey,
+                run: planned.run,
+                eventId,
+                descriptionSha256: planned.descriptionSha256,
+                actor: 'jira-reconciler',
+              });
+              summary.editsReconciled += 1;
+              await deps.store.recordAction(reconciliationId, {
+                projectKey: project.projectKey,
+                jiraKey: planned.jiraKey,
+                run: planned.run,
+                action: 'description-edit-synced',
+                detail: {
+                  workflowId: planned.workflowId,
+                  eventId: planned.eventId,
+                  descriptionSha256: planned.descriptionSha256,
+                },
+              });
+            } else if (planned.action === 'already-in-sync') {
+              summary.alreadyInSync += 1;
+            } else {
+              summary.skipped += 1;
+              await deps.store.recordAction(reconciliationId, {
+                projectKey: project.projectKey,
+                jiraKey: issue.jiraKey,
+                run: runNumber,
+                action: planned.action,
+                detail: { reason: planned.reason },
+              });
+            }
+          }
+        }
+
+        await deps.store.finishRun(reconciliationId, 'succeeded', summary);
+        return { reconciliationId, status: 'succeeded', summary };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await deps.store.finishRun(reconciliationId, 'failed', summary, message);
+        classifyJiraError(error);
+      }
+    },
+  };
+}

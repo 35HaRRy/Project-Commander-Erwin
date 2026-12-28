@@ -30,7 +30,10 @@ async function main() {
     assert.ok(postMergeProbes.filter(({ type }) => type === 'closeMergedRun').length <= 1);
     assert.ok(postMergeProbes.filter(({ type }) => type === 'completePostMerge').length <= 1);
     assert.ok(postMergeProbes.every(({ attempt }) => attempt === 1));
-    const stepActivities = activities.filter(({ type }) => !['completePostMerge', 'closeMergedRun'].includes(type));
+    const versionProbes = activities.filter(({ type }) => type === 'recordRunWorkflowVersion');
+    assert.ok(versionProbes.length <= 1);
+    assert.ok(versionProbes.every(({ attempt }) => attempt === 1));
+    const stepActivities = activities.filter(({ type }) => !['completePostMerge', 'closeMergedRun', 'recordRunWorkflowVersion'].includes(type));
     const attempts = stepActivities.map(({ attempt }) => attempt);
     const implementIndex = steps.indexOf('implement');
     const pinOffset = attempts.length === steps.length * 3 + 2 ? 1 : 0;

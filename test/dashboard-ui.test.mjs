@@ -621,3 +621,325 @@ test('run reports and role scorecards fixtures support project filtering, scorec
   assert.equal(projected.stepUsage.length, 1);
   assert.equal(projected.stepUsage[0].tokensMeasured, false);
 });
+
+test('project health verdict and delivery outcome filtering/sorting helpers match AI Studio semantics', async () => {
+  const {
+    computeHealthVerdict,
+    computeHealthRunsSubTabCounts,
+    filterDeliveryOutcomes,
+    fixtureProjectHealth,
+    sortDeliveryOutcomes,
+  } = await import('../dist/dashboard-health-contract.js');
+
+  const allHealth = fixtureProjectHealth('health');
+  assert.equal(computeHealthVerdict(allHealth).tone, 'danger');
+  assert.equal(computeHealthVerdict(allHealth).label, 'Attention required');
+  assert.match(computeHealthVerdict(allHealth).headline, /2 urgent items need review/);
+
+  const betaHealth = fixtureProjectHealth('health', 'BETA');
+  assert.equal(computeHealthVerdict(betaHealth).tone, 'danger');
+  assert.match(computeHealthVerdict(betaHealth).headline, /1 overdue human decision/);
+
+  const alphaHealth = fixtureProjectHealth('health', 'ALPHA');
+  assert.equal(computeHealthVerdict(alphaHealth).tone, 'warning');
+  assert.equal(computeHealthVerdict(alphaHealth).label, 'Watch closely');
+  assert.match(computeHealthVerdict(alphaHealth).headline, /1 stalled workflow detected/);
+
+  const emptyHealth = fixtureProjectHealth('empty');
+  assert.equal(computeHealthVerdict(emptyHealth).tone, 'success');
+  assert.equal(computeHealthVerdict(emptyHealth).label, 'All clear');
+  assert.equal(computeHealthVerdict(emptyHealth).headline, 'Delivery flow is healthy');
+
+  const counts = computeHealthRunsSubTabCounts(allHealth.deliveryOutcomes);
+  assert.deepEqual(counts, { all: 7, wip: 4, attention: 4, completed: 3 });
+
+  const blockedOnly = filterDeliveryOutcomes(allHealth.deliveryOutcomes, {
+    subTab: 'all',
+    statusFilter: 'Blocked',
+    query: '',
+  });
+  assert.deepEqual(blockedOnly.map((row) => row.jiraKey), ['BETA-40']);
+
+  const searchedPr = filterDeliveryOutcomes(allHealth.deliveryOutcomes, {
+    subTab: 'all',
+    statusFilter: 'ALL',
+    query: '#73',
+  });
+  assert.deepEqual(searchedPr.map((row) => row.jiraKey), ['BETA-42']);
+
+  const byKey = sortDeliveryOutcomes(allHealth.deliveryOutcomes, 'jiraKey');
+  assert.equal(byKey[0].jiraKey, 'ALPHA-101');
+  assert.equal(byKey.at(-1).jiraKey, 'BETA-42');
+
+  const byEscalations = sortDeliveryOutcomes(allHealth.deliveryOutcomes, 'escalations');
+  assert.equal(byEscalations[0].escalationCount, 1);
+  assert.equal(byEscalations.at(-1).escalationCount, 0);
+
+  const reopenedRows = [
+    { ...allHealth.deliveryOutcomes[0], jiraKey: 'ALPHA-50', run: 1, status: 'Failed', outcome: 'failed' },
+    { ...allHealth.deliveryOutcomes[0], jiraKey: 'ALPHA-50', run: 2, status: 'Done', outcome: 'merged' },
+  ];
+  assert.deepEqual(
+    filterDeliveryOutcomes(reopenedRows, {
+      subTab: 'all',
+      statusFilter: 'Failed',
+      query: '',
+      latestRunOnly: true,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    filterDeliveryOutcomes(reopenedRows, {
+      subTab: 'all',
+      statusFilter: 'Done',
+      query: '',
+      latestRunOnly: true,
+    }).map((row) => row.run),
+    [2],
+  );
+});
+
+test('budgets workspace geometry and sub-tab filtering helpers match AI Studio semantics', async () => {
+  const {
+    computeWeeklyQuotaBarGeometry,
+    filterBlockedReservationsByWaitKind,
+    filterBudgetAccountsByScopeTab,
+    filterPendingDecisionsByKind,
+    fixtureBudgetsQuotas,
+  } = await import('../dist/dashboard-budgets-contract.js');
+
+  const all = fixtureBudgetsQuotas('budgets');
+  const claude = all.providerQuotas.find((p) => p.provider === 'claude-code');
+  const codex = all.providerQuotas.find((p) => p.provider === 'codex');
+
+  const claudeGeom = computeWeeklyQuotaBarGeometry(claude);
+  assert.equal(claudeGeom.usedPct, 62);
+  assert.equal(claudeGeom.pacePct, 52);
+  assert.equal(claudeGeom.agentCapPct, 80);
+  assert.equal(claudeGeom.reservePct, 20);
+  assert.equal(claudeGeom.isPastPace, true);
+
+  const codexGeom = computeWeeklyQuotaBarGeometry(codex);
+  assert.equal(Math.round(codexGeom.usedPct), 43);
+  assert.equal(codexGeom.pacePct, 52);
+  assert.equal(codexGeom.agentCapPct, 80);
+  assert.equal(codexGeom.reservePct, 20);
+  assert.equal(codexGeom.isPastPace, false);
+
+  // Zero-limit and over-limit clamping
+  const zeroGeom = computeWeeklyQuotaBarGeometry({
+    ...claude,
+    weeklyLimitTokens: 0,
+    weeklyUsedTokens: 100,
+    allowedPaceTokens: 50,
+    agentWeeklyLimitTokens: 0,
+    interactiveReserveTokens: 0,
+  });
+  assert.equal(zeroGeom.usedPct, 0);
+  assert.equal(zeroGeom.pacePct, 0);
+  assert.equal(zeroGeom.reservePct, 0);
+
+  // Blocked reservations wait-kind filtering
+  assert.equal(filterBlockedReservationsByWaitKind(all.blockedReservations, 'all').length, 3);
+  assert.deepEqual(
+    filterBlockedReservationsByWaitKind(all.blockedReservations, 'human-approval').map((r) => r.jiraKey),
+    ['ALPHA-108', 'ALPHA-101'],
+  );
+  assert.deepEqual(
+    filterBlockedReservationsByWaitKind(all.blockedReservations, 'timed-wait').map((r) => r.jiraKey),
+    ['BETA-42'],
+  );
+
+  // Budget accounts scope-tab filtering
+  assert.equal(filterBudgetAccountsByScopeTab(all.budgetAccounts, 'all').length, 5);
+  assert.deepEqual(
+    filterBudgetAccountsByScopeTab(all.budgetAccounts, 'attention').map((a) => a.accountId),
+    ['project:ALPHA', 'task:ALPHA-108'],
+  );
+  assert.deepEqual(
+    filterBudgetAccountsByScopeTab(all.budgetAccounts, 'global').map((a) => a.accountId),
+    ['global:stage1'],
+  );
+  assert.deepEqual(
+    filterBudgetAccountsByScopeTab(all.budgetAccounts, 'project').map((a) => a.accountId),
+    ['project:ALPHA', 'project:BETA'],
+  );
+  assert.deepEqual(
+    filterBudgetAccountsByScopeTab(all.budgetAccounts, 'task').map((a) => a.accountId),
+    ['task:ALPHA-108', 'task:BETA-42'],
+  );
+
+  // Pending decisions kind filtering
+  assert.equal(filterPendingDecisionsByKind(all.pendingDecisions, 'all').length, 3);
+  assert.deepEqual(
+    filterPendingDecisionsByKind(all.pendingDecisions, 'pace-decision').map((d) => d.id),
+    ['pace-decision:claude-code'],
+  );
+  assert.deepEqual(
+    filterPendingDecisionsByKind(all.pendingDecisions, 'budget-approval').map((d) => d.id),
+    ['budget-approval:ALPHA-108:1'],
+  );
+  assert.deepEqual(
+    filterPendingDecisionsByKind(all.pendingDecisions, 'task-gate').map((d) => d.id),
+    ['task-gate:BETA-42:2:pr-approval'],
+  );
+});
+
+test('run reports AI Studio helpers compute lead-time split, scorecard swap pair, usage shares, and cross-project traces', async () => {
+  const {
+    computeRunTimeSplit,
+    computeUsageSharePercent,
+    fixtureRunReportsScorecards,
+    resolveCrossProjectTrace,
+    resolveScorecardSwapPair,
+  } = await import('../dist/dashboard-reports-contract.js');
+
+  const all = fixtureRunReportsScorecards('reports');
+  const costly = all.runs.find((run) => run.runKey === 'BETA-42#2');
+  assert.ok(costly);
+
+  // Lead-time split (4.5M agent, 12.6M human out of 24.6M lead time => 7.5M = 2h 5m other)
+  const split = computeRunTimeSplit(costly);
+  assert.equal(split.agentPct, 18.3);
+  assert.equal(split.humanPct, 51.2);
+  assert.equal(split.otherPct, 30.5);
+  assert.equal(split.otherMs, 7_500_000);
+  assert.equal(split.otherLabel, '2h 5m');
+
+  // Fallback to durationMs when leadTimeMs is null and safe zero handling
+  const fallbackSplit = computeRunTimeSplit({
+    leadTimeMs: null,
+    durationMs: 1000,
+    agentWorkingTimeMs: 400,
+    humanWaitingTimeMs: 800,
+  });
+  assert.equal(fallbackSplit.agentPct, 40);
+  assert.equal(fallbackSplit.humanPct, 60);
+  assert.equal(fallbackSplit.otherPct, 0);
+  assert.equal(fallbackSplit.otherMs, 0);
+
+  // Post-merge work can make durationMs exceed leadTimeMs; denominator uses the full measured span so human wait is not crushed
+  const postMergeSplit = computeRunTimeSplit({
+    leadTimeMs: 3_600_000,
+    durationMs: 4_800_000,
+    agentWorkingTimeMs: 3_000_000,
+    humanWaitingTimeMs: 1_800_000,
+  });
+  assert.equal(postMergeSplit.agentPct, 62.5);
+  assert.equal(postMergeSplit.humanPct, 37.5);
+  assert.equal(postMergeSplit.otherPct, 0);
+  assert.equal(postMergeSplit.otherMs, 0);
+
+  const zeroSplit = computeRunTimeSplit({
+    leadTimeMs: 0,
+    durationMs: 0,
+    agentWorkingTimeMs: 0,
+    humanWaitingTimeMs: 0,
+  });
+  assert.equal(zeroSplit.agentPct, 0);
+  assert.equal(zeroSplit.humanPct, 0);
+  assert.equal(zeroSplit.otherPct, 0);
+
+  // Scorecard swap pair resolution
+  const swap = resolveScorecardSwapPair(all.scorecard);
+  assert.equal(swap.primaryChange?.role, 'implementer');
+  assert.equal(swap.currentRow?.model, 'Opus');
+  assert.equal(swap.proposedRow?.model, 'Sonnet');
+  assert.equal(swap.stableRows.length, 2);
+  assert.equal(swap.costDeltaPercent, -59);
+  assert.equal(swap.ciDeltaPoints, 19);
+
+  // Live scorecards store catalog provider names (e.g. 'anthropic') while routing proposals carry harness agent names ('claude-code')
+  const liveScorecard = {
+    ...all.scorecard,
+    rows: all.scorecard.rows.map((row) => ({
+      ...row,
+      provider: row.provider === 'claude-code' ? 'anthropic' : row.provider,
+    })),
+    proposal: {
+      ...all.scorecard.proposal,
+      changes: all.scorecard.proposal.changes.map((change) => ({
+        ...change,
+        evidence: { current: null, proposed: null },
+      })),
+    },
+  };
+  const liveSwap = resolveScorecardSwapPair(liveScorecard);
+  assert.equal(liveSwap.currentRow?.model, 'Opus');
+  assert.equal(liveSwap.currentRow?.provider, 'anthropic');
+  assert.equal(liveSwap.proposedRow?.model, 'Sonnet');
+  assert.equal(liveSwap.costDeltaPercent, -59);
+  assert.equal(liveSwap.ciDeltaPoints, 19);
+
+  const emptySwap = resolveScorecardSwapPair(null);
+  assert.equal(emptySwap.currentRow, null);
+  assert.equal(emptySwap.proposedRow, null);
+  assert.deepEqual(emptySwap.stableRows, []);
+
+  // Usage share percentages
+  assert.equal(computeUsageSharePercent(10_300_000, 15_850_000), 65);
+  assert.equal(computeUsageSharePercent(100, 0), 0);
+  assert.equal(computeUsageSharePercent(200, 100), 100);
+
+  // Cross-project scorecard trace resolution
+  const alpha = fixtureRunReportsScorecards('reports', 'ALPHA');
+  const alphaImplementer = alpha.scorecard.rows.find((row) => row.role === 'implementer' && row.model === 'Opus');
+  const betaMatch = alphaImplementer.matchedRuns.find((item) => item.runKey === 'BETA-42#2');
+  assert.ok(betaMatch);
+  assert.deepEqual(resolveCrossProjectTrace('ALPHA', betaMatch), {
+    nextProject: '',
+    nextRunKey: 'BETA-42#2',
+    didResetFilter: true,
+  });
+
+  const alphaSonnet = alpha.scorecard.rows.find((row) => row.role === 'implementer' && row.model === 'Sonnet');
+  const alphaMatch = alphaSonnet.matchedRuns.find((item) => item.runKey === 'ALPHA-108#1');
+  assert.ok(alphaMatch);
+  assert.deepEqual(resolveCrossProjectTrace('ALPHA', alphaMatch), {
+    nextProject: 'ALPHA',
+    nextRunKey: 'ALPHA-108#1',
+    didResetFilter: false,
+  });
+});
+
+test('agents and subscriptions AI Studio workspace helpers parse views, summarize counts, and format account models', async () => {
+  const {
+    fixtureAgentsSettings,
+    formatAccountModelNames,
+    parseAgentsViewTab,
+    summarizeAgentsWorkspace,
+  } = await import('../dist/dashboard-agents-contract.js');
+
+  assert.equal(parseAgentsViewTab(null), 'subscriptions');
+  assert.equal(parseAgentsViewTab(''), 'subscriptions');
+  assert.equal(parseAgentsViewTab('unknown'), 'subscriptions');
+  assert.equal(parseAgentsViewTab('subscriptions'), 'subscriptions');
+  assert.equal(parseAgentsViewTab('roles'), 'roles');
+  assert.equal(parseAgentsViewTab('history'), 'history');
+
+  const populated = fixtureAgentsSettings('settings');
+  assert.deepEqual(summarizeAgentsWorkspace(populated), {
+    availableCount: 2,
+    totalCount: 3,
+    overrideCount: 1,
+    pendingPrCount: 1,
+    totalPrCount: 2,
+  });
+
+  const empty = fixtureAgentsSettings('empty');
+  assert.deepEqual(summarizeAgentsWorkspace(empty), {
+    availableCount: 0,
+    totalCount: 0,
+    overrideCount: 0,
+    pendingPrCount: 0,
+    totalPrCount: 0,
+  });
+
+  assert.equal(formatAccountModelNames(populated.accounts[0]), 'Opus, Sonnet, Haiku');
+  assert.equal(formatAccountModelNames(populated.accounts[1]), 'gpt-5.1-codex');
+  assert.equal(formatAccountModelNames(populated.accounts[2]), '0 models');
+});
+
+
+
+

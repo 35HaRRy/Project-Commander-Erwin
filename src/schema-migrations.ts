@@ -32,6 +32,11 @@ const column = (table: string, name: string, dataType?: string) => `EXISTS (
   SELECT 1 FROM information_schema.columns
   WHERE table_schema = 'public' AND table_name = '${table}' AND column_name = '${name}'
   ${dataType ? `AND data_type = '${dataType}'` : ''})`;
+const constraint = (table: string, name: string) => `EXISTS (
+  SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass('public.${table}') AND conname = '${name}')`;
+const maintenanceWriterGrant = (table: string) => `EXISTS (
+  SELECT 1 FROM information_schema.role_table_grants
+  WHERE table_schema = 'public' AND table_name = '${table}' AND grantee = 'maintenance_writer' AND privilege_type = 'INSERT')`;
 const all = (...conditions: string[]) => conditions.join(' AND ');
 
 /**
@@ -43,6 +48,9 @@ const all = (...conditions: string[]) => conditions.join(' AND ');
  *
  * 014 is deliberately absent: it is safe to re-run, and earlier volumes may hold an older
  * version of it whose data fixes were applied by hand, so it runs once on every legacy volume.
+ *
+ * 031, 036 and 037 grant access to the maintenance roles only if 010 has already created them.
+ * They are safe to re-run, so a volume without those grants runs them again after 010.
  */
 export const legacyMigrationMarkers: Readonly<Record<string, string>> = {
   '001-events.sql': relation('lead_events'),
@@ -79,6 +87,12 @@ export const legacyMigrationMarkers: Readonly<Record<string, string>> = {
     relation('serialized_merge_lanes'), relation('serialized_merge_runs'), index('serialized_merge_lane_waiting_order'),
   ),
   '024-post-merge.sql': all(relation('post_merge_runs'), relation('human_decision_requests')),
+  '025-run-recovery-jira-edits.sql': all(
+    relation('run_recovery_checkpoints'), relation('run_recovery_commands'),
+    relation('run_recovery_events'), relation('jira_task_reopens'),
+    column('step_budget_reservations', 'attempt'), column('subagent_execution_runs', 'generation'),
+    constraint('subagent_child_runs', 'subagent_child_runs_jira_key_run_generation_fkey'),
+  ),
   '026-shared-budgets.sql': all(
     column('budget_accounts', 'initial_ceiling_micros'),
     relation('budget_monthly_resets'), relation('budget_period_usage_snapshots'),
@@ -95,6 +109,7 @@ export const legacyMigrationMarkers: Readonly<Record<string, string>> = {
   ),
   '031-memory-consolidation.sql': all(
     relation('memory_consolidation_runs'), relation('memory_entries'), relation('run_memory_context_pins'),
+    maintenanceWriterGrant('memory_consolidation_runs'),
   ),
   '032-deployments.sql': all(relation('deployment_runs'), index('deployment_runs_interventions_idx')),
   '033-incident-triage.sql': all(relation('incident_triage_runs'), index('incident_triage_runs_project_fingerprint_idx')),
@@ -102,6 +117,11 @@ export const legacyMigrationMarkers: Readonly<Record<string, string>> = {
   '035-task-pr-reports.sql': all(relation('skill_invocation_events'), index('skill_invocation_events_project_skill_idx')),
   '036-role-scorecards.sql': all(
     relation('stage1_decision_comparisons'), relation('role_scorecards'), relation('routing_update_proposals'),
+    maintenanceWriterGrant('role_scorecards'),
+  ),
+  '037-jira-reconciliation.sql': all(
+    relation('jira_reconciliation_runs'), relation('jira_reconciliation_actions'), relation('run_workflow_versions'),
+    maintenanceWriterGrant('jira_reconciliation_runs'),
   ),
 };
 

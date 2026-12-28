@@ -6,6 +6,15 @@ export type DashboardAssignmentSource = 'default' | 'global' | 'project';
 export type DashboardConnectionState = 'available' | 'unavailable' | 'disconnected';
 export type DashboardBillingChoice = 'subscription' | 'paid-api';
 export type DashboardChangeStatus = 'pending-approval' | 'active' | 'superseded' | 'rejected';
+export type DashboardAgentsViewTab = 'subscriptions' | 'roles' | 'history';
+
+export interface DashboardAgentsWorkspaceSummary {
+  availableCount: number;
+  totalCount: number;
+  overrideCount: number;
+  pendingPrCount: number;
+  totalPrCount: number;
+}
 
 export const DASHBOARD_ASSIGNMENT_ROLES: readonly DashboardAssignmentRole[] = ['planner', 'implementer', 'reviewer'];
 export const DASHBOARD_AGENT_PROVIDERS: readonly DashboardAgentProvider[] = ['claude-code', 'codex'];
@@ -282,6 +291,34 @@ export function validateRoutingPullRequestInput(input: {
     return 'Provide a valid GitHub pull request URL (https://github.com/<owner>/<repo>/pull/<number>).';
   }
   return null;
+}
+
+export function parseAgentsViewTab(raw: string | null | undefined): DashboardAgentsViewTab {
+  if (raw === 'roles' || raw === 'history') return raw;
+  return 'subscriptions';
+}
+
+export function summarizeAgentsWorkspace(
+  snapshot: Pick<DashboardAgentsSettingsSnapshot, 'accounts' | 'effective' | 'changes'>,
+): DashboardAgentsWorkspaceSummary {
+  const availableCount = snapshot.accounts.filter((account) => account.connectionState === 'available').length;
+  const overrideCount = DASHBOARD_ASSIGNMENT_ROLES.filter(
+    (role) => snapshot.effective.assignments[role].source === 'project',
+  ).length;
+  const pendingPrCount = snapshot.changes.filter((change) => change.status === 'pending-approval').length;
+  return {
+    availableCount,
+    totalCount: snapshot.accounts.length,
+    overrideCount,
+    pendingPrCount,
+    totalPrCount: snapshot.changes.length,
+  };
+}
+
+export function formatAccountModelNames(account: Pick<DashboardSubscriptionAccount, 'capabilities'>): string {
+  const models = account.capabilities.acp?.availableModels ?? [];
+  if (!models.length) return '0 models';
+  return models.map((model) => model.name || model.value).join(', ');
 }
 
 const fixtureCatalog: DashboardDecisionOption[] = [

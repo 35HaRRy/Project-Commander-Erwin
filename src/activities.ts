@@ -13,6 +13,7 @@ import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment
 import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
+import { descriptionSha256 } from './jira-reconciliation';
 import { createPrApprovalActivities } from './pr-approval-activities';
 import { createRetroMemoryActivities } from './retro-memory-activities';
 import { createMemoryConsolidationActivities } from './memory-consolidation-activities';
@@ -35,6 +36,7 @@ import { createTestWriterActivities, type TestWriterActivityConfig } from './tes
 import { AgentAssignmentValidationError, pinRunAgentAssignments } from './agent-assignment-store';
 import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 import { createSubagentExecutionActivities } from './subagent-execution-activities';
+import { createRunRecoveryActivities } from './run-recovery-activities';
 import { pgSubagentExecutionStore } from './subagent-execution-store';
 import {
   createAgentTaskProposalNotifier,
@@ -150,6 +152,29 @@ export function createActivities(
       await recordStart(pool, run, 1, 'intake', false);
       await recordOutcome(pool, run, 1, 'succeeded', detail, false);
     },
+    async recordRunWorkflowVersion(run: RunIdentity, workflowVersion: string, patchId: string, initialDescription?: string) {
+      const initialSha = descriptionSha256(initialDescription ?? '');
+      try {
+        await pool.query(
+          `INSERT INTO run_workflow_versions (
+             jira_key, run, workflow_id, execution_id, workflow_version, patch_id, build_id, initial_description_sha256
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           ON CONFLICT (jira_key, run, execution_id) DO UPDATE SET
+             workflow_id = EXCLUDED.workflow_id,
+             workflow_version = EXCLUDED.workflow_version,
+             patch_id = EXCLUDED.patch_id,
+             build_id = COALESCE(EXCLUDED.build_id, run_workflow_versions.build_id),
+             initial_description_sha256 = COALESCE(EXCLUDED.initial_description_sha256, run_workflow_versions.initial_description_sha256),
+             recorded_at = NOW()`,
+          [run.jiraKey, run.run, run.workflowId, run.executionId, workflowVersion, patchId, process.env.WORKER_BUILD_ID?.trim() || null, initialSha],
+        );
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code === '42P01' || code === '42703') return;
+        throw error;
+      }
+    },
     async cleanupCancelledRun(
       run: RunIdentity,
       index: number,
@@ -159,21 +184,24 @@ export function createActivities(
     ) {
       const record = await cancellationStore.completeCancellation(run);
       const mergeQueueCancellation = await mergeQueueActivities.cancelNativeMergeQueue(run);
-      const cancelledSubagentExecution = await subagentExecutionStore.cancelRun(
-        run,
-        `Run cancelled by ${record.actor} during ${step}; incomplete subagent children did not finish`,
-      );
+      const existingSubagentExecution = await subagentExecutionStore.readRun(run);
+      const cancelledSubagentExecution = existingSubagentExecution?.status === 'running'
+        ? await subagentExecutionStore.cancelRun(
+            run,
+            `Run cancelled by ${record.actor} during ${step}; incomplete subagent children did not finish`,
+          )
+        : null;
       const childActualCostMicros = cancelledSubagentExecution?.children
         .reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0) ?? 0;
-      const { rows: openReservations } = await pool.query<{ step_number: number; step: Step }>(
-        `SELECT step_number, step FROM step_budget_reservations
-         WHERE jira_key = $1 AND run = $2 AND status = 'reserved' ORDER BY step_number`,
+      const { rows: openReservations } = await pool.query<{ step_number: number; attempt: number; step: Step }>(
+        `SELECT step_number, attempt, step FROM step_budget_reservations
+         WHERE jira_key = $1 AND run = $2 AND status = 'reserved' ORDER BY step_number, attempt`,
         [run.jiraKey, run.run],
       );
       for (const reservation of openReservations) {
         const simulatedCostMicros = costForStep(budget, reservation.step, 'actual', scenario, 'failed');
         await budgetStore.settleStep({
-          run, stepNumber: reservation.step_number, step: reservation.step,
+          run, stepNumber: reservation.step_number, attempt: reservation.attempt, step: reservation.step,
           actualCostMicros: reservation.step === 'implement'
             ? Math.max(simulatedCostMicros, childActualCostMicros)
             : simulatedCostMicros,
@@ -223,6 +251,7 @@ export function createActivities(
       planFixture: SimulatedPlanInput | undefined,
       clarity: { assessment: ReadinessAssessment; decision?: DecisionOutcome },
       requiredFiles?: string[],
+      forceReplan = false,
     ) {
       await recordStart(pool, run, index, 'plan');
       const activity = currentActivityContext();
@@ -263,7 +292,7 @@ export function createActivities(
           plannerInstructions: [...baseStandards.plannerInstructions, ...memoryInstructions],
         }
         : baseStandards;
-      const stored = await planStore.readPlan(run);
+      const stored = forceReplan ? null : await planStore.readPlan(run);
       if (stored) {
         if (stored.plannerMode === 'acp' && plannerConfig.cwd) {
           await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, stored.plan, cancellationSignal);
@@ -323,7 +352,7 @@ export function createActivities(
           action: resolution.action,
           answer: resolution.answer,
         },
-      });
+      }, forceReplan ? { overwrite: true } : undefined);
       if (plannerMode === 'acp' && plannerConfig.cwd && record.planSha256 !== taskPlanSha256(plan)) {
         await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, record.plan, cancellationSignal);
       }
@@ -339,6 +368,7 @@ export function createActivities(
       task: SimulatedTaskInput | undefined,
       produced: ProducedTaskPlan,
       dependencyApproval?: DecisionOutcome,
+      forceReimplement = false,
     ): Promise<NativeImplementationResult | { status: 'unavailable' }> {
       const command = implementationConfig.command;
       const repositoryPath = implementationConfig.repositoryPath;
@@ -355,7 +385,24 @@ export function createActivities(
         throw ApplicationFailure.nonRetryable(detail, 'ImplementerAssignmentInvalid');
       }
       await recordStart(pool, run, index, 'implement', false);
-      const existing = await implementationStore.read(run);
+      const stored = await implementationStore.read(run);
+      const existing = !forceReimplement && stored && stored.planSha256 === produced.record.planSha256
+        ? stored
+        : null;
+      const resetWorkspace = Boolean(stored && !existing) || forceReimplement;
+      if (stored && !existing) {
+        await implementationStore.save(run, {
+          status: 'in-progress',
+          planSha256: produced.record.planSha256,
+          baseRef: null,
+          branch: null,
+          detail: 'Reset native implementation state for replanned Task plan',
+          checkpoints: {},
+          dependency: {},
+          modelUsage: {},
+          pullRequest: null,
+        });
+      }
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('Claude Code implementation'), 1_000);
       heartbeats.unref();
@@ -364,6 +411,7 @@ export function createActivities(
           run,
           task,
           plan: produced.record,
+          resetWorkspace,
           acp: {
             command: pinnedImplementer.command,
             args: pinnedImplementer.args,
@@ -488,10 +536,10 @@ export function createActivities(
       const detail = `Claude Code plan stored (${produced.record.planSha256.slice(0, 12)}); execution mode reassessed to ${produced.reassessment.mode}.${approvalText}`;
       await recordOutcome(pool, run, index, approval?.action === 'reject' ? 'rejected' : 'succeeded', detail);
     },
-    async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget) {
+    async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget, attempt?: number) {
       const configuredStep = budget?.steps?.find((item) => item.step === step);
       return runBudgetActivity(() => budgetStore.reserveStep({
-        run, stepNumber: index, step, budget,
+        run, stepNumber: index, attempt, step, budget,
         estimatedCostMicros: costForStep(budget, step, 'estimate'),
         reservedCostMicros: reservationCostForStep(budget, step),
         billingMode: configuredStep?.billingMode ?? budget?.billingMode,
@@ -502,10 +550,11 @@ export function createActivities(
       run: RunIdentity, index: number, step: Step, budget: SimulationBudget | undefined,
       scenario: NonNullable<Simulation['scenario']>, terminalOutcome: 'succeeded' | 'failed',
       minimumActualCostMicros?: number,
+      attempt?: number,
     ) {
       const simulatedCostMicros = costForStep(budget, step, 'actual', scenario, terminalOutcome);
       return runBudgetActivity(() => budgetStore.settleStep({
-        run, stepNumber: index, step, terminalOutcome,
+        run, stepNumber: index, attempt, step, terminalOutcome,
         actualCostMicros: Math.max(simulatedCostMicros, minimumActualCostMicros ?? 0),
       }));
     },
@@ -668,5 +717,6 @@ export function createActivities(
     ...createRetroMemoryActivities(pool),
     consolidateMemoryOnTaskClose: memoryConsolidationActivities.consolidateMemoryOnTaskClose,
     pinRunMemoryContext: memoryConsolidationActivities.pinRunMemoryContext,
+    ...createRunRecoveryActivities(pool),
   };
 }

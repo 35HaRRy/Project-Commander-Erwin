@@ -158,6 +158,7 @@ export function pgImplementationStore(pool: Pool): ImplementationStore {
          VALUES ($1,$2,$3,$4,'native',$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb)
          ON CONFLICT (jira_key, run) DO UPDATE SET
            status = EXCLUDED.status,
+           plan_sha256 = EXCLUDED.plan_sha256,
            base_ref = EXCLUDED.base_ref,
            branch = EXCLUDED.branch,
            detail = EXCLUDED.detail,

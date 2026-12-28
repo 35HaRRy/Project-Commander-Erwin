@@ -109,11 +109,16 @@ test('a fresh volume applies every migration once and repeated runs change nothi
   ]);
 });
 
-const overlayOnly = ['013-project-lifecycle.sql', '016-task-scheduling.sql', '018-acceptance-tests.sql'];
+const without = (...names) => migrationFiles.filter((name) => !names.includes(name));
+/** Safe to re-run. They skip the maintenance role grants when 010 has not created the roles yet. */
+const grantsMaintenanceRoles = ['031-memory-consolidation.sql', '036-role-scorecards.sql', '037-jira-reconciliation.sql'];
 for (const [label, initFiles] of [
   ['only earlier migrations', migrationFiles.filter((name) => name < '010')],
-  ['every migration the previous Compose file mounted', migrationFiles],
-  ['no migrations from the overlay files', migrationFiles.filter((name) => !overlayOnly.includes(name))],
+  ['every migration the previous Compose files mounted', migrationFiles],
+  ['only the migrations the previous default Compose file mounted',
+    without('010-maintenance-backup-retention.sql', '018-acceptance-tests.sql')],
+  ['no overlay, run recovery or Jira reconciliation migrations', without('013-project-lifecycle.sql',
+    '016-task-scheduling.sql', '018-acceptance-tests.sql', '025-run-recovery-jira-edits.sql', '037-jira-reconciliation.sql')],
   // The maintenance worker applied 010 to existing volumes at startup, including ones that never got 005.
   ['the maintenance migration but not the duration migration',
     migrationFiles.filter((name) => name < '011' && name !== '005-lead-event-duration.sql')],
@@ -125,8 +130,9 @@ for (const [label, initFiles] of [
 
     const result = migrate(url);
     assertSucceeded(result);
-    const pending = migrationFiles.filter((name) => !initFiles.includes(name) || name === rerunOnLegacy);
-    const recordedAsApplied = initFiles.filter((name) => name !== rerunOnLegacy);
+    const rerun = [rerunOnLegacy, ...(initFiles.includes('010-maintenance-backup-retention.sql') ? [] : grantsMaintenanceRoles)];
+    const pending = migrationFiles.filter((name) => !initFiles.includes(name) || rerun.includes(name));
+    const recordedAsApplied = initFiles.filter((name) => !rerun.includes(name));
     assert.match(result.stdout, summary(pending.length, recordedAsApplied.length));
     for (const name of pending) assert.match(result.stdout, applying(name));
     for (const name of recordedAsApplied) assert.doesNotMatch(result.stdout, applying(name));
@@ -137,6 +143,10 @@ for (const [label, initFiles] of [
     assert.deepEqual(await query(url, `SELECT data_type FROM information_schema.columns
       WHERE table_schema = 'public' AND table_name = 'lead_events' AND column_name = 'duration_ms'`), [{ data_type: 'bigint' }]);
     assert.deepEqual(await queryAs(url, 'event_reader', 'SELECT jira_key FROM lead_events_with_archive'), [{ jira_key: 'LEGACY-1' }]);
+    assert.deepEqual(await query(url, `SELECT name FROM unnest(ARRAY[
+        'memory_consolidation_runs', 'role_scorecards', 'jira_reconciliation_runs', 'run_workflow_versions']) AS name
+      WHERE NOT has_table_privilege('maintenance_writer', 'public.' || name, 'SELECT')
+        OR NOT has_table_privilege('maintenance_writer', 'public.' || name, 'INSERT')`), []);
 
     const again = migrate(url);
     assertSucceeded(again);

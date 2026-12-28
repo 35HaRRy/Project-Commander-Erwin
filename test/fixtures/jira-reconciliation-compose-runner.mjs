@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Client, Connection } from '@temporalio/client';
-import { NativeConnection, Worker } from '@temporalio/worker';
+import { NativeConnection, Worker, bundleWorkflowCode } from '@temporalio/worker';
 import { Pool } from 'pg';
 
 const mode = process.env.TEST_MODE;
@@ -286,6 +286,10 @@ async function runReconciliationTest() {
     });
 
     const store = pgJiraReconciliationStore(pool);
+    const managedProjects = await store.listManagedProjects();
+    const targetProjects = managedProjects.filter((p) => p.projectKey === projectKey);
+    assert.equal(targetProjects.length, 1, `Expected ${projectKey} in listManagedProjects`);
+
     const reconcileActivities = createJiraReconciliationActivities({
       config: {
         runField: RUN_FIELD,
@@ -293,7 +297,10 @@ async function runReconciliationTest() {
         temporalUi: 'http://127.0.0.1:8080',
         authorization: 'Basic dGVzdDp0b2tlbg==',
       },
-      store,
+      store: {
+        ...store,
+        listManagedProjects: async () => targetProjects,
+      },
       temporal,
     });
 
@@ -408,10 +415,21 @@ async function runWorkflowUpgradeTest() {
       notifySupervisor: async () => {},
     };
 
+    const v1Bundle = await bundleWorkflowCode({
+      workflowsPath: v1WorkflowsPath,
+      webpackConfigHook: (config) => ({
+        ...config,
+        resolve: {
+          ...config.resolve,
+          modules: ['/app/node_modules', ...(config.resolve?.modules ?? ['node_modules'])],
+        },
+      }),
+    });
+
     workerV1 = await Worker.create({
       connection: workerConnection,
       taskQueue: upgradeQueue,
-      workflowsPath: v1WorkflowsPath,
+      workflowBundle: v1Bundle,
       activities,
     });
     workerV1Run = workerV1.run();

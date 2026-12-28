@@ -354,3 +354,76 @@ test('registerRunRecoveryRoutes rejects unsigned Jira edits unless explicitly en
     await app.close();
   }
 });
+
+test('inMemorySubagentExecutionStore overwrites persisted schedule and children on replan', async () => {
+  const { inMemorySubagentExecutionStore } = await import('../dist/subagent-execution-store.js');
+  const { buildSubagentExecutionSchedule, subagentWorkflowId } = await import('../dist/subagent-execution.js');
+
+  const store = inMemorySubagentExecutionStore();
+  const run = { jiraKey: 'PILOT-35', run: 1, workflowId: 'lead/PILOT-35/1', executionId: '11111111-1111-4111-8111-111111111111' };
+  const initialSchedule = buildSubagentExecutionSchedule([
+    { id: 'sub-a', title: 'Old A', summary: 'Old A', files: ['src/a.ts'], module: 'a', dependsOn: [], needsSeparateContext: true },
+    { id: 'sub-b', title: 'Old B', summary: 'Old B', files: ['src/b.ts'], module: 'b', dependsOn: [], needsSeparateContext: true },
+  ], 200_000, false);
+
+  const first = await store.startRun(run, { mode: 'subagent-driven', reasons: ['initial'], schedule: initialSchedule });
+  assert.equal(first.children.length, 2);
+  await store.markChildStarted(run, 'sub-a', { workflowId: 'child-a', executionId: '22222222-2222-4222-8222-222222222222' }, 1);
+  await store.finishChildImplementation(run, 'sub-a', { status: 'implemented', actualCostMicros: 10_000, detail: 'old done' });
+
+  const revisedSchedule = buildSubagentExecutionSchedule([
+    { id: 'sub-c', title: 'New C', summary: 'New C', files: ['src/c.ts'], module: 'c', dependsOn: [], needsSeparateContext: true },
+  ], 200_000, false);
+
+  const unchanged = await store.startRun(run, { mode: 'subagent-driven', reasons: ['no-overwrite'], schedule: revisedSchedule });
+  assert.equal(unchanged.children.length, 2);
+
+  const overwritten = await store.startRun(
+    run,
+    { mode: 'subagent-driven', reasons: ['replanned'], schedule: revisedSchedule },
+    { overwrite: true },
+  );
+  assert.equal(overwritten.children.length, 1);
+  assert.equal(overwritten.children[0].subtaskId, 'sub-c');
+  assert.equal(overwritten.children[0].status, 'pending');
+  assert.equal(overwritten.children[0].actualCostMicros, null);
+  assert.equal(
+    subagentWorkflowId('lead/PILOT-35/1', { id: 'sub-c', ordinal: 1 }),
+    'lead/PILOT-35/1/subagent/1-sub-c',
+  );
+  assert.equal(
+    subagentWorkflowId('lead/PILOT-35/1', { id: 'sub-c', ordinal: 1 }, 1),
+    'lead/PILOT-35/1/subagent/1-sub-c/replan-1',
+  );
+});
+
+test('inMemoryImplementationStore replaces planSha256 and checkpoints on replan', async () => {
+  const { inMemoryImplementationStore } = await import('../dist/implementation-store.js');
+
+  const store = inMemoryImplementationStore();
+  const run = { jiraKey: 'PILOT-36', run: 1, workflowId: 'lead/PILOT-36/1', executionId: '33333333-3333-4333-8333-333333333333' };
+  const oldSha = 'a'.repeat(64);
+  const newSha = 'b'.repeat(64);
+
+  await store.save(run, {
+    status: 'succeeded',
+    planSha256: oldSha,
+    branch: 'erwin/old',
+    detail: 'old implementation',
+    pullRequest: { number: 1, url: 'https://example.test/pr/1', title: 'Old PR' },
+  });
+  const reset = await store.save(run, {
+    status: 'in-progress',
+    planSha256: newSha,
+    baseRef: null,
+    branch: null,
+    detail: 'Reset native implementation state for replanned Task plan',
+    checkpoints: {},
+    dependency: {},
+    modelUsage: {},
+    pullRequest: null,
+  });
+  assert.equal(reset.planSha256, newSha);
+  assert.equal(reset.branch, null);
+  assert.equal(reset.pullRequest, null);
+});

@@ -102,3 +102,24 @@ GRANT UPDATE (
     write_scope,
     created_at
 ) ON task_plans TO event_writer;
+
+ALTER TABLE step_budget_reservations
+    ADD COLUMN IF NOT EXISTS attempt integer NOT NULL DEFAULT 1 CHECK (attempt > 0);
+ALTER TABLE step_budget_reservations
+    DROP CONSTRAINT IF EXISTS step_budget_reservations_jira_key_run_step_number_key;
+ALTER TABLE step_budget_reservations
+    ADD CONSTRAINT step_budget_reservations_jira_key_run_step_number_attempt_key
+    UNIQUE (jira_key, run, step_number, attempt);
+
+GRANT UPDATE (plan_sha256) ON implementation_runs TO event_writer;
+
+GRANT DELETE ON subagent_child_runs TO event_writer;
+GRANT UPDATE (
+    workflow_id,
+    execution_id,
+    reasons,
+    parent_budget_micros,
+    total_estimated_cost_micros,
+    schedule,
+    created_at
+) ON subagent_execution_runs TO event_writer;

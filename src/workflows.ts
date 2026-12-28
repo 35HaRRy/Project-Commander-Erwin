@@ -484,9 +484,12 @@ async function reserveWithBudgetApproval(
   recordDecisionRequests = false,
   recoveryController?: RecoveryController,
   runRecoveryEnabled = false,
+  budgetAttempt?: number,
 ): Promise<{ reservedCostMicros: number; action?: 'restart-from-plan' | 'cancel' }> {
   for (;;) {
-    const reservation = await reserveStepBudget(identity, index, step, input.budget);
+    const reservation = budgetAttempt !== undefined
+      ? await reserveStepBudget(identity, index, step, input.budget, budgetAttempt)
+      : await reserveStepBudget(identity, index, step, input.budget);
     if (reservation.status === 'cancelled') {
       await condition(() => false);
       throw ApplicationFailure.nonRetryable('Run cancellation was requested before the budget reservation', 'RunCancellationRequested');
@@ -637,10 +640,13 @@ async function runOneSubagentChild(
   input: Simulation,
   identity: RunIdentity,
   item: SubagentScheduleItem,
+  replanGeneration?: number,
 ): Promise<{ status: 'succeeded' | 'failed'; detail: string }> {
   try {
     const result = await executeChild(subagentImplementation, {
-      workflowId: subagentWorkflowId(identity.workflowId, item),
+      workflowId: replanGeneration && replanGeneration > 0
+        ? subagentWorkflowId(identity.workflowId, item, replanGeneration)
+        : subagentWorkflowId(identity.workflowId, item),
       args: [{
         parent: identity,
         item,
@@ -667,10 +673,14 @@ async function runSubagentExecution(
   produced: ProducedTaskPlan,
   requiresReview: boolean,
   parentBudgetMicros: number,
+  overwrite = false,
+  replanGeneration?: number,
 ) {
-  const prepared = await prepareSubagentExecution(identity, index, produced, parentBudgetMicros, requiresReview);
+  const prepared = overwrite
+    ? await prepareSubagentExecution(identity, index, produced, parentBudgetMicros, requiresReview, true)
+    : await prepareSubagentExecution(identity, index, produced, parentBudgetMicros, requiresReview);
   for (const group of groupSubtasks(prepared.schedule)) {
-    const outcomes = await Promise.all(group.map((item) => runOneSubagentChild(input, identity, item)));
+    const outcomes = await Promise.all(group.map((item) => runOneSubagentChild(input, identity, item, replanGeneration)));
     const failure = outcomes.find((outcome) => outcome.status === 'failed');
     if (failure) return finishSubagentExecution(identity, index, failure.detail);
   }
@@ -685,6 +695,8 @@ interface PlanningState {
   approvedPlanSha256?: string;
   lastPlanApproval?: DecisionOutcome;
   forceReplan?: boolean;
+  forceReimplement?: boolean;
+  replanGeneration?: number;
   implementation?: {
     pullRequest: NativeImplementationResult['pullRequest'];
     branch?: string;
@@ -895,8 +907,18 @@ async function runBudgetedStep(
   deployEnabled: boolean,
   recoveryController?: RecoveryController,
   runRecoveryEnabled = false,
+  stepAttempt = 1,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
+  const budgetAttempt = runRecoveryEnabled && stepAttempt > 1 ? stepAttempt : undefined;
+  const settleCurrentStep = (
+    terminalOutcome: 'succeeded' | 'failed',
+    minimumActualCostMicros?: number,
+  ) => (budgetAttempt !== undefined
+    ? settleStepBudget(identity, index, step, input.budget, scenario, terminalOutcome, minimumActualCostMicros, budgetAttempt)
+    : minimumActualCostMicros !== undefined
+      ? settleStepBudget(identity, index, step, input.budget, scenario, terminalOutcome, minimumActualCostMicros)
+      : settleStepBudget(identity, index, step, input.budget, scenario, terminalOutcome));
   const budgetReservation = await reserveWithBudgetApproval(
     input,
     identity,
@@ -907,6 +929,7 @@ async function runBudgetedStep(
     postMergeCloseEnabled,
     recoveryController,
     runRecoveryEnabled,
+    budgetAttempt,
   );
   if (budgetReservation.action === 'restart-from-plan') {
     return { status: 'restart-from-plan' };
@@ -927,7 +950,7 @@ async function runBudgetedStep(
         postMergeCloseEnabled,
       );
       await finishNativePrApproval(identity, index, approval.status, approval.detail);
-      await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+      await settleCurrentStep('succeeded');
       return { status: approval.status === 'rejected' ? 'rejected' : 'continue' };
     }
 
@@ -935,14 +958,14 @@ async function runBudgetedStep(
       await startSimulatedDecision(identity, index);
       const decision = await resolveHumanDecision(identity, input.decision, supervisor, registry, postMergeCloseEnabled);
       await finishSimulatedDecision(identity, index, decision);
-      await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+      await settleCurrentStep('succeeded');
       return { status: decision.action === 'reject' ? 'rejected' : 'continue' };
     }
 
     if (planningEnabled && step === 'clarity-gate') {
       const evaluated = await evaluateClarity(identity, index, input.task);
       if (!evaluated.waiting) {
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        await settleCurrentStep('succeeded');
         return { status: 'continue', clarity: { assessment: evaluated.assessment } };
       }
       if (!supervisor) {
@@ -954,7 +977,7 @@ async function runBudgetedStep(
         identity, clarityDecisionRequest(identity, evaluated.assessment, evidenceBaseUrl), supervisor, registry, postMergeCloseEnabled,
       );
       const clarity = await finishClarity(identity, index, evaluated.assessment, decision);
-      await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+      await settleCurrentStep('succeeded');
       return { status: 'continue', clarity };
     }
 
@@ -989,7 +1012,7 @@ async function runBudgetedStep(
         }
       }
       await finishTaskPlan(identity, index, produced, approval);
-      await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+      await settleCurrentStep('succeeded');
       return {
         status: approval?.action === 'reject' ? 'rejected' : 'continue',
         plan: produced,
@@ -1013,6 +1036,7 @@ async function runBudgetedStep(
 
     if (scenario === 'success' && planningEnabled && subagentChildWorkflowsEnabled && step === 'implement'
       && planning.plan?.reassessment.mode === 'subagent-driven') {
+      const forceReimplement = planning.forceReimplement === true;
       const execution = await runSubagentExecution(
         input,
         identity,
@@ -1020,12 +1044,12 @@ async function runBudgetedStep(
         planning.plan,
         planning.triageOutcome?.risk.isRisky === true,
         budgetReservation.reservedCostMicros,
+        forceReimplement,
+        planning.replanGeneration,
       );
+      planning.forceReimplement = false;
       const childActualCostMicros = execution.children.reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0);
-      await settleStepBudget(
-        identity, index, step, input.budget, scenario, execution.status === 'succeeded' ? 'succeeded' : 'failed',
-        childActualCostMicros,
-      );
+      await settleCurrentStep(execution.status === 'succeeded' ? 'succeeded' : 'failed', childActualCostMicros);
       return { status: execution.status === 'succeeded' ? 'continue' : 'rejected' };
     }
 
@@ -1033,7 +1057,11 @@ async function runBudgetedStep(
       && (riskTestWriterEnabled
         ? nativeImplementationPermitted(planning.plan.reassessment.mode, planning.triageOutcome)
         : planning.plan.reassessment.mode === 'native')) {
-      let implementation = await implementNativeChange(identity, index, input.task, planning.plan);
+      const forceReimplement = planning.forceReimplement === true;
+      let implementation = forceReimplement
+        ? await implementNativeChange(identity, index, input.task, planning.plan, undefined, true)
+        : await implementNativeChange(identity, index, input.task, planning.plan);
+      planning.forceReimplement = false;
       if (implementation.status !== 'unavailable') {
         if (implementation.status === 'dependency-approval-required') {
           const initialAgentTaskProposals = implementation.agentTaskProposals ?? [];
@@ -1074,7 +1102,7 @@ async function runBudgetedStep(
           await failNativeImplementation(identity, index, detail);
           throw ApplicationFailure.nonRetryable(detail, 'NativeImplementationUnavailable');
         }
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        await settleCurrentStep('succeeded');
         return { status: implementation.status === 'rejected' ? 'rejected' : 'continue', implementation: implementation.status === 'succeeded'
           ? { pullRequest: implementation.pullRequest, branch: implementation.branch, agentTaskProposals: implementation.agentTaskProposals }
           : undefined };
@@ -1091,14 +1119,14 @@ async function runBudgetedStep(
       );
       if (verification.status === 'unavailable') {
         const detail = 'Native CI verification became unavailable after implementation produced a PR';
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        await settleCurrentStep('failed');
         throw ApplicationFailure.nonRetryable(detail, 'CiVerificationUnavailable');
       }
       const verified = verification.status === 'verified';
       if (!verified && supervisor && verification.supervisorEscalation) {
         await notifyVerificationEscalation({ run: identity, escalation: verification.supervisorEscalation, supervisor });
       }
-      await settleStepBudget(identity, index, step, input.budget, scenario, verified ? 'succeeded' : 'failed');
+      await settleCurrentStep(verified ? 'succeeded' : 'failed');
       return { status: verified ? 'continue' : 'rejected' };
     }
 
@@ -1108,7 +1136,7 @@ async function runBudgetedStep(
       if (!verified && supervisor && verification.supervisorEscalation) {
         await notifyVerificationEscalation({ run: identity, escalation: verification.supervisorEscalation, supervisor });
       }
-      await settleStepBudget(identity, index, step, input.budget, scenario, verified ? 'succeeded' : 'failed');
+      await settleCurrentStep(verified ? 'succeeded' : 'failed');
       return { status: verified ? 'continue' : 'rejected' };
     }
 
@@ -1123,14 +1151,14 @@ async function runBudgetedStep(
       );
       if (review.status === 'unavailable') {
         const detail = review.detail ?? 'Independent review became unavailable after implementation produced a verified PR';
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        await settleCurrentStep('failed');
         throw ApplicationFailure.nonRetryable(detail, 'IndependentReviewUnavailable');
       }
       const approved = review.status === 'approved';
       if (!approved && supervisor && review.supervisorEscalation) {
         await notifyIndependentReviewEscalation({ run: identity, escalation: review.supervisorEscalation, supervisor });
       }
-      await settleStepBudget(identity, index, step, input.budget, scenario, approved ? 'succeeded' : 'failed');
+      await settleCurrentStep(approved ? 'succeeded' : 'failed');
       return { status: approved ? 'continue' : 'rejected', independentReview: review.status === 'approved' ? review : undefined };
     }
 
@@ -1149,17 +1177,17 @@ async function runBudgetedStep(
         ),
       });
       if (readiness.status === 'rejected') {
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        await settleCurrentStep('failed');
         return { status: 'rejected' };
       }
       if (readiness.status !== 'merge-ready') {
         const detail = readiness.detail || 'The approved PR revision is not merge-ready';
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        await settleCurrentStep('failed');
         throw ApplicationFailure.nonRetryable(detail, 'PrApprovalNotMergeReady');
       }
       if (!planning.plan) {
         const detail = 'The Task plan is required before entering the native merge queue';
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        await settleCurrentStep('failed');
         throw ApplicationFailure.nonRetryable(detail, 'MergeQueuePlanMissing');
       }
       if (patched('native-merge-queue')) {
@@ -1321,17 +1349,17 @@ async function runBudgetedStep(
               throw error;
             }
           }
-          await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+          await settleCurrentStep('succeeded');
           return { status: 'continue' };
         }
         const detail = mergeResult.detail || mergeConflictHandoff({ target, revision: readiness.approvedRevision, detail: 'The native merge queue did not merge the approved revision', round: 1 });
         if (mergeResult.status === 'rejected') {
           await finishNativeMergeQueue(identity, index, 'rejected', detail);
-          await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+          await settleCurrentStep('failed');
           return { status: 'rejected' };
         }
         await finishNativeMergeQueue(identity, index, 'failed', detail);
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+        await settleCurrentStep('failed');
         throw ApplicationFailure.nonRetryable(detail, 'NativeMergeQueueNotMerged');
       }
     }
@@ -1358,7 +1386,7 @@ async function runBudgetedStep(
             // without blocking Jira close or delaying unrelated Tasks.
           }
         }
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        await settleCurrentStep('succeeded');
         return { status: 'continue', runOutcome: postMerge.record.metrics.outcome };
       }
     }
@@ -1372,17 +1400,17 @@ async function runBudgetedStep(
             // Consolidation failure is recorded in memory_consolidation_runs and retried on weekly schedule or via API.
           }
         }
-        await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+        await settleCurrentStep('succeeded');
         return { status: 'continue' };
       }
     }
     const output = subagentChildWorkflowsEnabled
       ? await simulateStep(identity, index, step, scenario, simulatedTask, input.plan, planning.plan?.reassessment.mode)
       : await simulateStep(identity, index, step, scenario, simulatedTask, input.plan);
-    await settleStepBudget(identity, index, step, input.budget, scenario, 'succeeded');
+    await settleCurrentStep('succeeded');
     return { status: 'continue', triageOutcome: output?.triageOutcome };
   } catch (error) {
-    await settleStepBudget(identity, index, step, input.budget, scenario, 'failed');
+    await settleCurrentStep('failed');
     throw error;
   }
 }
@@ -1428,6 +1456,16 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
   let effectiveInput = input;
   let pauseAtStepConsumed = false;
+  const stepAttempts = new Map<number, number>();
+  const markReplanRequired = () => {
+    planning.plan = undefined;
+    planning.planApproval = undefined;
+    planning.implementation = undefined;
+    planning.independentReview = undefined;
+    planning.forceReplan = true;
+    planning.forceReimplement = true;
+    planning.replanGeneration = (planning.replanGeneration ?? 0) + 1;
+  };
   try {
     if (effectiveInput.schedulerCapacity) {
       await startScheduledRun(identity, effectiveInput.schedulerCapacity.leaseToken);
@@ -1470,11 +1508,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
           detail: `Executed ${command.command} at ${step}`,
         });
         if (command.command === 'restart-from-plan') {
-          planning.plan = undefined;
-          planning.planApproval = undefined;
-          planning.implementation = undefined;
-          planning.independentReview = undefined;
-          planning.forceReplan = true;
+          markReplanRequired();
           await recordRecoveryEvent({
             run: identity,
             eventType: 'replan-executed',
@@ -1497,6 +1531,8 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       }
 
       let execution: StepExecution;
+      const stepAttempt = (stepAttempts.get(stepNumber) ?? 0) + 1;
+      stepAttempts.set(stepNumber, stepAttempt);
       try {
         execution = budgeted
           ? await runBudgetedStep(
@@ -1519,6 +1555,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
               deployEnabled,
               recoveryController,
               runRecoveryEnabled,
+              stepAttempt,
             )
           : { status: await runUnbudgetedStep(effectiveInput, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       } catch (error) {
@@ -1559,11 +1596,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             continue;
           }
           if (command.command === 'restart-from-plan') {
-            planning.plan = undefined;
-            planning.planApproval = undefined;
-            planning.implementation = undefined;
-            planning.independentReview = undefined;
-            planning.forceReplan = true;
+            markReplanRequired();
             if (effectiveInput.scenario === 'fail') {
               effectiveInput = { ...effectiveInput, scenario: 'success' };
             }
@@ -1589,11 +1622,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       }
 
       if (execution.status === 'restart-from-plan') {
-        planning.plan = undefined;
-        planning.planApproval = undefined;
-        planning.implementation = undefined;
-        planning.independentReview = undefined;
-        planning.forceReplan = true;
+        markReplanRequired();
         await recordRecoveryEvent({
           run: identity,
           eventType: 'replan-executed',
@@ -1655,11 +1684,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             continue;
           }
           if (command.command === 'restart-from-plan') {
-            planning.plan = undefined;
-            planning.planApproval = undefined;
-            planning.implementation = undefined;
-            planning.independentReview = undefined;
-            planning.forceReplan = true;
+            markReplanRequired();
             await recordRecoveryEvent({
               run: identity,
               eventType: 'replan-executed',
@@ -1689,11 +1714,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             ...effectiveInput,
             task: { ...effectiveInput.task, description: edit.description },
           };
-          planning.plan = undefined;
-          planning.planApproval = undefined;
-          planning.implementation = undefined;
-          planning.independentReview = undefined;
-          planning.forceReplan = true;
+          markReplanRequired();
           await recordRecoveryEvent({
             run: identity,
             eventType: 'replan-executed',

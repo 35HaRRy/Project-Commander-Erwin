@@ -63,8 +63,16 @@ export interface FinishChildReviewInput {
   detail: string;
 }
 
+export interface StartSubagentExecutionOptions {
+  overwrite?: boolean;
+}
+
 export interface SubagentExecutionStore {
-  startRun(run: RunIdentity, input: StartSubagentExecutionInput): Promise<SubagentExecutionRunRecord>;
+  startRun(
+    run: RunIdentity,
+    input: StartSubagentExecutionInput,
+    options?: StartSubagentExecutionOptions,
+  ): Promise<SubagentExecutionRunRecord>;
   readRun(run: RunKey): Promise<SubagentExecutionRunRecord | null>;
   readChild(run: RunKey, subtaskId: string): Promise<SubagentChildRunRecord | null>;
   markChildStarted(run: RunKey, subtaskId: string, child: { workflowId: string; executionId: string }, attempt: number): Promise<SubagentChildRunRecord>;
@@ -309,8 +317,9 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
   }
 
   return {
-    async startRun(run, input) {
+    async startRun(run, input, options) {
       validateStartInput(input);
+      const overwrite = options?.overwrite === true;
       const record = parentRecord(run, input, new Date().toISOString());
       const client = await pool.connect();
       try {
@@ -323,13 +332,29 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
         const cancellationDetail = cancellations[0] ? cancellationBeforeStartDetail(cancellations[0].actor) : null;
         const initialStatus = cancellationDetail ? 'failed' : 'running';
         const initialChildStatus = cancellationDetail ? 'failed' : 'pending';
+        if (overwrite) {
+          await client.query(
+            'DELETE FROM subagent_child_runs WHERE jira_key = $1 AND run = $2',
+            [run.jiraKey, run.run],
+          );
+        }
         await client.query(
           `INSERT INTO subagent_execution_runs
             (jira_key, run, workflow_id, execution_id, mode, reasons, parent_budget_micros,
              total_estimated_cost_micros, schedule, status, detail, created_at, completed_at)
            VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9::jsonb,$10,$11,clock_timestamp(),
              CASE WHEN $10 = 'failed' THEN clock_timestamp() ELSE NULL END)
-           ON CONFLICT (jira_key, run) DO NOTHING`,
+           ON CONFLICT (jira_key, run) ${overwrite ? `DO UPDATE SET
+             workflow_id = EXCLUDED.workflow_id,
+             execution_id = EXCLUDED.execution_id,
+             reasons = EXCLUDED.reasons,
+             parent_budget_micros = EXCLUDED.parent_budget_micros,
+             total_estimated_cost_micros = EXCLUDED.total_estimated_cost_micros,
+             schedule = EXCLUDED.schedule,
+             status = EXCLUDED.status,
+             detail = EXCLUDED.detail,
+             created_at = EXCLUDED.created_at,
+             completed_at = EXCLUDED.completed_at` : 'DO NOTHING'}`,
           [run.jiraKey, run.run, run.workflowId, run.executionId, input.mode, JSON.stringify(input.reasons),
             input.schedule.parentBudgetMicros, input.schedule.totalEstimatedCostMicros, JSON.stringify(input.schedule),
             initialStatus, cancellationDetail],
@@ -459,9 +484,11 @@ export function inMemorySubagentExecutionStore(): SubagentExecutionStore {
   };
 
   return {
-    async startRun(run, input) {
+    async startRun(run, input, options) {
       validateStartInput(input);
-      if (!records.has(key(run))) records.set(key(run), parentRecord(run, input, new Date().toISOString()));
+      if (options?.overwrite || !records.has(key(run))) {
+        records.set(key(run), parentRecord(run, input, new Date().toISOString()));
+      }
       return clone(requireRecord(run));
     },
     async readRun(run) {

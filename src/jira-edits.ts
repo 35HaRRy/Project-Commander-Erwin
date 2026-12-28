@@ -22,7 +22,7 @@ export interface JiraWebhookPayload {
   };
   changelog?: {
     id?: unknown;
-    items?: JiraWebhookChangelogItem[];
+    items?: unknown;
   };
 }
 

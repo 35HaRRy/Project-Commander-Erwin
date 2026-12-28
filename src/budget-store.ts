@@ -40,6 +40,7 @@ interface ReservationRow {
   jira_key: string;
   run: number;
   step_number: number;
+  attempt: number;
   step: string;
   task_account_id: string;
   estimated_cost_micros: string | number;
@@ -87,6 +88,7 @@ export interface BudgetReservation {
   jiraKey: string;
   run: number;
   stepNumber: number;
+  attempt: number;
   step: string;
   taskAccountId: string;
   estimatedCostMicros: number;
@@ -279,6 +281,7 @@ function reservation(row: ReservationRow): BudgetReservation {
     jiraKey: row.jira_key,
     run: row.run,
     stepNumber: row.step_number,
+    attempt: row.attempt ?? 1,
     step: row.step,
     taskAccountId: row.task_account_id,
     estimatedCostMicros: numberValue(row.estimated_cost_micros),
@@ -429,6 +432,7 @@ export function pgBudgetStore(pool: Pool) {
     async reserveStep(input: {
       run: RunIdentity;
       stepNumber: number;
+      attempt?: number;
       step: Step;
       estimatedCostMicros: number;
       reservedCostMicros?: number;
@@ -442,6 +446,10 @@ export function pgBudgetStore(pool: Pool) {
       stepCeilingMicros?: number;
       budget?: SimulationBudget;
     }): Promise<ReserveStepResult> {
+      const attempt = input.attempt ?? 1;
+      if (!Number.isInteger(attempt) || attempt < 1) {
+        throw new BudgetInputError('attempt must be a positive integer');
+      }
       const estimatedCostMicros = micros(input.estimatedCostMicros, 'estimatedCostMicros');
       const reservedCostMicros = micros(input.reservedCostMicros ?? estimatedCostMicros, 'reservedCostMicros');
       const billingMode = validateBillingMode(input.billingMode ?? input.budget?.billingMode);
@@ -466,8 +474,8 @@ export function pgBudgetStore(pool: Pool) {
         const projectRow = lockedRows[1];
         const taskRow = lockedRows[2];
         const existing = await client.query<ReservationRow>(
-          `SELECT * FROM step_budget_reservations WHERE jira_key = $1 AND run = $2 AND step_number = $3`,
-          [input.run.jiraKey, input.run.run, input.stepNumber],
+          `SELECT * FROM step_budget_reservations WHERE jira_key = $1 AND run = $2 AND step_number = $3 AND attempt = $4`,
+          [input.run.jiraKey, input.run.run, input.stepNumber, attempt],
         );
         if (existing.rows[0]) {
           return {
@@ -563,14 +571,14 @@ export function pgBudgetStore(pool: Pool) {
         const reservationId = randomUUID();
         const inserted = await client.query<ReservationRow>(
           `INSERT INTO step_budget_reservations
-             (reservation_id, jira_key, run, step_number, step, task_account_id,
+             (reservation_id, jira_key, run, step_number, attempt, step, task_account_id,
               estimated_cost_micros, reserved_cost_micros, billing_mode, provider, model,
               input_tokens, output_tokens, input_price_micros_per_million,
               output_price_micros_per_million, period_month)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-           ON CONFLICT (jira_key, run, step_number) DO NOTHING
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+           ON CONFLICT (jira_key, run, step_number, attempt) DO NOTHING
            RETURNING *`,
-          [reservationId, input.run.jiraKey, input.run.run, input.stepNumber, input.step,
+          [reservationId, input.run.jiraKey, input.run.run, input.stepNumber, attempt, input.step,
             taskRow.account_id, estimatedCostMicros, reservedCostMicros, billingMode,
             input.provider ?? null, input.model ?? null, input.inputTokens ?? null,
             input.outputTokens ?? null, input.inputPriceMicrosPerMillionTokens ?? null,
@@ -579,8 +587,8 @@ export function pgBudgetStore(pool: Pool) {
 
         if (!inserted.rows[0]) {
           const existing = await client.query<ReservationRow>(
-            `SELECT * FROM step_budget_reservations WHERE jira_key = $1 AND run = $2 AND step_number = $3`,
-            [input.run.jiraKey, input.run.run, input.stepNumber],
+            `SELECT * FROM step_budget_reservations WHERE jira_key = $1 AND run = $2 AND step_number = $3 AND attempt = $4`,
+            [input.run.jiraKey, input.run.run, input.stepNumber, attempt],
           );
           if (!existing.rows[0]) throw new Error('Budget reservation conflict could not be read');
           return {
@@ -618,20 +626,25 @@ export function pgBudgetStore(pool: Pool) {
     async settleStep(input: {
       run: RunIdentity;
       stepNumber: number;
+      attempt?: number;
       step: Step;
       actualCostMicros: number;
       terminalOutcome: 'succeeded' | 'failed';
       inputTokens?: number;
       outputTokens?: number;
     }): Promise<SettleStepResult> {
+      const attempt = input.attempt ?? 1;
+      if (!Number.isInteger(attempt) || attempt < 1) {
+        throw new BudgetInputError('attempt must be a positive integer');
+      }
       const actualCostMicros = micros(input.actualCostMicros, 'actualCostMicros');
       return transact(pool, async (client) => {
         const taskAccount = taskAccountId(input.run.jiraKey);
         const chain = await chainForTask(client, taskAccount);
         const locked = await client.query<ReservationRow>(
           `SELECT * FROM step_budget_reservations
-           WHERE jira_key = $1 AND run = $2 AND step_number = $3 FOR UPDATE`,
-          [input.run.jiraKey, input.run.run, input.stepNumber],
+           WHERE jira_key = $1 AND run = $2 AND step_number = $3 AND attempt = $4 FOR UPDATE`,
+          [input.run.jiraKey, input.run.run, input.stepNumber, attempt],
         );
         const row = locked.rows[0];
         if (!row) throw new Error(`No budget reservation found for step ${input.stepNumber}`);
@@ -647,15 +660,15 @@ export function pgBudgetStore(pool: Pool) {
 
         const settled = await client.query<ReservationRow>(
           `UPDATE step_budget_reservations
-           SET actual_cost_micros = $4,
+           SET actual_cost_micros = $5,
                status = 'settled',
-               terminal_outcome = $5,
+               terminal_outcome = $6,
                settled_at = clock_timestamp(),
-               input_tokens = COALESCE($6, input_tokens),
-               output_tokens = COALESCE($7, output_tokens)
-           WHERE jira_key = $1 AND run = $2 AND step_number = $3
+               input_tokens = COALESCE($7, input_tokens),
+               output_tokens = COALESCE($8, output_tokens)
+           WHERE jira_key = $1 AND run = $2 AND step_number = $3 AND attempt = $4
            RETURNING *`,
-          [input.run.jiraKey, input.run.run, input.stepNumber, actualCostMicros, input.terminalOutcome,
+          [input.run.jiraKey, input.run.run, input.stepNumber, attempt, actualCostMicros, input.terminalOutcome,
             input.inputTokens ?? null, input.outputTokens ?? null],
         );
         const subscriptionDelta = row.billing_mode === 'subscription' ? actualCostMicros : 0;
@@ -748,7 +761,7 @@ export function pgBudgetStore(pool: Pool) {
       const parents = balances.filter((row) => row.scope !== 'task');
       const [reservationRows, decisionRows, warningRows] = await Promise.all([
         pool.query<ReservationRow>(
-          `SELECT * FROM step_budget_reservations WHERE jira_key = $1 ORDER BY run, step_number`,
+          `SELECT * FROM step_budget_reservations WHERE jira_key = $1 ORDER BY run, step_number, attempt`,
           [jiraKey],
         ),
         pool.query<{

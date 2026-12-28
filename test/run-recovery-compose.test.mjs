@@ -234,6 +234,22 @@ test('failed step recovers via continue and restart-from-plan, rejects late repl
   );
   const restartRecovery = await readRecovery(restartKey, 1);
   assert.ok(restartRecovery.events.some((e) => e.eventType === 'replan-executed'));
+
+  // Verify retried steps created separate attempt reservations and charged both attempts.
+  const continueBudgetRes = await request(`/tasks/${continueKey}/budget`);
+  assert.equal(continueBudgetRes.status, 200);
+  const implementAttempts = continueBudgetRes.body.reservations.filter((r) => r.run === 1 && r.step === 'implement');
+  assert.equal(implementAttempts.length, 2);
+  assert.deepEqual(implementAttempts.map((r) => r.attempt), [1, 2]);
+  assert.ok(implementAttempts.every((r) => r.status === 'settled'));
+
+  const restartBudgetRes = await request(`/tasks/${restartKey}/budget`);
+  assert.equal(restartBudgetRes.status, 200);
+  const planAttempts = restartBudgetRes.body.reservations.filter((r) => r.run === 1 && r.step === 'plan');
+  assert.equal(planAttempts.length, 2);
+  assert.deepEqual(planAttempts.map((r) => r.attempt), [1, 2]);
+  const totalSettledMicros = restartBudgetRes.body.reservations.reduce((sum, r) => sum + (r.actualCostMicros ?? 0), 0);
+  assert.equal(restartBudgetRes.body.task.spentMicros, totalSettledMicros);
 });
 
 test('Jira description change replans after the current step finishes, cancellation cleans up, and duplicate reopens allocate one new Run', async () => {

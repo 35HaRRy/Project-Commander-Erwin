@@ -242,7 +242,12 @@ export function validateSubagentSchedule(schedule: SubagentExecutionSchedule): v
   }
 }
 
-export function subagentWorkflowId(parentWorkflowId: string, item: Pick<SubagentScheduleItem, 'id' | 'ordinal'>): string {
+export function subagentWorkflowId(
+  parentWorkflowId: string,
+  item: Pick<SubagentScheduleItem, 'id' | 'ordinal'>,
+  replanGeneration?: number,
+): string {
   const safeId = item.id.replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'subtask';
-  return `${parentWorkflowId}/subagent/${item.ordinal}-${safeId}`.slice(0, 900);
+  const suffix = replanGeneration && replanGeneration > 0 ? `/replan-${replanGeneration}` : '';
+  return `${parentWorkflowId}/subagent/${item.ordinal}-${safeId}${suffix}`.slice(0, 900);
 }

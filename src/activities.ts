@@ -166,15 +166,15 @@ export function createActivities(
       );
       const childActualCostMicros = cancelledSubagentExecution?.children
         .reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0) ?? 0;
-      const { rows: openReservations } = await pool.query<{ step_number: number; step: Step }>(
-        `SELECT step_number, step FROM step_budget_reservations
-         WHERE jira_key = $1 AND run = $2 AND status = 'reserved' ORDER BY step_number`,
+      const { rows: openReservations } = await pool.query<{ step_number: number; attempt: number; step: Step }>(
+        `SELECT step_number, attempt, step FROM step_budget_reservations
+         WHERE jira_key = $1 AND run = $2 AND status = 'reserved' ORDER BY step_number, attempt`,
         [run.jiraKey, run.run],
       );
       for (const reservation of openReservations) {
         const simulatedCostMicros = costForStep(budget, reservation.step, 'actual', scenario, 'failed');
         await budgetStore.settleStep({
-          run, stepNumber: reservation.step_number, step: reservation.step,
+          run, stepNumber: reservation.step_number, attempt: reservation.attempt, step: reservation.step,
           actualCostMicros: reservation.step === 'implement'
             ? Math.max(simulatedCostMicros, childActualCostMicros)
             : simulatedCostMicros,
@@ -341,6 +341,7 @@ export function createActivities(
       task: SimulatedTaskInput | undefined,
       produced: ProducedTaskPlan,
       dependencyApproval?: DecisionOutcome,
+      forceReimplement = false,
     ): Promise<NativeImplementationResult | { status: 'unavailable' }> {
       const command = implementationConfig.command;
       const repositoryPath = implementationConfig.repositoryPath;
@@ -357,7 +358,23 @@ export function createActivities(
         throw ApplicationFailure.nonRetryable(detail, 'ImplementerAssignmentInvalid');
       }
       await recordStart(pool, run, index, 'implement', false);
-      const existing = await implementationStore.read(run);
+      const stored = await implementationStore.read(run);
+      const existing = !forceReimplement && stored && stored.planSha256 === produced.record.planSha256
+        ? stored
+        : null;
+      if (stored && !existing) {
+        await implementationStore.save(run, {
+          status: 'in-progress',
+          planSha256: produced.record.planSha256,
+          baseRef: null,
+          branch: null,
+          detail: 'Reset native implementation state for replanned Task plan',
+          checkpoints: {},
+          dependency: {},
+          modelUsage: {},
+          pullRequest: null,
+        });
+      }
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('Claude Code implementation'), 1_000);
       heartbeats.unref();
@@ -490,10 +507,10 @@ export function createActivities(
       const detail = `Claude Code plan stored (${produced.record.planSha256.slice(0, 12)}); execution mode reassessed to ${produced.reassessment.mode}.${approvalText}`;
       await recordOutcome(pool, run, index, approval?.action === 'reject' ? 'rejected' : 'succeeded', detail);
     },
-    async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget) {
+    async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget, attempt?: number) {
       const configuredStep = budget?.steps?.find((item) => item.step === step);
       return runBudgetActivity(() => budgetStore.reserveStep({
-        run, stepNumber: index, step, budget,
+        run, stepNumber: index, attempt, step, budget,
         estimatedCostMicros: costForStep(budget, step, 'estimate'),
         reservedCostMicros: reservationCostForStep(budget, step),
         billingMode: configuredStep?.billingMode ?? budget?.billingMode,
@@ -504,10 +521,11 @@ export function createActivities(
       run: RunIdentity, index: number, step: Step, budget: SimulationBudget | undefined,
       scenario: NonNullable<Simulation['scenario']>, terminalOutcome: 'succeeded' | 'failed',
       minimumActualCostMicros?: number,
+      attempt?: number,
     ) {
       const simulatedCostMicros = costForStep(budget, step, 'actual', scenario, terminalOutcome);
       return runBudgetActivity(() => budgetStore.settleStep({
-        run, stepNumber: index, step, terminalOutcome,
+        run, stepNumber: index, attempt, step, terminalOutcome,
         actualCostMicros: Math.max(simulatedCostMicros, minimumActualCostMicros ?? 0),
       }));
     },

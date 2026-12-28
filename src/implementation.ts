@@ -205,13 +205,6 @@ async function prepareWorkspace(
 ): Promise<string> {
   const { base, worktree } = workspacePaths(input);
   await mkdir(base, { recursive: true });
-  if (input.resetWorkspace && await pathExists(worktree)) {
-    const removed = await git(resolve(input.repositoryPath), ['worktree', 'remove', '--force', worktree]);
-    if (removed.code !== 0) {
-      await rm(worktree, { recursive: true, force: true });
-      await git(resolve(input.repositoryPath), ['worktree', 'prune']);
-    }
-  }
   if (await pathExists(worktree)) {
     const top = await gitOutput(worktree, ['rev-parse', '--show-toplevel'], 'The existing implementation workspace is not a git worktree');
     const common = await gitOutput(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 'The implementation worktree git directory is not readable');
@@ -219,6 +212,15 @@ async function prepareWorkspace(
     if (resolve(top) !== resolve(worktree) || resolve(common) !== resolve(repositoryCommon)) {
       throw new ImplementationError('The existing implementation workspace does not belong to the configured repository.', 'ImplementationWorkspaceInvalid');
     }
+    if (input.resetWorkspace) {
+      const removed = await git(resolve(input.repositoryPath), ['worktree', 'remove', '--force', worktree]);
+      if (removed.code !== 0) {
+        await rm(worktree, { recursive: true, force: true });
+        await git(resolve(input.repositoryPath), ['worktree', 'prune']);
+      }
+    }
+  }
+  if (await pathExists(worktree)) {
     let head = await gitOutput(worktree, ['rev-parse', 'HEAD'], 'The implementation worktree HEAD is not readable');
     if (head !== workspaceRef) {
       const branch = await git(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']);

@@ -16,6 +16,7 @@ export interface ManagedJiraProject {
 export interface RunDbReconciliationState {
   admittedExecutionId: string | null;
   cancelledInDb: boolean;
+  rejectedInDb?: boolean;
   killSwitchActive: boolean;
   currentStep: Step | null;
   openRecoveryCheckpointKind: CheckpointKind | null;
@@ -181,6 +182,7 @@ export function pgJiraReconciliationStore(
         }>(
           `SELECT project_key, lifecycle_status, intake_enabled, settings, readiness
            FROM project_lifecycle
+           WHERE lifecycle_status <> 'retired'
            ORDER BY project_key`,
         );
         for (const row of rows) {
@@ -248,6 +250,7 @@ export function pgJiraReconciliationStore(
         pendingDecision,
         postMerge,
         lastEdit,
+        initialDesc,
       ] = await Promise.all([
         pool.query<{ execution_id: string }>(
           'SELECT execution_id FROM jira_runs WHERE jira_key = $1 AND run = $2',
@@ -314,6 +317,18 @@ export function pgJiraReconciliationStore(
           if ((error as { code?: string }).code === '42P01') return { rows: [] as { sha: string | null }[] };
           throw error;
         }),
+        pool.query<{ sha: string | null }>(
+          `SELECT initial_description_sha256 AS sha FROM run_workflow_versions
+           WHERE jira_key = $1 AND run = $2 AND initial_description_sha256 IS NOT NULL
+           ORDER BY recorded_at DESC
+           LIMIT 1`,
+          [jiraKey, run],
+        ).catch((error) => {
+          if ((error as { code?: string }).code === '42P01' || (error as { code?: string }).code === '42703') {
+            return { rows: [] as { sha: string | null }[] };
+          }
+          throw error;
+        }),
       ]);
 
       const admittedExecutionId = admitted.rows[0]?.execution_id ?? null;
@@ -321,6 +336,7 @@ export function pgJiraReconciliationStore(
       const currentStep = latestStepRaw && stepSet.has(latestStepRaw)
         ? (latestStepRaw as Step)
         : (admittedExecutionId ? 'intake' : null);
+      const rejectedInDb = latestEvent.rows[0]?.outcome === 'rejected';
       const closedMerged = (latestEvent.rows[0]?.step === 'close' && latestEvent.rows[0]?.outcome === 'succeeded')
         || postMerge.rows[0]?.status === 'closed';
       const intakeOnly = Boolean(admittedExecutionId && latestEvent.rows.length === 0 && !closedMerged);
@@ -328,13 +344,14 @@ export function pgJiraReconciliationStore(
       return {
         admittedExecutionId,
         cancelledInDb: cancellation.rows.length > 0,
+        rejectedInDb,
         killSwitchActive: killSwitch.rows.length > 0,
         currentStep,
         openRecoveryCheckpointKind: checkpoint.rows[0]?.kind ?? null,
         awaitingHuman: pendingDecision.rows.length > 0,
         closedMerged,
         intakeOnly,
-        lastKnownDescriptionSha256: lastEdit.rows[0]?.sha ?? null,
+        lastKnownDescriptionSha256: lastEdit.rows[0]?.sha ?? initialDesc.rows[0]?.sha ?? null,
       };
     },
 

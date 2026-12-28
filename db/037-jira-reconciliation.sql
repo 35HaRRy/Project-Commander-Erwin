@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS run_workflow_versions (
     workflow_version text NOT NULL CHECK (length(trim(workflow_version)) BETWEEN 1 AND 128),
     patch_id text,
     build_id text,
+    initial_description_sha256 text,
     recorded_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (jira_key, run, execution_id)
 );

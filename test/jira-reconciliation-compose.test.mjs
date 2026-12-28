@@ -240,11 +240,21 @@ test('compose: Jira reconciliation repairs missed intake and status drift in Pos
     // Register ready project in project_lifecycle pointing to mock Jira.
     await pool.query(
       `INSERT INTO project_lifecycle (
-         project_key, state, jira_base_url, github_repository, routing,
-         budget_account_id, budget_ceiling_micros, readiness_checked_at, readiness_summary
-       ) VALUES ($1, 'active', $2, 'org/repo', '{}'::jsonb, $3, 1000000, NOW(), '{}'::jsonb)
-       ON CONFLICT (project_key) DO UPDATE SET state = 'active', jira_base_url = EXCLUDED.jira_base_url`,
-      [projectKey, mockJira.baseUrl, `project:${projectKey}`],
+         project_key, repository, lifecycle_status, intake_enabled, settings,
+         workspace_root, credential_namespace, readiness
+       ) VALUES ($1, $2, 'ready', true, $3::jsonb, $4, $5, '{"canAcceptWork":true}'::jsonb)
+       ON CONFLICT (project_key) DO UPDATE SET
+         lifecycle_status = 'ready',
+         intake_enabled = true,
+         settings = EXCLUDED.settings,
+         readiness = EXCLUDED.readiness`,
+      [
+        projectKey,
+        `org/repo-${projectKey.toLowerCase()}`,
+        JSON.stringify({ jira: { baseUrl: mockJira.baseUrl, projectKey } }),
+        `/tmp/erwin-reconcile-${projectKey.toLowerCase()}`,
+        `reconcile-${projectKey.toLowerCase()}`,
+      ],
     );
 
     // Start an active lead workflow for driftedKey (paused at decision gate so it stays RUNNING).

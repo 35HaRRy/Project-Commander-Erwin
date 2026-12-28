@@ -365,6 +365,7 @@ export function createActivities(
       const existing = !forceReimplement && stored && stored.planSha256 === produced.record.planSha256
         ? stored
         : null;
+      const resetWorkspace = Boolean(stored && !existing) || forceReimplement;
       if (stored && !existing) {
         await implementationStore.save(run, {
           status: 'in-progress',
@@ -386,6 +387,7 @@ export function createActivities(
           run,
           task,
           plan: produced.record,
+          resetWorkspace,
           acp: {
             command: pinnedImplementer.command,
             args: pinnedImplementer.args,

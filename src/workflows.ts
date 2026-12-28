@@ -39,6 +39,7 @@ import {
   workflowVersionQueryName,
   type WorkflowVersionInfo,
 } from './workflow-versioning';
+import { extractAcceptanceCriteria } from './jira-task-input';
 
 const workflowVersionQuery = defineQuery<WorkflowVersionInfo>(workflowVersionQueryName);
 
@@ -1825,12 +1826,15 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           budget: { projectAccountId: `project:${pilot.projectKey}` },
         };
         const planning: PlanningState = {};
+        const stepAttempts = new Map<number, number>();
         let stepIdx = 1;
         while (stepIdx < steps.length) {
           const step = steps[stepIdx];
           const stepNumber = stepIdx + 1;
           currentStepNumber = stepNumber;
           currentStep = step;
+          const stepAttempt = (stepAttempts.get(stepNumber) ?? 0) + 1;
+          stepAttempts.set(stepNumber, stepAttempt);
           const execution = await runBudgetedStep(
             simulation,
             identity,
@@ -1849,6 +1853,9 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
             retroMemoryProposalsEnabled,
             memoryConsolidationEnabled,
             deployEnabled,
+            recoveryController,
+            workflowUpgradeV2,
+            stepAttempt,
           );
           if (execution.clarity) planning.clarity = execution.clarity;
           if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
@@ -1864,7 +1871,11 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
             if (edit) {
               simulation = {
                 ...simulation,
-                task: { ...simulation.task, description: edit.description },
+                task: {
+                  ...simulation.task,
+                  description: edit.description,
+                  acceptanceCriteria: extractAcceptanceCriteria(edit.description),
+                },
               };
               planning.plan = undefined;
               planning.planApproval = undefined;

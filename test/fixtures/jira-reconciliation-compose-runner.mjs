@@ -138,15 +138,30 @@ function startMockJiraServer(initialState) {
     }
 
     const issueMatch = url.pathname.match(/\/rest\/api\/3\/issue\/([^/]+)$/);
-    if (issueMatch && req.method === 'PUT') {
+    if (issueMatch) {
       const key = decodeURIComponent(issueMatch[1]);
-      for (const list of state.issuesByProject.values()) {
-        const issue = list.find((i) => i.key === key);
-        if (issue && body.fields) Object.assign(issue.fields, body.fields);
+      if (req.method === 'GET') {
+        for (const list of state.issuesByProject.values()) {
+          const issue = list.find((i) => i.key === key);
+          if (issue) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify(issue));
+            return;
+          }
+        }
+        res.writeHead(404);
+        res.end();
+        return;
       }
-      res.writeHead(204);
-      res.end();
-      return;
+      if (req.method === 'PUT') {
+        for (const list of state.issuesByProject.values()) {
+          const issue = list.find((i) => i.key === key);
+          if (issue && body.fields) Object.assign(issue.fields, body.fields);
+        }
+        res.writeHead(204);
+        res.end();
+        return;
+      }
     }
 
     res.writeHead(404);

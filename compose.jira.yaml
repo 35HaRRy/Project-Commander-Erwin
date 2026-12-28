@@ -3,6 +3,7 @@ services:
     environment:
       JIRA_WEBHOOK_SECRET: ${JIRA_WEBHOOK_SECRET:?Set the Jira webhook signing secret}
       JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:?Set the Jira Run number field ID}
+      JIRA_SUPERVISOR_ACTORS: ${JIRA_SUPERVISOR_ACTORS:-${JIRA_EMAIL:-}}
   worker:
     environment:
       JIRA_PILOT_RECORD: /pilot/pilot-record.json

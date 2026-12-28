@@ -918,12 +918,12 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
   }
 
   // 7. Token usage, cost, and model/effort per step (primary: step_budget_reservations; fallback: implementation.modelUsage for step 5 ONLY if no reservation for step 5)
-  const settledReservationsByStep = new Map<number, BudgetReservationEvidence>();
+  const settledReservationsByStep = new Map<number, BudgetReservationEvidence[]>();
   for (const res of evidence.budgetReservations) {
     if (res.status === 'settled' || res.actualCostMicros !== null) {
-      if (!settledReservationsByStep.has(res.stepNumber)) {
-        settledReservationsByStep.set(res.stepNumber, res);
-      }
+      const list = settledReservationsByStep.get(res.stepNumber) ?? [];
+      list.push(res);
+      settledReservationsByStep.set(res.stepNumber, list);
     }
   }
 
@@ -977,10 +977,12 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
     .sort((a, b) => a - b)
     .map((stepNumber) => {
       const timing = timingByStep.get(stepNumber);
-      const step = timing?.step ?? settledReservationsByStep.get(stepNumber)?.step ?? stepNameForNumber(stepNumber);
+      const reservations = settledReservationsByStep.get(stepNumber) ?? [];
+      const step = timing?.step ?? reservations[0]?.step ?? stepNameForNumber(stepNumber);
       const sessions = routingByStep.get(stepNumber) ?? [];
       const primarySession: RoutingSessionEvidence | null = sessions.length > 0 ? sessions[0] : null;
-      const reservation = settledReservationsByStep.get(stepNumber) ?? null;
+      const latestReservationModel = [...reservations].reverse().find((r) => r.model)?.model ?? null;
+      const latestReservationProvider = [...reservations].reverse().find((r) => r.provider)?.provider ?? null;
 
       const role: ReportRole = primarySession?.role ?? defaultRoleForStep(step);
       const isOrchestrator = role === 'orchestrator';
@@ -989,16 +991,16 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
       let tokensMeasured = false;
       let costMicros = 0;
       let usageSource: StepUsageRecord['usageSource'] = 'none';
-      let model = primarySession?.model ?? reservation?.model ?? (isOrchestrator ? 'none' : triageModel ?? 'unknown');
-      let provider = primarySession?.provider ?? reservation?.provider ?? (isOrchestrator ? 'none' : triageProvider ?? 'unknown');
+      let model = primarySession?.model ?? latestReservationModel ?? (isOrchestrator ? 'none' : triageModel ?? 'unknown');
+      let provider = primarySession?.provider ?? latestReservationProvider ?? (isOrchestrator ? 'none' : triageProvider ?? 'unknown');
 
-      if (reservation) {
-        costMicros = nonNegativeInt(reservation.actualCostMicros);
+      if (reservations.length > 0) {
+        costMicros = reservations.reduce((sum, r) => sum + nonNegativeInt(r.actualCostMicros), 0);
         usageSource = 'budget-reservation';
-        const reservationHasTokens = reservation.inputTokens !== null || reservation.outputTokens !== null;
-        if (reservationHasTokens) {
-          inputTokens = nonNegativeInt(reservation.inputTokens);
-          outputTokens = nonNegativeInt(reservation.outputTokens);
+        const measured = reservations.filter((r) => r.inputTokens !== null || r.outputTokens !== null);
+        if (measured.length > 0) {
+          inputTokens = measured.reduce((sum, r) => sum + nonNegativeInt(r.inputTokens), 0);
+          outputTokens = measured.reduce((sum, r) => sum + nonNegativeInt(r.outputTokens), 0);
           tokensMeasured = true;
         } else if (stepNumber === 5 && implHasTokens && implUsage) {
           inputTokens = nonNegativeInt(implUsage.inputTokens);
@@ -1008,8 +1010,8 @@ export function buildRunReport(evidence: RunEvidenceInput): RunReport {
         } else {
           unmeasuredTokenSteps.push(stepNumber);
         }
-        if (reservation.model) model = reservation.model;
-        if (reservation.provider) provider = reservation.provider;
+        if (latestReservationModel) model = latestReservationModel;
+        if (latestReservationProvider) provider = latestReservationProvider;
       } else if (stepNumber === 5 && hasImplFallback && implUsage) {
         inputTokens = nonNegativeInt(implUsage.inputTokens);
         outputTokens = nonNegativeInt(implUsage.outputTokens);

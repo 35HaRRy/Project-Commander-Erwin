@@ -103,6 +103,13 @@ export interface AgentTaskProposalInput {
   evidenceUrl?: string;
 }
 
+export interface SimulationRecovery {
+  enabled?: boolean;
+  budgetBlockViaRecovery?: boolean;
+  pauseOnFailure?: boolean;
+  pauseAtStep?: Step;
+}
+
 export interface Simulation extends RunKey {
   scenario?: (typeof scenarios)[number];
   verification?: SimulatedVerificationInput;
@@ -114,6 +121,7 @@ export interface Simulation extends RunKey {
   supervisor?: string;
   schedulerCapacity?: { leaseToken: string; plannedFiles?: string[] };
   agentTaskProposals?: AgentTaskProposalInput[];
+  recovery?: SimulationRecovery;
 }
 
 export interface RunIdentity extends RunKey {

@@ -65,6 +65,8 @@ export function createSubagentExecutionActivityLogic(
       produced: SubagentProducedPlanInput,
       parentBudgetMicros: number,
       requiresReview: boolean,
+      overwrite = false,
+      generation?: number,
     ) {
       assertScheduleInput(produced, parentBudgetMicros);
       const schedule = buildSubagentExecutionSchedule(
@@ -72,11 +74,18 @@ export function createSubagentExecutionActivityLogic(
         parentBudgetMicros,
         requiresReview,
       );
-      const record = await store.startRun(run, {
-        mode: 'subagent-driven',
-        reasons: produced.reassessment.reasons,
-        schedule,
-      });
+      const startOptions = overwrite || generation !== undefined
+        ? { overwrite, generation }
+        : undefined;
+      const record = await store.startRun(
+        run,
+        {
+          mode: 'subagent-driven',
+          reasons: produced.reassessment.reasons,
+          schedule,
+        },
+        startOptions,
+      );
       await hooks.recordImplementStarted(run, index);
       return record;
     },

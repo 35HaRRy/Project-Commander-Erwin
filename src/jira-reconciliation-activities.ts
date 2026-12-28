@@ -398,16 +398,28 @@ export function createJiraReconciliationActivities(deps: {
               ? issue.run
               : null;
             let temporalState: TemporalRunState | null = null;
-            let dbState = {
-              admittedExecutionId: null as string | null,
+            let dbState: {
+              admittedExecutionId: string | null;
+              cancelledInDb: boolean;
+              rejectedInDb?: boolean;
+              killSwitchActive: boolean;
+              currentStep: Step | null;
+              openRecoveryCheckpointKind: TemporalRunState['openRecoveryCheckpointKind'];
+              awaitingHuman: boolean;
+              closedMerged: boolean;
+              intakeOnly: boolean;
+              lastKnownDescriptionSha256: string | null;
+            } = {
+              admittedExecutionId: null,
               cancelledInDb: false,
+              rejectedInDb: false,
               killSwitchActive: false,
-              currentStep: null as Step | null,
-              openRecoveryCheckpointKind: null as TemporalRunState['openRecoveryCheckpointKind'],
+              currentStep: null,
+              openRecoveryCheckpointKind: null,
               awaitingHuman: false,
               closedMerged: false,
               intakeOnly: false,
-              lastKnownDescriptionSha256: null as string | null,
+              lastKnownDescriptionSha256: null,
             };
 
             if (runNumber !== null) {
@@ -421,6 +433,8 @@ export function createJiraReconciliationActivities(deps: {
                   workflowStatus: desc.status,
                   currentStep: dbState.currentStep,
                   cancelledInDb: dbState.cancelledInDb,
+                  admittedInDb: Boolean(dbState.admittedExecutionId),
+                  rejectedInDb: Boolean(dbState.rejectedInDb),
                   openRecoveryCheckpointKind: dbState.openRecoveryCheckpointKind,
                   awaitingHuman: dbState.awaitingHuman,
                   closedMerged: dbState.closedMerged,

@@ -240,7 +240,8 @@ test('planIssueReconciliation syncs Jira cancellation and description edits on a
   assert.equal(jiraCancelled.jiraKey, 'PILOT-12');
   assert.equal(jiraCancelled.run, 1);
 
-  const labelCancelled = planIssueReconciliation({
+  // erwin:cancel label without supervisor webhook verification must NOT bypass approval.
+  const labelOnly = planIssueReconciliation({
     projectReady: true,
     issue: {
       jiraKey: 'PILOT-12',
@@ -257,7 +258,65 @@ test('planIssueReconciliation syncs Jira cancellation and description edits on a
     admittedExecutionId: 'exec-12',
     lastKnownDescriptionSha256: descriptionSha256('Original'),
   });
-  assert.equal(labelCancelled.action, 'jira-cancel-synced');
+  assert.equal(labelOnly.action, 'already-in-sync');
+
+  // Pending Jira cancellation is retried while Temporal workflow is still RUNNING.
+  const pendingCancelRetry = planIssueReconciliation({
+    projectReady: true,
+    issue: {
+      jiraKey: 'PILOT-12',
+      projectKey: 'PILOT',
+      statusName: 'Cancelled',
+      labels: [],
+      run: 1,
+      step: 'implement',
+      description: 'Original',
+    },
+    temporalState: { ...runningState, cancelledInDb: true },
+    cancelledInDb: true,
+    killSwitchActive: false,
+    admittedExecutionId: 'exec-12',
+    lastKnownDescriptionSha256: descriptionSha256('Original'),
+  });
+  assert.equal(pendingCancelRetry.action, 'jira-cancel-synced');
+
+  // Failed pre-admission execution (e.g., Backlog admission rejection) retries intake once Ready.
+  const failedPreAdmission = planIssueReconciliation({
+    projectReady: true,
+    issue: {
+      jiraKey: 'PILOT-13',
+      projectKey: 'PILOT',
+      statusName: 'Ready',
+      labels: [],
+      run: 1,
+      step: null,
+      description: 'Now Ready',
+    },
+    temporalState: {
+      ...runningState,
+      workflowId: 'jira-lead/PILOT-13/1',
+      workflowStatus: 'FAILED',
+      admittedInDb: false,
+    },
+    cancelledInDb: false,
+    killSwitchActive: false,
+    admittedExecutionId: null,
+    lastKnownDescriptionSha256: null,
+  });
+  assert.equal(failedPreAdmission.action, 'intake-started');
+
+  // Supervisor-rejected Run completes normally in Temporal but maps to Failed, not Done.
+  const { deriveAuthoritativeJiraStatus } = await import('../dist/jira-reconciliation.js');
+  assert.equal(
+    deriveAuthoritativeJiraStatus({
+      ...runningState,
+      workflowStatus: 'COMPLETED',
+      rejectedInDb: true,
+      closedMerged: false,
+      intakeOnly: false,
+    }),
+    'Failed',
+  );
 
   const descEdited = planIssueReconciliation({
     projectReady: true,

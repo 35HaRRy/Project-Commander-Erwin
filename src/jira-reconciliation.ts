@@ -37,6 +37,8 @@ export interface TemporalRunState {
   workflowStatus: TemporalWorkflowStatusName;
   currentStep: Step | null;
   cancelledInDb: boolean;
+  admittedInDb?: boolean;
+  rejectedInDb?: boolean;
   openRecoveryCheckpointKind: CheckpointKind | null;
   awaitingHuman: boolean;
   closedMerged: boolean;
@@ -103,10 +105,6 @@ function isJiraCancelledStatus(statusName: string): boolean {
   return /cancel/i.test(statusName);
 }
 
-function hasCancelLabel(labels: string[]): boolean {
-  return labels.some((label) => label.trim().toLowerCase() === 'erwin:cancel');
-}
-
 export function deriveAuthoritativeJiraStatus(state: TemporalRunState | null): CanonicalJiraStatus | null {
   if (!state || !state.exists) return null;
   if (state.workflowStatus === 'CANCELLED' || state.workflowStatus === 'TERMINATED') {
@@ -117,6 +115,7 @@ export function deriveAuthoritativeJiraStatus(state: TemporalRunState | null): C
   }
   if (state.workflowStatus === 'COMPLETED') {
     if (state.cancelledInDb) return 'Cancelled';
+    if (state.rejectedInDb) return 'Failed';
     if (state.closedMerged) return 'Done';
     if (state.intakeOnly) return 'In Progress';
     return 'Done';
@@ -140,34 +139,24 @@ export function planIssueReconciliation(input: IssueReconciliationInput): Planne
   }
   const run = issue.run;
 
-  const jiraCancelRequested = isJiraCancelledStatus(issue.statusName) || hasCancelLabel(issue.labels);
+  const jiraCancelRequested = isJiraCancelledStatus(issue.statusName);
+  const failedBeforeAdmission = Boolean(
+    temporalState?.exists
+    && temporalState.workflowStatus === 'FAILED'
+    && temporalState.admittedInDb === false,
+  );
 
-  if (temporalState?.exists) {
+  if (temporalState?.exists && !failedBeforeAdmission) {
     const isRunning = temporalState.workflowStatus === 'RUNNING' || temporalState.workflowStatus === 'CONTINUED_AS_NEW';
 
     if (jiraCancelRequested) {
-      if (isRunning && !input.cancelledInDb) {
-        const reason = hasCancelLabel(issue.labels)
-          ? 'Cancelled via Jira recovery label erwin:cancel during reconciliation'
-          : `Task status is ${issue.statusName} in Jira during reconciliation`;
+      if (isRunning) {
         return {
           action: 'jira-cancel-synced',
           jiraKey: issue.jiraKey,
           run,
           workflowId: temporalState.workflowId,
-          reason,
-        };
-      }
-      if (!isJiraCancelledStatus(issue.statusName) && input.cancelledInDb) {
-        return {
-          action: 'status-corrected',
-          jiraKey: issue.jiraKey,
-          run,
-          workflowId: temporalState.workflowId,
-          executionId: temporalState.executionId,
-          fromStatus: issue.statusName,
-          toStatus: 'Cancelled',
-          targetStep: temporalState.currentStep,
+          reason: `Task status is ${issue.statusName} in Jira during reconciliation`,
         };
       }
       return { action: 'skipped-cancelled', reason: 'Run is already cancelled' };

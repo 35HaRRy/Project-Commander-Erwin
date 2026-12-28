@@ -268,6 +268,12 @@ async function runReconciliationTest() {
       args: [{
         jiraKey: driftedKey,
         run: 1,
+        task: {
+          title: 'Drifted Active Run',
+          description: 'Status drifted back to Ready',
+          acceptanceCriteria: [],
+          labels: [],
+        },
         decision: {
           gate: 'reconcile-drift-gate',
           revision: 'rev-1',
@@ -510,12 +516,14 @@ async function runWorkflowUpgradeTest() {
     const v2ApiRes = await fetch(`${api}/runs/${v2Key}/1/workflow-version`);
     assert.equal(v2ApiRes.status, 200);
     const v2ApiBody = await v2ApiRes.json();
-    assert.equal(v2ApiBody.versions[0]?.workflowVersion, WORKFLOW_VERSION_V2);
+    assert.equal(v2ApiBody.recorded[0]?.workflowVersion, WORKFLOW_VERSION_V2);
+    assert.equal(v2ApiBody.live?.version, WORKFLOW_VERSION_V2);
 
     const v1ApiRes = await fetch(`${api}/runs/${v1Key}/1/workflow-version`);
     assert.equal(v1ApiRes.status, 200);
     const v1ApiBody = await v1ApiRes.json();
-    assert.equal(v1ApiBody.versions.length, 0);
+    assert.equal(v1ApiBody.recorded.length, 0);
+    assert.equal(v1ApiBody.live?.version, WORKFLOW_VERSION_V1);
 
     const v1History = await v1Handle.fetchHistory();
     await Worker.runReplayHistory({ workflowsPath: v2WorkflowsPath }, v1History);

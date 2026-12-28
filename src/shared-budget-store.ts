@@ -405,12 +405,13 @@ export function pgSharedBudgetStore(pool: Pool) {
         jira_key: string;
         run: number;
         step_number: number;
+        attempt: number;
         step: Step;
         billing_mode: BudgetBillingMode;
         input_price_micros_per_million: string | number | null;
         output_price_micros_per_million: string | number | null;
       }>(
-        `SELECT jira_key, run, step_number, step, billing_mode,
+        `SELECT jira_key, run, step_number, attempt, step, billing_mode,
                 input_price_micros_per_million, output_price_micros_per_million
          FROM step_budget_reservations WHERE reservation_id = $1`,
         [input.reservationId],
@@ -442,6 +443,7 @@ export function pgSharedBudgetStore(pool: Pool) {
           executionId: randomUUID(),
         },
         stepNumber: row.step_number,
+        attempt: row.attempt,
         step: row.step,
         actualCostMicros,
         terminalOutcome: input.terminalOutcome ?? 'succeeded',

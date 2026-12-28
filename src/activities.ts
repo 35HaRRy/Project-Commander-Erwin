@@ -160,7 +160,7 @@ export function createActivities(
     ) {
       const record = await cancellationStore.completeCancellation(run);
       const mergeQueueCancellation = await mergeQueueActivities.cancelNativeMergeQueue(run);
-      const existingSubagentExecution = await subagentExecutionStore.read(run);
+      const existingSubagentExecution = await subagentExecutionStore.readRun(run);
       const cancelledSubagentExecution = existingSubagentExecution?.status === 'running'
         ? await subagentExecutionStore.cancelRun(
             run,

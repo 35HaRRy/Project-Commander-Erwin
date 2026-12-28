@@ -676,8 +676,8 @@ async function runSubagentExecution(
   overwrite = false,
   replanGeneration?: number,
 ) {
-  const prepared = overwrite
-    ? await prepareSubagentExecution(identity, index, produced, parentBudgetMicros, requiresReview, true)
+  const prepared = overwrite || (replanGeneration !== undefined && replanGeneration > 0)
+    ? await prepareSubagentExecution(identity, index, produced, parentBudgetMicros, requiresReview, overwrite, replanGeneration)
     : await prepareSubagentExecution(identity, index, produced, parentBudgetMicros, requiresReview);
   for (const group of groupSubtasks(prepared.schedule)) {
     const outcomes = await Promise.all(group.map((item) => runOneSubagentChild(input, identity, item, replanGeneration)));

@@ -65,6 +65,7 @@ export interface FinishChildReviewInput {
 
 export interface StartSubagentExecutionOptions {
   overwrite?: boolean;
+  generation?: number;
 }
 
 export interface SubagentExecutionStore {
@@ -330,6 +331,10 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
     async startRun(run, input, options) {
       validateStartInput(input);
       const overwrite = options?.overwrite === true;
+      const explicitGeneration = options?.generation;
+      if (explicitGeneration !== undefined && (!Number.isInteger(explicitGeneration) || explicitGeneration < 0)) {
+        throw new Error('Subagent execution generation must be a non-negative integer.');
+      }
       const record = parentRecord(run, input, new Date().toISOString());
       const client = await pool.connect();
       try {
@@ -340,7 +345,9 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
           [run.jiraKey, run.run],
         );
         const existingMax = maxRows[0]?.max_gen ?? null;
-        const generation = existingMax === null ? 0 : (overwrite ? existingMax + 1 : existingMax);
+        const generation = explicitGeneration !== undefined
+          ? explicitGeneration
+          : (existingMax === null ? 0 : (overwrite ? existingMax + 1 : existingMax));
         const { rows: cancellations } = await client.query<{ actor: string }>(
           'SELECT actor FROM run_cancellations WHERE jira_key = $1 AND run = $2',
           [run.jiraKey, run.run],
@@ -481,6 +488,7 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
 
 export function inMemorySubagentExecutionStore(): SubagentExecutionStore {
   const records = new Map<string, SubagentExecutionRunRecord>();
+  const generations = new Map<string, number>();
   const key = (run: RunKey) => `${run.jiraKey}/${run.run}`;
   const clone = <T>(value: T): T => structuredClone(value);
   const requireRecord = (run: RunKey): SubagentExecutionRunRecord => {
@@ -492,8 +500,20 @@ export function inMemorySubagentExecutionStore(): SubagentExecutionStore {
   return {
     async startRun(run, input, options) {
       validateStartInput(input);
-      if (options?.overwrite || !records.has(key(run))) {
-        records.set(key(run), parentRecord(run, input, new Date().toISOString()));
+      const explicitGeneration = options?.generation;
+      if (explicitGeneration !== undefined && (!Number.isInteger(explicitGeneration) || explicitGeneration < 0)) {
+        throw new Error('Subagent execution generation must be a non-negative integer.');
+      }
+      const k = key(run);
+      const existingGen = generations.get(k);
+      if (explicitGeneration !== undefined) {
+        if (existingGen !== explicitGeneration) {
+          generations.set(k, explicitGeneration);
+          records.set(k, parentRecord(run, input, new Date().toISOString()));
+        }
+      } else if (options?.overwrite || !records.has(k)) {
+        generations.set(k, existingGen === undefined ? 0 : existingGen + 1);
+        records.set(k, parentRecord(run, input, new Date().toISOString()));
       }
       return clone(requireRecord(run));
     },

@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
-  Client, Connection, ScheduleAlreadyRunning, ScheduleClient, type ScheduleOptions,
+  Client, Connection, ScheduleAlreadyRunning, ScheduleClient, ScheduleOverlapPolicy, type ScheduleOptions,
 } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { Pool } from 'pg';
@@ -14,6 +14,10 @@ import {
   WEEKLY_MEMORY_CONSOLIDATION_SCHEDULE_ID,
 } from './memory-consolidation-activities';
 import { createRoleScorecardActivities, MONTHLY_ROLE_SCORECARD_SCHEDULE_ID } from './role-scorecard-activities';
+import { JIRA_RECONCILIATION_CRON, JIRA_RECONCILIATION_SCHEDULE_ID } from './jira-reconciliation';
+import { createJiraReconciliationActivities, type JiraReconciliationConfig } from './jira-reconciliation-activities';
+import { pgJiraReconciliationStore } from './jira-reconciliation-store';
+import { jiraFieldPattern } from './jira-webhook';
 
 function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
   if (!env.MAINTENANCE_MEMORY_REPOSITORIES) return [];
@@ -57,6 +61,41 @@ async function applyMigration(env: NodeJS.ProcessEnv): Promise<void> {
   } finally {
     await pool.end();
   }
+}
+
+function jiraReconciliationConfig(env: NodeJS.ProcessEnv): JiraReconciliationConfig | null {
+  const { JIRA_RUN_FIELD, JIRA_STEP_FIELD, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, TEMPORAL_UI_URL } = env;
+  if (!JIRA_RUN_FIELD || !JIRA_STEP_FIELD || !JIRA_EMAIL || !JIRA_API_TOKEN || !TEMPORAL_UI_URL) {
+    return null;
+  }
+  if (!jiraFieldPattern.test(JIRA_RUN_FIELD) || !jiraFieldPattern.test(JIRA_STEP_FIELD) || JIRA_STEP_FIELD === JIRA_RUN_FIELD) {
+    throw new Error('Jira reconciliation requires distinct valid JIRA_RUN_FIELD and JIRA_STEP_FIELD IDs.');
+  }
+  const ui = URL.parse(TEMPORAL_UI_URL);
+  if (!ui || !['https:', 'http:'].includes(ui.protocol) || ui.username || ui.password || ui.search || ui.hash) {
+    throw new Error('TEMPORAL_UI_URL must be an HTTP(S) URL without credentials, query or fragment.');
+  }
+  return {
+    runField: JIRA_RUN_FIELD,
+    stepField: JIRA_STEP_FIELD,
+    temporalUi: ui.href.replace(/\/$/, ''),
+    authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'),
+    ...(JIRA_CLOUD_ID ? { cloudId: JIRA_CLOUD_ID } : {}),
+    supervisor: env.SLACK_SUPERVISOR_ID || undefined,
+    evidenceBaseUrl: env.PC_ERWIN_PUBLIC_API_URL || undefined,
+  };
+}
+
+function legacyPilotReader(env: NodeJS.ProcessEnv): () => Promise<unknown> {
+  const path = env.JIRA_PILOT_RECORD;
+  return async () => {
+    if (!path) return null;
+    try {
+      return JSON.parse(await readFile(path, 'utf8'));
+    } catch {
+      return null;
+    }
+  };
 }
 
 function scheduleOptions(): ScheduleOptions[] {
@@ -105,6 +144,23 @@ function scheduleOptions(): ScheduleOptions[] {
       policies: { pauseOnFailure: false },
       memo: { purpose: 'Monthly role scorecard and routing proposal', policy: 'docs/role-scorecards.md', cron: '0 6 1 * *' },
     },
+    {
+      scheduleId: JIRA_RECONCILIATION_SCHEDULE_ID,
+      spec: { cronExpressions: [JIRA_RECONCILIATION_CRON] },
+      action: {
+        type: 'startWorkflow',
+        workflowType: 'jiraReconciliationWorkflow',
+        args: [{ trigger: 'scheduled-15m', scheduleId: JIRA_RECONCILIATION_SCHEDULE_ID }],
+        taskQueue: maintenanceTaskQueue,
+        workflowExecutionTimeout: '10 minutes',
+      },
+      policies: { overlap: ScheduleOverlapPolicy.SKIP, pauseOnFailure: false },
+      memo: {
+        purpose: 'Reconcile missed Jira intake, edits, and Temporal-to-Jira status drift every 15 minutes',
+        policy: 'docs/jira-reconciliation-workflow-upgrades.md',
+        cron: JIRA_RECONCILIATION_CRON,
+      },
+    },
   ];
 }
 
@@ -145,6 +201,11 @@ async function main(): Promise<void> {
         }),
         consolidateMemoryWeekly: createMemoryConsolidationActivities(writerPool).consolidateMemoryWeekly,
         generateRoleScorecard: createRoleScorecardActivities({ evidencePool: readerPool, writerPool }).generateRoleScorecard,
+        reconcileJiraWithTemporal: createJiraReconciliationActivities({
+          config: jiraReconciliationConfig(process.env),
+          store: pgJiraReconciliationStore(writerPool, legacyPilotReader(process.env)),
+          temporal,
+        }).reconcileJiraWithTemporal,
       },
     });
     await worker.run();

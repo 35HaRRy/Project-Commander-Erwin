@@ -13,6 +13,7 @@ import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment
 import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
+import { descriptionSha256 } from './jira-reconciliation';
 import { createPrApprovalActivities } from './pr-approval-activities';
 import { createRetroMemoryActivities } from './retro-memory-activities';
 import { createMemoryConsolidationActivities } from './memory-consolidation-activities';
@@ -150,6 +151,29 @@ export function createActivities(
     async recordJiraIntakeStep(run: RunIdentity, detail: string) {
       await recordStart(pool, run, 1, 'intake', false);
       await recordOutcome(pool, run, 1, 'succeeded', detail, false);
+    },
+    async recordRunWorkflowVersion(run: RunIdentity, workflowVersion: string, patchId: string, initialDescription?: string) {
+      const initialSha = descriptionSha256(initialDescription ?? '');
+      try {
+        await pool.query(
+          `INSERT INTO run_workflow_versions (
+             jira_key, run, workflow_id, execution_id, workflow_version, patch_id, build_id, initial_description_sha256
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           ON CONFLICT (jira_key, run, execution_id) DO UPDATE SET
+             workflow_id = EXCLUDED.workflow_id,
+             workflow_version = EXCLUDED.workflow_version,
+             patch_id = EXCLUDED.patch_id,
+             build_id = COALESCE(EXCLUDED.build_id, run_workflow_versions.build_id),
+             initial_description_sha256 = COALESCE(EXCLUDED.initial_description_sha256, run_workflow_versions.initial_description_sha256),
+             recorded_at = NOW()`,
+          [run.jiraKey, run.run, run.workflowId, run.executionId, workflowVersion, patchId, process.env.WORKER_BUILD_ID?.trim() || null, initialSha],
+        );
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code === '42P01' || code === '42703') return;
+        throw error;
+      }
     },
     async cleanupCancelledRun(
       run: RunIdentity,

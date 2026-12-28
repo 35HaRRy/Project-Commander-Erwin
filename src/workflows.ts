@@ -1,5 +1,5 @@
 import {
-  allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineSignal, defineUpdate, executeChild, isCancellation, log, patched, sleep,
+  allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineQuery, defineSignal, defineUpdate, executeChild, isCancellation, log, patched, sleep,
   proxyActivities, setHandler, workflowInfo,
 } from '@temporalio/workflow';
 import type { createActivities, ProducedTaskPlan } from './activities';
@@ -32,8 +32,18 @@ import {
   type RecoveryCommandResult,
   type RunCheckpoint,
 } from './run-recovery';
+import {
+  resolveWorkflowVersionInfo,
+  WORKFLOW_UPGRADE_PATCH_ID,
+  WORKFLOW_VERSION_V2,
+  workflowVersionQueryName,
+  type WorkflowVersionInfo,
+} from './workflow-versioning';
+import { extractAcceptanceCriteria } from './jira-task-input';
 
-const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, recordJiraIntakeStep, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
+const workflowVersionQuery = defineQuery<WorkflowVersionInfo>(workflowVersionQueryName);
+
+const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, recordJiraIntakeStep, recordRunWorkflowVersion, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
   heartbeatTimeout: '20 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -1451,6 +1461,8 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const memoryConsolidationEnabled = patched('memory-consolidation');
   const deployEnabled = patched('labelled-deploy-and-rollback');
   const runRecoveryEnabled = patched('run-recovery-and-jira-edits');
+  const workflowUpgradeV2 = patched(WORKFLOW_UPGRADE_PATCH_ID);
+  setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
@@ -1467,6 +1479,9 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
     planning.replanGeneration = (planning.replanGeneration ?? 0) + 1;
   };
   try {
+    if (workflowUpgradeV2) {
+      await recordRunWorkflowVersion(identity, WORKFLOW_VERSION_V2, WORKFLOW_UPGRADE_PATCH_ID, effectiveInput.task?.description);
+    }
     if (effectiveInput.schedulerCapacity) {
       await startScheduledRun(identity, effectiveInput.schedulerCapacity.leaseToken);
     }
@@ -1771,11 +1786,14 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
   const { workflowId, runId, namespace } = workflowInfo();
   const identity = { ...input, workflowId, executionId: runId };
   const registry = installDecisionHandler(identity);
+  const recoveryController = installRecoveryAndEditHandlers(identity);
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
   const fullDeliveryEnabled = patched('jira-lead-full-delivery');
   const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
   const memoryConsolidationEnabled = patched('memory-consolidation');
   const deployEnabled = patched('labelled-deploy-and-rollback');
+  const workflowUpgradeV2 = patched(WORKFLOW_UPGRADE_PATCH_ID);
+  setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let deliveries = 0;
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -1785,6 +1803,9 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
       const checkedThrough = deliveries;
       const pilot = await admitJiraRun(identity);
       if (pilot) {
+        if (workflowUpgradeV2) {
+          await recordRunWorkflowVersion(identity, WORKFLOW_VERSION_V2, WORKFLOW_UPGRADE_PATCH_ID, pilot.task?.description);
+        }
         if (assignmentPinsEnabled) {
           try {
             await pinRunAssignments(identity, pilot.task);
@@ -1798,17 +1819,22 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           return;
         }
         await recordJiraIntakeStep(identity, `Jira Task ${identity.jiraKey} admitted and projected to In Progress`);
-        const simulation: Simulation = {
+        let simulation: Simulation = {
           jiraKey: input.jiraKey,
           run: input.run,
           task: pilot.task,
           budget: { projectAccountId: `project:${pilot.projectKey}` },
         };
         const planning: PlanningState = {};
-        for (const [offset, step] of steps.slice(1).entries()) {
-          const stepNumber = offset + 2;
+        const stepAttempts = new Map<number, number>();
+        let stepIdx = 1;
+        while (stepIdx < steps.length) {
+          const step = steps[stepIdx];
+          const stepNumber = stepIdx + 1;
           currentStepNumber = stepNumber;
           currentStep = step;
+          const stepAttempt = (stepAttempts.get(stepNumber) ?? 0) + 1;
+          stepAttempts.set(stepNumber, stepAttempt);
           const execution = await runBudgetedStep(
             simulation,
             identity,
@@ -1827,6 +1853,9 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
             retroMemoryProposalsEnabled,
             memoryConsolidationEnabled,
             deployEnabled,
+            recoveryController,
+            workflowUpgradeV2,
+            stepAttempt,
           );
           if (execution.clarity) planning.clarity = execution.clarity;
           if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
@@ -1837,12 +1866,50 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           if (execution.status === 'rejected') {
             return;
           }
+          if (workflowUpgradeV2 && recoveryController.hasPendingReplan() && stepIdx < steps.indexOf('merge-and-deploy')) {
+            const edit = recoveryController.consumePendingReplan();
+            if (edit) {
+              simulation = {
+                ...simulation,
+                task: {
+                  ...simulation.task,
+                  description: edit.description,
+                  acceptanceCriteria: extractAcceptanceCriteria(edit.description),
+                },
+              };
+              planning.plan = undefined;
+              planning.planApproval = undefined;
+              planning.implementation = undefined;
+              planning.independentReview = undefined;
+              planning.forceReplan = true;
+              planning.forceReimplement = true;
+              planning.replanGeneration = (planning.replanGeneration ?? 0) + 1;
+              await recordRecoveryEvent({
+                run: identity,
+                eventType: 'replan-executed',
+                stepNumber,
+                step,
+                actor: edit.actor,
+                channel: 'jira',
+                detail: {
+                  eventId: edit.eventId,
+                  descriptionSha256: edit.descriptionSha256,
+                  afterStep: step,
+                },
+              });
+              if (stepIdx >= steps.indexOf('plan')) {
+                stepIdx = restartTargetIndex(stepIdx, true, Boolean(planning.clarity));
+                continue;
+              }
+            }
+          }
           if (step === 'implement' && !planning.implementation?.pullRequest) {
             throw ApplicationFailure.nonRetryable(
               'Jira full delivery requires a native pull request before verification and merge',
               'JiraDeliveryPullRequestRequired',
             );
           }
+          stepIdx++;
         }
         return;
       }

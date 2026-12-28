@@ -43,6 +43,7 @@ services:
       - ./db/034-stuck-work.sql:/docker-entrypoint-initdb.d/034-stuck-work.sql:ro
       - ./db/035-task-pr-reports.sql:/docker-entrypoint-initdb.d/035-task-pr-reports.sql:ro
       - ./db/036-role-scorecards.sql:/docker-entrypoint-initdb.d/036-role-scorecards.sql:ro
+      - ./db/037-jira-reconciliation.sql:/docker-entrypoint-initdb.d/037-jira-reconciliation.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
       interval: 2s
@@ -114,6 +115,9 @@ services:
       DEPLOY_SMOKE_URL: ${DEPLOY_SMOKE_URL:-}
       DEPLOY_ROLLBACK_URL: ${DEPLOY_ROLLBACK_URL:-}
       DEPLOY_PROVIDER_TOKEN: ${DEPLOY_PROVIDER_TOKEN:-}
+      WORKER_BUILD_ID: ${WORKER_BUILD_ID:-}
+      WORKER_DEPLOYMENT_NAME: ${WORKER_DEPLOYMENT_NAME:-}
+      WORKER_VERSIONING_BEHAVIOR: ${WORKER_VERSIONING_BEHAVIOR:-}
     depends_on:
       temporal:
         condition: service_healthy

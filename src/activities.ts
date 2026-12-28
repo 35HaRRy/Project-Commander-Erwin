@@ -160,10 +160,13 @@ export function createActivities(
     ) {
       const record = await cancellationStore.completeCancellation(run);
       const mergeQueueCancellation = await mergeQueueActivities.cancelNativeMergeQueue(run);
-      const cancelledSubagentExecution = await subagentExecutionStore.cancelRun(
-        run,
-        `Run cancelled by ${record.actor} during ${step}; incomplete subagent children did not finish`,
-      );
+      const existingSubagentExecution = await subagentExecutionStore.read(run);
+      const cancelledSubagentExecution = existingSubagentExecution?.status === 'running'
+        ? await subagentExecutionStore.cancelRun(
+            run,
+            `Run cancelled by ${record.actor} during ${step}; incomplete subagent children did not finish`,
+          )
+        : null;
       const childActualCostMicros = cancelledSubagentExecution?.children
         .reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0) ?? 0;
       const { rows: openReservations } = await pool.query<{ step_number: number; attempt: number; step: Step }>(

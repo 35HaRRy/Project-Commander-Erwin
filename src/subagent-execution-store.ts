@@ -285,27 +285,37 @@ const childColumns = `subtask_id AS "subtaskId", ordinal, group_number AS "group
   detail, started_at AS "startedAt", completed_at AS "completedAt"`;
 
 export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
-  async function readChildren(run: RunKey): Promise<ChildRow[]> {
-    const { rows } = await pool.query<ChildRow>(
-      `SELECT ${childColumns} FROM subagent_child_runs WHERE jira_key = $1 AND run = $2 ORDER BY ordinal`,
+  async function latestGeneration(run: RunKey): Promise<number | null> {
+    const { rows } = await pool.query<{ max_gen: number | null }>(
+      'SELECT MAX(generation) AS max_gen FROM subagent_execution_runs WHERE jira_key = $1 AND run = $2',
       [run.jiraKey, run.run],
+    );
+    return rows[0]?.max_gen ?? null;
+  }
+
+  async function readChildren(run: RunKey, generation: number): Promise<ChildRow[]> {
+    const { rows } = await pool.query<ChildRow>(
+      `SELECT ${childColumns} FROM subagent_child_runs WHERE jira_key = $1 AND run = $2 AND generation = $3 ORDER BY ordinal`,
+      [run.jiraKey, run.run, generation],
     );
     return rows;
   }
 
   async function readRun(run: RunKey): Promise<SubagentExecutionRunRecord | null> {
-    const { rows } = await pool.query<RunRow>(
-      `SELECT ${parentColumns} FROM subagent_execution_runs WHERE jira_key = $1 AND run = $2`,
+    const { rows } = await pool.query<RunRow & { generation: number }>(
+      `SELECT ${parentColumns}, generation FROM subagent_execution_runs WHERE jira_key = $1 AND run = $2 ORDER BY generation DESC LIMIT 1`,
       [run.jiraKey, run.run],
     );
     if (!rows[0]) return null;
-    return rowToRecord(rows[0], await readChildren(run), run);
+    return rowToRecord(rows[0], await readChildren(run, rows[0].generation), run);
   }
 
   async function readChild(run: RunKey, subtaskId: string): Promise<SubagentChildRunRecord | null> {
+    const generation = await latestGeneration(run);
+    if (generation === null) return null;
     const { rows } = await pool.query<ChildRow>(
-      `SELECT ${childColumns} FROM subagent_child_runs WHERE jira_key = $1 AND run = $2 AND subtask_id = $3`,
-      [run.jiraKey, run.run, subtaskId],
+      `SELECT ${childColumns} FROM subagent_child_runs WHERE jira_key = $1 AND run = $2 AND generation = $3 AND subtask_id = $4`,
+      [run.jiraKey, run.run, generation, subtaskId],
     );
     return rows[0] ? rowToChild(rows[0]) : null;
   }
@@ -325,6 +335,12 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
       try {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1), $2)', [run.jiraKey, run.run]);
+        const { rows: maxRows } = await client.query<{ max_gen: number | null }>(
+          'SELECT MAX(generation) AS max_gen FROM subagent_execution_runs WHERE jira_key = $1 AND run = $2',
+          [run.jiraKey, run.run],
+        );
+        const existingMax = maxRows[0]?.max_gen ?? null;
+        const generation = existingMax === null ? 0 : (overwrite ? existingMax + 1 : existingMax);
         const { rows: cancellations } = await client.query<{ actor: string }>(
           'SELECT actor FROM run_cancellations WHERE jira_key = $1 AND run = $2',
           [run.jiraKey, run.run],
@@ -332,43 +348,27 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
         const cancellationDetail = cancellations[0] ? cancellationBeforeStartDetail(cancellations[0].actor) : null;
         const initialStatus = cancellationDetail ? 'failed' : 'running';
         const initialChildStatus = cancellationDetail ? 'failed' : 'pending';
-        if (overwrite) {
-          await client.query(
-            'DELETE FROM subagent_child_runs WHERE jira_key = $1 AND run = $2',
-            [run.jiraKey, run.run],
-          );
-        }
         await client.query(
           `INSERT INTO subagent_execution_runs
-            (jira_key, run, workflow_id, execution_id, mode, reasons, parent_budget_micros,
+            (jira_key, run, generation, workflow_id, execution_id, mode, reasons, parent_budget_micros,
              total_estimated_cost_micros, schedule, status, detail, created_at, completed_at)
-           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9::jsonb,$10,$11,clock_timestamp(),
-             CASE WHEN $10 = 'failed' THEN clock_timestamp() ELSE NULL END)
-           ON CONFLICT (jira_key, run) ${overwrite ? `DO UPDATE SET
-             workflow_id = EXCLUDED.workflow_id,
-             execution_id = EXCLUDED.execution_id,
-             reasons = EXCLUDED.reasons,
-             parent_budget_micros = EXCLUDED.parent_budget_micros,
-             total_estimated_cost_micros = EXCLUDED.total_estimated_cost_micros,
-             schedule = EXCLUDED.schedule,
-             status = EXCLUDED.status,
-             detail = EXCLUDED.detail,
-             created_at = EXCLUDED.created_at,
-             completed_at = EXCLUDED.completed_at` : 'DO NOTHING'}`,
-          [run.jiraKey, run.run, run.workflowId, run.executionId, input.mode, JSON.stringify(input.reasons),
+           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10::jsonb,$11,$12,clock_timestamp(),
+             CASE WHEN $11 = 'failed' THEN clock_timestamp() ELSE NULL END)
+           ON CONFLICT (jira_key, run, generation) DO NOTHING`,
+          [run.jiraKey, run.run, generation, run.workflowId, run.executionId, input.mode, JSON.stringify(input.reasons),
             input.schedule.parentBudgetMicros, input.schedule.totalEstimatedCostMicros, JSON.stringify(input.schedule),
             initialStatus, cancellationDetail],
         );
         for (const child of record.children) {
           await client.query(
             `INSERT INTO subagent_child_runs
-              (jira_key, run, subtask_id, ordinal, group_number, files, module, depends_on,
+              (jira_key, run, generation, subtask_id, ordinal, group_number, files, module, depends_on,
                needs_separate_context, write_keys, estimated_cost_micros, requires_review, review_status, status,
                detail, completed_at)
-             VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9,$10::jsonb,$11,$12,$13,$14,$15,
-               CASE WHEN $14 = 'failed' THEN clock_timestamp() ELSE NULL END)
-             ON CONFLICT (jira_key, run, subtask_id) DO NOTHING`,
-            [run.jiraKey, run.run, child.subtaskId, child.ordinal, child.group, JSON.stringify(child.files), child.module,
+             VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10,$11::jsonb,$12,$13,$14,$15,$16,
+               CASE WHEN $15 = 'failed' THEN clock_timestamp() ELSE NULL END)
+             ON CONFLICT (jira_key, run, generation, subtask_id) DO NOTHING`,
+            [run.jiraKey, run.run, generation, child.subtaskId, child.ordinal, child.group, JSON.stringify(child.files), child.module,
               JSON.stringify(child.dependsOn), child.needsSeparateContext, JSON.stringify(child.writeKeys),
               child.estimatedCostMicros, child.requiresReview, child.reviewStatus, initialChildStatus, cancellationDetail],
           );
@@ -386,42 +386,46 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
     readChild,
     async markChildStarted(run, subtaskId, child, attempt) {
       validatePositiveMicros(attempt, 'Child attempt');
+      const generation = await latestGeneration(run);
+      if (generation === null) throw new Error(`No subagent child exists for subtask '${subtaskId}'.`);
       const { rows } = await pool.query<ChildRow>(
         `UPDATE subagent_child_runs
-         SET child_workflow_id = $4, child_execution_id = $5,
-             attempt_count = GREATEST(attempt_count, $6),
+         SET child_workflow_id = $5, child_execution_id = $6,
+             attempt_count = GREATEST(attempt_count, $7),
              status = CASE WHEN status IN ('pending', 'running') THEN 'running' ELSE status END,
              started_at = COALESCE(started_at, clock_timestamp())
-         WHERE jira_key = $1 AND run = $2 AND subtask_id = $3
+         WHERE jira_key = $1 AND run = $2 AND generation = $3 AND subtask_id = $4
          RETURNING ${childColumns}`,
-        [run.jiraKey, run.run, subtaskId, child.workflowId, child.executionId, attempt],
+        [run.jiraKey, run.run, generation, subtaskId, child.workflowId, child.executionId, attempt],
       );
       if (!rows[0]) throw new Error(`No subagent child exists for subtask '${subtaskId}'.`);
       return rowToChild(rows[0]);
     },
     async finishChildImplementation(run, subtaskId, input) {
+      const generation = await latestGeneration(run);
       const record = await requireRecord(run);
       const child = ensureChild(record, subtaskId);
       finishImplementation(child, input, new Date().toISOString());
       await pool.query(
         `UPDATE subagent_child_runs
-         SET actual_cost_micros = $4, detail = $5, status = $6, completed_at = COALESCE(completed_at, clock_timestamp())
-         WHERE jira_key = $1 AND run = $2 AND subtask_id = $3`,
-        [run.jiraKey, run.run, subtaskId, child.actualCostMicros, child.detail, child.status],
+         SET actual_cost_micros = $5, detail = $6, status = $7, completed_at = COALESCE(completed_at, clock_timestamp())
+         WHERE jira_key = $1 AND run = $2 AND generation = $3 AND subtask_id = $4`,
+        [run.jiraKey, run.run, generation ?? 0, subtaskId, child.actualCostMicros, child.detail, child.status],
       );
       const stored = await readChild(run, subtaskId);
       if (!stored) throw new Error(`Failed to read subagent child '${subtaskId}'.`);
       return stored;
     },
     async finishChildReview(run, subtaskId, input) {
+      const generation = await latestGeneration(run);
       const record = await requireRecord(run);
       const child = ensureChild(record, subtaskId);
       finishReview(child, input, new Date().toISOString());
       await pool.query(
         `UPDATE subagent_child_runs
-         SET review_status = $4, detail = $5, status = $6, completed_at = COALESCE(completed_at, clock_timestamp())
-         WHERE jira_key = $1 AND run = $2 AND subtask_id = $3`,
-        [run.jiraKey, run.run, subtaskId, child.reviewStatus, child.detail, child.status],
+         SET review_status = $5, detail = $6, status = $7, completed_at = COALESCE(completed_at, clock_timestamp())
+         WHERE jira_key = $1 AND run = $2 AND generation = $3 AND subtask_id = $4`,
+        [run.jiraKey, run.run, generation ?? 0, subtaskId, child.reviewStatus, child.detail, child.status],
       );
       const stored = await readChild(run, subtaskId);
       if (!stored) throw new Error(`Failed to read subagent child '${subtaskId}'.`);
@@ -429,23 +433,24 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
     },
     async cancelRun(run, detail) {
       requireDetail(detail, 'Subagent execution cancellation detail');
+      const generation = await latestGeneration(run);
       const existing = await readRun(run);
-      if (!existing) return null;
+      if (!existing || generation === null) return null;
       if (existing.status !== 'running') return existing;
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
         await client.query(
           `UPDATE subagent_execution_runs
-           SET status = 'failed', detail = $3, completed_at = COALESCE(completed_at, clock_timestamp())
-           WHERE jira_key = $1 AND run = $2 AND status = 'running'`,
-          [run.jiraKey, run.run, detail],
+           SET status = 'failed', detail = $4, completed_at = COALESCE(completed_at, clock_timestamp())
+           WHERE jira_key = $1 AND run = $2 AND generation = $3 AND status = 'running'`,
+          [run.jiraKey, run.run, generation, detail],
         );
         await client.query(
           `UPDATE subagent_child_runs
-           SET status = 'failed', detail = $3, completed_at = COALESCE(completed_at, clock_timestamp())
-           WHERE jira_key = $1 AND run = $2 AND status IN ('pending', 'running', 'implemented')`,
-          [run.jiraKey, run.run, detail],
+           SET status = 'failed', detail = $4, completed_at = COALESCE(completed_at, clock_timestamp())
+           WHERE jira_key = $1 AND run = $2 AND generation = $3 AND status IN ('pending', 'running', 'implemented')`,
+          [run.jiraKey, run.run, generation, detail],
         );
         await client.query('COMMIT');
       } catch (error) {
@@ -458,15 +463,16 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
     },
     async finishRun(run, status, detail) {
       requireDetail(detail, 'Subagent execution detail');
+      const generation = await latestGeneration(run);
       const record = await requireRecord(run);
       if (status === 'succeeded' && !record.children.every((child) => child.status === 'succeeded')) {
         throw new Error('Subagent execution cannot succeed until every child succeeds.');
       }
       await pool.query(
         `UPDATE subagent_execution_runs
-         SET status = $3, detail = $4, completed_at = COALESCE(completed_at, clock_timestamp())
-         WHERE jira_key = $1 AND run = $2`,
-        [run.jiraKey, run.run, status, detail],
+         SET status = $4, detail = $5, completed_at = COALESCE(completed_at, clock_timestamp())
+         WHERE jira_key = $1 AND run = $2 AND generation = $3`,
+        [run.jiraKey, run.run, generation ?? 0, status, detail],
       );
       return requireRecord(run);
     },

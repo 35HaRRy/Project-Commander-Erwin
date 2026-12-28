@@ -113,13 +113,21 @@ ALTER TABLE step_budget_reservations
 
 GRANT UPDATE (plan_sha256) ON implementation_runs TO event_writer;
 
-GRANT DELETE ON subagent_child_runs TO event_writer;
-GRANT UPDATE (
-    workflow_id,
-    execution_id,
-    reasons,
-    parent_budget_micros,
-    total_estimated_cost_micros,
-    schedule,
-    created_at
-) ON subagent_execution_runs TO event_writer;
+ALTER TABLE subagent_execution_runs
+    ADD COLUMN IF NOT EXISTS generation integer NOT NULL DEFAULT 0 CHECK (generation >= 0);
+ALTER TABLE subagent_child_runs
+    ADD COLUMN IF NOT EXISTS generation integer NOT NULL DEFAULT 0 CHECK (generation >= 0);
+ALTER TABLE subagent_child_runs
+    DROP CONSTRAINT IF EXISTS subagent_child_runs_jira_key_run_fkey;
+ALTER TABLE subagent_child_runs
+    DROP CONSTRAINT IF EXISTS subagent_child_runs_pkey;
+ALTER TABLE subagent_execution_runs
+    DROP CONSTRAINT IF EXISTS subagent_execution_runs_pkey;
+ALTER TABLE subagent_execution_runs
+    ADD CONSTRAINT subagent_execution_runs_pkey PRIMARY KEY (jira_key, run, generation);
+ALTER TABLE subagent_child_runs
+    ADD CONSTRAINT subagent_child_runs_pkey PRIMARY KEY (jira_key, run, generation, subtask_id);
+ALTER TABLE subagent_child_runs
+    ADD CONSTRAINT subagent_child_runs_jira_key_run_generation_fkey
+    FOREIGN KEY (jira_key, run, generation)
+    REFERENCES subagent_execution_runs (jira_key, run, generation);

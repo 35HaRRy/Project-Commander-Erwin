@@ -121,8 +121,9 @@ function startMockJiraServer(initialState) {
     if (commentMatch) {
       const key = decodeURIComponent(commentMatch[1]);
       if (req.method === 'GET') {
+        const comments = state.commentsByIssue.get(key) ?? [];
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ comments: state.commentsByIssue.get(key) ?? [] }));
+        res.end(JSON.stringify({ comments, total: comments.length, startAt: 0, maxResults: 100 }));
         return;
       }
       if (req.method === 'POST') {

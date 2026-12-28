@@ -182,10 +182,11 @@ export function pgJiraReconciliationStore(
         }>(
           `SELECT project_key, lifecycle_status, intake_enabled, settings, readiness
            FROM project_lifecycle
-           WHERE lifecycle_status <> 'retired'
            ORDER BY project_key`,
         );
         for (const row of rows) {
+          seen.add(row.project_key);
+          if (row.lifecycle_status === 'retired') continue;
           const baseUrl = row.settings?.jira?.baseUrl;
           if (!baseUrl || !isValidJiraPilotBaseUrl(baseUrl)) continue;
           const cloudId = typeof row.readiness?.jiraCloudId === 'string' ? row.readiness.jiraCloudId : null;
@@ -197,7 +198,6 @@ export function pgJiraReconciliationStore(
               && row.intake_enabled === true
               && row.readiness?.canAcceptWork === true,
           });
-          seen.add(row.project_key);
         }
       } catch (error) {
         if ((error as { code?: string }).code !== '42P01') throw error;

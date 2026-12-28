@@ -6,6 +6,7 @@ import {
   type Client,
 } from '@temporalio/client';
 import { jiraDeliverySignal, taskQueue, workflowIdFor, type RunIdentity, type Step } from './contracts';
+import { descriptionToText } from './jira-task-input';
 import {
   planIssueReconciliation,
   type CanonicalJiraStatus,
@@ -113,15 +114,8 @@ function isWorkflowNotFound(error: unknown): boolean {
 }
 
 function extractDescriptionText(raw: unknown): string | null {
-  if (typeof raw === 'string') return raw;
-  if (raw && typeof raw === 'object') {
-    try {
-      return JSON.stringify(raw);
-    } catch {
-      return null;
-    }
-  }
-  return null;
+  if (raw === null || raw === undefined) return null;
+  return descriptionToText(raw);
 }
 
 function emptySummary(): ReconciliationSummary {
@@ -518,9 +512,10 @@ export function createJiraReconciliationActivities(deps: {
                 detail: { workflowId: planned.workflowId, reason: planned.reason },
               });
             } else if (planned.action === 'description-edit-synced') {
+              const eventId = `reconcile-desc:${planned.jiraKey}:${planned.run}:${reconciliationId}:${planned.descriptionSha256.slice(0, 12)}`;
               await deps.temporal.workflow.getHandle(planned.workflowId).signal(jiraEditSignalName, {
                 kind: 'description-changed',
-                eventId: planned.eventId,
+                eventId,
                 description: planned.description,
                 descriptionSha256: planned.descriptionSha256,
                 actor: 'jira-reconciler',
@@ -529,7 +524,7 @@ export function createJiraReconciliationActivities(deps: {
               await deps.store.recordDescriptionEditSignaled({
                 jiraKey: planned.jiraKey,
                 run: planned.run,
-                eventId: planned.eventId,
+                eventId,
                 descriptionSha256: planned.descriptionSha256,
                 actor: 'jira-reconciler',
               });

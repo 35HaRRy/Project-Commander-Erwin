@@ -153,9 +153,7 @@ export function createActivities(
       await recordOutcome(pool, run, 1, 'succeeded', detail, false);
     },
     async recordRunWorkflowVersion(run: RunIdentity, workflowVersion: string, patchId: string, initialDescription?: string) {
-      const initialSha = typeof initialDescription === 'string' && initialDescription.length > 0
-        ? descriptionSha256(initialDescription)
-        : null;
+      const initialSha = descriptionSha256(initialDescription ?? '');
       try {
         await pool.query(
           `INSERT INTO run_workflow_versions (

@@ -107,6 +107,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       task: SimulatedTaskInput | undefined,
       produced: VerificationProducedTaskPlan,
       baseEffort: Effort,
+      forceRefresh = false,
     ): Promise<VerificationLoopRecord | { status: 'unavailable' }> {
       const command = implementationConfig.command;
       const repositoryPath = implementationConfig.repositoryPath;
@@ -157,14 +158,14 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
         const previousHeadSha = verificationHeadSha(previous);
         const currentHeadSha = previousHeadSha ? await provider.getCurrentHeadSha(target) : null;
         const previousMatchesCurrentHead = Boolean(previousHeadSha && currentHeadSha === previousHeadSha);
-        if (previous?.mode === 'native' && (previous.status === 'verified' || previous.status === 'blocked') && previousMatchesCurrentHead) {
+        if (previous?.mode === 'native' && (previous.status === 'verified' || (previous.status === 'blocked' && !forceRefresh)) && previousMatchesCurrentHead) {
           await recordOutcome(pool, run, index, previous.status === 'verified' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
         }
         const resume = previous?.mode === 'native' && previous.status === 'in-progress' ? previous : null;
         const preservedRounds = previous?.mode === 'native'
           && (previous.status === 'verified' || previous.status === 'blocked')
-          && !previousMatchesCurrentHead
+          && (!previousMatchesCurrentHead || forceRefresh)
           ? previous.rounds
           : [];
         const result = await runVerificationLoop({

@@ -745,6 +745,8 @@ interface PlanningState {
   previousPlanSha256?: string;
   forceReplan?: boolean;
   forceReimplement?: boolean;
+  forceVerify?: boolean;
+  forceReview?: boolean;
   replanGeneration?: number;
   implementation?: {
     pullRequest: NativeImplementationResult['pullRequest'];
@@ -1246,13 +1248,24 @@ async function runBudgetedStep(
     }
 
     if (verificationLoopEnabled && step === 'verify' && planning.implementation?.pullRequest) {
-      const verification = await verifyNativeChange(
-        identity,
-        index,
-        input.task,
-        planning.plan!,
-        planning.triageOutcome?.routing.effort ?? 'medium',
-      );
+      const forceVerify = planning.forceVerify === true;
+      planning.forceVerify = false;
+      const verification = forceVerify
+        ? await verifyNativeChange(
+          identity,
+          index,
+          input.task,
+          planning.plan!,
+          planning.triageOutcome?.routing.effort ?? 'medium',
+          true,
+        )
+        : await verifyNativeChange(
+          identity,
+          index,
+          input.task,
+          planning.plan!,
+          planning.triageOutcome?.routing.effort ?? 'medium',
+        );
       if (verification.status === 'unavailable') {
         const detail = 'Native CI verification became unavailable after implementation produced a PR';
         await settleCurrentStep('failed');
@@ -1277,14 +1290,26 @@ async function runBudgetedStep(
     }
 
     if (patched('independent-review-loop') && step === 'independent-review' && planning.implementation?.pullRequest) {
-      const review = await reviewNativeChange(
-        identity,
-        index,
-        input.task,
-        planning.plan!,
-        planning.triageOutcome?.routing.tier ?? 'mid',
-        planning.triageOutcome?.risk.isRisky === true,
-      );
+      const forceReview = planning.forceReview === true;
+      planning.forceReview = false;
+      const review = forceReview
+        ? await reviewNativeChange(
+          identity,
+          index,
+          input.task,
+          planning.plan!,
+          planning.triageOutcome?.routing.tier ?? 'mid',
+          planning.triageOutcome?.risk.isRisky === true,
+          true,
+        )
+        : await reviewNativeChange(
+          identity,
+          index,
+          input.task,
+          planning.plan!,
+          planning.triageOutcome?.routing.tier ?? 'mid',
+          planning.triageOutcome?.risk.isRisky === true,
+        );
       if (review.status === 'unavailable') {
         const detail = review.detail ?? 'Independent review became unavailable after implementation produced a verified PR';
         await settleCurrentStep('failed');
@@ -2394,6 +2419,8 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
                 detail: `Executed ${command.command} after block at ${step}`,
               });
               if (command.command === 'continue') {
+                if (step === 'verify') planning.forceVerify = true;
+                if (step === 'independent-review') planning.forceReview = true;
                 continue;
               }
               if (command.command === 'restart-from-plan') {

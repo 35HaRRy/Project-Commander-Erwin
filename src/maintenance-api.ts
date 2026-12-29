@@ -81,6 +81,10 @@ async function main(): Promise<void> {
   }
 
   app.addHook('onRequest', async (request, reply) => {
+    const pathname = request.url.split('?', 1)[0];
+    if ((request.method === 'GET' || request.method === 'HEAD') && pathname === '/maintenance/health/live') {
+      return;
+    }
     const principal = await authenticateMaintenanceToken(request.headers.authorization);
     if (!principal) {
       return reply.code(401).send({ message: 'Maintenance API bearer token is missing or invalid' });

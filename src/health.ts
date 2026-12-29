@@ -75,7 +75,8 @@ export function createHealthChecks(options: HealthCheckOptions): HealthChecks {
         () => options.pool.query<{ table_name: string }>(
           `SELECT t AS table_name
            FROM unnest($1::text[]) AS t
-           WHERE to_regclass('public.' || quote_ident(t)) IS NULL`,
+           WHERE to_regclass('public.' || quote_ident(t)) IS NULL
+              OR NOT has_table_privilege(to_regclass('public.' || quote_ident(t)), 'SELECT')`,
           [requiredTables],
         ),
         timeoutMs,

@@ -2090,11 +2090,12 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
         };
         const planning: PlanningState = { descriptionRecheck: patched('description-recheck-before-merge') };
         const stepAttempts = new Map<number, number>();
-        const markJiraReplanRequired = () => {
+        const markJiraReplanRequired = (forceNewImplementation = false) => {
           requireReplan(planning);
           if (jiraRecoveryAndScopeV1) {
             planning.approvedPlanSha256 = undefined;
             planning.lastPlanApproval = undefined;
+            if (forceNewImplementation) planning.previousPlanSha256 = undefined;
           }
         };
         const applyPendingJiraEditBeforeRestart = async (stepNumber: number, step: Step) => {
@@ -2316,7 +2317,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
               }
               if (command.command === 'restart-from-plan') {
                 await applyPendingJiraEditBeforeRestart(stepNumber, step);
-                markJiraReplanRequired();
+                markJiraReplanRequired(true);
                 await recordRecoveryEvent({
                   run: identity,
                   eventType: 'replan-executed',
@@ -2336,7 +2337,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
 
           if (execution.status === 'restart-from-plan' && !execution.descriptionEdit) {
             await applyPendingJiraEditBeforeRestart(stepNumber, step);
-            markJiraReplanRequired();
+            markJiraReplanRequired(true);
             await recordRecoveryEvent({
               run: identity,
               eventType: 'replan-executed',
@@ -2425,7 +2426,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
               }
               if (command.command === 'restart-from-plan') {
                 await applyPendingJiraEditBeforeRestart(stepNumber, step);
-                markJiraReplanRequired();
+                markJiraReplanRequired(true);
                 await recordRecoveryEvent({
                   run: identity,
                   eventType: 'replan-executed',

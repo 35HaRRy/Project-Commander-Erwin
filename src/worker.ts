@@ -275,8 +275,10 @@ async function main() {
       readPilot: readProjectRouting,
     });
     const workerDeploymentOptions = workerDeploymentOptionsFromEnv(process.env);
+    const temporalNamespace = process.env.TEMPORAL_NAMESPACE?.trim() || 'default';
     const worker = await Worker.create({
       connection,
+      namespace: temporalNamespace,
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       ...(workerDeploymentOptions ? { workerDeploymentOptions } : {}),

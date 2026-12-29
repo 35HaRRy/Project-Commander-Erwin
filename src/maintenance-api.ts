@@ -50,9 +50,10 @@ async function main(): Promise<void> {
   assertProductionRuntimeConfig('maintenance-api', process.env);
   const pool = new Pool(maintenanceDatabaseConfig(process.env, 'MAINTENANCE_WRITER', 'maintenance_writer'));
   pool.on('error', (error: Error) => console.error('Idle maintenance API PostgreSQL connection lost', error));
+  const temporalNamespace = process.env.TEMPORAL_NAMESPACE?.trim() || 'default';
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
-  const temporal = new Client({ connection });
-  const schedules = new ScheduleClient({ connection });
+  const temporal = new Client({ connection, namespace: temporalNamespace });
+  const schedules = new ScheduleClient({ connection, namespace: temporalNamespace });
   const app = Fastify({ logger: true });
   const authStore = pgAuthStore(pool);
   const envServiceTokens = parseEnvServiceTokenEntries(process.env.ERWIN_SERVICE_TOKENS);

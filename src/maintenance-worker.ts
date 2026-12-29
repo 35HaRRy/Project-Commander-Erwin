@@ -148,14 +148,16 @@ async function main(): Promise<void> {
   const readerPool = new Pool(maintenanceDatabaseConfig(process.env, 'MAINTENANCE_READER', 'maintenance_reader'));
   writerPool.on('error', (error: Error) => console.error('Idle maintenance writer connection lost', error));
   readerPool.on('error', (error: Error) => console.error('Idle maintenance reader connection lost', error));
+  const temporalNamespace = process.env.TEMPORAL_NAMESPACE?.trim() || 'default';
   const nativeConnection = await NativeConnection.connect({ address: temporalAddress });
   const connection = await Connection.connect({ address: temporalAddress });
-  const temporal = new Client({ connection });
-  const scheduleClient = new ScheduleClient({ connection });
+  const temporal = new Client({ connection, namespace: temporalNamespace });
+  const scheduleClient = new ScheduleClient({ connection, namespace: temporalNamespace });
   try {
     if (process.env.MAINTENANCE_SCHEDULES_DISABLED !== '1') await ensureSchedules(scheduleClient);
     const worker = await Worker.create({
       connection: nativeConnection,
+      namespace: temporalNamespace,
       taskQueue: maintenanceTaskQueue,
       workflowsPath: require.resolve('./maintenance-workflows'),
       activities: {

@@ -112,6 +112,7 @@ services:
     environment:
       ERWIN_DEPLOYMENT_MODE: production
       TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       DATABASE_URL: postgresql://event_writer@postgres:5432/${POSTGRES_DB:-erwin}
       DATABASE_PASSWORD: ${EVENT_WRITER_PASSWORD:?Set EVENT_WRITER_PASSWORD for the event_writer role}
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:?Set PC_ERWIN_PUBLIC_API_URL to the production API URL}
@@ -176,6 +177,7 @@ services:
     environment:
       ERWIN_DEPLOYMENT_MODE: production
       TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       DATABASE_URL: postgresql://control_writer@postgres:5432/${POSTGRES_DB:-erwin}
       DATABASE_PASSWORD: ${CONTROL_WRITER_PASSWORD:?Set CONTROL_WRITER_PASSWORD for the control_writer role}
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:?Set PC_ERWIN_PUBLIC_API_URL to the production API URL}
@@ -225,6 +227,7 @@ services:
     environment:
       ERWIN_DEPLOYMENT_MODE: production
       TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       MAINTENANCE_DATABASE_HOST: postgres
       MAINTENANCE_DATABASE_NAME: ${POSTGRES_DB:-erwin}
       MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:?Set MAINTENANCE_WRITER_PASSWORD for the maintenance_writer role}
@@ -260,6 +263,7 @@ services:
     environment:
       ERWIN_DEPLOYMENT_MODE: production
       TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       MAINTENANCE_DATABASE_HOST: postgres
       MAINTENANCE_DATABASE_NAME: ${POSTGRES_DB:-erwin}
       MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:?Set MAINTENANCE_WRITER_PASSWORD for the maintenance_writer role}

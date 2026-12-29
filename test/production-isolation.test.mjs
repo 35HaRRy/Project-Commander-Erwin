@@ -323,12 +323,15 @@ test('compose.production.yaml rejects missing secrets and isolates production se
     ['compose', '-f', 'compose.production.yaml', 'config', '--format', 'json'],
     {
       encoding: 'utf8',
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, ...validProductionEnv() },
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, ...validProductionEnv(), TEMPORAL_NAMESPACE: 'erwin-prod' },
     },
   );
   const config = JSON.parse(rendered);
 
   assert.equal(config.name, 'pc-erwin-production', 'production compose must use a dedicated project name isolated from local volumes');
+  for (const name of ['temporal-namespace-setup', 'worker', 'api', 'maintenance-worker', 'maintenance-api']) {
+    assert.equal(config.services[name].environment.TEMPORAL_NAMESPACE, 'erwin-prod', `${name} must use TEMPORAL_NAMESPACE`);
+  }
   assert.equal(config.services['github-stub'], undefined, 'production compose must not define github-stub');
   assert.equal(config.services.api.depends_on?.['github-stub'], undefined, 'production api must not depend on github-stub');
   assert.equal(config.services.api.environment.AGENT_ASSIGNMENT_GITHUB_API_URL, 'https://api.github.com');

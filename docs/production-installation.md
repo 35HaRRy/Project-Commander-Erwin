@@ -27,14 +27,14 @@ In production mode (`ERWIN_DEPLOYMENT_MODE=production`), all runtime services (`
 docker compose -f compose.production.yaml --env-file .env.production up -d --wait
 ```
 
-The one-shot `migrate` service applies `db/*.sql` through `src/migrate.ts`, strips embedded legacy passwords via `db/040-isolate-role-credentials.sql`, revokes `CREATE` on `public` from application roles, and synchronizes each application role's password from the configured environment variables. Subsequent restarts re-run `migrate` idempotently without reapplying recorded migrations.
+The one-shot `migrate` service applies `db/*.sql` through `src/migrate.ts`, strips embedded legacy passwords via `db/041-isolate-role-credentials.sql`, revokes `CREATE` on `public` from application roles, and synchronizes each application role's password from the configured environment variables. Subsequent restarts re-run `migrate` idempotently without reapplying recorded migrations.
 
 ## Upgrading an existing database and rotating legacy credentials
 
 1. Generate fresh production passwords for `POSTGRES_PASSWORD` and all five application role passwords in `.env.production`.
 2. Set `MIGRATION_PREVIOUS_DATABASE_URL` temporarily to the previous owner connection string (for example, `postgresql://erwin:local-postgres@postgres:5432/erwin`).
 3. Run `docker compose -f compose.production.yaml --env-file .env.production up -d --wait`.
-   - `migrate` connects with `MIGRATION_DATABASE_URL`. On PostgreSQL invalid-password (`28P01`), it connects via `MIGRATION_PREVIOUS_DATABASE_URL`, executes `ALTER ROLE <owner> PASSWORD ...` to rotate the owner password in place, reconnects with the new owner password, applies any pending migrations (including `040-isolate-role-credentials.sql`), and synchronizes all five application role passwords.
+   - `migrate` connects with `MIGRATION_DATABASE_URL`. On PostgreSQL invalid-password (`28P01`), it connects via `MIGRATION_PREVIOUS_DATABASE_URL`, executes `ALTER ROLE <owner> PASSWORD ...` to rotate the owner password in place, reconnects with the new owner password, applies any pending migrations (including `041-isolate-role-credentials.sql`), and synchronizes all five application role passwords.
    - Existing data and `schema_migrations` records are preserved.
 4. Remove `MIGRATION_PREVIOUS_DATABASE_URL` from `.env.production` once the upgrade completes.
 

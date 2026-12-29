@@ -114,6 +114,17 @@ function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
+const PROJECT_KEY_PATTERN = /^[A-Z][A-Z0-9_]{0,39}$/;
+
+function assertValidProjectKeys(projectRoles: Record<string, AuthRole | null> | undefined): void {
+  if (!projectRoles) return;
+  for (const projectKey of Object.keys(projectRoles)) {
+    if (!PROJECT_KEY_PATTERN.test(projectKey)) {
+      throw new Error(`Invalid project key: ${projectKey}`);
+    }
+  }
+}
+
 interface UserRow {
   user_id: string;
   email: string;
@@ -237,42 +248,53 @@ export function pgAuthStore(pool: Pool, now: () => Date = () => new Date()): Aut
 
   return {
     async createUser(input) {
+      assertValidProjectKeys(input.projectRoles);
       const userId = input.userId?.trim() || `user-${randomUUID()}`;
       const email = normalizeEmail(input.email);
       const status = input.status ?? 'active';
       const current = now();
-      const { rows } = await pool.query<UserRow>(
-        `INSERT INTO auth_users
-           (user_id, email, display_name, status, global_role, github_user_id, github_login, google_sub, slack_team_id, slack_user_id, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
-         RETURNING *`,
-        [
-          userId,
-          email,
-          input.displayName.trim(),
-          status,
-          input.globalRole ?? null,
-          input.githubUserId ?? null,
-          input.githubLogin ?? null,
-          input.googleSub ?? null,
-          input.slackTeamId ?? null,
-          input.slackUserId ?? null,
-          current,
-        ],
-      );
-      const projectRoles: Record<string, AuthRole> = {};
-      if (input.projectRoles) {
-        for (const [projectKey, role] of Object.entries(input.projectRoles)) {
-          await pool.query(
-            `INSERT INTO auth_project_roles (user_id, project_key, role, granted_by, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $5)
-             ON CONFLICT (user_id, project_key) DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by, updated_at = EXCLUDED.updated_at`,
-            [userId, projectKey, role, input.grantedBy ?? 'system', current],
-          );
-          projectRoles[projectKey] = role;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const { rows } = await client.query<UserRow>(
+          `INSERT INTO auth_users
+             (user_id, email, display_name, status, global_role, github_user_id, github_login, google_sub, slack_team_id, slack_user_id, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+           RETURNING *`,
+          [
+            userId,
+            email,
+            input.displayName.trim(),
+            status,
+            input.globalRole ?? null,
+            input.githubUserId ?? null,
+            input.githubLogin ?? null,
+            input.googleSub ?? null,
+            input.slackTeamId ?? null,
+            input.slackUserId ?? null,
+            current,
+          ],
+        );
+        const projectRoles: Record<string, AuthRole> = {};
+        if (input.projectRoles) {
+          for (const [projectKey, role] of Object.entries(input.projectRoles)) {
+            await client.query(
+              `INSERT INTO auth_project_roles (user_id, project_key, role, granted_by, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $5)
+               ON CONFLICT (user_id, project_key) DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by, updated_at = EXCLUDED.updated_at`,
+              [userId, projectKey, role, input.grantedBy ?? 'system', current],
+            );
+            projectRoles[projectKey] = role;
+          }
         }
+        await client.query('COMMIT');
+        return mapUserRow(rows[0], projectRoles);
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
       }
-      return mapUserRow(rows[0], projectRoles);
     },
 
     async getUserById(userId) {
@@ -319,30 +341,47 @@ export function pgAuthStore(pool: Pool, now: () => Date = () => new Date()): Aut
     },
 
     async updateUserRoles(input) {
+      assertValidProjectKeys(input.projectRoles);
       const current = now();
-      if (input.globalRole !== undefined) {
-        const updated = await pool.query<UserRow>(
-          'UPDATE auth_users SET global_role = $2, updated_at = $3 WHERE user_id = $1 RETURNING *',
-          [input.userId, input.globalRole, current],
-        );
-        if (!updated.rows[0]) return null;
-      } else {
-        const exists = await pool.query<UserRow>('SELECT * FROM auth_users WHERE user_id = $1', [input.userId]);
-        if (!exists.rows[0]) return null;
-      }
-      if (input.projectRoles) {
-        for (const [projectKey, role] of Object.entries(input.projectRoles)) {
-          if (role === null) {
-            await pool.query('DELETE FROM auth_project_roles WHERE user_id = $1 AND project_key = $2', [input.userId, projectKey]);
-          } else {
-            await pool.query(
-              `INSERT INTO auth_project_roles (user_id, project_key, role, granted_by, created_at, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $5)
-               ON CONFLICT (user_id, project_key) DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by, updated_at = EXCLUDED.updated_at`,
-              [input.userId, projectKey, role, input.grantedBy, current],
-            );
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        if (input.globalRole !== undefined) {
+          const updated = await client.query<UserRow>(
+            'UPDATE auth_users SET global_role = $2, updated_at = $3 WHERE user_id = $1 RETURNING *',
+            [input.userId, input.globalRole, current],
+          );
+          if (!updated.rows[0]) {
+            await client.query('ROLLBACK');
+            return null;
+          }
+        } else {
+          const exists = await client.query<UserRow>('SELECT * FROM auth_users WHERE user_id = $1', [input.userId]);
+          if (!exists.rows[0]) {
+            await client.query('ROLLBACK');
+            return null;
           }
         }
+        if (input.projectRoles) {
+          for (const [projectKey, role] of Object.entries(input.projectRoles)) {
+            if (role === null) {
+              await client.query('DELETE FROM auth_project_roles WHERE user_id = $1 AND project_key = $2', [input.userId, projectKey]);
+            } else {
+              await client.query(
+                `INSERT INTO auth_project_roles (user_id, project_key, role, granted_by, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $5)
+                 ON CONFLICT (user_id, project_key) DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by, updated_at = EXCLUDED.updated_at`,
+                [input.userId, projectKey, role, input.grantedBy, current],
+              );
+            }
+          }
+        }
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
       }
       return this.getUserById(input.userId);
     },
@@ -577,6 +616,7 @@ export function createInMemoryAuthStore(now: () => Date = () => new Date()): Aut
 
   return {
     async createUser(input) {
+      assertValidProjectKeys(input.projectRoles);
       const current = now().toISOString();
       const userId = input.userId?.trim() || `user-${randomUUID()}`;
       const record: AuthUserRecord = {
@@ -644,6 +684,7 @@ export function createInMemoryAuthStore(now: () => Date = () => new Date()): Aut
     },
 
     async updateUserRoles(input) {
+      assertValidProjectKeys(input.projectRoles);
       const user = users.get(input.userId);
       if (!user) return null;
       if (input.globalRole !== undefined) user.globalRole = input.globalRole;

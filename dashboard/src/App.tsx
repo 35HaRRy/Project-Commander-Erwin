@@ -698,7 +698,14 @@ export default function App() {
             : isReports
               ? <RunReportsPage query={query} navigate={navigate} />
               : isAgentsSettings
-                ? <AgentsSettingsPage query={query} />
+                ? <AgentsSettingsPage
+                    query={query}
+                    defaultProjectKey={
+                      authSession && !authSession.user.globalRole
+                        ? Object.keys(authSession.user.projectRoles).sort()[0]
+                        : undefined
+                    }
+                  />
                 : isSessionsSettings
                   ? <SessionsSettingsPage session={authSession} onSignedOut={() => setAuthSession(null)} />
                   : match

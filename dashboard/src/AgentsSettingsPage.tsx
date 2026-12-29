@@ -445,16 +445,19 @@ function ConnectSubscriptionDrawer({
   );
 }
 
-export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
+export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSearchParams; defaultProjectKey?: string }) {
   const fixture = query.get('fixture');
   const queryView = query.get('view');
+  const resolvedInitialProject = query.get('project')?.trim()
+    ? initialProjectKey(query)
+    : (defaultProjectKey || initialProjectKey(query));
   const [activeTab, setActiveTab] = useState<DashboardAgentsViewTab>(() => parseAgentsViewTab(queryView));
   const [connectDrawerOpen, setConnectDrawerOpen] = useState(false);
 
   const [reloadIndex, setReloadIndex] = useState(0);
   const [scopeType, setScopeType] = useState<'global' | 'project'>('project');
-  const [projectKey, setProjectKey] = useState(() => initialProjectKey(query));
-  const [activeProjectKey, setActiveProjectKey] = useState(() => initialProjectKey(query));
+  const [projectKey, setProjectKey] = useState(() => resolvedInitialProject);
+  const [activeProjectKey, setActiveProjectKey] = useState(() => resolvedInitialProject);
   const [projectKeyError, setProjectKeyError] = useState<string | null>(null);
   const [state, setState] = useState<LoadState<DashboardAgentsSettingsSnapshot>>({
     status: 'loading',

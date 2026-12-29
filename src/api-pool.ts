@@ -13,32 +13,30 @@ class CheckedPool extends Pool {
   override connect(): Promise<PoolClient>;
   override connect(callback: ConnectCallback): void;
   override connect(callback?: ConnectCallback): Promise<PoolClient> | void {
-    const checkedOut = this.#checkOut();
-    if (!callback) return checkedOut;
-    checkedOut.then(
-      (client) => callback(undefined, client, client.release),
-      (error: Error) => callback(error, undefined, () => undefined),
-    );
-  }
-
-  async #checkOut(): Promise<PoolClient> {
-    for (;;) {
-      const client = await super.connect();
-      if (!this.#used.has(client)) {
-        this.#used.add(client);
-        return client;
+    if (!callback) {
+      return new Promise((resolve, reject) => {
+        this.connect((error, client) => (client ? resolve(client) : reject(error)));
+      });
+    }
+    // Hand the client over synchronously: a disconnect in the same socket read needs the caller's error listener.
+    super.connect((error, client, release) => {
+      if (!client || !this.#used.has(client)) {
+        if (client) this.#used.add(client);
+        callback(error, client, release);
+        return;
       }
       const ignoreDisconnect = () => undefined;
       client.on('error', ignoreDisconnect);
-      try {
-        await client.query('SELECT 1');
-        return client;
-      } catch (error) {
-        client.release(error as Error);
-      } finally {
+      client.query('SELECT 1', (checkError) => {
         client.off('error', ignoreDisconnect);
-      }
-    }
+        if (!checkError) {
+          callback(undefined, client, release);
+          return;
+        }
+        release(checkError);
+        this.connect(callback);
+      });
+    });
   }
 }
 

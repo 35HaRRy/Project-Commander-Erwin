@@ -178,7 +178,30 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       const heartbeats = setInterval(() => activity?.heartbeat('CI verification loop'), 1_000);
       heartbeats.unref();
       try {
-        const provider = githubCiVerificationProvider(github);
+        const resolveFreshProvider = async () => {
+          if (!implementationConfig.projectDelivery) return githubCiVerificationProvider(github);
+          const refreshed = await implementationConfig.projectDelivery.resolveDelivery(run, {
+            operation: 'read',
+            expectedRepository: task?.project?.repository,
+            pullRequestUrl: implementation.pullRequest.url,
+            repositoryPath: implementationConfig.repositoryPath,
+            workspaceRoot: implementationConfig.workspaceRoot,
+            baseBranch: implementationConfig.github?.baseBranch,
+            apiUrl: implementationConfig.github?.apiUrl,
+            pushRemote: implementationConfig.github?.pushRemote,
+            environmentFile: implementationConfig.environmentFile,
+            protectedBranches: implementationConfig.protectedBranches,
+          });
+          return githubCiVerificationProvider(refreshed?.github ?? github);
+        };
+        const provider = {
+          async getCurrentHeadSha(currentTarget: typeof target) {
+            return (await resolveFreshProvider()).getCurrentHeadSha(currentTarget);
+          },
+          async listChecks(headSha: string, currentTarget: typeof target) {
+            return (await resolveFreshProvider()).listChecks(headSha, currentTarget);
+          },
+        };
         const previous = await verificationStore.read(run);
         const previousHeadSha = verificationHeadSha(previous);
         const currentHeadSha = previousHeadSha ? await provider.getCurrentHeadSha(target) : null;

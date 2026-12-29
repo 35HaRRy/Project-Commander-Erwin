@@ -2066,15 +2066,11 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
         const planning: PlanningState = { descriptionRecheck: patched('description-recheck-before-merge') };
         const stepAttempts = new Map<number, number>();
         const markJiraReplanRequired = () => {
-          planning.plan = undefined;
-          planning.planApproval = undefined;
-          planning.approvedPlanSha256 = undefined;
-          planning.lastPlanApproval = undefined;
-          planning.implementation = undefined;
-          planning.independentReview = undefined;
-          planning.forceReplan = true;
-          planning.forceReimplement = true;
-          planning.replanGeneration = (planning.replanGeneration ?? 0) + 1;
+          requireReplan(planning);
+          if (jiraRecoveryAndScopeV1) {
+            planning.approvedPlanSha256 = undefined;
+            planning.lastPlanApproval = undefined;
+          }
         };
         const cancelJiraRunByRecovery = async () => {
           await CancellationScope.nonCancellable(async () => {

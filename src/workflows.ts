@@ -2582,7 +2582,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
       await CancellationScope.nonCancellable(async () => {
         await cleanupCancelledRun(identity, currentStepNumber, currentStep, undefined, 'success');
       });
-    } else if (!cancelledByRecovery && currentStepNumber > 1) {
+    } else if (currentStepNumber > 1) {
       await CancellationScope.nonCancellable(async () => {
         await cleanupFailedRunArtifacts(identity);
       });

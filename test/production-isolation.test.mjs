@@ -5,7 +5,11 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import pg from 'pg';
-import { assertProductionRuntimeConfig, LEGACY_LOCAL_SECRETS } from '../dist/deployment-security.js';
+import {
+  assertProductionRuntimeConfig,
+  LEGACY_LOCAL_SECRETS,
+  resolveDatabaseConnectionString,
+} from '../dist/deployment-security.js';
 
 const migrationFiles = (await readdir('db')).filter((name) => /^\d{3}-.+\.sql$/.test(name)).sort();
 const summary = (applied, already) => new RegExp(`^Schema up to date: ${applied} applied, ${already} already applied\\.$`, 'm');
@@ -82,12 +86,12 @@ function validProductionEnv() {
     ERWIN_DEPLOYMENT_MODE: 'production',
     POSTGRES_USER: 'erwin',
     POSTGRES_DB: 'erwin',
-    POSTGRES_PASSWORD: 'prod-owner-secret-value-01',
-    EVENT_WRITER_PASSWORD: 'prod-event-writer-secret-02',
-    EVENT_READER_PASSWORD: 'prod-event-reader-secret-03',
-    CONTROL_WRITER_PASSWORD: 'prod-control-writer-secret-04',
-    MAINTENANCE_WRITER_PASSWORD: 'prod-maint-writer-secret-05',
-    MAINTENANCE_READER_PASSWORD: 'prod-maint-reader-secret-06',
+    POSTGRES_PASSWORD: 'prod#owner@secret:value-01',
+    EVENT_WRITER_PASSWORD: 'prod#event@writer:secret-02',
+    EVENT_READER_PASSWORD: 'prod#event@reader:secret-03',
+    CONTROL_WRITER_PASSWORD: 'prod#control@writer:secret-04',
+    MAINTENANCE_WRITER_PASSWORD: 'prod#maint@writer:secret-05',
+    MAINTENANCE_READER_PASSWORD: 'prod#maint@reader:secret-06',
     MAINTENANCE_API_TOKEN: 'prod-maint-api-token-07',
     ERWIN_SERVICE_TOKENS: JSON.stringify([
       {
@@ -184,11 +188,14 @@ test('assertProductionRuntimeConfig rejects missing secrets, legacy defaults, an
 
   assert.doesNotThrow(() => assertProductionRuntimeConfig('api', {
     ERWIN_DEPLOYMENT_MODE: 'production',
-    DATABASE_URL: 'postgresql://control_writer:prod-control-writer@postgres:5432/erwin',
+    DATABASE_URL: 'postgresql://control_writer@postgres:5432/erwin',
+    DATABASE_PASSWORD: 'prod#control@1:2/3?4%5!',
     ERWIN_SERVICE_TOKENS: JSON.stringify([{ id: 'x', name: 'x', token: 'prod-token', role: 'owner', scopes: ['api:read'], projectKeys: null }]),
     AGENT_ASSIGNMENT_GITHUB_API_URL: 'https://api.github.com',
     AGENT_ASSIGNMENT_GITHUB_TOKEN: 'ghp_prod_token',
   }));
+  const resolved = resolveDatabaseConnectionString('postgresql://erwin@postgres:5432/erwin', 'prod#owner@1:2/3?4%5!');
+  assert.equal(decodeURIComponent(new URL(resolved).password), 'prod#owner@1:2/3?4%5!');
 });
 
 test('fresh production migration strips embedded passwords, sets role secrets, and enforces least privilege', async (t) => {

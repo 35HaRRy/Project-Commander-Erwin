@@ -26,8 +26,10 @@ services:
     command: ["node", "dist/migrate.js"]
     environment:
       ERWIN_DEPLOYMENT_MODE: production
-      MIGRATION_DATABASE_URL: postgresql://${POSTGRES_USER:-erwin}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the PostgreSQL database owner}@postgres:5432/${POSTGRES_DB:-erwin}
+      MIGRATION_DATABASE_URL: postgresql://${POSTGRES_USER:-erwin}@postgres:5432/${POSTGRES_DB:-erwin}
+      MIGRATION_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the PostgreSQL database owner}
       MIGRATION_PREVIOUS_DATABASE_URL: ${MIGRATION_PREVIOUS_DATABASE_URL:-}
+      MIGRATION_PREVIOUS_DATABASE_PASSWORD: ${MIGRATION_PREVIOUS_DATABASE_PASSWORD:-}
       MIGRATIONS_DIRECTORY: /app/db
       EVENT_WRITER_PASSWORD: ${EVENT_WRITER_PASSWORD:?Set EVENT_WRITER_PASSWORD for the event_writer role}
       EVENT_READER_PASSWORD: ${EVENT_READER_PASSWORD:?Set EVENT_READER_PASSWORD for the event_reader role}
@@ -110,7 +112,8 @@ services:
     environment:
       ERWIN_DEPLOYMENT_MODE: production
       TEMPORAL_ADDRESS: temporal:7233
-      DATABASE_URL: postgresql://event_writer:${EVENT_WRITER_PASSWORD:?Set EVENT_WRITER_PASSWORD for the event_writer role}@postgres:5432/${POSTGRES_DB:-erwin}
+      DATABASE_URL: postgresql://event_writer@postgres:5432/${POSTGRES_DB:-erwin}
+      DATABASE_PASSWORD: ${EVENT_WRITER_PASSWORD:?Set EVENT_WRITER_PASSWORD for the event_writer role}
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:?Set PC_ERWIN_PUBLIC_API_URL to the production API URL}
       CLAUDE_CODE_ACP_COMMAND: ${CLAUDE_CODE_ACP_COMMAND:-}
       CLAUDE_CODE_ACP_ARGS: ${CLAUDE_CODE_ACP_ARGS:-}
@@ -173,7 +176,8 @@ services:
     environment:
       ERWIN_DEPLOYMENT_MODE: production
       TEMPORAL_ADDRESS: temporal:7233
-      DATABASE_URL: postgresql://control_writer:${CONTROL_WRITER_PASSWORD:?Set CONTROL_WRITER_PASSWORD for the control_writer role}@postgres:5432/${POSTGRES_DB:-erwin}
+      DATABASE_URL: postgresql://control_writer@postgres:5432/${POSTGRES_DB:-erwin}
+      DATABASE_PASSWORD: ${CONTROL_WRITER_PASSWORD:?Set CONTROL_WRITER_PASSWORD for the control_writer role}
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:?Set PC_ERWIN_PUBLIC_API_URL to the production API URL}
       ERWIN_SERVICE_TOKENS: ${ERWIN_SERVICE_TOKENS:?Set ERWIN_SERVICE_TOKENS to a JSON array of production service tokens}
       ERWIN_PREAUTHORIZED_USERS: ${ERWIN_PREAUTHORIZED_USERS:-}

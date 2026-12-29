@@ -12,7 +12,7 @@ import { oauthConfigFromEnv } from './auth-oauth';
 import { bootstrapPreauthorizedUsers, pgAuthStore } from './auth-store';
 import { jiraDeliverySignal, scenarios, steps as stepNames, taskQueue, verificationScenarios, workflowIdFor, type Simulation } from './contracts';
 import { decisionStore } from './decision-store';
-import { assertProductionRuntimeConfig } from './deployment-security';
+import { assertProductionRuntimeConfig, resolveDatabaseConnectionString } from './deployment-security';
 import { findRecordedExecution, readTimeline } from './events';
 import { decisionActions, decisionUpdateName, type DecisionReply, type DecisionResult } from './human-decision';
 import { findJiraExecution } from './jira-runs';
@@ -226,7 +226,10 @@ async function main() {
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
   const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
-  const pool = createApiPool(process.env.DATABASE_URL, (err) => app.log.error({ err }, 'Idle PostgreSQL connection lost'));
+  const pool = createApiPool(
+    resolveDatabaseConnectionString(process.env.DATABASE_URL, process.env.DATABASE_PASSWORD),
+    (err) => app.log.error({ err }, 'Idle PostgreSQL connection lost'),
+  );
 
   const authStore = pgAuthStore(pool);
   await bootstrapPreauthorizedUsers(authStore, process.env.ERWIN_PREAUTHORIZED_USERS);

@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from 'pg';
 import {
   assertProductionRuntimeConfig,
+  resolveDatabaseConnectionString,
   synchronizeApplicationRolePasswords,
 } from './deployment-security';
 import { loadMigrations, runMigrations } from './schema-migrations';
@@ -64,12 +65,19 @@ async function connectWithRotation(
 
 async function main(): Promise<void> {
   assertProductionRuntimeConfig('migrate', process.env);
-  const connectionString = process.env.MIGRATION_DATABASE_URL;
+  const connectionString = resolveDatabaseConnectionString(
+    process.env.MIGRATION_DATABASE_URL,
+    process.env.MIGRATION_DATABASE_PASSWORD,
+  );
   if (!connectionString) throw new Error('Set MIGRATION_DATABASE_URL to a database owner connection string.');
+  const previousConnectionString = resolveDatabaseConnectionString(
+    process.env.MIGRATION_PREVIOUS_DATABASE_URL,
+    process.env.MIGRATION_PREVIOUS_DATABASE_PASSWORD,
+  );
   const directory = process.env.MIGRATIONS_DIRECTORY ?? 'db';
   const migrations = await loadMigrations(directory);
   const log = (message: string) => console.log(message);
-  const client = await connectWithRotation(connectionString, process.env.MIGRATION_PREVIOUS_DATABASE_URL, log);
+  const client = await connectWithRotation(connectionString, previousConnectionString, log);
   try {
     const result = await runMigrations(client, migrations, log);
     if (result.baselined.length) {

@@ -53,14 +53,35 @@ function assertNonLegacySecret(name: string, value: string | undefined): string 
   return trimmed;
 }
 
-function assertDatabaseUrlSecret(name: string, value: string | undefined): void {
-  const trimmed = value?.trim();
-  if (!trimmed) {
+export function resolveDatabaseConnectionString(
+  urlValue: string | undefined,
+  passwordOverride: string | undefined,
+): string | undefined {
+  const trimmed = urlValue?.trim();
+  if (!trimmed) return undefined;
+  if (!passwordOverride) return trimmed;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Database URL must be a valid PostgreSQL connection URL.');
+  }
+  parsed.password = encodeURIComponent(passwordOverride);
+  return parsed.toString();
+}
+
+function assertDatabaseUrlSecret(
+  name: string,
+  value: string | undefined,
+  passwordOverride?: string,
+): void {
+  const resolved = resolveDatabaseConnectionString(value, passwordOverride);
+  if (!resolved) {
     throw new Error(`${name} is required in production mode.`);
   }
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(resolved);
   } catch {
     throw new Error(`${name} must be a valid PostgreSQL connection URL.`);
   }
@@ -110,14 +131,14 @@ export function assertProductionRuntimeConfig(service: DeploymentService, env: N
 
   switch (service) {
     case 'migrate':
-      assertDatabaseUrlSecret('MIGRATION_DATABASE_URL', env.MIGRATION_DATABASE_URL);
+      assertDatabaseUrlSecret('MIGRATION_DATABASE_URL', env.MIGRATION_DATABASE_URL, env.MIGRATION_DATABASE_PASSWORD);
       for (const { envVar } of APPLICATION_ROLES) {
         assertNonLegacySecret(envVar, env[envVar]);
       }
       return;
 
     case 'api':
-      assertDatabaseUrlSecret('DATABASE_URL', env.DATABASE_URL);
+      assertDatabaseUrlSecret('DATABASE_URL', env.DATABASE_URL, env.DATABASE_PASSWORD);
       assertServiceTokensNonLegacy(env, true);
       assertRealGitHubApiUrl('AGENT_ASSIGNMENT_GITHUB_API_URL', env.AGENT_ASSIGNMENT_GITHUB_API_URL);
       assertNonLegacySecret(
@@ -127,7 +148,7 @@ export function assertProductionRuntimeConfig(service: DeploymentService, env: N
       return;
 
     case 'worker':
-      assertDatabaseUrlSecret('DATABASE_URL', env.DATABASE_URL);
+      assertDatabaseUrlSecret('DATABASE_URL', env.DATABASE_URL, env.DATABASE_PASSWORD);
       assertRealGitHubApiUrl('IMPLEMENTATION_GITHUB_API_URL', env.IMPLEMENTATION_GITHUB_API_URL);
       if (env.GH_TOKEN?.trim()) assertNonLegacySecret('GH_TOKEN', env.GH_TOKEN);
       if (env.GITHUB_TOKEN?.trim()) assertNonLegacySecret('GITHUB_TOKEN', env.GITHUB_TOKEN);

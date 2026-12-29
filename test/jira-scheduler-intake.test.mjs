@@ -324,6 +324,10 @@ test('pre-Ready JiraIntakeNotAdmitted failure requeues when a later Ready delive
     readyAt: '2026-12-20T09:50:00.000Z',
   });
   assert.equal(first.created, true);
+  await store.updatePlan(
+    { jiraKey: 'ALPHA-9', run: 1 },
+    { plannedFiles: ['src/payments/ledger.ts'], planRevision: 'preplan-1' },
+  );
   const [leased] = await store.leaseEligible({ now: new Date('2026-12-20T10:01:00.000Z') });
   await store.markStarted(leased, leased.leaseToken, 'exec-pre-ready');
   await store.finishLease(leased, leased.leaseToken, 'failed', 'JiraIntakeNotAdmitted');
@@ -331,7 +335,7 @@ test('pre-Ready JiraIntakeNotAdmitted failure requeues when a later Ready delive
   const afterFail = await store.readTask({ jiraKey: 'ALPHA-9', run: 1 });
   assert.equal(afterFail.status, 'failed');
 
-  // Later Ready delivery re-enqueues the same Run so it can be leased and dispatched.
+  // Later Ready delivery re-enqueues the same Run and preserves its saved file reservation.
   const second = await enqueueJiraRun(store, {
     jiraKey: 'ALPHA-9',
     run: 1,
@@ -342,6 +346,8 @@ test('pre-Ready JiraIntakeNotAdmitted failure requeues when a later Ready delive
   assert.equal(second.created, false);
   assert.equal(second.task.status, 'queued');
   assert.equal(second.task.priority, 'high');
+  assert.deepEqual(second.task.plannedFiles, ['src/payments/ledger.ts']);
+  assert.equal(second.task.planRevision, 'preplan-1');
   const leasedAgain = await store.leaseEligible({ now: new Date('2026-12-20T10:03:00.000Z') });
   assert.deepEqual(leasedAgain.map((t) => t.jiraKey), ['ALPHA-9']);
 });

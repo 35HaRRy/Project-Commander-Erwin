@@ -166,9 +166,11 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
           existing.priorityRank = priorityRank(valid.priority);
           existing.readyAt = valid.readyAt;
           existing.blockedBy = valid.blockedBy;
-          existing.plannedFiles = valid.plannedFiles;
-          existing.modules = modulesForPlannerFiles(valid.plannedFiles);
-          existing.planRevision = valid.planRevision;
+          if (valid.plannedFiles.length > 0) {
+            existing.plannedFiles = valid.plannedFiles;
+            existing.modules = modulesForPlannerFiles(valid.plannedFiles);
+            existing.planRevision = valid.planRevision;
+          }
           existing.payload = valid.payload;
           existing.status = 'queued';
           existing.enqueuedAt = iso(clock());
@@ -606,6 +608,9 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
             && isJiraDispatchPayload(existing.payload)
             && isJiraDispatchPayload(valid.payload)
           ) {
+            const nextPlannedFiles = valid.plannedFiles.length > 0 ? valid.plannedFiles : existing.plannedFiles;
+            const nextModules = valid.plannedFiles.length > 0 ? modules : existing.modules;
+            const nextPlanRevision = valid.plannedFiles.length > 0 ? valid.planRevision : existing.planRevision;
             const requeued = await client.query<SchedulerTaskRow>(
               `UPDATE task_scheduler_tasks
                SET project_key = $3, priority = $4, priority_rank = $5, ready_at = $6,
@@ -618,8 +623,8 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
                  AND status = 'failed' AND terminal_reason = 'JiraIntakeNotAdmitted'
                RETURNING ${schedulerTaskColumns}`,
               [valid.jiraKey, valid.run, valid.projectKey, valid.priority, priorityRank(valid.priority), valid.readyAt,
-                JSON.stringify(valid.blockedBy), JSON.stringify(valid.plannedFiles), JSON.stringify(modules),
-                valid.planRevision, JSON.stringify(valid.payload)],
+                JSON.stringify(valid.blockedBy), JSON.stringify(nextPlannedFiles), JSON.stringify(nextModules),
+                nextPlanRevision, JSON.stringify(valid.payload)],
             );
             if (requeued.rows[0]) {
               const task = rowToTask(requeued.rows[0]);

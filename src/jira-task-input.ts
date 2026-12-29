@@ -97,7 +97,7 @@ export function normalizedDescription(value: string): string {
   const prose: string[] = [];
   let inCode = false;
   for (const line of value.normalize('NFC').replace(/\r\n?|[\u2028\u2029]/g, '\n').replace(/\u00a0/g, ' ').split('\n')) {
-    if (/^\s*(?:```|~~~|\{(?:code|noformat)(?::[^}]*)?\}\s*$)/.test(line)) {
+    if (/^\s*(?:```[^`]*$|~~~|\{(?:code|noformat)(?::[^}]*)?\}\s*$)/.test(line)) {
       inCode = !inCode;
       continue;
     }

@@ -698,8 +698,8 @@ export async function subagentImplementation(input: SubagentImplementationInput)
     pauseRequested = null;
   });
 
-  const pauseIfNeeded = async (stage: string) => {
-    if (!pauseRequested) return;
+  const pauseIfNeeded = async (stage: string): Promise<boolean> => {
+    if (!pauseRequested) return false;
     await recordChildSafeCheckpoint({
       parentJiraKey: input.parent.jiraKey,
       parentRun: input.parent.run,
@@ -709,6 +709,7 @@ export async function subagentImplementation(input: SubagentImplementationInput)
       checkpointDetail: `Subagent child '${input.item.id}' paused safely before ${stage}`,
     });
     await condition(() => resumeDirective !== null);
+    const directive = resumeDirective;
     resumeDirective = null;
     await recordChildSafeCheckpoint({
       parentJiraKey: input.parent.jiraKey,
@@ -718,9 +719,12 @@ export async function subagentImplementation(input: SubagentImplementationInput)
       status: 'resumed',
       checkpointDetail: `Subagent child '${input.item.id}' resumed before ${stage}`,
     });
+    return directive?.choice === 'restart-from-plan' || directive?.choice === 'restart-from-beginning';
   };
 
-  await pauseIfNeeded('implementation');
+  if (await pauseIfNeeded('implementation')) {
+    return { subtaskId: input.item.id, implementationStatus: 'implemented', reviewStatus: 'not-required' };
+  }
   const implementation = await executeSubagentChild(
     input.parent,
     input.item,
@@ -729,7 +733,9 @@ export async function subagentImplementation(input: SubagentImplementationInput)
   );
   let reviewStatus: 'not-required' | 'approved' | 'rejected' = 'not-required';
   if (input.item.requiresReview) {
-    await pauseIfNeeded('subtask-review');
+    if (await pauseIfNeeded('subtask-review')) {
+      return { subtaskId: input.item.id, implementationStatus: implementation.status, reviewStatus: 'not-required' };
+    }
     const review = await reviewSubagentChild(input.parent, input.item);
     reviewStatus = review.status;
   }
@@ -738,6 +744,7 @@ export async function subagentImplementation(input: SubagentImplementationInput)
 
 interface EmergencyPauseController {
   isPauseRequested: () => boolean;
+  isRestartRequested: () => boolean;
   registerChild: (childId: string, handle: ChildWorkflowHandle<typeof subagentImplementation>) => void;
   unregisterChild: (childId: string) => void;
   waitIfPaused: (stepNumber: number, step: Step) => Promise<EmergencyResumeSignal | null>;
@@ -801,6 +808,7 @@ function installEmergencyPauseController(identity: RunIdentity): EmergencyPauseC
 
   return {
     isPauseRequested: () => Boolean(pauseRequested),
+    isRestartRequested: () => resumeDirective?.choice === 'restart-from-plan' || resumeDirective?.choice === 'restart-from-beginning',
     registerChild(childId, handle) {
       activeChildren.set(childId, handle);
       if (pauseRequested) {
@@ -911,6 +919,7 @@ async function runSubagentExecution(
     ? await prepareSubagentExecution(identity, index, produced, parentBudgetMicros, requiresReview, overwrite, replanGeneration)
     : await prepareSubagentExecution(identity, index, produced, parentBudgetMicros, requiresReview);
   for (const group of groupSubtasks(prepared.schedule)) {
+    if (emergencyPause?.isRestartRequested()) break;
     const outcomes = await Promise.all(
       group.map((item) => runOneSubagentChild(input, identity, item, replanGeneration, emergencyPause, emergencyControlsEnabled)),
     );

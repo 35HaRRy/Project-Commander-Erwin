@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto';
+import { descriptionToText } from './jira-task-input';
 import { jiraSchedulerStatus } from './jira-webhook';
-import { parseJiraRecoveryLabel, type RecoveryCommand } from './run-recovery';
+import {
+  isMeaningfulDescriptionChange,
+  normalizeDescriptionForScopeComparison,
+  parseJiraRecoveryLabel,
+  type RecoveryCommand,
+} from './run-recovery';
+
+export { isMeaningfulDescriptionChange, normalizeDescriptionForScopeComparison };
 
 export interface JiraWebhookChangelogItem {
   field?: unknown;
@@ -31,6 +39,12 @@ export interface ClassifiedJiraEdit {
   run: number | null;
   occurredAt: string;
   descriptionChanged: {
+    eventId: string;
+    description: string;
+    descriptionSha256: string;
+    actor: string;
+  } | null;
+  formattingOnlyDescriptionChange: {
     eventId: string;
     description: string;
     descriptionSha256: string;
@@ -112,6 +126,7 @@ export function classifyJiraEditEvent(event: JiraWebhookPayload, runField: strin
   const items = Array.isArray(event.changelog?.items) ? event.changelog.items : [];
 
   let descriptionChanged: ClassifiedJiraEdit['descriptionChanged'] = null;
+  let formattingOnlyDescriptionChange: ClassifiedJiraEdit['formattingOnlyDescriptionChange'] = null;
   let cancelled: ClassifiedJiraEdit['cancelled'] = null;
   let reopened: ClassifiedJiraEdit['reopened'] = null;
   let recoveryCommand: ClassifiedJiraEdit['recoveryCommand'] = null;
@@ -122,14 +137,22 @@ export function classifyJiraEditEvent(event: JiraWebhookPayload, runField: strin
     const toString = typeof item.toString === 'string' ? item.toString : '';
 
     if (field === 'description' && fromString !== toString) {
-      const description = typeof fields?.description === 'string' ? fields.description : toString;
+      const description = typeof fields?.description === 'string'
+        ? fields.description
+        : (descriptionToText(fields?.description) ?? toString);
       const hash = sha256(description);
-      descriptionChanged = {
+      const change = {
         eventId: chgId ?? `desc:${jiraKey}:${run ?? 0}:${hash.slice(0, 16)}`,
         description,
         descriptionSha256: hash,
         actor,
       };
+      if (isMeaningfulDescriptionChange(fromString, description)) {
+        descriptionChanged = change;
+        formattingOnlyDescriptionChange = null;
+      } else if (!descriptionChanged) {
+        formattingOnlyDescriptionChange = change;
+      }
     }
 
     if (field === 'status' && fromString.toLowerCase() !== toString.toLowerCase()) {
@@ -191,6 +214,7 @@ export function classifyJiraEditEvent(event: JiraWebhookPayload, runField: strin
     run,
     occurredAt: eventTime,
     descriptionChanged,
+    formattingOnlyDescriptionChange,
     cancelled,
     reopened,
     recoveryCommand,

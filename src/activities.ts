@@ -252,6 +252,7 @@ export function createActivities(
       clarity: { assessment: ReadinessAssessment; decision?: DecisionOutcome },
       requiredFiles?: string[],
       forceReplan = false,
+      planRejectionReasons?: string[],
     ) {
       await recordStart(pool, run, index, 'plan');
       const activity = currentActivityContext();
@@ -300,7 +301,15 @@ export function createActivities(
         const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: stored.plan.subtasks });
         return { record: stored, reassessment } satisfies ProducedTaskPlan;
       }
-      const input = { jiraKey: run.jiraKey, task, standards, clarity: resolution, planFixture, requiredFiles };
+      const input = {
+        jiraKey: run.jiraKey,
+        task,
+        standards,
+        clarity: resolution,
+        planFixture,
+        requiredFiles,
+        ...(planRejectionReasons?.length ? { planRejectionReasons } : {}),
+      };
       let plan;
       let plannerMode: 'acp' | 'simulated' = 'simulated';
       try {

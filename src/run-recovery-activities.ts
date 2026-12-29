@@ -85,6 +85,55 @@ export function createRunRecoveryActivities(
       return checkpoint;
     },
 
+    async notifyRecoveryReminder(input: {
+      run: RunIdentity;
+      checkpoint: RunCheckpoint;
+      supervisor?: string;
+      reminder: number;
+    }): Promise<void> {
+      await store.recordEvent({
+        jiraKey: input.run.jiraKey,
+        run: input.run.run,
+        eventType: 'recovery-reminder-sent',
+        stepNumber: input.checkpoint.stepNumber,
+        step: input.checkpoint.step,
+        actor: 'lead-workflow',
+        channel: 'workflow',
+        detail: {
+          checkpointId: input.checkpoint.checkpointId,
+          kind: input.checkpoint.kind,
+          reminder: input.reminder,
+        },
+      });
+      if (!slackConfig || !input.supervisor) return;
+      const payload = buildRecoverySlackMessage({
+        run: input.run,
+        checkpoint: {
+          checkpointId: input.checkpoint.checkpointId,
+          kind: input.checkpoint.kind,
+          stepNumber: input.checkpoint.stepNumber,
+          step: input.checkpoint.step,
+          detail: input.checkpoint.detail,
+          requiredBudgetIncreaseMicros: input.checkpoint.requiredBudgetIncreaseMicros,
+        },
+        supervisor: input.supervisor,
+        reminder: input.reminder,
+      });
+      const response = await send(slackConfig.url, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${slackConfig.token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        throw new Error(`n8n Slack recovery reminder failed (HTTP ${response.status})`);
+      }
+    },
+
     async resolveRecoveryCheckpoint(input: {
       run: RunIdentity;
       checkpointId: string;

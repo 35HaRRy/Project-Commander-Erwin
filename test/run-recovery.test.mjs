@@ -427,3 +427,327 @@ test('inMemoryImplementationStore replaces planSha256 and checkpoints on replan'
   assert.equal(reset.branch, null);
   assert.equal(reset.pullRequest, null);
 });
+
+test('isMeaningfulDescriptionChange ignores formatting-only edits and detects scope changes', async () => {
+  const { isMeaningfulDescriptionChange, classifyJiraEditEvent } = await import('../dist/jira-edits.js');
+
+  assert.equal(
+    isMeaningfulDescriptionChange(
+      'Implement token refresh.\n\nAcceptance criteria:\n- Refresh before expiry\n- Log failures',
+      'Implement   token refresh.\r\n\r\n## Acceptance criteria:\r\n* **Refresh** before expiry\r\n+ _Log_ `failures`   ',
+    ),
+    false,
+  );
+  assert.equal(
+    isMeaningfulDescriptionChange(
+      'Implement token refresh.\n- Refresh before expiry',
+      'Implement token refresh.\n- Refresh before expiry\n- Revoke stale sessions',
+    ),
+    true,
+  );
+  assert.equal(
+    isMeaningfulDescriptionChange(
+      {
+        type: 'doc',
+        version: 1,
+        content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Keep existing API contract.' }] }],
+      },
+      {
+        type: 'doc',
+        version: 1,
+        content: [
+          { type: 'paragraph', content: [{ type: 'text', text: '  **Keep**   existing API contract.  ' }] },
+        ],
+      },
+    ),
+    false,
+  );
+
+  const formattingOnly = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000015000,
+    user: { emailAddress: 'editor@example.com' },
+    issue: {
+      key: 'PILOT-40',
+      fields: {
+        description: '## Summary\r\n\r\n**Keep** existing behavior.\r\n* Criterion one',
+        customfield_10001: 1,
+      },
+    },
+    changelog: {
+      id: 'chg-fmt-1',
+      items: [
+        {
+          field: 'description',
+          fromString: 'Summary\nKeep existing behavior.\n- Criterion one',
+          toString: '## Summary\r\n\r\n**Keep** existing behavior.\r\n* Criterion one',
+        },
+      ],
+    },
+  }, 'customfield_10001');
+  assert.equal(formattingOnly.descriptionChanged, null);
+  assert.equal(formattingOnly.formattingOnlyDescriptionChange?.eventId, 'chg-fmt-1');
+
+  const meaningful = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000016000,
+    user: { emailAddress: 'editor@example.com' },
+    issue: {
+      key: 'PILOT-40',
+      fields: {
+        description: 'Summary\nKeep existing behavior.\n- Criterion one\n- Add audit trail',
+        customfield_10001: 1,
+      },
+    },
+    changelog: {
+      id: 'chg-scope-1',
+      items: [
+        {
+          field: 'description',
+          fromString: 'Summary\nKeep existing behavior.\n- Criterion one',
+          toString: 'Summary\nKeep existing behavior.\n- Criterion one\n- Add audit trail',
+        },
+      ],
+    },
+  }, 'customfield_10001');
+  assert.equal(meaningful.descriptionChanged?.eventId, 'chg-scope-1');
+  assert.equal(meaningful.formattingOnlyDescriptionChange, null);
+});
+
+test('createRunRecoveryController routes commands and edits to stored active Jira Run execution, rejects stale targets, and reports undeliverable signals', async () => {
+  const { createRunRecoveryController } = await import('../dist/run-recovery-api.js');
+  const { classifyJiraEditEvent } = await import('../dist/jira-edits.js');
+
+  const events = [];
+  const commands = [];
+  const updates = [];
+  const signals = [];
+  const handlesRequested = [];
+  const activeExecId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const staleExecId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+  let runningWorkflow = {
+    workflowId: 'jira-lead/PILOT-55/2',
+    runId: activeExecId,
+    status: 'RUNNING',
+  };
+
+  const fakeStore = {
+    async readCommand(commandId) {
+      return commands.find((c) => c.commandId === commandId) ?? null;
+    },
+    async readCheckpoint() {
+      return null;
+    },
+    async readLatestCheckpoint() {
+      return null;
+    },
+    async recordCommand(entry) {
+      commands.push({ ...entry, budgetDecisionId: null });
+    },
+    async recordEvent(entry) {
+      events.push(entry);
+    },
+    async findStoredRunExecution({ jiraKey, run }) {
+      if (jiraKey === 'PILOT-55' && run === 2) {
+        return { workflowId: 'jira-lead/PILOT-55/2', executionId: activeExecId };
+      }
+      return null;
+    },
+    async findLatestActiveRun(jiraKey) {
+      if (jiraKey === 'PILOT-55') {
+        return { run: 2, workflowId: 'jira-lead/PILOT-55/2', executionId: activeExecId };
+      }
+      return null;
+    },
+  };
+
+  const fakeClient = {
+    workflow: {
+      getHandle(workflowId, runId) {
+        handlesRequested.push({ workflowId, runId });
+        return {
+          async describe() {
+            if (!runningWorkflow || runningWorkflow.workflowId !== workflowId) {
+              throw new Error('Workflow not found');
+            }
+            if (runId && runId !== runningWorkflow.runId) {
+              throw new Error('Workflow execution already completed');
+            }
+            return {
+              workflowId: runningWorkflow.workflowId,
+              runId: runningWorkflow.runId,
+              status: { name: runningWorkflow.status },
+            };
+          },
+          async executeUpdate(name, opts) {
+            updates.push({ workflowId, runId, name, args: opts.args });
+            return {
+              status: 'accepted',
+              command: opts.args[0].command,
+              checkpoint: null,
+              detail: 'Accepted on active Jira Run',
+            };
+          },
+          async signal(name, payload) {
+            if (!runningWorkflow || runningWorkflow.status !== 'RUNNING') {
+              throw new Error('Workflow execution already completed');
+            }
+            signals.push({ workflowId, runId, name, payload });
+          },
+          async cancel() {},
+        };
+      },
+    },
+  };
+
+  const controller = createRunRecoveryController({
+    pool: {},
+    store: fakeStore,
+    client: fakeClient,
+    cancellationStore: { async requestCancellation() {} },
+  });
+
+  // 1. Recovery command routes to stored jira-lead/PILOT-55/2 + activeExecId (NOT lead/PILOT-55/2)
+  const accepted = await controller.submitRecoveryCommand({
+    jiraKey: 'PILOT-55',
+    run: 2,
+    executionId: activeExecId,
+    command: 'continue',
+    actor: 'U1',
+    channel: 'slack',
+    commandId: 'cmd-jira-active-1',
+  });
+  assert.equal(accepted.status, 'accepted');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].workflowId, 'jira-lead/PILOT-55/2');
+  assert.equal(updates[0].runId, activeExecId);
+
+  // 2. Stale executionId is rejected before executing update on active execution
+  const stale = await controller.submitRecoveryCommand({
+    jiraKey: 'PILOT-55',
+    run: 2,
+    executionId: staleExecId,
+    command: 'continue',
+    actor: 'U1',
+    channel: 'slack',
+    commandId: 'cmd-jira-stale-1',
+  });
+  assert.equal(stale.status, 'stale');
+  assert.equal(updates.length, 1);
+  assert.equal(commands.at(-1)?.outcome, 'stale');
+
+  // 3. Meaningful Jira description edit routes to stored jira-lead/PILOT-55/2 + activeExecId
+  const meaningfulEdit = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000020000,
+    user: { emailAddress: 'owner@example.com' },
+    issue: { key: 'PILOT-55', fields: { description: 'New scope: add rate limit', customfield_10001: 2 } },
+    changelog: { id: 'chg-55-1', items: [{ field: 'description', fromString: 'Old scope', toString: 'New scope: add rate limit' }] },
+  }, 'customfield_10001');
+  const deliveredReport = await controller.handleJiraEdit(meaningfulEdit);
+  assert.equal(deliveredReport.delivered, true);
+  assert.equal(deliveredReport.workflowId, 'jira-lead/PILOT-55/2');
+  assert.equal(deliveredReport.executionId, activeExecId);
+  assert.deepEqual(deliveredReport.undeliverableSignals, []);
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].workflowId, 'jira-lead/PILOT-55/2');
+  assert.equal(signals[0].runId, activeExecId);
+
+  // 4. Formatting-only edit does NOT signal workflow and records replan-ignored-formatting
+  const fmtEdit = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000021000,
+    user: { emailAddress: 'owner@example.com' },
+    issue: { key: 'PILOT-55', fields: { description: '**New scope:**  add rate limit', customfield_10001: 2 } },
+    changelog: { id: 'chg-55-2', items: [{ field: 'description', fromString: 'New scope: add rate limit', toString: '**New scope:**  add rate limit' }] },
+  }, 'customfield_10001');
+  const fmtReport = await controller.handleJiraEdit(fmtEdit);
+  assert.equal(fmtReport.ignoredFormattingOnly, true);
+  assert.equal(signals.length, 1);
+  assert.equal(events.at(-1)?.eventType, 'replan-ignored-formatting');
+
+  // 5. Undeliverable signal (workflow closed) is reported in return value AND recorded as signal-delivery-failed
+  runningWorkflow = { ...runningWorkflow, status: 'COMPLETED' };
+  const lateEdit = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000022000,
+    user: { emailAddress: 'owner@example.com' },
+    issue: { key: 'PILOT-55', fields: { description: 'Late scope after completion', customfield_10001: 2 } },
+    changelog: { id: 'chg-55-3', items: [{ field: 'description', fromString: 'New scope: add rate limit', toString: 'Late scope after completion' }] },
+  }, 'customfield_10001');
+  const undeliverableReport = await controller.handleJiraEdit(lateEdit);
+  assert.equal(undeliverableReport.delivered, false);
+  assert.equal(undeliverableReport.undeliverableSignals.length, 1);
+  assert.equal(undeliverableReport.undeliverableSignals[0].kind, 'description-changed');
+  assert.equal(events.at(-1)?.eventType, 'signal-delivery-failed');
+});
+
+test('waitForRecoveryResolution sends 24h then 7d reminders indefinitely without automatic cancellation', async () => {
+  const { waitForRecoveryResolution, buildRecoverySlackMessage } = await import('../dist/run-recovery.js');
+
+  const dayMs = 24 * 60 * 60 * 1000;
+  const sleeps = [];
+  const reminders = [];
+  let resolved = false;
+
+  await waitForRecoveryResolution({
+    isResolved: () => resolved,
+    async wait(ms) {
+      sleeps.push(ms);
+      if (sleeps.length === 4) {
+        resolved = true;
+        return true;
+      }
+      return false;
+    },
+    async onReminder(reminderNumber) {
+      reminders.push(reminderNumber);
+    },
+  });
+
+  assert.deepEqual(sleeps, [dayMs, 7 * dayMs, 7 * dayMs, 7 * dayMs]);
+  assert.deepEqual(reminders, [1, 2, 3]);
+
+  const reminderMsg = buildRecoverySlackMessage({
+    run: {
+      jiraKey: 'PILOT-60',
+      run: 1,
+      workflowId: 'jira-lead/PILOT-60/1',
+      executionId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    },
+    checkpoint: {
+      checkpointId: 'cp-rem-1',
+      kind: 'failed-step',
+      stepNumber: 5,
+      step: 'implement',
+      detail: 'Temporary failure',
+      requiredBudgetIncreaseMicros: null,
+    },
+    supervisor: 'U1',
+    reminder: 2,
+  });
+  assert.match(reminderMsg.message.text, /^Reminder #2: PILOT-60 Run 1/);
+});
+
+test('createTaskPlan incorporates planRejectionReasons so reasoned rejection produces a revised plan', async () => {
+  const { createTaskPlan, taskPlanSha256 } = await import('../dist/planner.js');
+
+  const standards = {
+    requiredSpecificationSections: ['Goal', 'Scope', 'Verification', 'Rollback'],
+    plannerInstructions: ['Keep changes scoped'],
+  };
+  const basePlan = createTaskPlan({
+    jiraKey: 'PILOT-61',
+    task: { title: 'Rotate webhook secret', description: 'Rotate secret safely', acceptanceCriteria: ['Secret rotated'] },
+    standards,
+  });
+  const revisedPlan = createTaskPlan({
+    jiraKey: 'PILOT-61',
+    task: { title: 'Rotate webhook secret', description: 'Rotate secret safely', acceptanceCriteria: ['Secret rotated'] },
+    standards,
+    planRejectionReasons: ['Include dual-key overlap window before revoking the old secret'],
+  });
+  assert.match(revisedPlan.specification, /dual-key overlap window/);
+  assert.notEqual(taskPlanSha256(basePlan), taskPlanSha256(revisedPlan));
+});

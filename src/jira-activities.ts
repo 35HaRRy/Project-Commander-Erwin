@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import type { JiraRunStore } from './jira-runs';
 import { agentTaskIntakeEligible } from './agent-task-proposals';
-import { extractJiraTaskInput, isValidJiraPilotBaseUrl } from './jira-task-input';
+import { descriptionToText, extractJiraTaskInput, isValidJiraPilotBaseUrl } from './jira-task-input';
+import { jiraSchedulerStatus } from './jira-webhook';
 
 interface JiraConfig {
   runField: string;
@@ -207,6 +209,32 @@ export function createJiraActivities(
         await upsertComment(jira, run, url);
       } catch (error) {
         jiraFailure(error);
+      }
+    },
+    async recheckJiraTaskScope(run: RunIdentity, pilot: JiraPilot): Promise<{
+      available: boolean;
+      description: string | null;
+      descriptionSha256: string | null;
+      cancelled: boolean;
+    }> {
+      try {
+        const jira = issueApi(pilot, run.jiraKey);
+        const issue = await readIssue(jira);
+        if (!issue) {
+          return { available: false, description: null, descriptionSha256: null, cancelled: false };
+        }
+        const description = descriptionToText(issue.fields?.description) ?? '';
+        const descriptionSha256 = createHash('sha256').update(description, 'utf8').digest('hex');
+        const statusName = typeof issue.fields?.status?.name === 'string' ? issue.fields.status.name : '';
+        const cancelled = jiraSchedulerStatus(issue.fields?.status) === 'cancelled' || /cancel/i.test(statusName);
+        return {
+          available: true,
+          description,
+          descriptionSha256,
+          cancelled,
+        };
+      } catch {
+        return { available: false, description: null, descriptionSha256: null, cancelled: false };
       }
     },
   };

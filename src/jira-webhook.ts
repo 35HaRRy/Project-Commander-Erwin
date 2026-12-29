@@ -15,7 +15,7 @@ interface WebhookOptions {
   runField: string;
   routeRun: (run: RunKey) => Promise<void>;
   recordStatus?: (jiraKey: string, status: JiraTaskStatus, occurredAt: Date | undefined, transitionedTo: JiraTaskStatus | null) => Promise<void>;
-  handleEdit?: (edit: ClassifiedJiraEdit) => Promise<void>;
+  handleEdit?: (edit: ClassifiedJiraEdit) => Promise<unknown>;
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -79,7 +79,15 @@ export const registerJiraWebhook: FastifyPluginAsync<WebhookOptions> = async (ap
       && (event.webhookEvent === 'jira:issue_created' || statusChanged) ? 'ready' : null;
     if (status && options.recordStatus) await options.recordStatus(jiraKey, status, occurredAt, transitionedTo);
     const edit = event.webhookEvent === 'jira:issue_updated' ? classifyJiraEditEvent(event, options.runField) : null;
-    const hasEdit = Boolean(edit && (edit.descriptionChanged || edit.cancelled || edit.reopened || edit.recoveryCommand));
+    const hasEdit = Boolean(
+      edit && (
+        edit.descriptionChanged
+        || edit.formattingOnlyDescriptionChange
+        || edit.cancelled
+        || edit.reopened
+        || edit.recoveryCommand
+      ),
+    );
     if (hasEdit && edit && options.handleEdit) {
       await options.handleEdit(edit);
     }

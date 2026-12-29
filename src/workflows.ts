@@ -25,8 +25,10 @@ import { mergeConflictHandoff, runNativeMergeQueueLoop, type MergeQueueMergeResu
 import { implementationBranch } from './implementation-branch';
 import { costForStep } from './budget';
 import {
+  isMeaningfulDescriptionChange,
   jiraEditSignalName,
   recoveryUpdateName,
+  waitForRecoveryResolution,
   type JiraEditSignal,
   type RecoveryCommandInput,
   type RecoveryCommandResult,
@@ -58,6 +60,7 @@ const { cleanupCancelledRun, cleanupFailedRunArtifacts } = proxyActivities<Retur
 
 const {
   approveBudgetViaRecoveryContinue,
+  notifyRecoveryReminder,
   openRecoveryCheckpoint,
   recordRecoveryCommandOutcome,
   recordRecoveryEvent,
@@ -535,11 +538,36 @@ function installRecoveryAndEditHandlers(identity: RunIdentity) {
     prepareCheckpoint(checkpointId: string) {
       expectingCheckpointId = checkpointId;
     },
-    async waitForCheckpoint(checkpoint: RunCheckpoint): Promise<RecoveryCommandInput> {
+    async waitForCheckpoint(
+      checkpoint: RunCheckpoint,
+      options?: { supervisor?: string; enableReminders?: boolean },
+    ): Promise<RecoveryCommandInput> {
       activeCheckpoint = checkpoint;
       expectingCheckpointId = null;
       pendingCommand = null;
-      await condition(() => pendingCommand !== null);
+      if (options?.enableReminders) {
+        await waitForRecoveryResolution({
+          isResolved: () => pendingCommand !== null,
+          wait: (ms) => condition(() => pendingCommand !== null, ms),
+          onReminder: async (reminder) => {
+            try {
+              await notifyRecoveryReminder({
+                run: identity,
+                checkpoint,
+                supervisor: options.supervisor,
+                reminder,
+              });
+            } catch {
+              log.warn('Could not deliver recovery checkpoint reminder; checkpoint remains waiting', {
+                checkpointId: checkpoint.checkpointId,
+                reminder,
+              });
+            }
+          },
+        });
+      } else {
+        await condition(() => pendingCommand !== null);
+      }
       const command = pendingCommand!;
       activeCheckpoint = null;
       pendingCommand = null;
@@ -595,6 +623,7 @@ async function reserveWithBudgetApproval(
   recoveryController?: RecoveryController,
   runRecoveryEnabled = false,
   budgetAttempt?: number,
+  enableRecoveryReminders = false,
 ): Promise<{ reservedCostMicros: number; action?: 'restart-from-plan' | 'cancel' }> {
   for (;;) {
     const reservation = budgetAttempt !== undefined
@@ -639,7 +668,10 @@ async function reserveWithBudgetApproval(
         requiredBudgetIncreaseMicros: increaseMicros,
         supervisor,
       });
-      const command = await recoveryController.waitForCheckpoint(checkpoint);
+      const command = await recoveryController.waitForCheckpoint(checkpoint, {
+        supervisor,
+        enableReminders: enableRecoveryReminders,
+      });
       if (command.command === 'continue') {
         const effectiveIncrease = Math.max(increaseMicros, command.extraBudgetMicros ?? 0);
         const approval = await approveBudgetViaRecoveryContinue({
@@ -805,12 +837,16 @@ interface PlanningState {
   planApproval?: DecisionOutcome;
   approvedPlanSha256?: string;
   lastPlanApproval?: DecisionOutcome;
+  planApprovalRound?: number;
+  planRejectionReasons?: string[];
   descriptionRecheck?: boolean;
   /** Labels last read from Jira around the merge; a `deploy` label added after intake still applies. */
   liveLabels?: string[];
   previousPlanSha256?: string;
   forceReplan?: boolean;
   forceReimplement?: boolean;
+  forceVerify?: boolean;
+  forceReview?: boolean;
   replanGeneration?: number;
   implementation?: {
     pullRequest: NativeImplementationResult['pullRequest'];
@@ -935,6 +971,7 @@ function planApprovalRequest(
   identity: RunIdentity,
   produced: ProducedTaskPlan,
   evidenceBaseUrl: string | undefined,
+  decisionRound?: number,
 ): DecisionRequest {
   return {
     gate: 'plan-approval',
@@ -942,6 +979,7 @@ function planApprovalRequest(
     reason: `Risk-labelled Task plan ${produced.record.planSha256.slice(0, 12)} is ready. Approval is required before implementation.`,
     evidenceUrl: `${decisionEvidenceBase(evidenceBaseUrl)}/runs/${encodeURIComponent(identity.jiraKey)}/${identity.run}/plan`,
     actions: ['approve', 'reject'],
+    ...(decisionRound !== undefined && decisionRound > 1 ? { decisionRound } : {}),
   };
 }
 
@@ -1092,6 +1130,7 @@ async function runBudgetedStep(
   recoveryController?: RecoveryController,
   runRecoveryEnabled = false,
   stepAttempt = 1,
+  enableRecoveryReminders = false,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
   const budgetAttempt = runRecoveryEnabled && stepAttempt > 1 ? stepAttempt : undefined;
@@ -1114,6 +1153,7 @@ async function runBudgetedStep(
     recoveryController,
     runRecoveryEnabled,
     budgetAttempt,
+    enableRecoveryReminders,
   );
   if (budgetReservation.action === 'restart-from-plan') {
     return { status: 'restart-from-plan' };
@@ -1171,9 +1211,13 @@ async function runBudgetedStep(
       }
       const forceReplan = planning.forceReplan === true;
       const produced = forceReplan
-        ? await produceTaskPlan(
-            identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity?.plannedFiles, true,
-          )
+        ? planning.planRejectionReasons?.length
+          ? await produceTaskPlan(
+              identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity?.plannedFiles, true, planning.planRejectionReasons,
+            )
+          : await produceTaskPlan(
+              identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity?.plannedFiles, true,
+            )
         : input.schedulerCapacity?.plannedFiles
           ? await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity.plannedFiles)
           : await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity);
@@ -1193,7 +1237,13 @@ async function runBudgetedStep(
             await failTaskPlan(identity, index, detail);
             throw ApplicationFailure.nonRetryable(detail, 'PlanApprovalSupervisorUnavailable');
           }
-          approval = await resolveHumanDecision(identity, planApprovalRequest(identity, produced, evidenceBaseUrl), supervisor, registry, postMergeCloseEnabled);
+          approval = await resolveHumanDecision(
+            identity,
+            planApprovalRequest(identity, produced, evidenceBaseUrl, planning.planApprovalRound),
+            supervisor,
+            registry,
+            postMergeCloseEnabled,
+          );
           if (approval.action === 'approve') {
             planning.approvedPlanSha256 = produced.record.planSha256;
             planning.lastPlanApproval = approval;
@@ -1299,13 +1349,24 @@ async function runBudgetedStep(
     }
 
     if (verificationLoopEnabled && step === 'verify' && planning.implementation?.pullRequest) {
-      const verification = await verifyNativeChange(
-        identity,
-        index,
-        input.task,
-        planning.plan!,
-        planning.triageOutcome?.routing.effort ?? 'medium',
-      );
+      const forceVerify = planning.forceVerify === true;
+      planning.forceVerify = false;
+      const verification = forceVerify
+        ? await verifyNativeChange(
+          identity,
+          index,
+          input.task,
+          planning.plan!,
+          planning.triageOutcome?.routing.effort ?? 'medium',
+          true,
+        )
+        : await verifyNativeChange(
+          identity,
+          index,
+          input.task,
+          planning.plan!,
+          planning.triageOutcome?.routing.effort ?? 'medium',
+        );
       if (verification.status === 'unavailable') {
         const detail = 'Native CI verification became unavailable after implementation produced a PR';
         await settleCurrentStep('failed');
@@ -1330,14 +1391,26 @@ async function runBudgetedStep(
     }
 
     if (patched('independent-review-loop') && step === 'independent-review' && planning.implementation?.pullRequest) {
-      const review = await reviewUnderPolicy(planning.reviewHolds, supervisor, evidenceBaseUrl, () => reviewNativeChange(
-        identity,
-        index,
-        input.task,
-        planning.plan!,
-        planning.triageOutcome?.routing.tier ?? 'mid',
-        planning.triageOutcome?.risk.isRisky === true,
-      ), identity);
+      const forceReview = planning.forceReview === true;
+      planning.forceReview = false;
+      const review = await reviewUnderPolicy(planning.reviewHolds, supervisor, evidenceBaseUrl, () => (forceReview
+        ? reviewNativeChange(
+          identity,
+          index,
+          input.task,
+          planning.plan!,
+          planning.triageOutcome?.routing.tier ?? 'mid',
+          planning.triageOutcome?.risk.isRisky === true,
+          true,
+        )
+        : reviewNativeChange(
+          identity,
+          index,
+          input.task,
+          planning.plan!,
+          planning.triageOutcome?.routing.tier ?? 'mid',
+          planning.triageOutcome?.risk.isRisky === true,
+        )), identity);
       if (review.status === 'unavailable') {
         const detail = review.detail ?? 'Independent review became unavailable after implementation produced a verified PR';
         await settleCurrentStep('failed');
@@ -1656,6 +1729,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const deployEnabled = patched('labelled-deploy-and-rollback');
   const runRecoveryEnabled = patched('run-recovery-and-jira-edits');
   const workflowUpgradeV2 = patched(WORKFLOW_UPGRADE_PATCH_ID);
+  const jiraRecoveryAndScopeV1 = patched('jira-run-recovery-and-scope-recheck');
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -1678,6 +1752,47 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       const stepNumber = stepIdx + 1;
       currentStepNumber = stepNumber;
       currentStep = step;
+
+      if (jiraRecoveryAndScopeV1 && step === 'merge-and-deploy' && recoveryController.hasPendingReplan()) {
+        const edit = recoveryController.consumePendingReplan();
+        if (edit) {
+          if (isMeaningfulDescriptionChange(effectiveInput.task?.description, edit.description)) {
+            effectiveInput = {
+              ...effectiveInput,
+              task: { ...effectiveInput.task, description: edit.description },
+            };
+            markReplanRequired();
+            await recordRecoveryEvent({
+              run: identity,
+              eventType: 'scope-recheck-replan',
+              stepNumber,
+              step,
+              actor: edit.actor,
+              channel: 'jira',
+              detail: {
+                eventId: edit.eventId,
+                descriptionSha256: edit.descriptionSha256,
+                beforeStep: step,
+              },
+            });
+            stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
+            continue;
+          }
+          await recordRecoveryEvent({
+            run: identity,
+            eventType: 'replan-ignored-formatting',
+            stepNumber,
+            step,
+            actor: edit.actor,
+            channel: 'jira',
+            detail: {
+              eventId: edit.eventId,
+              descriptionSha256: edit.descriptionSha256,
+              beforeStep: step,
+            },
+          });
+        }
+      }
       if (runRecoveryEnabled && !pauseAtStepConsumed && effectiveInput.recovery?.pauseAtStep === step) {
         pauseAtStepConsumed = true;
         const checkpointId = recoveryController.nextCheckpointId('blocked', stepNumber);
@@ -1691,7 +1806,10 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
           detail: `Paused at ${step} awaiting supervisor recovery command`,
           supervisor,
         });
-        const command = await recoveryController.waitForCheckpoint(checkpoint);
+        const command = await recoveryController.waitForCheckpoint(checkpoint, {
+          supervisor,
+          enableReminders: jiraRecoveryAndScopeV1,
+        });
         const resolved = await resolveRecoveryCheckpoint({
           run: identity,
           checkpointId,
@@ -1757,6 +1875,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
               recoveryController,
               runRecoveryEnabled,
               stepAttempt,
+              jiraRecoveryAndScopeV1,
             )
           : { status: await runUnbudgetedStep(effectiveInput, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       } catch (error) {
@@ -1773,7 +1892,10 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             detail: message,
             supervisor,
           });
-          const command = await recoveryController.waitForCheckpoint(checkpoint);
+          const command = await recoveryController.waitForCheckpoint(checkpoint, {
+            supervisor,
+            enableReminders: jiraRecoveryAndScopeV1,
+          });
           const resolved = await resolveRecoveryCheckpoint({
             run: identity,
             checkpointId,
@@ -1858,6 +1980,34 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (execution.independentReview) planning.independentReview = execution.independentReview;
       if (execution.runOutcome === 'failed') schedulerOutcome = 'failed';
       if (execution.status === 'rejected') {
+        if (
+          jiraRecoveryAndScopeV1
+          && step === 'plan'
+          && effectiveInput.recovery?.enabled
+          && execution.planApproval?.action === 'reject'
+          && execution.planApproval.reason?.trim()
+        ) {
+          const rejectionReason = execution.planApproval.reason.trim();
+          planning.planRejectionReasons = [...(planning.planRejectionReasons ?? []), rejectionReason];
+          planning.planApprovalRound = (planning.planApprovalRound ?? 1) + 1;
+          planning.approvedPlanSha256 = undefined;
+          planning.lastPlanApproval = undefined;
+          markReplanRequired();
+          await recordRecoveryEvent({
+            run: identity,
+            eventType: 'plan-rejection-replan',
+            stepNumber,
+            step,
+            actor: execution.planApproval.actor,
+            channel: 'workflow',
+            detail: {
+              reason: rejectionReason,
+              round: planning.planApprovalRound,
+              rejectedPlanSha256: execution.plan?.record.planSha256 ?? null,
+            },
+          });
+          continue;
+        }
         const isRecoverableBlock = step === 'verify' || step === 'independent-review';
         if (isRecoverableBlock && runRecoveryEnabled && (effectiveInput.recovery?.pauseOnFailure || effectiveInput.recovery?.enabled)) {
           const checkpointId = recoveryController.nextCheckpointId('blocked', stepNumber);
@@ -1871,7 +2021,10 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             detail: `Step ${step} is blocked and requires supervisor recovery`,
             supervisor,
           });
-          const command = await recoveryController.waitForCheckpoint(checkpoint);
+          const command = await recoveryController.waitForCheckpoint(checkpoint, {
+            supervisor,
+            enableReminders: jiraRecoveryAndScopeV1,
+          });
           const resolved = await resolveRecoveryCheckpoint({
             run: identity,
             checkpointId,
@@ -1918,28 +2071,44 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       if (runRecoveryEnabled && recoveryController.hasPendingReplan() && stepIdx < steps.indexOf('merge-and-deploy')) {
         const edit = recoveryController.consumePendingReplan();
         if (edit) {
-          effectiveInput = {
-            ...effectiveInput,
-            task: { ...effectiveInput.task, description: edit.description },
-          };
-          markReplanRequired();
-          await invalidatePrApprovalForEdit(identity, edit);
-          await recordRecoveryEvent({
-            run: identity,
-            eventType: 'replan-executed',
-            stepNumber,
-            step,
-            actor: edit.actor,
-            channel: 'jira',
-            detail: {
-              eventId: edit.eventId,
-              descriptionSha256: edit.descriptionSha256,
-              afterStep: step,
-            },
-          });
-          if (stepIdx >= steps.indexOf('plan')) {
-            stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
-            continue;
+          if (jiraRecoveryAndScopeV1 && !isMeaningfulDescriptionChange(effectiveInput.task?.description, edit.description)) {
+            await recordRecoveryEvent({
+              run: identity,
+              eventType: 'replan-ignored-formatting',
+              stepNumber,
+              step,
+              actor: edit.actor,
+              channel: 'jira',
+              detail: {
+                eventId: edit.eventId,
+                descriptionSha256: edit.descriptionSha256,
+                afterStep: step,
+              },
+            });
+          } else {
+            effectiveInput = {
+              ...effectiveInput,
+              task: { ...effectiveInput.task, description: edit.description },
+            };
+            markReplanRequired();
+            await invalidatePrApprovalForEdit(identity, edit);
+            await recordRecoveryEvent({
+              run: identity,
+              eventType: 'replan-executed',
+              stepNumber,
+              step,
+              actor: edit.actor,
+              channel: 'jira',
+              detail: {
+                eventId: edit.eventId,
+                descriptionSha256: edit.descriptionSha256,
+                afterStep: step,
+              },
+            });
+            if (stepIdx >= steps.indexOf('plan')) {
+              stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
+              continue;
+            }
           }
         }
       }
@@ -1970,7 +2139,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   }
 }
 
-const { admitJiraRun, projectJiraIntake, releaseJiraRun } = proxyActivities<ReturnType<typeof createJiraActivities>>({
+const { admitJiraRun, projectJiraIntake, recheckJiraTaskScope, releaseJiraRun } = proxyActivities<ReturnType<typeof createJiraActivities>>({
   startToCloseTimeout: '90 seconds',
   scheduleToCloseTimeout: '1 day',
   retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes' },
@@ -1988,6 +2157,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
   const memoryConsolidationEnabled = patched('memory-consolidation');
   const deployEnabled = patched('labelled-deploy-and-rollback');
   const workflowUpgradeV2 = patched(WORKFLOW_UPGRADE_PATCH_ID);
+  const jiraRecoveryAndScopeV1 = patched('jira-run-recovery-and-scope-recheck');
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let deliveries = 0;
   let currentStepNumber = 1;
@@ -2019,39 +2189,312 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           run: input.run,
           task: pilot.task,
           budget: { projectAccountId: `project:${pilot.projectKey}` },
+          ...(jiraRecoveryAndScopeV1
+            ? { recovery: { enabled: true, budgetBlockViaRecovery: true, pauseOnFailure: true } }
+            : {}),
         };
         const planning: PlanningState = { descriptionRecheck: patched('description-recheck-before-merge'), reviewHolds };
         const stepAttempts = new Map<number, number>();
+        const markJiraReplanRequired = (forceNewImplementation = false) => {
+          requireReplan(planning);
+          if (jiraRecoveryAndScopeV1) {
+            planning.approvedPlanSha256 = undefined;
+            planning.lastPlanApproval = undefined;
+            if (forceNewImplementation) planning.previousPlanSha256 = undefined;
+          }
+        };
+        const applyPendingJiraEditBeforeRestart = async (stepNumber: number, step: Step) => {
+          if (!jiraRecoveryAndScopeV1 || !recoveryController.hasPendingReplan()) return;
+          const pendingEdit = recoveryController.consumePendingReplan();
+          if (!pendingEdit) return;
+          if (!isMeaningfulDescriptionChange(simulation.task?.description, pendingEdit.description)) {
+            await recordRecoveryEvent({
+              run: identity,
+              eventType: 'replan-ignored-formatting',
+              stepNumber,
+              step,
+              actor: pendingEdit.actor,
+              channel: 'jira',
+              detail: {
+                eventId: pendingEdit.eventId,
+                descriptionSha256: pendingEdit.descriptionSha256,
+                afterStep: step,
+              },
+            });
+            return;
+          }
+          simulation = {
+            ...simulation,
+            task: {
+              ...simulation.task,
+              description: pendingEdit.description,
+              acceptanceCriteria: extractAcceptanceCriteria(pendingEdit.description),
+            },
+          };
+          await invalidatePrApprovalForEdit(identity, pendingEdit);
+        };
+        const cancelJiraRunByRecovery = async () => {
+          await CancellationScope.nonCancellable(async () => {
+            await cleanupCancelledRun(identity, currentStepNumber, currentStep, simulation.budget, 'success');
+          });
+          throw ApplicationFailure.nonRetryable('Run cancelled by supervisor recovery command', 'RunCancelledByRecovery');
+        };
         let stepIdx = 1;
         while (stepIdx < steps.length) {
           const step = steps[stepIdx];
           const stepNumber = stepIdx + 1;
           currentStepNumber = stepNumber;
           currentStep = step;
+
+          if (jiraRecoveryAndScopeV1 && step === 'merge-and-deploy') {
+            if (recoveryController.hasPendingReplan()) {
+              const edit = recoveryController.consumePendingReplan();
+              if (edit) {
+                if (isMeaningfulDescriptionChange(simulation.task?.description, edit.description)) {
+                  simulation = {
+                    ...simulation,
+                    task: {
+                      ...simulation.task,
+                      description: edit.description,
+                      acceptanceCriteria: extractAcceptanceCriteria(edit.description),
+                    },
+                  };
+                  markJiraReplanRequired();
+                  await invalidatePrApprovalForEdit(identity, edit);
+                  await recordRecoveryEvent({
+                    run: identity,
+                    eventType: 'scope-recheck-replan',
+                    stepNumber,
+                    step,
+                    actor: edit.actor,
+                    channel: 'jira',
+                    detail: {
+                      source: 'pending-signal',
+                      eventId: edit.eventId,
+                      descriptionSha256: edit.descriptionSha256,
+                      beforeStep: step,
+                    },
+                  });
+                  await recordRecoveryEvent({
+                    run: identity,
+                    eventType: 'replan-executed',
+                    stepNumber,
+                    step,
+                    actor: edit.actor,
+                    channel: 'jira',
+                    detail: {
+                      source: 'pending-signal',
+                      eventId: edit.eventId,
+                      descriptionSha256: edit.descriptionSha256,
+                      beforeStep: step,
+                    },
+                  });
+                  stepIdx = restartTargetIndex(stepIdx, true, Boolean(planning.clarity));
+                  continue;
+                }
+                await recordRecoveryEvent({
+                  run: identity,
+                  eventType: 'replan-ignored-formatting',
+                  stepNumber,
+                  step,
+                  actor: edit.actor,
+                  channel: 'jira',
+                  detail: {
+                    source: 'pending-signal',
+                    eventId: edit.eventId,
+                    descriptionSha256: edit.descriptionSha256,
+                    beforeStep: step,
+                  },
+                });
+              }
+            }
+
+            const scopeCheck = await recheckJiraTaskScope(identity, pilot);
+            if (scopeCheck.available && scopeCheck.cancelled) {
+              await recordRecoveryEvent({
+                run: identity,
+                eventType: 'jira-cancel-received',
+                stepNumber,
+                step,
+                actor: 'jira-scope-recheck',
+                channel: 'jira',
+                detail: { reason: 'Jira Task status is Cancelled at pre-merge scope recheck' },
+              });
+              await cancelJiraRunByRecovery();
+            }
+            if (scopeCheck.available && scopeCheck.description !== null) {
+              if (isMeaningfulDescriptionChange(simulation.task?.description, scopeCheck.description)) {
+                simulation = {
+                  ...simulation,
+                  task: {
+                    ...simulation.task,
+                    description: scopeCheck.description,
+                    acceptanceCriteria: extractAcceptanceCriteria(scopeCheck.description),
+                  },
+                };
+                markJiraReplanRequired();
+                await invalidatePrApprovalForEdit(identity, {
+                  kind: 'description-changed',
+                  eventId: `scope-recheck:${identity.jiraKey}:${identity.run}:${scopeCheck.descriptionSha256 ?? ''}`,
+                  description: scopeCheck.description,
+                  descriptionSha256: scopeCheck.descriptionSha256 ?? '',
+                  actor: 'jira-scope-recheck',
+                  occurredAt: new Date(Date.now()).toISOString(),
+                });
+                await recordRecoveryEvent({
+                  run: identity,
+                  eventType: 'scope-recheck-replan',
+                  stepNumber,
+                  step,
+                  actor: 'jira-scope-recheck',
+                  channel: 'jira',
+                  detail: {
+                    source: 'jira-live-recheck',
+                    descriptionSha256: scopeCheck.descriptionSha256,
+                    beforeStep: step,
+                  },
+                });
+                await recordRecoveryEvent({
+                  run: identity,
+                  eventType: 'replan-executed',
+                  stepNumber,
+                  step,
+                  actor: 'jira-scope-recheck',
+                  channel: 'jira',
+                  detail: {
+                    source: 'jira-live-recheck',
+                    descriptionSha256: scopeCheck.descriptionSha256,
+                    beforeStep: step,
+                  },
+                });
+                stepIdx = restartTargetIndex(stepIdx, true, Boolean(planning.clarity));
+                continue;
+              }
+              if (scopeCheck.description !== (simulation.task?.description ?? '')) {
+                simulation = {
+                  ...simulation,
+                  task: { ...simulation.task, description: scopeCheck.description },
+                };
+                await recordRecoveryEvent({
+                  run: identity,
+                  eventType: 'replan-ignored-formatting',
+                  stepNumber,
+                  step,
+                  actor: 'jira-scope-recheck',
+                  channel: 'jira',
+                  detail: {
+                    source: 'jira-live-recheck',
+                    descriptionSha256: scopeCheck.descriptionSha256,
+                    beforeStep: step,
+                  },
+                });
+              }
+            }
+          }
+
+          let execution: StepExecution;
           const stepAttempt = (stepAttempts.get(stepNumber) ?? 0) + 1;
           stepAttempts.set(stepNumber, stepAttempt);
-          const execution = await runBudgetedStep(
-            simulation,
-            identity,
-            stepNumber,
-            step,
-            supervisor,
-            registry,
-            true,
-            true,
-            true,
-            true,
-            false,
-            planning,
-            evidenceBaseUrl,
-            true,
-            retroMemoryProposalsEnabled,
-            memoryConsolidationEnabled,
-            deployEnabled,
-            recoveryController,
-            workflowUpgradeV2,
-            stepAttempt,
-          );
+          try {
+            execution = await runBudgetedStep(
+              simulation,
+              identity,
+              stepNumber,
+              step,
+              supervisor,
+              registry,
+              true,
+              true,
+              true,
+              true,
+              false,
+              planning,
+              evidenceBaseUrl,
+              true,
+              retroMemoryProposalsEnabled,
+              memoryConsolidationEnabled,
+              deployEnabled,
+              recoveryController,
+              workflowUpgradeV2,
+              stepAttempt,
+              jiraRecoveryAndScopeV1,
+            );
+          } catch (error) {
+            if (!isCancellation(error) && jiraRecoveryAndScopeV1) {
+              const checkpointId = recoveryController.nextCheckpointId('failed', stepNumber);
+              const message = error instanceof Error ? error.message : String(error);
+              recoveryController.prepareCheckpoint(checkpointId);
+              const checkpoint = await openRecoveryCheckpoint({
+                run: identity,
+                checkpointId,
+                kind: 'failed-step',
+                stepNumber,
+                step,
+                detail: message,
+                supervisor,
+              });
+              const command = await recoveryController.waitForCheckpoint(checkpoint, {
+                supervisor,
+                enableReminders: true,
+              });
+              const resolved = await resolveRecoveryCheckpoint({
+                run: identity,
+                checkpointId,
+                command: command.command,
+                actor: command.actor,
+                channel: command.channel,
+                commandId: command.commandId,
+                detail: `Supervisor issued ${command.command} after failure at ${step}`,
+              });
+              recoveryController.markProcessed(command.commandId, {
+                status: 'accepted',
+                command: command.command,
+                checkpoint: resolved.checkpoint ?? checkpoint,
+                budgetDecisionId: null,
+                detail: `Executed ${command.command} after failure at ${step}`,
+              });
+              if (command.command === 'continue') {
+                continue;
+              }
+              if (command.command === 'restart-from-plan') {
+                await applyPendingJiraEditBeforeRestart(stepNumber, step);
+                markJiraReplanRequired(true);
+                await recordRecoveryEvent({
+                  run: identity,
+                  eventType: 'replan-executed',
+                  stepNumber,
+                  step,
+                  actor: command.actor,
+                  channel: command.channel,
+                  detail: { reason: 'restart-from-plan', fromStep: step },
+                });
+                stepIdx = restartTargetIndex(stepIdx, true, Boolean(planning.clarity));
+                continue;
+              }
+              await cancelJiraRunByRecovery();
+            }
+            throw error;
+          }
+
+          if (execution.status === 'restart-from-plan' && !execution.descriptionEdit) {
+            await applyPendingJiraEditBeforeRestart(stepNumber, step);
+            markJiraReplanRequired(true);
+            await recordRecoveryEvent({
+              run: identity,
+              eventType: 'replan-executed',
+              stepNumber,
+              step,
+              actor: supervisor ?? 'supervisor',
+              channel: 'workflow',
+              detail: { reason: 'restart-from-plan', fromStep: step },
+            });
+            stepIdx = restartTargetIndex(stepIdx, true, Boolean(planning.clarity));
+            continue;
+          }
+          if (execution.status === 'cancelled') {
+            await cancelJiraRunByRecovery();
+          }
+
           if (execution.clarity) planning.clarity = execution.clarity;
           if (execution.triageOutcome) planning.triageOutcome = execution.triageOutcome;
           if (execution.plan) planning.plan = execution.plan;
@@ -2059,38 +2502,135 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           if (execution.implementation) planning.implementation = execution.implementation;
           if (execution.independentReview) planning.independentReview = execution.independentReview;
           if (execution.status === 'rejected') {
+            if (
+              jiraRecoveryAndScopeV1
+              && step === 'plan'
+              && execution.planApproval?.action === 'reject'
+              && execution.planApproval.reason?.trim()
+            ) {
+              const rejectionReason = execution.planApproval.reason.trim();
+              planning.planRejectionReasons = [...(planning.planRejectionReasons ?? []), rejectionReason];
+              planning.planApprovalRound = (planning.planApprovalRound ?? 1) + 1;
+              markJiraReplanRequired();
+              await recordRecoveryEvent({
+                run: identity,
+                eventType: 'plan-rejection-replan',
+                stepNumber,
+                step,
+                actor: execution.planApproval.actor,
+                channel: 'workflow',
+                detail: {
+                  reason: rejectionReason,
+                  round: planning.planApprovalRound,
+                  rejectedPlanSha256: execution.plan?.record.planSha256 ?? null,
+                },
+              });
+              continue;
+            }
+            const isRecoverableBlock = step === 'verify' || step === 'independent-review';
+            if (jiraRecoveryAndScopeV1 && isRecoverableBlock) {
+              const checkpointId = recoveryController.nextCheckpointId('blocked', stepNumber);
+              recoveryController.prepareCheckpoint(checkpointId);
+              const checkpoint = await openRecoveryCheckpoint({
+                run: identity,
+                checkpointId,
+                kind: 'blocked-step',
+                stepNumber,
+                step,
+                detail: `Step ${step} is blocked and requires supervisor recovery`,
+                supervisor,
+              });
+              const command = await recoveryController.waitForCheckpoint(checkpoint, {
+                supervisor,
+                enableReminders: true,
+              });
+              const resolved = await resolveRecoveryCheckpoint({
+                run: identity,
+                checkpointId,
+                command: command.command,
+                actor: command.actor,
+                channel: command.channel,
+                commandId: command.commandId,
+                detail: `Supervisor issued ${command.command} after block at ${step}`,
+              });
+              recoveryController.markProcessed(command.commandId, {
+                status: 'accepted',
+                command: command.command,
+                checkpoint: resolved.checkpoint ?? checkpoint,
+                budgetDecisionId: null,
+                detail: `Executed ${command.command} after block at ${step}`,
+              });
+              if (command.command === 'continue') {
+                if (step === 'verify') planning.forceVerify = true;
+                if (step === 'independent-review') planning.forceReview = true;
+                continue;
+              }
+              if (command.command === 'restart-from-plan') {
+                await applyPendingJiraEditBeforeRestart(stepNumber, step);
+                markJiraReplanRequired(true);
+                await recordRecoveryEvent({
+                  run: identity,
+                  eventType: 'replan-executed',
+                  stepNumber,
+                  step,
+                  actor: command.actor,
+                  channel: command.channel,
+                  detail: { reason: 'restart-from-plan', fromStep: step },
+                });
+                stepIdx = restartTargetIndex(stepIdx, true, Boolean(planning.clarity));
+                continue;
+              }
+              await cancelJiraRunByRecovery();
+            }
+            if (jiraRecoveryAndScopeV1) await condition(allHandlersFinished);
             return;
           }
           const restarting = execution.status === 'restart-from-plan';
           if (restarting || (workflowUpgradeV2 && recoveryController.hasPendingReplan() && stepIdx < steps.indexOf('merge-and-deploy'))) {
             const edit = execution.descriptionEdit ?? recoveryController.consumePendingReplan();
             if (edit) {
-              simulation = {
-                ...simulation,
-                task: {
-                  ...simulation.task,
-                  description: edit.description,
-                  acceptanceCriteria: extractAcceptanceCriteria(edit.description),
-                },
-              };
-              requireReplan(planning);
-              await invalidatePrApprovalForEdit(identity, edit);
-              await recordRecoveryEvent({
-                run: identity,
-                eventType: 'replan-executed',
-                stepNumber,
-                step,
-                actor: edit.actor,
-                channel: 'jira',
-                detail: {
-                  eventId: edit.eventId,
-                  descriptionSha256: edit.descriptionSha256,
-                  afterStep: step,
-                },
-              });
-              if (stepIdx >= steps.indexOf('plan')) {
-                stepIdx = restartTargetIndex(stepIdx, true, Boolean(planning.clarity));
-                continue;
+              if (jiraRecoveryAndScopeV1 && !isMeaningfulDescriptionChange(simulation.task?.description, edit.description)) {
+                await recordRecoveryEvent({
+                  run: identity,
+                  eventType: 'replan-ignored-formatting',
+                  stepNumber,
+                  step,
+                  actor: edit.actor,
+                  channel: 'jira',
+                  detail: {
+                    eventId: edit.eventId,
+                    descriptionSha256: edit.descriptionSha256,
+                    afterStep: step,
+                  },
+                });
+              } else {
+                simulation = {
+                  ...simulation,
+                  task: {
+                    ...simulation.task,
+                    description: edit.description,
+                    acceptanceCriteria: extractAcceptanceCriteria(edit.description),
+                  },
+                };
+                markJiraReplanRequired();
+                await invalidatePrApprovalForEdit(identity, edit);
+                await recordRecoveryEvent({
+                  run: identity,
+                  eventType: 'replan-executed',
+                  stepNumber,
+                  step,
+                  actor: edit.actor,
+                  channel: 'jira',
+                  detail: {
+                    eventId: edit.eventId,
+                    descriptionSha256: edit.descriptionSha256,
+                    afterStep: step,
+                  },
+                });
+                if (stepIdx >= steps.indexOf('plan')) {
+                  stepIdx = restartTargetIndex(stepIdx, true, Boolean(planning.clarity));
+                  continue;
+                }
               }
             }
           }
@@ -2102,6 +2642,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           }
           stepIdx++;
         }
+        if (jiraRecoveryAndScopeV1) await condition(allHandlersFinished);
         return;
       }
       if (deliveries === checkedThrough) {

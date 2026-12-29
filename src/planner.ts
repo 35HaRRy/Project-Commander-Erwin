@@ -22,6 +22,7 @@ export interface CreateTaskPlanInput {
   clarity?: ClarityResolution;
   planFixture?: SimulatedPlanInput;
   requiredFiles?: string[];
+  planRejectionReasons?: string[];
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -225,6 +226,9 @@ export function createTaskPlan(input: CreateTaskPlanInput): TaskPlan {
     `## ${section}\n\n${sectionBodies[section] ?? `Project override section required for ${input.jiraKey}.`}`
   )).join('\n\n');
   const instructions = input.standards.plannerInstructions.map((item) => `- ${item}`).join('\n');
+  const rejectionFeedback = (input.planRejectionReasons ?? [])
+    .map((item) => item.trim())
+    .filter(Boolean);
   const specification = [
     `# Task plan for ${input.jiraKey}`,
     sections,
@@ -232,6 +236,12 @@ export function createTaskPlan(input: CreateTaskPlanInput): TaskPlan {
     instructions,
     '## Clarity resolution',
     clarityText,
+    ...(rejectionFeedback.length > 0
+      ? [
+        '## Plan revision feedback',
+        rejectionFeedback.map((item, index) => `${index + 1}. ${item}`).join('\n'),
+      ]
+      : []),
     '## Intended files',
     intendedFiles.map((file) => `- ${file}`).join('\n'),
   ].join('\n\n');
@@ -263,6 +273,9 @@ export function createClaudePlannerPrompt(input: CreateTaskPlanInput): string {
     input.requiredFiles?.length
       ? `Scheduler-authoritative intended files: ${stableJson(input.requiredFiles)}. intendedFiles must contain exactly these files, no more and no fewer.`
       : 'No scheduler-authoritative intended files were supplied.',
+    input.planRejectionReasons?.length
+      ? `Prior plan rejection feedback to address: ${stableJson(input.planRejectionReasons)}`
+      : 'No prior plan rejection feedback.',
     input.planFixture ? `Required subtask fixture: ${stableJson(input.planFixture)}` : 'No subtask fixture was supplied.',
   ].join('\n');
 }

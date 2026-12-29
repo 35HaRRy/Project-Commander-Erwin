@@ -139,6 +139,7 @@ export interface IndependentReviewLoopInput extends IndependentReviewContext {
     | 'target' | 'context' | 'rounds' | 'detail' | 'supervisorEscalation'
   > | null;
   preservedRounds?: readonly IndependentReviewRoundRecord[];
+  allowExtraRound?: boolean;
   now?: () => Date;
 }
 
@@ -283,6 +284,8 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     : baseRecord(input, reviewerTier);
   if (record.status === 'approved' || record.status === 'blocked') return record;
   if (preservedRounds.length) record.rounds.unshift(...preservedRounds);
+  const firstRound = record.rounds.length + 1;
+  const effectiveMaxRounds = input.allowExtraRound ? Math.max(maxRounds, firstRound) : maxRounds;
   record.implementationProvider = input.implementationProvider;
   record.reviewerProvider = input.reviewerProvider;
   record.reviewerTier = reviewerTier;
@@ -309,7 +312,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
   async function correctAndVerify(roundRecord: IndependentReviewRoundRecord): Promise<'continue' | IndependentReviewLoopRecord> {
     const round = roundRecord.round;
     const blocking = roundRecord.blockingFindings;
-    if (round >= maxRounds) return block(record, input, 'review-limit', round, blocking);
+    if (round >= effectiveMaxRounds) return block(record, input, 'review-limit', round, blocking);
     if (implementationTier === 'top') return block(record, input, 'top-tier-rejected', round, blocking);
     const toTier = nextTier(implementationTier);
     if (!toTier) return block(record, input, 'top-tier-rejected', round, blocking);
@@ -401,15 +404,15 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     return correctAndVerify(roundRecord);
   }
 
-  let round = record.rounds.length + 1;
+  let round = firstRound;
   if (pendingRound && pendingRound.round === round) {
     const outcome = await resumeRound(pendingRound);
     if (outcome !== 'continue') return outcome;
     round += 1;
   }
-  for (; round <= maxRounds; round += 1) {
+  for (; round <= effectiveMaxRounds; round += 1) {
     const outcome = await reviewRound(round);
     if (outcome !== 'continue') return outcome;
   }
-  return block(record, input, 'review-limit', maxRounds, record.rounds.at(-1)?.blockingFindings ?? []);
+  return block(record, input, 'review-limit', effectiveMaxRounds, record.rounds.at(-1)?.blockingFindings ?? []);
 }

@@ -120,7 +120,8 @@ for (const [label, initFiles] of [
   ['only the migrations the previous default Compose file mounted',
     without('010-maintenance-backup-retention.sql', '018-acceptance-tests.sql')],
   ['no overlay, run recovery or Jira reconciliation migrations', without('013-project-lifecycle.sql',
-    '016-task-scheduling.sql', '018-acceptance-tests.sql', '025-run-recovery-jira-edits.sql', '037-jira-reconciliation.sql')],
+    '016-task-scheduling.sql', '018-acceptance-tests.sql', '025-run-recovery-jira-edits.sql',
+    '037-jira-reconciliation.sql')],
   // The maintenance worker applied 010 to existing volumes at startup, including ones that never got 005.
   ['the maintenance migration but not the duration migration',
     migrationFiles.filter((name) => name < '011' && name !== '005-lead-event-duration.sql')],

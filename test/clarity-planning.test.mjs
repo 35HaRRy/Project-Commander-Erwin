@@ -196,10 +196,20 @@ test('planner standards enforcement accepts heading whitespace and rejects plura
 test('Claude planning is refused when the project excludes anthropic', async () => {
   const { createActivities } = await import('../dist/activities.js');
   const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const { chmod, mkdtemp, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
   const standards = resolvePlanningStandards();
+  const binDir = await mkdtemp(join(tmpdir(), 'erwin-planner-excluded-'));
+  const adapterBin = join(binDir, 'claude-agent-acp');
+  await writeFile(adapterBin, '#!/bin/sh\nexit 0\n');
+  await chmod(adapterBin, 0o755);
   const queries = [];
-  const pool = pinnedPlannerPool(queries);
-  const activities = createActivities(pool, undefined, { command: '/definitely/not/a/planner' });
+  const pool = pinnedPlannerPool(queries, { command: adapterBin, args: [] });
+  const activities = createActivities(pool, undefined, {
+    command: adapterBin,
+    env: { PC_ERWIN_ALLOWED_ADAPTER_DIRS: binDir },
+  });
   const task = { ...completeTask, project: { permittedProviders: ['openai'] } };
   const run = { jiraKey, run: 2, workflowId: `lead/${jiraKey}/2`, executionId: 'exec-provider' };
   const clarity = { assessment: { status: 'complete', missing: [], standards, summary: 'complete' } };

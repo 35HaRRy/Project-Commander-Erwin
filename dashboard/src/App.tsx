@@ -16,6 +16,7 @@ import { BudgetsQuotasPage } from './BudgetsQuotasPage';
 import { ProjectHealthPage } from './ProjectHealthPage';
 import { RunReportsPage } from './RunReportsPage';
 import { SessionsSettingsPage } from './SessionsSettingsPage';
+import { EmergencyControlsPage } from './EmergencyControlsPage';
 import {
   baselineNavItems,
   BaselineShowcasePage,
@@ -468,6 +469,7 @@ export default function App() {
   const isHealth = /^\/dashboard\/health\/?$/.test(path);
   const isBudgets = /^\/dashboard\/budgets\/?$/.test(path);
   const isReports = /^\/dashboard\/reports\/?$/.test(path);
+  const isControls = /^\/dashboard\/controls\/?$/.test(path);
   const isAgentsSettings = /^\/dashboard\/settings\/agents\/?$/.test(path);
   const isSessionsSettings = /^\/dashboard\/settings\/sessions\/?$/.test(path);
 
@@ -508,20 +510,24 @@ export default function App() {
     return () => { cancelled = true; };
   }, [fixture]);
 
-  const queueHref = (isAgentsSettings || isSessionsSettings || isHealth || isBudgets || isReports) ? '/dashboard/' : withFixture(query, '/dashboard/');
+  const queueHref = (isAgentsSettings || isSessionsSettings || isHealth || isBudgets || isReports || isControls) ? '/dashboard/' : withFixture(query, '/dashboard/');
   const healthHref = '/dashboard/health';
   const budgetsHref = '/dashboard/budgets';
   const reportsHref = '/dashboard/reports';
+  const controlsHref = '/dashboard/controls';
   const settingsHref = '/dashboard/settings/agents';
   const sessionsHref = '/dashboard/settings/sessions';
   const navItems: readonly NavItem[] = isBaseline
     ? baselineNavItems()
     : [
-        { id: 'queue', label: 'Human queue', href: queueHref, active: !isAgentsSettings && !isSessionsSettings && !isHealth && !isBudgets && !isReports },
+        { id: 'queue', label: 'Human queue', href: queueHref, active: !isAgentsSettings && !isSessionsSettings && !isHealth && !isBudgets && !isReports && !isControls },
         { id: 'health', label: 'Project health', href: healthHref, active: isHealth },
         { id: 'budgets', label: 'Budgets & Quotas', href: budgetsHref, active: isBudgets },
         { id: 'reports', label: 'Reports & Scorecards', href: reportsHref, active: isReports },
         { id: 'agents', label: 'Agents & Subscriptions', href: settingsHref, active: isAgentsSettings },
+        ...(!fixture || isControls
+          ? [{ id: 'controls', label: 'Emergency controls', href: controlsHref, active: isControls }]
+          : []),
         ...(!fixture || isSessionsSettings
           ? [{ id: 'sessions', label: 'Sessions & Auth', href: sessionsHref, active: isSessionsSettings }]
           : []),
@@ -538,7 +544,9 @@ export default function App() {
             ? <BudgetsQuotasPage query={query} navigate={navigate} />
             : isReports
               ? <RunReportsPage query={query} navigate={navigate} />
-              : isAgentsSettings
+              : isControls
+                ? <EmergencyControlsPage query={query} actorEmail={authSession?.user.email} />
+                : isAgentsSettings
                 ? <AgentsSettingsPage
                     query={query}
                     defaultProjectKey={

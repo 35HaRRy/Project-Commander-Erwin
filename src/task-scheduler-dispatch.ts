@@ -3,6 +3,7 @@ import {
 } from '@temporalio/client';
 import { taskQueue, workflowIdFor, type RunKey, type Simulation } from './contracts';
 import type { pgCancellationStore } from './cancellation-store';
+import type { EmergencyControlsStore } from './emergency-controls-store';
 import type { SchedulerDispatcher, SchedulerExecutionProbe } from './task-scheduler-api';
 import { isJiraDispatchPayload, SchedulerPermanentDispatchError, type SchedulerTask } from './task-scheduler';
 import { SIMULATED_WRITES_DISABLED_MESSAGE } from './simulation-policy';
@@ -12,6 +13,7 @@ export interface TaskSchedulerDispatcherOptions {
   temporal: Client;
   cancellationStore: ReturnType<typeof pgCancellationStore>;
   allowSimulatedWrites?: boolean;
+  emergencyControlsStore?: EmergencyControlsStore;
   supervisor?: string;
   decisionEvidenceBaseUrl?: string;
 }
@@ -100,6 +102,12 @@ export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOp
     }
     if (await options.cancellationStore.unrecoveredKillSwitchForTask(task.jiraKey)) {
       throw new Error('Scheduled Task requires deliberate per-Task recovery before dispatch');
+    }
+    if (options.emergencyControlsStore) {
+      const effective = await options.emergencyControlsStore.effectiveControlForProject(task.projectKey);
+      if (!effective.intakeOpen) {
+        throw new Error(`Scheduled Task queued while hold is active: ${effective.visibleReason ?? effective.displayState}`);
+      }
     }
 
     if (dispatch.type === 'jira') {

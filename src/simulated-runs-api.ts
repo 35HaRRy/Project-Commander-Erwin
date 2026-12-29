@@ -7,7 +7,9 @@ import {
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import { validateRunAgentAssignments } from './agent-assignment-store';
+import { projectKeyFromJiraKey } from './auth';
 import type { pgCancellationStore } from './cancellation-store';
+import type { EmergencyControlsStore } from './emergency-controls-store';
 import {
   scenarios,
   steps as stepNames,
@@ -26,6 +28,7 @@ export interface SimulatedRunRoutesOptions {
   pool: Pool;
   temporal: Client;
   cancellationStore: ReturnType<typeof pgCancellationStore>;
+  emergencyControlsStore?: EmergencyControlsStore;
   allowSimulatedWrites?: boolean;
   defaultSupervisor?: string;
   decisionEvidenceBaseUrl?: string;
@@ -193,6 +196,7 @@ export async function registerSimulatedRunRoutes(
     pool,
     temporal,
     cancellationStore,
+    emergencyControlsStore,
     allowSimulatedWrites = false,
     defaultSupervisor,
     decisionEvidenceBaseUrl,
@@ -247,6 +251,29 @@ export async function registerSimulatedRunRoutes(
       return reply.code(409).send({
         message: 'Task has a kill-switch cancellation; deliberate per-Task recovery is required before dispatching a new Run',
       });
+    }
+    if (emergencyControlsStore) {
+      const effectiveControl = await emergencyControlsStore.effectiveControlForProject(projectKeyFromJiraKey(input.jiraKey));
+      if (!effectiveControl.intakeOpen) {
+        const queued = await emergencyControlsStore.enqueueHeldTask({
+          jiraKey: input.jiraKey,
+          run: input.run,
+          source: 'simulated-run',
+          priority: 'P2',
+          holdReason: effectiveControl.visibleReason ?? 'Intake is paused by an active control hold',
+          payload: input as unknown as Record<string, unknown>,
+        });
+        return reply.code(202).send({
+          status: 'queued-due-to-hold',
+          queued: true,
+          jiraKey: input.jiraKey,
+          run: input.run,
+          holdType: effectiveControl.activeHold?.holdType ?? null,
+          holdScope: effectiveControl.activeHold?.scope ?? null,
+          reason: effectiveControl.visibleReason ?? 'Intake is paused by an active control hold',
+          enqueuedAt: queued.task.enqueuedAt,
+        });
+      }
     }
     if (input.decision && !supervisor) return reply.code(503).send({ message: 'Slack decisions are disabled' });
     if (input.decision && (!input.decision.reason.trim() || !evidenceLink(input.decision.evidenceUrl))) {

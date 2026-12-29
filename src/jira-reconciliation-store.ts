@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
+import { projectKeyFromJiraKey } from './auth';
 import { steps, type RunIdentity, type RunKey, type Step } from './contracts';
 import { isValidJiraPilotBaseUrl } from './jira-task-input';
 import type { DeliveryEvidence } from './jira-reconciliation';
@@ -310,6 +311,7 @@ export function pgJiraReconciliationStore(
         admitted,
         cancellation,
         killSwitch,
+        activeHold,
         latestEvent,
         checkpoint,
         pendingDecision,
@@ -333,6 +335,17 @@ export function pgJiraReconciliationStore(
            LIMIT 1`,
           [jiraKey],
         ),
+        pool.query<{ hold_type: string }>(
+          `SELECT hold_type FROM control_holds
+           WHERE status IN ('active', 'pausing', 'paused')
+             AND ((scope = 'global' AND scope_key = 'global')
+               OR (scope = 'project' AND scope_key = $1))
+           LIMIT 1`,
+          [projectKeyFromJiraKey(jiraKey)],
+        ).catch((error) => {
+          if ((error as { code?: string }).code === '42P01') return { rows: [] as { hold_type: string }[] };
+          throw error;
+        }),
         pool.query<{ step: string; outcome: string }>(
           `SELECT step, outcome FROM lead_events
            WHERE jira_key = $1 AND run = $2
@@ -427,7 +440,7 @@ export function pgJiraReconciliationStore(
         admittedExecutionId,
         cancelledInDb: cancellation.rows.length > 0,
         rejectedInDb,
-        killSwitchActive: killSwitch.rows.length > 0,
+        killSwitchActive: killSwitch.rows.length > 0 || activeHold.rows.length > 0,
         currentStep,
         openRecoveryCheckpointKind: checkpoint.rows[0]?.kind ?? null,
         awaitingHuman: pendingDecision.rows.length > 0,

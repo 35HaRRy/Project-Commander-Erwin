@@ -43,7 +43,7 @@ import { extractAcceptanceCriteria } from './jira-task-input';
 
 const workflowVersionQuery = defineQuery<WorkflowVersionInfo>(workflowVersionQueryName);
 
-const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, recordJiraIntakeStep, recordRunWorkflowVersion, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
+const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, recordJiraIntakeStep, recordRunWorkflowVersion, recheckTaskDescription, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
   heartbeatTimeout: '20 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -114,6 +114,7 @@ const { reviewNativeChange } = proxyActivities<ReturnType<typeof createActivitie
 
 const {
   prepareNativePrApproval, recordNativePrApprovalDecision, finishNativePrApproval, validateNativePrApproval,
+  invalidateNativePrApproval,
 } =
   proxyActivities<ReturnType<typeof createActivities>>({
     startToCloseTimeout: '60 seconds',
@@ -704,6 +705,8 @@ interface PlanningState {
   planApproval?: DecisionOutcome;
   approvedPlanSha256?: string;
   lastPlanApproval?: DecisionOutcome;
+  descriptionRecheck?: boolean;
+  previousPlanSha256?: string;
   forceReplan?: boolean;
   forceReimplement?: boolean;
   replanGeneration?: number;
@@ -728,7 +731,58 @@ type StepExecution = {
   };
   independentReview?: Parameters<typeof reviewFollowUpProposals>[0];
   runOutcome?: 'merged' | 'failed';
+  descriptionEdit?: JiraEditSignal;
 };
+
+class DescriptionChangedBeforeMerge extends Error {
+  constructor(readonly edit: JiraEditSignal) {
+    super('The Task description changed before merge');
+  }
+}
+
+/** Throws when the live Task description no longer matches the one the approved PR was planned from. */
+async function assertDescriptionCurrent(
+  identity: RunIdentity,
+  description: string | undefined,
+  recoveryController: RecoveryController | undefined,
+): Promise<void> {
+  const live = await recheckTaskDescription(identity, description);
+  const pending = recoveryController?.consumePendingReplan() ?? null;
+  if (live.status === 'changed') {
+    throw new DescriptionChangedBeforeMerge({
+      kind: 'description-changed',
+      eventId: `pre-merge:${identity.jiraKey}:${identity.run}:${live.descriptionSha256.slice(0, 16)}`,
+      description: live.description,
+      descriptionSha256: live.descriptionSha256,
+      actor: 'pre-merge-recheck',
+      occurredAt: new Date().toISOString(),
+    });
+  }
+  if (live.status === 'unavailable') {
+    if (pending) throw new DescriptionChangedBeforeMerge(pending);
+    if (identity.workflowId.startsWith('jira-lead/')) {
+      throw ApplicationFailure.nonRetryable(
+        'The Task description could not be confirmed in Jira before merge', 'TaskDescriptionRecheckUnavailable',
+      );
+    }
+  }
+}
+
+function requireReplan(planning: PlanningState): void {
+  planning.previousPlanSha256 = planning.plan?.record.planSha256;
+  planning.plan = undefined;
+  planning.planApproval = undefined;
+  planning.implementation = undefined;
+  planning.independentReview = undefined;
+  planning.forceReplan = true;
+  planning.forceReimplement = true;
+  planning.replanGeneration = (planning.replanGeneration ?? 0) + 1;
+}
+
+async function invalidatePrApprovalForEdit(identity: RunIdentity, edit: JiraEditSignal): Promise<void> {
+  if (!patched('invalidate-pr-approval-on-description-edit')) return;
+  await invalidateNativePrApproval(identity, `The Task description changed (${edit.descriptionSha256.slice(0, 12)})`);
+}
 
 function decisionEvidenceBase(evidenceBaseUrl: string | undefined): string {
   const base = evidenceBaseUrl?.trim().replace(/\/+$/, '');
@@ -1004,6 +1058,11 @@ async function runBudgetedStep(
           ? await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity, input.schedulerCapacity.plannedFiles)
           : await produceTaskPlan(identity, index, input.task, input.plan, planning.clarity);
       planning.forceReplan = false;
+      if (planning.descriptionRecheck && planning.previousPlanSha256 === produced.record.planSha256) {
+        // The edit left the plan unchanged, so its implementation still applies.
+        planning.forceReimplement = false;
+      }
+      planning.previousPlanSha256 = undefined;
       let approval: DecisionOutcome | undefined;
       if (planning.triageOutcome?.risk.requiresPlanApproval === true) {
         if (planning.approvedPlanSha256 === produced.record.planSha256 && planning.lastPlanApproval) {
@@ -1173,6 +1232,10 @@ async function runBudgetedStep(
     }
 
     if (prApprovalEnabled && step === 'merge-and-deploy' && planning.implementation?.pullRequest) {
+      const assertCurrent = async () => {
+        if (planning.descriptionRecheck) await assertDescriptionCurrent(identity, input.task?.description, recoveryController);
+      };
+      await assertCurrent();
       const readiness = await resolvePrApprovalMergeReadiness({
         validate: () => validateNativePrApproval(identity),
         renewApproval: () => runNativePrApprovalLoop(
@@ -1212,6 +1275,7 @@ async function runBudgetedStep(
           approvedRevision,
           initialConflictRound: conflictRound,
           mergeApprovedRevision: async ({ revision, conflictRound }): Promise<MergeQueueMergeResult> => {
+            await assertCurrent();
             const result = await mergeNativeApprovedPr(identity, index, revision, conflictRound);
             if (result.status === 'merged') {
               return {
@@ -1421,6 +1485,7 @@ async function runBudgetedStep(
     return { status: 'continue', triageOutcome: output?.triageOutcome };
   } catch (error) {
     await settleCurrentStep('failed');
+    if (error instanceof DescriptionChangedBeforeMerge) return { status: 'restart-from-plan', descriptionEdit: error.edit };
     throw error;
   }
 }
@@ -1453,7 +1518,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const nativeImplementationEnabled = patched('native-implementation-pilot');
   const verificationLoopEnabled = patched('ci-verification-loop');
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
-  const planning: PlanningState = {};
+  const planning: PlanningState = { descriptionRecheck: patched('description-recheck-before-merge') };
   const prApprovalEnabled = patched('pr-approval-loop');
   const subagentChildWorkflowsEnabled = patched('subagent-child-workflows');
   const postMergeCloseEnabled = patched('post-merge-close');
@@ -1469,15 +1534,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   let effectiveInput = input;
   let pauseAtStepConsumed = false;
   const stepAttempts = new Map<number, number>();
-  const markReplanRequired = () => {
-    planning.plan = undefined;
-    planning.planApproval = undefined;
-    planning.implementation = undefined;
-    planning.independentReview = undefined;
-    planning.forceReplan = true;
-    planning.forceReimplement = true;
-    planning.replanGeneration = (planning.replanGeneration ?? 0) + 1;
-  };
+  const markReplanRequired = () => requireReplan(planning);
   try {
     if (workflowUpgradeV2) {
       await recordRunWorkflowVersion(identity, WORKFLOW_VERSION_V2, WORKFLOW_UPGRADE_PATCH_ID, effectiveInput.task?.description);
@@ -1638,14 +1695,21 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
 
       if (execution.status === 'restart-from-plan') {
         markReplanRequired();
+        const edit = execution.descriptionEdit;
+        if (edit) {
+          effectiveInput = { ...effectiveInput, task: { ...effectiveInput.task, description: edit.description } };
+          await invalidatePrApprovalForEdit(identity, edit);
+        }
         await recordRecoveryEvent({
           run: identity,
           eventType: 'replan-executed',
           stepNumber,
           step,
-          actor: supervisor ?? 'supervisor',
-          channel: 'workflow',
-          detail: { reason: 'restart-from-plan', fromStep: step },
+          actor: edit?.actor ?? supervisor ?? 'supervisor',
+          channel: edit ? 'jira' : 'workflow',
+          detail: edit
+            ? { eventId: edit.eventId, descriptionSha256: edit.descriptionSha256, beforeStep: step }
+            : { reason: 'restart-from-plan', fromStep: step },
         });
         stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
         continue;
@@ -1730,6 +1794,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             task: { ...effectiveInput.task, description: edit.description },
           };
           markReplanRequired();
+          await invalidatePrApprovalForEdit(identity, edit);
           await recordRecoveryEvent({
             run: identity,
             eventType: 'replan-executed',
@@ -1825,7 +1890,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           task: pilot.task,
           budget: { projectAccountId: `project:${pilot.projectKey}` },
         };
-        const planning: PlanningState = {};
+        const planning: PlanningState = { descriptionRecheck: patched('description-recheck-before-merge') };
         const stepAttempts = new Map<number, number>();
         let stepIdx = 1;
         while (stepIdx < steps.length) {
@@ -1866,8 +1931,9 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           if (execution.status === 'rejected') {
             return;
           }
-          if (workflowUpgradeV2 && recoveryController.hasPendingReplan() && stepIdx < steps.indexOf('merge-and-deploy')) {
-            const edit = recoveryController.consumePendingReplan();
+          const restarting = execution.status === 'restart-from-plan';
+          if (restarting || (workflowUpgradeV2 && recoveryController.hasPendingReplan() && stepIdx < steps.indexOf('merge-and-deploy'))) {
+            const edit = execution.descriptionEdit ?? recoveryController.consumePendingReplan();
             if (edit) {
               simulation = {
                 ...simulation,
@@ -1877,13 +1943,8 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
                   acceptanceCriteria: extractAcceptanceCriteria(edit.description),
                 },
               };
-              planning.plan = undefined;
-              planning.planApproval = undefined;
-              planning.implementation = undefined;
-              planning.independentReview = undefined;
-              planning.forceReplan = true;
-              planning.forceReimplement = true;
-              planning.replanGeneration = (planning.replanGeneration ?? 0) + 1;
+              requireReplan(planning);
+              await invalidatePrApprovalForEdit(identity, edit);
               await recordRecoveryEvent({
                 run: identity,
                 eventType: 'replan-executed',

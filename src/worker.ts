@@ -46,7 +46,7 @@ function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv, readLegacyPilot: () 
   return createJiraActivities({
     runField: JIRA_RUN_FIELD, stepField: JIRA_STEP_FIELD, temporalUi: ui.href.replace(/\/$/, ''),
     authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'), cloudId: JIRA_CLOUD_ID,
-  }, jiraRunStore(pool), createProjectAdmissionReader(pool, readLegacyPilot));
+  }, jiraRunStore(pool), createProjectAdmissionReader(pool, readLegacyPilot), fetch, createProjectRoutingReader(pool, readLegacyPilot));
 }
 
 function slackActivities({ N8N_DECISION_URL, N8N_DECISION_TOKEN }: NodeJS.ProcessEnv) {

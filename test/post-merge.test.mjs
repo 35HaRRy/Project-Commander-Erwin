@@ -94,6 +94,7 @@ test('post-merge metrics record timing, rounds, files, spend and outcome in the 
   const summary = renderRunSummary({
     run,
     mergeEvent: mergeEvent(),
+    deployment: { required: false, status: 'skipped', detail: 'No deploy label', url: null },
     metrics,
     documentationChanges: [
       { path: 'docs/feature.md', url: `${target.url}/files` },
@@ -529,7 +530,7 @@ test('a deploy-labelled Task waits on the configured deployment target', async (
   assert.match(result.record.deployment.detail, /Production deployment succeeded/);
 });
 
-test('a deploy-labelled Task waits for the terminal deployment result before the summary', async () => {
+test('a deploy-labelled Task waits for the terminal deployment result and is not merged-complete without smoke evidence', async () => {
   const fixture = await activityFixture({
     deploymentStates: [
       { state: 'pending', detail: 'Production deployment is running', url: 'https://deploy.example.test/1' },
@@ -539,7 +540,8 @@ test('a deploy-labelled Task waits for the terminal deployment result before the
   assert.equal(result.status, 'summarized');
   assert.equal(result.record.deployment.required, true);
   assert.equal(result.record.deployment.status, 'succeeded');
-  assert.equal(result.record.metrics.outcome, 'merged');
+  assert.equal(result.record.metrics.outcome, 'failed');
+  assert.match(result.record.summary, /Smoke test: no evidence recorded/);
   assert.equal(fixture.calls.deployments, 2);
   assert.deepEqual(fixture.sleeps, [25]);
 });

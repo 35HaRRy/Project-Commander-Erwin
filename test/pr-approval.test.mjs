@@ -411,7 +411,7 @@ test('pending-head invalidation does not overwrite a decision saved concurrently
   assert.equal(pool.storedApproval.approved_revision, headSha);
 });
 
-test('validateNativePrApproval invalidates an approved round through the real activity before merge', async () => {
+test('a stale head or a description edit invalidates an approved round through the real activities', async () => {
   const { createPrApprovalActivities } = await import('../dist/pr-approval-activities.js');
   const approvedRound = {
     round: 1,
@@ -438,6 +438,14 @@ test('validateNativePrApproval invalidates an approved round through the real ac
   assert.equal(result.record.rounds[0].status, 'invalidated');
   assert.equal(result.record.approvedRevision, headSha);
   assert.equal(result.record.approvedBy, 'U123456');
+
+  pool.storedApproval = approvalRow(approvedRound, {
+    status: 'approved', approved_revision: headSha, approved_by: 'U123456', detail: 'approved',
+  });
+  await activities.invalidateNativePrApproval(run, 'The Task description changed');
+  assert.equal(pool.storedApproval.rounds[0].status, 'invalidated');
+  assert.equal(pool.storedApproval.rounds[0].invalidationReason, 'The Task description changed');
+  assert.equal(pool.storedApproval.approved_revision, null);
 });
 
 

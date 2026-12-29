@@ -21,7 +21,7 @@ When a Run pauses at a recovery checkpoint (`budget-block`, `failed-step`, or `b
 
 Signed Jira `jira:issue_updated` webhooks (and `POST /tasks/:jiraKey/jira-edits`) are classified by `src/jira-edits.ts`:
 
-- **Description change**: Signals `jiraEdit` to the active Lead workflow (`eventId` deduplicated). The workflow lets the current step finish, then updates the Task description, records `replan-executed`, and replans from `plan`.
+- **Description change**: Signals `jiraEdit` to the active Lead workflow (`eventId` deduplicated). The workflow lets the current step finish, then updates the Task description, invalidates the plan and PR approval, records `replan-executed`, and replans from `plan`. If the new plan is identical, the existing implementation is kept. Edits that change only formatting, whitespace or line endings are ignored. The description is read from Jira again before merge, so an edit whose webhook was missed also stops the merge.
 - **Cancellation** (status moved to Cancelled, or `erwin:cancel` label): Requests human cancellation in `run_cancellations`, records `jira-cancel-received`, cancels the Temporal workflow, and runs idempotent cleanup.
 - **Reopen** (status moved from Done/Cancelled/Failed to an active status): Allocates the next Run number in `jira_task_reopens` under a per-Task PostgreSQL advisory lock (`UNIQUE (jira_key, previous_run)` and `PRIMARY KEY (reopen_event_id)`), ensuring duplicate and concurrent reopen webhooks allocate exactly one new Run number.
 

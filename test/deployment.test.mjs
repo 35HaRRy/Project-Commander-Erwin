@@ -127,6 +127,8 @@ test('toPostMergeDeployment projects skipped, succeeded, rolled-back, and interv
     status: 'succeeded',
     detail: 'Deployment and smoke check succeeded',
     url: 'https://deploy.example.test/1',
+    target: 'production',
+    smokeCheck: null,
   });
 
   const rolledBack = toPostMergeDeployment({
@@ -138,6 +140,7 @@ test('toPostMergeDeployment projects skipped, succeeded, rolled-back, and interv
   });
   assert.equal(rolledBack.required, true);
   assert.equal(rolledBack.status, 'failed');
+  assert.equal(rolledBack.resolution, 'rolled-back');
   assert.match(rolledBack.detail, /Rollback approved/);
 
   const intervention = toPostMergeDeployment({

@@ -2155,9 +2155,24 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
                     },
                   };
                   markJiraReplanRequired();
+                  await invalidatePrApprovalForEdit(identity, edit);
                   await recordRecoveryEvent({
                     run: identity,
                     eventType: 'scope-recheck-replan',
+                    stepNumber,
+                    step,
+                    actor: edit.actor,
+                    channel: 'jira',
+                    detail: {
+                      source: 'pending-signal',
+                      eventId: edit.eventId,
+                      descriptionSha256: edit.descriptionSha256,
+                      beforeStep: step,
+                    },
+                  });
+                  await recordRecoveryEvent({
+                    run: identity,
+                    eventType: 'replan-executed',
                     stepNumber,
                     step,
                     actor: edit.actor,
@@ -2213,9 +2228,30 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
                   },
                 };
                 markJiraReplanRequired();
+                await invalidatePrApprovalForEdit(identity, {
+                  kind: 'description-changed',
+                  eventId: `scope-recheck:${identity.jiraKey}:${identity.run}:${scopeCheck.descriptionSha256 ?? ''}`,
+                  description: scopeCheck.description,
+                  descriptionSha256: scopeCheck.descriptionSha256 ?? '',
+                  actor: 'jira-scope-recheck',
+                  occurredAt: new Date(Date.now()).toISOString(),
+                });
                 await recordRecoveryEvent({
                   run: identity,
                   eventType: 'scope-recheck-replan',
+                  stepNumber,
+                  step,
+                  actor: 'jira-scope-recheck',
+                  channel: 'jira',
+                  detail: {
+                    source: 'jira-live-recheck',
+                    descriptionSha256: scopeCheck.descriptionSha256,
+                    beforeStep: step,
+                  },
+                });
+                await recordRecoveryEvent({
+                  run: identity,
+                  eventType: 'replan-executed',
                   stepNumber,
                   step,
                   actor: 'jira-scope-recheck',

@@ -103,20 +103,24 @@ async function unavailableJiraTransitions(jira: Api, projectKey: string): Promis
   const names = (items: unknown): unknown[] => (Array.isArray(items) ? items.map((item) => item?.name) : []);
   const issueTypes = await jira(`/rest/api/3/project/${projectKey}/statuses`, code);
   if (!Array.isArray(issueTypes) || !issueTypes.length) return inconclusive(code, 'Jira did not return the project workflow statuses.');
-  const problems = issueTypes.flatMap((type) => {
-    if (type?.subtask === true) return [];
+  const intakeTypes = issueTypes.filter((type) => type?.subtask !== true && names(type?.statuses).includes('Ready'));
+  if (!intakeTypes.length) return ['no issue type has the Ready status'];
+  const problems = intakeTypes.flatMap((type) => {
     const missing = requiredJiraStatuses.filter((status) => !names(type?.statuses).includes(status));
     return missing.length ? [`${type?.name}: ${missing.join(', ')}`] : [];
   });
   if (problems.length) return problems;
-  // Jira lists transitions only for an existing Task, so a project without one In Progress is checked by status alone.
-  const jql = encodeURIComponent(`project = "${projectKey}" AND status = "In Progress" ORDER BY updated DESC`);
-  const sample: unknown = (await jira(`/rest/api/3/search/jql?jql=${jql}&fields=status&maxResults=1`, code))?.issues?.[0]?.key;
-  if (typeof sample !== 'string') return [];
-  const available = await jira(`/rest/api/3/issue/${encodeURIComponent(sample)}/transitions`, code);
-  const targets = Array.isArray(available?.transitions) ? names(available.transitions.map((item: { to?: unknown }) => item?.to)) : [];
-  const missing = deliveryOutcomes.filter((status) => !targets.includes(status));
-  return missing.length ? [`from In Progress on ${sample}: ${missing.join(', ')}`] : [];
+  // Jira lists transitions only for an existing Task, so a status without a sample Task is checked by name alone.
+  const missingFrom = async (from: string, required: string[]): Promise<string[]> => {
+    const jql = encodeURIComponent(`project = "${projectKey}" AND status = "${from}" ORDER BY updated DESC`);
+    const sample: unknown = (await jira(`/rest/api/3/search/jql?jql=${jql}&fields=status&maxResults=1`, code))?.issues?.[0]?.key;
+    if (typeof sample !== 'string') return [];
+    const available = await jira(`/rest/api/3/issue/${encodeURIComponent(sample)}/transitions`, code);
+    const targets = Array.isArray(available?.transitions) ? names(available.transitions.map((item: { to?: unknown }) => item?.to)) : [];
+    const missing = required.filter((status) => !targets.includes(status));
+    return missing.length ? [`from ${from} on ${sample}: ${missing.join(', ')}`] : [];
+  };
+  return [...await missingFrom('Ready', ['In Progress']), ...await missingFrom('In Progress', deliveryOutcomes)];
 }
 
 async function checkJira(project: PilotProject, env: NodeJS.ProcessEnv): Promise<{ cloudId: string | null; unavailableTransitions: string[] }> {

@@ -393,11 +393,12 @@ test('readiness flags tracker statuses and transitions the delivery outcomes nee
   const required = ['Ready', 'In Progress', 'Awaiting Human', 'Blocked', 'Failed', 'Done', 'Cancelled'];
   let statuses = required;
   let transitions = required;
+  let otherTypes = [];
   globalThis.fetch = async (url) => {
     const { hostname, pathname } = new URL(url);
     if (hostname !== 'pilot.atlassian.net') return new Response(null, { status: 404 });
     if (pathname.endsWith('/myself')) return Response.json({ accountId: 'a' });
-    if (pathname.endsWith('/statuses')) return Response.json([{ name: 'Task', statuses: statuses.map((name) => ({ name })) }]);
+    if (pathname.endsWith('/statuses')) return Response.json([{ name: 'Task', statuses: statuses.map((name) => ({ name })) }, ...otherTypes]);
     if (pathname.endsWith('/search/jql')) return Response.json({ issues: [{ key: 'PILOT-9' }] });
     if (pathname.endsWith('/transitions')) return Response.json({ transitions: transitions.map((name) => ({ id: name, to: { name } })) });
     return Response.json({ key: 'PILOT' });
@@ -408,6 +409,11 @@ test('readiness flags tracker statuses and transitions the delivery outcomes nee
   )).issues.filter(({ code }) => code.startsWith('jira-'));
   try {
     assert.deepEqual(await inspect(), []);
+    otherTypes = [{ name: 'Epic', statuses: [{ name: 'To Do' }, { name: 'Done' }] }];
+    assert.deepEqual(await inspect(), [], 'a workflow that cannot reach Ready does not affect intake');
+    transitions = required.filter((name) => name !== 'In Progress');
+    assert.match((await inspect())[0].detail, /from Ready on PILOT-9: In Progress/);
+    transitions = required;
     statuses = required.filter((name) => name !== 'Blocked');
     const missingStatus = await inspect();
     assert.equal(missingStatus[0].code, 'jira-transitions-unavailable');

@@ -13,6 +13,7 @@ import { oauthConfigFromEnv } from './auth-oauth';
 import { bootstrapPreauthorizedUsers, pgAuthStore } from './auth-store';
 import { jiraDeliverySignal, scenarios, steps as stepNames, taskQueue, verificationScenarios, workflowIdFor, type Simulation } from './contracts';
 import { decisionStore } from './decision-store';
+import { assertProductionRuntimeConfig, resolveDatabaseConnectionString } from './deployment-security';
 import { findRecordedExecution, readTimeline } from './events';
 import { decisionActions, decisionUpdateName, type DecisionReply, type DecisionResult } from './human-decision';
 import { findJiraExecution } from './jira-runs';
@@ -226,12 +227,18 @@ const planSchema = {
 };
 
 async function main() {
+  assertProductionRuntimeConfig('api', process.env);
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
   const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
-  const pool = createApiPool(process.env.DATABASE_URL, (err) => app.log.error({ err }, 'Idle PostgreSQL connection lost'), 'api');
+  const databaseUrl = resolveDatabaseConnectionString(process.env.DATABASE_URL, process.env.DATABASE_PASSWORD);
+  const pool = createApiPool(
+    databaseUrl,
+    (err) => app.log.error({ err }, 'Idle PostgreSQL connection lost'),
+    'api',
+  );
   const reportPool = createApiPool(
-    process.env.DATABASE_URL,
+    databaseUrl,
     (err) => app.log.error({ err }, 'Idle PostgreSQL report connection lost'),
     'api-report',
   );

@@ -1,13 +1,12 @@
 import { readFile } from 'node:fs/promises';
-import { setTimeout as delay } from 'node:timers/promises';
 import {
   Client, Connection, ScheduleAlreadyRunning, ScheduleClient, ScheduleOverlapPolicy, type ScheduleOptions,
 } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
-import type { Pool } from 'pg';
 import { createBoundedPool } from './db-pool';
+import { assertProductionRuntimeConfig } from './deployment-security';
 import {
-  createMaintenanceActivities, maintenanceDatabaseConfig, maintenanceRolePassword, maintenanceTaskQueue,
+  createMaintenanceActivities, maintenanceDatabaseConfig, maintenanceTaskQueue,
   type MemoryRepositorySource,
 } from './maintenance';
 import {
@@ -30,44 +29,6 @@ function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
     throw new Error('MAINTENANCE_MEMORY_REPOSITORIES must be a JSON array of {name,path}.');
   }
   return parsed as MemoryRepositorySource[];
-}
-
-async function synchronizeMaintenanceRolePasswords(pool: Pool, env: NodeJS.ProcessEnv): Promise<void> {
-  const roles = [
-    ['maintenance_reader', maintenanceRolePassword(env, 'MAINTENANCE_READER', 'maintenance_reader')],
-    ['maintenance_writer', maintenanceRolePassword(env, 'MAINTENANCE_WRITER', 'maintenance_writer')],
-  ] as const;
-  for (const [role, password] of roles) {
-    const { rows } = await pool.query<{ literal: string }>('SELECT quote_literal($1) AS literal', [password]);
-    await pool.query(`ALTER ROLE ${role} PASSWORD ${rows[0].literal}`);
-  }
-}
-
-async function applyMigration(env: NodeJS.ProcessEnv): Promise<void> {
-  const databaseUrl = env.MAINTENANCE_MIGRATION_DATABASE_URL;
-  if (!databaseUrl) return;
-  const migrationPath = env.MAINTENANCE_MIGRATION_PATH ?? 'db/010-maintenance-backup-retention.sql';
-  const sql = await readFile(migrationPath, 'utf8');
-  const pool = createBoundedPool(
-    'migration',
-    { connectionString: databaseUrl },
-    (error: Error) => console.error('Idle maintenance migration connection lost', error),
-    env,
-  );
-  try {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await pool.query(sql);
-        await synchronizeMaintenanceRolePasswords(pool, env);
-        return;
-      } catch (error) {
-        if (attempt === 20) throw error;
-        await delay(500 * Math.min(attempt + 1, 5));
-      }
-    }
-  } finally {
-    await pool.end();
-  }
 }
 
 function jiraReconciliationConfig(env: NodeJS.ProcessEnv): JiraReconciliationConfig | null {
@@ -182,7 +143,7 @@ async function ensureSchedules(client: ScheduleClient): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  await applyMigration(process.env);
+  assertProductionRuntimeConfig('maintenance-worker', process.env);
   const temporalAddress = process.env.TEMPORAL_ADDRESS;
   const writerPool = createBoundedPool(
     'maintenance-writer',

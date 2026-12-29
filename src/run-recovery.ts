@@ -1,5 +1,5 @@
 import { steps, type RunIdentity, type RunKey, type Step } from './contracts';
-import { descriptionToText, normalizedDescription } from './jira-task-input';
+import { descriptionToText, extractAcceptanceCriteria, normalizedDescription } from './jira-task-input';
 
 export const recoveryCommands = ['continue', 'restart-from-plan', 'cancel'] as const;
 export type RecoveryCommand = (typeof recoveryCommands)[number];
@@ -211,7 +211,11 @@ export function buildRecoverySlackMessage({ run, checkpoint, supervisor, reminde
 
 export function normalizeDescriptionForScopeComparison(value: unknown): string {
   const raw = typeof value === 'string' ? value : descriptionToText(value);
-  return normalizedDescription(raw);
+  const body = normalizedDescription(raw);
+  const criteria = extractAcceptanceCriteria(raw)
+    .map((item) => normalizedDescription(item))
+    .filter(Boolean);
+  return criteria.length ? `${body}\nAC:${criteria.join('\nAC:')}` : body;
 }
 
 export function isMeaningfulDescriptionChange(fromValue: unknown, toValue: unknown): boolean {

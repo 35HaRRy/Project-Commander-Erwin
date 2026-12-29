@@ -452,6 +452,13 @@ test('isMeaningfulDescriptionChange ignores formatting-only edits and detects sc
     ),
     true,
   );
+  assert.equal(
+    isMeaningfulDescriptionChange(
+      'Acceptance criteria: Refresh before expiry',
+      '## Acceptance criteria\n- Refresh before expiry',
+    ),
+    true,
+  );
   const changelogOnly = classifyJiraEditEvent({
     webhookEvent: 'jira:issue_updated',
     timestamp: 1766000014000,

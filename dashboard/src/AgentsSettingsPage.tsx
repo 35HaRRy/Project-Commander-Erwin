@@ -5,7 +5,6 @@ import {
   DASHBOARD_AGENT_PROVIDERS,
   DASHBOARD_ASSIGNMENT_ROLES,
   DASHBOARD_ROLE_LABELS,
-  fixtureAgentsSettings,
   formatAccountModelNames,
   parseAgentsViewTab,
   parseGithubPrNumber,
@@ -24,6 +23,11 @@ import {
   type DashboardSubscriptionAccount,
 } from '../../src/dashboard-agents-contract';
 import { readConfig } from './api';
+import {
+  FIXTURE_PREVIEW_ACTOR,
+  fixtureAgentsSettings,
+  readFixtureSelector,
+} from './fixtures';
 import {
   AgentsApiError,
   connectSubscriptionAccount,
@@ -70,6 +74,14 @@ const FOCUSABLE_SELECTOR = [
   'textarea:not([disabled])',
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
+
+function emptyRoleDrafts(): RoleDraftMap {
+  return {
+    planner: { override: false, agent: 'claude-code', model: '', accountAlias: '' },
+    implementer: { override: false, agent: 'claude-code', model: '', accountAlias: '' },
+    reviewer: { override: false, agent: 'claude-code', model: '', accountAlias: '' },
+  };
+}
 
 function draftsFromEffective(
   assignments: Record<DashboardAssignmentRole, DashboardEffectiveRoleAssignment>,
@@ -446,7 +458,7 @@ function ConnectSubscriptionDrawer({
 }
 
 export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSearchParams; defaultProjectKey?: string }) {
-  const fixture = query.get('fixture');
+  const fixture = readFixtureSelector(query);
   const queryView = query.get('view');
   const resolvedInitialProject = query.get('project')?.trim()
     ? initialProjectKey(query)
@@ -465,7 +477,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     error: null,
   });
 
-  const [actor, setActor] = useState(() => (fixture ? 'supervisor@example.test' : ''));
+  const [actor, setActor] = useState(() => (fixture ? FIXTURE_PREVIEW_ACTOR : ''));
   const [staleNotice, setStaleNotice] = useState<DashboardStaleNotice | null>(null);
 
   // Connect subscription drawer form state
@@ -484,9 +496,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
 
   // Assignment preview & override state
-  const [drafts, setDrafts] = useState<RoleDraftMap>(() =>
-    draftsFromEffective(fixtureAgentsSettings('settings').effective.assignments, 'project'),
-  );
+  const [drafts, setDrafts] = useState<RoleDraftMap>(() => emptyRoleDrafts());
   const [confidential, setConfidential] = useState(false);
   const [permittedAnthropic, setPermittedAnthropic] = useState(true);
   const [permittedOpenai, setPermittedOpenai] = useState(true);

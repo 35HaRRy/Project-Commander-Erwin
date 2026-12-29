@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import Fastify from 'fastify';
 import { registerDashboardStatic } from '../dist/dashboard-static.js';
 import { fixtureQueue, fixtureTaskDetail } from '../dist/dashboard-ui-contract.js';
+import { buildFixtureDashboard } from '../scripts/build-dashboard-fixtures.mjs';
 import { launchChromePage, untilBrowser } from './helpers/chrome-cdp.mjs';
 
 const slackAnswer = { actor: 'U123456', action: 'reject', reason: 'Already rejected in Slack', decidedAt: '2026-12-16T11:00:00.000Z' };
 
-async function startDashboard(t) {
+async function startDashboard(t, options = {}) {
   const state = {
     decided: new Set(),
     submissions: [],
@@ -34,7 +38,7 @@ async function startDashboard(t) {
     if (result.body.status === 'accepted') state.decided.add(request.body.jiraKey);
     return reply.code(result.code).send(result.body);
   });
-  await registerDashboardStatic(app);
+  await registerDashboardStatic(app, options.root ? { root: options.root } : undefined);
   await app.listen({ host: '127.0.0.1', port: 0 });
   t.after(() => app.close());
   const page = await launchChromePage();
@@ -183,7 +187,10 @@ test('queue and Task detail share one shell and fit both reference viewports', a
 });
 
 test('baseline showcase exercises reusable navigation, status labels, tables and modal approval dialog', async (t) => {
-  const { page, url, fill, sees } = await startDashboard(t);
+  const fixtureRoot = mkdtempSync(join(tmpdir(), 'dashboard-behavior-fixtures-'));
+  t.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
+  buildFixtureDashboard(fixtureRoot);
+  const { page, url, fill, sees } = await startDashboard(t, { root: fixtureRoot });
   await page.navigate(`${url}baseline?fixture=baseline`);
   await sees('Dashboard design baseline');
 

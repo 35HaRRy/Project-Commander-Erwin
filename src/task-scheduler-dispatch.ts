@@ -5,11 +5,13 @@ import { taskQueue, workflowIdFor, type RunKey, type Simulation } from './contra
 import type { pgCancellationStore } from './cancellation-store';
 import type { SchedulerDispatcher, SchedulerExecutionProbe } from './task-scheduler-api';
 import { SchedulerPermanentDispatchError, type SchedulerTask } from './task-scheduler';
+import { SIMULATED_WRITES_DISABLED_MESSAGE } from './simulation-policy';
 import type { lead } from './workflows';
 
 export interface TaskSchedulerDispatcherOptions {
   temporal: Client;
   cancellationStore: ReturnType<typeof pgCancellationStore>;
+  allowSimulatedWrites?: boolean;
   supervisor?: string;
   decisionEvidenceBaseUrl?: string;
 }
@@ -75,8 +77,12 @@ export function createTaskSchedulerExecutionProbe(
 }
 
 export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOptions): SchedulerDispatcher {
+  const allowSimulatedWrites = options.allowSimulatedWrites ?? false;
   return async (task) => {
     const dispatch = dispatchFor(task);
+    if (!allowSimulatedWrites && dispatch.type === 'simulated') {
+      throw new SchedulerPermanentDispatchError(SIMULATED_WRITES_DISABLED_MESSAGE);
+    }
     if (await options.cancellationStore.readCancellation(task)) {
       throw new Error('Scheduled Task already has a cancellation record');
     }

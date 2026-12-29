@@ -211,6 +211,13 @@ export function createRunRecoveryController({
       };
     }
 
+    if (taskSchedulerStore) {
+      const scheduled = await taskSchedulerStore.readTask(run);
+      if (scheduled && scheduled.status === 'queued') {
+        await taskSchedulerStore.finish(run, 'cancelled', reason);
+      }
+    }
+
     await cancellationStore.requestCancellation({
       jiraKey: run.jiraKey,
       run: run.run,

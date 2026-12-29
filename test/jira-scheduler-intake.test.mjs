@@ -345,3 +345,84 @@ test('pre-Ready JiraIntakeNotAdmitted failure requeues when a later Ready delive
   const leasedAgain = await store.leaseEligible({ now: new Date('2026-12-20T10:03:00.000Z') });
   assert.deepEqual(leasedAgain.map((t) => t.jiraKey), ['ALPHA-9']);
 });
+
+test('Jira erwin:cancel on a queued Run cancels the scheduler entry so it never dispatches', async () => {
+  const { WorkflowNotFoundError } = await import('@temporalio/client');
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { enqueueJiraRun } = await import('../dist/jira-scheduler-intake.js');
+  const { createRunRecoveryController } = await import('../dist/run-recovery-api.js');
+
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-20T10:00:00.000Z') });
+  await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-12',
+    run: 1,
+    projectKey: 'ALPHA',
+    priority: 'high',
+    readyAt: '2026-12-20T09:50:00.000Z',
+  });
+
+  const fakePool = {
+    async query(sql, params) {
+      if (typeof sql === 'string' && sql.includes('INSERT INTO run_recovery_commands')) {
+        return {
+          rows: [{
+            command_id: params[0],
+            jira_key: params[1],
+            run: params[2],
+            checkpoint_id: params[3],
+            command: params[4],
+            actor: params[5],
+            channel: params[6],
+            outcome: params[7],
+            detail: params[8],
+            budget_decision_id: params[9] ?? null,
+            created_at: new Date('2026-12-20T10:01:00.000Z'),
+          }],
+        };
+      }
+      return { rows: [] };
+    },
+  };
+  const fakeClient = {
+    workflow: {
+      getHandle(workflowId) {
+        return {
+          async executeUpdate() { throw new WorkflowNotFoundError('not started', workflowId); },
+          async describe() { throw new WorkflowNotFoundError('not started', workflowId); },
+          async cancel() { throw new WorkflowNotFoundError('not started', workflowId); },
+        };
+      },
+    },
+  };
+  const fakeCancellationStore = {
+    async requestCancellation() {},
+  };
+
+  const controller = createRunRecoveryController({
+    pool: fakePool,
+    client: fakeClient,
+    cancellationStore: fakeCancellationStore,
+    taskSchedulerStore: store,
+    jiraSupervisors: ['supervisor@example.com'],
+    requireJiraSupervisor: true,
+  });
+
+  await controller.handleJiraEdit({
+    jiraKey: 'ALPHA-12',
+    run: 1,
+    occurredAt: '2026-12-20T10:01:00.000Z',
+    descriptionChanged: null,
+    cancelled: null,
+    reopened: null,
+    recoveryCommand: {
+      command: 'cancel',
+      commandId: 'jira-cmd-1',
+      actor: 'supervisor@example.com',
+    },
+  });
+
+  const cancelled = await store.readTask({ jiraKey: 'ALPHA-12', run: 1 });
+  assert.equal(cancelled.status, 'cancelled');
+  const leased = await store.leaseEligible({ now: new Date('2026-12-20T10:02:00.000Z') });
+  assert.deepEqual(leased, []);
+});

@@ -245,6 +245,7 @@ async function main() {
     pool,
     client: temporal,
     cancellationStore,
+    taskSchedulerStore,
     jiraSupervisors,
     requireJiraSupervisor: Boolean(JIRA_WEBHOOK_SECRET || jiraSupervisors.length > 0),
   });

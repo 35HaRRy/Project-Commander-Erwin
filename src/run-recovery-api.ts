@@ -14,11 +14,13 @@ import {
   type RecoveryCommandResult,
 } from './run-recovery';
 import { pgRunRecoveryStore } from './run-recovery-store';
+import type { TaskSchedulerStore } from './task-scheduler-store';
 
 export interface RunRecoveryControllerDeps {
   pool: Pool;
   client: Client;
   cancellationStore: ReturnType<typeof pgCancellationStore>;
+  taskSchedulerStore?: TaskSchedulerStore;
   jiraSupervisors?: string[];
   requireJiraSupervisor?: boolean;
 }
@@ -41,6 +43,7 @@ export function createRunRecoveryController({
   pool,
   client,
   cancellationStore,
+  taskSchedulerStore,
   jiraSupervisors = [],
   requireJiraSupervisor = false,
 }: RunRecoveryControllerDeps) {
@@ -92,6 +95,12 @@ export function createRunRecoveryController({
         reason,
         scope: 'run',
       });
+    }
+    if (taskSchedulerStore) {
+      const scheduled = await taskSchedulerStore.readTask(run);
+      if (scheduled && (scheduled.status === 'queued' || (!executionId && scheduled.status === 'leased'))) {
+        await taskSchedulerStore.finish(run, 'cancelled', reason);
+      }
     }
     await store.recordEvent({
       jiraKey: run.jiraKey,
@@ -160,7 +169,14 @@ export function createRunRecoveryController({
     const resolveTargetRun = async (): Promise<number | null> => {
       if (edit.run !== null) return edit.run;
       const active = await store.findLatestActiveRun(edit.jiraKey);
-      return active?.run ?? null;
+      if (active) return active.run;
+      if (taskSchedulerStore) {
+        const queued = (await taskSchedulerStore.listTasks())
+          .filter((task) => task.jiraKey === edit.jiraKey && (task.status === 'queued' || task.status === 'leased'))
+          .sort((left, right) => right.run - left.run)[0];
+        if (queued) return queued.run;
+      }
+      return null;
     };
 
     const reconcilerCorrection = edit.reopened !== null && edit.reopened.previousRun !== null

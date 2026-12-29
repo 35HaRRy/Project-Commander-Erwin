@@ -632,3 +632,127 @@ test('Slack identity mapping enforces current Project permissions and accepts fi
 
   await app.close();
 });
+
+test('Jira reconciliation repair routes enforce auth, Project isolation, operator RBAC, and verified actor', async () => {
+  const { registerJiraReconciliationRoutes } = await import('../dist/jira-reconciliation-api.js');
+  const store = createInMemoryAuthStore();
+  const alphaViewer = await store.createUser({
+    email: 'alpha-viewer@example.com',
+    displayName: 'Alpha Viewer',
+    projectRoles: { ALPHA: 'viewer' },
+  });
+  const alphaOperator = await store.createUser({
+    email: 'alpha-operator@example.com',
+    displayName: 'Alpha Operator',
+    projectRoles: { ALPHA: 'operator' },
+  });
+  const viewerSession = await store.createSession({ userId: alphaViewer.userId, provider: 'github' });
+  const opSession = await store.createSession({ userId: alphaOperator.userId, provider: 'github' });
+
+  const alphaRepairId = '11111111-1111-4111-8111-111111111111';
+  const betaRepairId = '22222222-2222-4222-8222-222222222222';
+  const repairs = [
+    {
+      repairId: alphaRepairId,
+      projectKey: 'ALPHA',
+      jiraKey: 'ALPHA-1',
+      run: 1,
+      fromStatus: 'Done',
+      toStatus: 'Failed',
+      evidence: {},
+      status: 'pending',
+      detectedAt: new Date().toISOString(),
+      approvedBy: null,
+      approvedAt: null,
+      settledAt: null,
+    },
+    {
+      repairId: betaRepairId,
+      projectKey: 'BETA',
+      jiraKey: 'BETA-1',
+      run: 1,
+      fromStatus: 'Done',
+      toStatus: 'Failed',
+      evidence: {},
+      status: 'pending',
+      detectedAt: new Date().toISOString(),
+      approvedBy: null,
+      approvedAt: null,
+      settledAt: null,
+    },
+  ];
+  let lastApprovedActor = null;
+  const fakeReconciliationStore = {
+    async listRepairs(status, _limit, projectKeys) {
+      return repairs.filter((r) => r.status === status && (!projectKeys || projectKeys.includes(r.projectKey)));
+    },
+    async readRepairProjects(ids) {
+      return repairs.filter((r) => ids.includes(r.repairId)).map((r) => ({ repairId: r.repairId, projectKey: r.projectKey }));
+    },
+    async approveRepairs(ids, actor) {
+      lastApprovedActor = actor;
+      const out = [];
+      for (const r of repairs) {
+        if (ids.includes(r.repairId) && r.status === 'pending') {
+          r.status = 'approved';
+          r.approvedBy = actor;
+          out.push(r);
+        }
+      }
+      return out;
+    },
+  };
+
+  const app = Fastify({ logger: false });
+  await registerAuthGuard(app, { store, envServiceTokens: [] });
+  await app.register(registerJiraReconciliationRoutes, { store: fakeReconciliationStore, temporal: {} });
+  await app.ready();
+
+  // Unauthenticated requests are rejected with 401
+  assert.equal((await app.inject({ method: 'GET', url: '/reconciliation/jira/repairs' })).statusCode, 401);
+  assert.equal((await app.inject({
+    method: 'POST',
+    url: '/reconciliation/jira/repairs/approve',
+    payload: { repairIds: [alphaRepairId], actor: 'forged' },
+  })).statusCode, 401);
+
+  // ALPHA viewer sees only ALPHA repairs, never BETA
+  const viewerList = await app.inject({
+    method: 'GET',
+    url: '/reconciliation/jira/repairs?status=pending',
+    headers: { cookie: `erwin_session=${viewerSession.rawToken}` },
+  });
+  assert.equal(viewerList.statusCode, 200);
+  assert.deepEqual(viewerList.json().repairs.map((r) => r.projectKey), ['ALPHA']);
+
+  // ALPHA viewer cannot approve repairs -> 403
+  const viewerApprove = await app.inject({
+    method: 'POST',
+    url: '/reconciliation/jira/repairs/approve',
+    headers: { cookie: `erwin_session=${viewerSession.rawToken}`, 'x-csrf-token': viewerSession.session.csrfToken },
+    payload: { repairIds: [alphaRepairId], actor: 'forged' },
+  });
+  assert.equal(viewerApprove.statusCode, 403);
+
+  // ALPHA operator cannot approve BETA repair -> 403
+  const crossProjectApprove = await app.inject({
+    method: 'POST',
+    url: '/reconciliation/jira/repairs/approve',
+    headers: { cookie: `erwin_session=${opSession.rawToken}`, 'x-csrf-token': opSession.session.csrfToken },
+    payload: { repairIds: [betaRepairId], actor: 'forged' },
+  });
+  assert.equal(crossProjectApprove.statusCode, 403);
+
+  // ALPHA operator approves ALPHA repair; server records verified identity, ignoring forged body actor
+  const validApprove = await app.inject({
+    method: 'POST',
+    url: '/reconciliation/jira/repairs/approve',
+    headers: { cookie: `erwin_session=${opSession.rawToken}`, 'x-csrf-token': opSession.session.csrfToken },
+    payload: { repairIds: [alphaRepairId], actor: 'forged-owner@example.com' },
+  });
+  assert.equal(validApprove.statusCode, 200);
+  assert.equal(lastApprovedActor, 'alpha-operator@example.com');
+  assert.equal(validApprove.json().approved[0].approvedBy, 'alpha-operator@example.com');
+
+  await app.close();
+});

@@ -358,13 +358,13 @@ async function runReconciliationTest() {
       driftedIssue.fields.status.name = 'Done';
       const reconcile = () => reconcileActivities.reconcileJiraWithTemporal({ trigger: 'compose-repair', projectKeys: [projectKey] });
       const listRepairs = async (status) => {
-        const res = await fetch(`${api}/reconciliation/jira/repairs?status=${status}`);
+        const res = await fetch(`${api}/reconciliation/jira/repairs?status=${status}`, { headers: authHeaders });
         assert.equal(res.status, 200);
         return (await res.json()).repairs.filter((repair) => repair.jiraKey === driftedKey);
       };
       const approve = (repairIds) => fetch(`${api}/reconciliation/jira/repairs/approve`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...authHeaders },
         body: JSON.stringify({ repairIds, actor: SUPERVISOR }),
       });
 

@@ -1,6 +1,11 @@
-import { resolve } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
-import { providerChildEnvironment, providerProfiles, type AgentConnectionInput } from './acp-validation.js';
+import { providerChildEnvironment, type AgentConnectionInput } from './acp-validation.js';
+import {
+  AdapterLaunchPolicyError,
+  adapterLaunchPolicyFromEnv,
+  resolveAdapterLaunch,
+  type AdapterLaunchPolicy,
+} from './adapter-launch-policy.js';
 
 export interface ProviderAuthFlowResult {
   status: 'completed' | 'unsupported' | 'terminal-required' | 'failed';
@@ -17,6 +22,9 @@ function text(value: unknown): string | undefined {
 }
 
 function safeProviderFailure(error: unknown, fallback: string): string {
+  if (error instanceof AdapterLaunchPolicyError) {
+    return error.message;
+  }
   if (error instanceof AcpRpcError) {
     const message = error.message.toLowerCase();
     if (error.code === -32601 || message.includes('method not found')) {
@@ -33,13 +41,16 @@ function safeProviderFailure(error: unknown, fallback: string): string {
 async function withInitializedClient<T>(
   input: AgentConnectionInput,
   env: NodeJS.ProcessEnv,
+  launchPolicy: AdapterLaunchPolicy | undefined,
   work: (client: AcpClient, initialize: unknown) => Promise<T>,
 ): Promise<T> {
+  const policy = launchPolicy ?? adapterLaunchPolicyFromEnv(env);
+  const resolved = await resolveAdapterLaunch(input, policy);
   const client = AcpClient.start({
-    command: input.command ?? providerProfiles[input.provider].defaultCommand,
-    args: input.args ?? [],
-    cwd: resolve(input.workspace ?? process.cwd()),
-    env: providerChildEnvironment(input.provider, input.billing, env, input.configHome),
+    command: resolved.command,
+    args: resolved.args,
+    cwd: resolved.workspace ?? process.cwd(),
+    env: providerChildEnvironment(input.provider, input.billing, env, resolved.configHome),
     onStderr: () => undefined,
     permissionHandler: () => ({ outcome: 'cancelled' }),
   });
@@ -73,10 +84,10 @@ function advertisedMethods(initialize: unknown): AuthMethod[] {
 
 export async function authenticateProviderConnection(
   input: AgentConnectionInput,
-  options: { env?: NodeJS.ProcessEnv; methodId?: string } = {},
+  options: { env?: NodeJS.ProcessEnv; methodId?: string; launchPolicy?: AdapterLaunchPolicy } = {},
 ): Promise<ProviderAuthFlowResult> {
   try {
-    return await withInitializedClient(input, options.env ?? process.env, async (client, initialize) => {
+    return await withInitializedClient(input, options.env ?? process.env, options.launchPolicy, async (client, initialize) => {
       const methods = advertisedMethods(initialize);
       const method = options.methodId
         ? methods.find(({ id }) => id === options.methodId)
@@ -116,10 +127,10 @@ export async function authenticateProviderConnection(
 
 export async function signOutProviderConnection(
   input: AgentConnectionInput,
-  options: { env?: NodeJS.ProcessEnv } = {},
+  options: { env?: NodeJS.ProcessEnv; launchPolicy?: AdapterLaunchPolicy } = {},
 ): Promise<ProviderAuthFlowResult> {
   try {
-    return await withInitializedClient(input, options.env ?? process.env, async (client, initialize) => {
+    return await withInitializedClient(input, options.env ?? process.env, options.launchPolicy, async (client, initialize) => {
       const root = isObject(initialize) ? initialize : {};
       const capabilities = isObject(root.agentCapabilities) ? root.agentCapabilities : {};
       const auth = isObject(capabilities.auth) ? capabilities.auth : {};

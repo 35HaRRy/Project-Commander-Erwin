@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -50,35 +50,88 @@ function poolReturning(rows, policy = { policy_missing: false, confidential: tru
   };
 }
 
+async function createTrustedAdapterSandbox() {
+  const root = await mkdtemp(join(tmpdir(), 'erwin-agent-exec-'));
+  const binDir = join(root, 'bin');
+  const configRoot = join(root, 'config');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(configRoot, { recursive: true });
+  const command = join(binDir, 'claude-agent-acp');
+  await writeFile(command, '#!/bin/sh\nexit 0\n');
+  await chmod(command, 0o755);
+  const configHome = join(configRoot, 'claude-home');
+  return {
+    binDir,
+    configRoot,
+    command,
+    configHome,
+    env: {
+      PC_ERWIN_ALLOWED_ADAPTER_DIRS: binDir,
+      PC_ERWIN_ALLOWED_CONFIG_HOMES: configRoot,
+      PC_ERWIN_ALLOWED_ADAPTER_ARGS: '--profile,planner',
+    },
+  };
+}
+
 test('pinned execution resolves the account adapter, model and isolated credential-store environment', async () => {
   const { resolvePinnedAgentExecution } = await import('../dist/agent-execution.js');
+  const box = await createTrustedAdapterSandbox();
   const execution = await resolvePinnedAgentExecution(
-    poolReturning([executablePinRow()]),
+    poolReturning([executablePinRow({
+      connection_config: {
+        command: box.command,
+        args: ['--profile', 'planner'],
+        configHome: box.configHome,
+      },
+    })]),
     { jiraKey: 'PILOT-20', run: 1 },
     'planner',
     {
+      ...box.env,
       PATH: '/usr/bin',
       ANTHROPIC_API_KEY: 'must-not-leak-for-subscription',
       DATABASE_URL: 'must-not-leak',
     },
   );
 
-  assert.equal(execution.command, '/opt/claude-agent-acp');
+  assert.equal(execution.command, box.command);
   assert.deepEqual(execution.args, ['--profile', 'planner']);
   assert.equal(execution.model, 'Opus');
   assert.equal(execution.tier, 'top');
   assert.equal(execution.modelConfigId, 'model');
   assert.equal(execution.accountAlias, 'planner@example.test');
   assert.equal(execution.env.PATH, '/usr/bin');
-  assert.equal(execution.env.CLAUDE_CONFIG_DIR, '/srv/erwin/claude-home');
+  assert.equal(execution.env.CLAUDE_CONFIG_DIR, box.configHome);
   assert.equal(execution.env.ANTHROPIC_API_KEY, undefined);
   assert.equal(execution.env.DATABASE_URL, undefined);
+
+  const bareResolved = await resolvePinnedAgentExecution(
+    poolReturning([executablePinRow({
+      connection_config: {
+        args: [],
+        configHome: box.configHome,
+      },
+    })]),
+    { jiraKey: 'PILOT-20', run: 1 },
+    'planner',
+    {
+      ...box.env,
+      PATH: '/usr/bin',
+    },
+  );
+  assert.equal(bareResolved.command, box.command);
 });
 
 test('pinned execution maps a Claude family assignment to the account canonical model id', async () => {
   const { resolvePinnedAgentExecution } = await import('../dist/agent-execution.js');
+  const box = await createTrustedAdapterSandbox();
   const execution = await resolvePinnedAgentExecution(
     poolReturning([executablePinRow({
+      connection_config: {
+        command: box.command,
+        args: ['--profile', 'planner'],
+        configHome: box.configHome,
+      },
       capabilities: {
         authentication: { status: 'verified' },
         acp: {
@@ -90,9 +143,62 @@ test('pinned execution maps a Claude family assignment to the account canonical 
     })]),
     { jiraKey: 'PILOT-20', run: 1 },
     'planner',
-    {},
+    box.env,
   );
   assert.equal(execution.model, 'claude-opus-4-6');
+});
+
+test('pinned execution rejects untrusted adapter commands, arguments, and credential directories', async () => {
+  const { resolvePinnedAgentExecution, AgentExecutionError } = await import('../dist/agent-execution.js');
+  const box = await createTrustedAdapterSandbox();
+
+  await assert.rejects(
+    () => resolvePinnedAgentExecution(
+      poolReturning([executablePinRow({
+        connection_config: {
+          command: '/var/tmp/claude-agent-acp',
+          args: [],
+          configHome: box.configHome,
+        },
+      })]),
+      { jiraKey: 'PILOT-20', run: 1 },
+      'planner',
+      box.env,
+    ),
+    (error) => error instanceof AgentExecutionError && error.code === 'provider-command-rejected',
+  );
+
+  await assert.rejects(
+    () => resolvePinnedAgentExecution(
+      poolReturning([executablePinRow({
+        connection_config: {
+          command: box.command,
+          args: ['--unapproved-flag'],
+          configHome: box.configHome,
+        },
+      })]),
+      { jiraKey: 'PILOT-20', run: 1 },
+      'planner',
+      box.env,
+    ),
+    (error) => error instanceof AgentExecutionError && error.code === 'adapter-args-rejected',
+  );
+
+  await assert.rejects(
+    () => resolvePinnedAgentExecution(
+      poolReturning([executablePinRow({
+        connection_config: {
+          command: box.command,
+          args: [],
+          configHome: '/etc/claude-home',
+        },
+      })]),
+      { jiraKey: 'PILOT-20', run: 1 },
+      'planner',
+      box.env,
+    ),
+    (error) => error instanceof AgentExecutionError && error.code === 'adapter-config-home-rejected',
+  );
 });
 
 test('pinned execution fails closed when the pin or executable decision-table evidence is absent', async () => {
@@ -254,11 +360,13 @@ test('every model call rechecks the pinned policy and fails closed', async () =>
   const { resolvePinnedAgentExecution } = await import('../dist/agent-execution.js');
   const policy = { policy_missing: false, confidential: true, permitted_providers: ['anthropic'] };
   const run = { jiraKey: 'PILOT-20', run: 1 };
-  const execution = await resolvePinnedAgentExecution(poolReturning([executablePinRow()], policy), run, 'planner', {});
+  const box = await createTrustedAdapterSandbox();
+  const row = executablePinRow({ connection_config: { command: box.command, args: [], configHome: box.configHome } });
+  const execution = await resolvePinnedAgentExecution(poolReturning([row], policy), run, 'planner', box.env);
   await execution.authorize();
   policy.permitted_providers = [];
   await assert.rejects(() => execution.authorize(), (error) => error.type === 'ModelCallNotAuthorized' && error.nonRetryable
     && error.details[0].code === 'provider-not-permitted');
-  await assert.rejects(() => resolvePinnedAgentExecution(poolReturning([executablePinRow()], null), run, 'planner', {}),
+  await assert.rejects(() => resolvePinnedAgentExecution(poolReturning([row], null), run, 'planner', box.env),
     (error) => error.code === 'project-policy-missing');
 });

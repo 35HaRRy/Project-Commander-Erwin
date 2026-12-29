@@ -58,7 +58,7 @@ async function startRun(number) {
 }
 
 function setPolicy(policy) {
-  psql(`UPDATE project_lifecycle SET settings = '${JSON.stringify(policy)}'::jsonb WHERE project_key = '${projectKey}'`);
+  psql(`UPDATE project_lifecycle SET settings = settings || '${JSON.stringify(policy)}'::jsonb WHERE project_key = '${projectKey}'`);
 }
 
 function setOpenAiHealth(state) {
@@ -90,7 +90,7 @@ test('review consent survives restart and ends on revocation, restoration and th
   assert.equal((await request(consentPath, undefined, 'POST')).body.code, 'consent-not-eligible');
 
   psql(`INSERT INTO project_lifecycle (project_key, repository, lifecycle_status, intake_enabled, settings, workspace_root, credential_namespace)
-        VALUES ('${projectKey}', 'example/${projectKey}', 'ready', true, '{"confidential":true,"permittedProviders":["anthropic"]}', '/w/${projectKey}', 'ns-${projectKey}')`);
+        VALUES ('${projectKey}', 'example/${projectKey}', 'ready', true, '{"confidential":true,"permittedProviders":["anthropic"],"operations":{}}', '/w/${projectKey}', 'ns-${projectKey}')`);
 
   const first = await startRun(1);
   assert.equal((await held(first)).stage, 'intake');

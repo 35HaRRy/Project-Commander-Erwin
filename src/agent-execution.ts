@@ -2,9 +2,13 @@ import { ApplicationFailure } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import {
   providerChildEnvironment,
-  providerProfiles,
   type AgentProvider,
 } from './acp-validation.js';
+import {
+  AdapterLaunchPolicyError,
+  adapterLaunchPolicyFromEnv,
+  resolveAdapterLaunch,
+} from './adapter-launch-policy.js';
 import {
   accountHasExecutableEvidence,
   accountModelSelectionValue,
@@ -148,7 +152,7 @@ export async function resolvePinnedAgentExecution(
   );
   const row = rows[0];
   if (!row) fail('assignment-pin-missing', `No ${role} assignment pin exists for ${run.jiraKey} Run ${run.run}.`);
-  const execution = executionFromRow(row, env);
+  const execution = await executionFromRow(row, env);
   await assertRunPolicy(pool, run, row, task);
   return {
     ...execution,
@@ -214,12 +218,12 @@ async function resolveReviewerCandidate(
     [candidate.agent, candidate.model, candidate.accountAlias],
   );
   if (!rows[0]) fail('assignment-account-missing', `The reviewer account alias '${candidate.accountAlias}' is not connected.`);
-  const execution = executionFromRow(rows[0], env);
+  const execution = await executionFromRow(rows[0], env);
   await assertRunPolicy(pool, run, rows[0], task);
   return execution;
 }
 
-function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv): Omit<PinnedAgentExecution, 'authorize'> {
+async function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv): Promise<Omit<PinnedAgentExecution, 'authorize'>> {
   const { role } = row;
   if (!row.account_alias) fail('assignment-account-missing', `The pinned ${role} assignment has no connected account alias.`);
   if (!row.account_id || !row.provider || !row.billing || !row.connection_config) {
@@ -254,8 +258,25 @@ function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv): Omit<Pinne
   if (!row.decision_key || !row.tier || row.execution?.protocol !== 'acp' || typeof modelConfigId !== 'string' || !modelConfigId.trim()) {
     fail('assignment-not-in-decision-table', `The pinned ${role} assignment is not executable from the assignment decision table.`);
   }
-  const command = row.connection_config.command ?? providerProfiles[row.agent].defaultCommand;
-  const args = Array.isArray(row.connection_config.args) ? [...row.connection_config.args] : [];
+  const launchPolicy = adapterLaunchPolicyFromEnv(env);
+  let validatedLaunch;
+  try {
+    validatedLaunch = await resolveAdapterLaunch(
+      {
+        provider: row.agent,
+        command: row.connection_config.command,
+        args: Array.isArray(row.connection_config.args) ? row.connection_config.args : [],
+        configHome: row.connection_config.configHome,
+      },
+      launchPolicy,
+      { requireWorkspace: false },
+    );
+  } catch (error) {
+    if (error instanceof AdapterLaunchPolicyError) {
+      fail(error.code, error.message);
+    }
+    throw error;
+  }
   return {
     role,
     agent: row.agent,
@@ -264,8 +285,8 @@ function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv): Omit<Pinne
     modelProvider: row.model_provider,
     tier: row.tier,
     modelConfigId: modelConfigId.trim(),
-    command,
-    args,
-    env: providerChildEnvironment(row.agent, row.billing, env, row.connection_config.configHome),
+    command: validatedLaunch.command,
+    args: validatedLaunch.args,
+    env: providerChildEnvironment(row.agent, row.billing, env, validatedLaunch.configHome),
   };
 }

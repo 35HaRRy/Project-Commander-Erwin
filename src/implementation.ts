@@ -5,8 +5,13 @@ import { join, resolve } from 'node:path';
 import type { AgentTaskProposalInput, RunIdentity, SimulatedTaskInput } from './contracts';
 import type { DecisionOutcome } from './human-decision';
 import { runClaudeCodeImplementer, throwIfImplementerCancelled, type ImplementerPhaseResult, type ModelUsageUpdate } from './claude-implementer';
-import { runIsolatedBuild, type IsolatedRunArtifact } from './isolated-build';
+import { runIsolatedBuild, type CredentialScope, type IsolatedRunArtifact } from './isolated-build';
 import { invokeCredentialBroker } from './credential-broker';
+import {
+  assertGitRemoteRepositoryMatch,
+  assertPullRequestRepositoryMatch,
+  type ProjectDeliveryResolver,
+} from './project-delivery';
 import { stableJson, type TaskPlan } from './planner';
 import type { TaskPlanRecord } from './planner-store';
 import { implementationBranch } from './implementation-branch';
@@ -58,6 +63,8 @@ export interface NativeImplementationInput {
   github: ImplementationGitHubConfig;
   evidenceBaseUrl?: string;
   credentialBrokerCommand?: string;
+  credentialScope?: CredentialScope;
+  projectDelivery?: ProjectDeliveryResolver;
   dependencyApproval?: DecisionOutcome;
   agentTaskProposalsEnabled?: boolean;
   cancellationSignal?: AbortSignal;
@@ -629,6 +636,7 @@ async function defaultVerificationRunner(
     workspaceRoot: input.workspaceRoot,
     environmentFile: input.environmentFile,
     cleanup: false,
+    credentialScope: input.credentialScope,
   }, {
     artifactRegistrar: options.artifactRegistrar,
     credentialBroker: brokerCommand ? (request) => invokeCredentialBroker(brokerCommand, request) : undefined,
@@ -839,12 +847,15 @@ export function githubPullRequestClient(config: ImplementationGitHubConfig): Pul
       const query = encodeURIComponent(`${owner}:${branch}`);
       const data = await request(`${repoPath}/pulls?state=open&head=${query}&per_page=10`);
       if (!Array.isArray(data)) return null;
-      return data.map(pull).find((candidate) => candidate !== null) ?? null;
+      const found = data.map(pull).find((candidate) => candidate !== null) ?? null;
+      if (found) assertPullRequestRepositoryMatch(config.repository, found.url);
+      return found;
     },
     async createPullRequest(input) {
       const data = await request(`${repoPath}/pulls`, { method: 'POST', body: JSON.stringify(input) });
       const created = pull(data);
       if (!created) throw new GitHubApiError('GitHub did not return the created pull request.');
+      assertPullRequestRepositoryMatch(config.repository, created.url);
       return created;
     },
   };
@@ -942,9 +953,42 @@ async function resolveCorrectionHeadSha(input: NativeImplementationInput, correc
 }
 
 export async function runNativeImplementation(
-  input: NativeImplementationInput,
+  rawInput: NativeImplementationInput,
   options: NativeImplementationOptions = {},
 ): Promise<NativeImplementationResult> {
+  const resolvedDelivery = rawInput.projectDelivery
+    ? await rawInput.projectDelivery.resolveDelivery(rawInput.run, {
+        operation: 'write',
+        expectedRepository: rawInput.task?.project?.repository,
+        pullRequestUrl: rawInput.resume?.pullRequest?.url,
+        repositoryPath: rawInput.repositoryPath,
+        workspaceRoot: rawInput.workspaceRoot,
+        baseBranch: rawInput.github.baseBranch,
+        apiUrl: rawInput.github.apiUrl,
+        pushRemote: rawInput.github.pushRemote,
+        environmentFile: rawInput.environmentFile,
+        protectedBranches: rawInput.protectedBranches,
+      })
+    : null;
+  const input: NativeImplementationInput = resolvedDelivery
+    ? {
+        ...rawInput,
+        repositoryPath: resolvedDelivery.repositoryPath,
+        workspaceRoot: resolvedDelivery.workspaceRoot,
+        ref: resolvedDelivery.ref ?? rawInput.ref,
+        github: resolvedDelivery.github,
+        environmentFile: resolvedDelivery.environmentFile ?? rawInput.environmentFile,
+        protectedBranches: resolvedDelivery.protectedBranches ?? rawInput.protectedBranches,
+        credentialScope: {
+          projectKey: resolvedDelivery.scope.projectKey,
+          credentialNamespace: resolvedDelivery.scope.credentialNamespace,
+          repository: resolvedDelivery.scope.repository,
+        },
+      }
+    : rawInput;
+  if (input.resume?.pullRequest?.url) {
+    assertPullRequestRepositoryMatch(input.github.repository, input.resume.pullRequest.url);
+  }
   const permitted = input.task?.project?.permittedProviders;
   const implementerProvider = input.acp.modelProvider ?? 'anthropic';
   if (permitted && !permitted.some((provider) => provider.trim().toLowerCase() === implementerProvider.toLowerCase())) {
@@ -1074,6 +1118,20 @@ export async function runNativeImplementation(
   const commitSha = await commitImplementation(workspace, branch, baseRef, input.plan.plan, input.run.jiraKey, changed, scopeComparisonRef);
   throwIfImplementerCancelled(input.cancellationSignal);
   const remote = input.github.pushRemote ?? 'origin';
+  if (input.projectDelivery) {
+    await input.projectDelivery.assertGitHubWriteAllowed(input.run, {
+      repository: input.github.repository,
+      pullRequestUrl: input.resume?.pullRequest?.url,
+      repositoryPath: workspace,
+      remote,
+    });
+  } else if (input.credentialScope) {
+    await assertGitRemoteRepositoryMatch({
+      repositoryPath: workspace,
+      remote,
+      expectedRepository: input.github.repository,
+    });
+  }
   await (options.pushBranch ?? defaultPushBranch)(workspace, branch, remote, input.github.token);
   await options.artifactRegistrar?.({
     run: { jiraKey: input.run.jiraKey, run: input.run.run },
@@ -1082,6 +1140,12 @@ export async function runNativeImplementation(
     detail: { commitSha, remote },
   });
   throwIfImplementerCancelled(input.cancellationSignal);
+  if (input.projectDelivery) {
+    await input.projectDelivery.assertGitHubWriteAllowed(input.run, {
+      repository: input.github.repository,
+      pullRequestUrl: input.resume?.pullRequest?.url,
+    });
+  }
   const client = options.pullRequestClient ?? githubPullRequestClient(input.github);
   const pullRequest = input.resume?.pullRequest ?? await createOrFindPullRequest(client, {
     title: `${input.run.jiraKey}: ${input.task?.title?.trim() || 'Implement planned task'}`.slice(0, 250),
@@ -1089,6 +1153,7 @@ export async function runNativeImplementation(
     head: branch,
     base: input.github.baseBranch,
   });
+  assertPullRequestRepositoryMatch(input.github.repository, pullRequest.url);
 
   return {
     status: 'succeeded',

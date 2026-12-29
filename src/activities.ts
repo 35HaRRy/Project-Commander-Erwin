@@ -51,6 +51,7 @@ import {
 import { createPostMergeActivities, type PostMergeActivityConfig } from './post-merge-activities';
 import { createDeploymentActivities } from './deployment-activities';
 import type { DeploymentActivityConfig } from './deployment-config';
+import { createProjectDeliveryResolver } from './project-delivery';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -131,14 +132,23 @@ export function createActivities(
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
   const subagentExecutionStore = pgSubagentExecutionStore(pool);
-  const mergeQueueActivities = createMergeQueueActivities(pool, implementationConfig);
+  const projectDelivery = implementationConfig.projectDelivery ?? createProjectDeliveryResolver({
+    pool,
+    credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+  });
+  const scopedImplementationConfig: ImplementationActivityConfig = {
+    ...implementationConfig,
+    projectDelivery,
+  };
+  const mergeQueueActivities = createMergeQueueActivities(pool, scopedImplementationConfig);
   const memoryConsolidationActivities = createMemoryConsolidationActivities(pool);
   return {
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
+      projectDelivery: testWriterConfig.projectDelivery ?? projectDelivery,
       artifactRegistrar: (artifact) => cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail),
     }),
-    ...createVerificationActivities(pool, implementationConfig),
+    ...createVerificationActivities(pool, scopedImplementationConfig),
     ...mergeQueueActivities,
     async pinRunAssignments(
       run: RunIdentity,
@@ -297,7 +307,7 @@ export function createActivities(
       let plannerAgent: AgentProvider = 'claude-code';
       if (plannerConfig.command) {
         try {
-          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner', process.env, task);
+          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner', { ...process.env, ...plannerConfig.env }, task);
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           await recordOutcome(pool, run, index, 'failed', detail);
@@ -397,13 +407,34 @@ export function createActivities(
       forceReimplement = false,
     ): Promise<NativeImplementationResult | { status: 'unavailable' }> {
       const command = implementationConfig.command;
-      const repositoryPath = implementationConfig.repositoryPath;
-      const workspaceRoot = implementationConfig.workspaceRoot;
-      const github = implementationConfig.github;
-      if (!command || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
+      if (!command) return { status: 'unavailable' };
+      const resolvedDelivery = await projectDelivery.resolveDelivery(run, {
+        operation: 'write',
+        expectedRepository: task?.project?.repository,
+        repositoryPath: implementationConfig.repositoryPath,
+        workspaceRoot: implementationConfig.workspaceRoot,
+        baseBranch: implementationConfig.github?.baseBranch,
+        apiUrl: implementationConfig.github?.apiUrl,
+        pushRemote: implementationConfig.github?.pushRemote,
+        environmentFile: implementationConfig.environmentFile,
+        protectedBranches: implementationConfig.protectedBranches,
+      });
+      const repositoryPath = resolvedDelivery?.repositoryPath ?? implementationConfig.repositoryPath;
+      const workspaceRoot = resolvedDelivery?.workspaceRoot ?? implementationConfig.workspaceRoot;
+      const github = resolvedDelivery?.github ?? implementationConfig.github;
+      const environmentFile = resolvedDelivery?.environmentFile ?? implementationConfig.environmentFile;
+      const protectedBranches = resolvedDelivery?.protectedBranches ?? implementationConfig.protectedBranches;
+      const credentialScope = resolvedDelivery
+        ? {
+            projectKey: resolvedDelivery.scope.projectKey,
+            credentialNamespace: resolvedDelivery.scope.credentialNamespace,
+            repository: resolvedDelivery.scope.repository,
+          }
+        : undefined;
+      if (!repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
       let pinnedImplementer: PinnedAgentExecution;
       try {
-        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task);
+        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         await recordStart(pool, run, index, 'implement', false);
@@ -451,11 +482,13 @@ export function createActivities(
           repositoryPath,
           workspaceRoot,
           ref: implementationConfig.ref,
-          environmentFile: implementationConfig.environmentFile,
-          protectedBranches: implementationConfig.protectedBranches,
+          environmentFile,
+          protectedBranches,
           github,
           evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
           credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+          credentialScope,
+          projectDelivery,
           dependencyApproval,
           agentTaskProposalsEnabled: Boolean(agentTaskProposalConfig.jira && agentTaskProposalConfig.slack),
           cancellationSignal: activity?.cancellationSignal,
@@ -727,11 +760,12 @@ export function createActivities(
       }
       return { triageOutcome };
     },
-    ...createPrApprovalActivities(pool, implementationConfig),
-    ...createIndependentReviewActivities(pool, implementationConfig),
+    ...createPrApprovalActivities(pool, scopedImplementationConfig),
+    ...createIndependentReviewActivities(pool, scopedImplementationConfig),
     ...createSubagentExecutionActivities(pool),
     ...createPostMergeActivities(pool, {
       github: implementationConfig.github,
+      projectDelivery,
       evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
       ...postMergeConfig,
     }),

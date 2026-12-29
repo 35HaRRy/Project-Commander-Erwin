@@ -1,8 +1,9 @@
 import type { DashboardBudgetsQuotas } from '../../src/dashboard-budgets-contract';
 import type { WeeklyPaceDecision } from '../../src/provider-capacity';
+import { getCsrfToken } from './auth-api';
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, init);
+  const response = await fetch(url, { credentials: 'same-origin', ...init });
   const body = await response.json().catch(() => ({ message: response.statusText }));
   if (!response.ok) {
     throw new Error(typeof body?.message === 'string' ? body.message : `Request failed (${response.status})`);
@@ -15,15 +16,15 @@ export function readBudgetsQuotas(project?: string): Promise<DashboardBudgetsQuo
   return fetchJson<DashboardBudgetsQuotas>(`/api/dashboard/budgets${query}`);
 }
 
-export function submitPaceDecision(
+export async function submitPaceDecision(
   payload: { provider: string; decision: WeeklyPaceDecision; actor: string; reason?: string },
-  decisionToken?: string | null,
 ): Promise<{ status: string; provider: { provider: string; activePaceDecision: WeeklyPaceDecision | null } }> {
+  const csrfToken = await getCsrfToken();
   return fetchJson('/api/dashboard/budgets/pace-decision', {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      ...(decisionToken ? { 'x-dashboard-token': decisionToken } : {}),
+      ...(csrfToken ? { 'x-csrf-token': csrfToken } : {}),
     },
     body: JSON.stringify(payload),
   });

@@ -130,6 +130,12 @@ services:
       TEMPORAL_ADDRESS: temporal:7233
       DATABASE_URL: postgresql://control_writer:local-control-writer@postgres:5432/erwin
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-http://127.0.0.1:3000}
+      ERWIN_SERVICE_TOKENS: ${ERWIN_SERVICE_TOKENS:-[{"id":"local-dev","name":"local-dev-cli","token":"local-erwin-service-token","role":"owner","scopes":["api:read","api:write","maintenance:read","maintenance:write","control:kill-switch","auth:admin"],"projectKeys":null}]}
+      ERWIN_PREAUTHORIZED_USERS: ${ERWIN_PREAUTHORIZED_USERS:-}
+      GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:-}
+      GITHUB_OAUTH_CLIENT_SECRET: ${GITHUB_OAUTH_CLIENT_SECRET:-}
+      GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
+      GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:-}
       AGENT_ASSIGNMENT_GITHUB_API_URL: ${AGENT_ASSIGNMENT_GITHUB_API_URL:-http://github-stub:3000}
       AGENT_ASSIGNMENT_GITHUB_TOKEN: ${AGENT_ASSIGNMENT_GITHUB_TOKEN:-local-fixture-token}
       AGENT_ASSIGNMENT_GITHUB_REPOSITORY: ${AGENT_ASSIGNMENT_GITHUB_REPOSITORY:-35HaRRy/Project-Commander-Erwin}

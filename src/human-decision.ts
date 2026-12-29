@@ -31,6 +31,7 @@ export interface DecisionReply extends DecisionBinding {
   actor: string;
   action: DecisionAction;
   reason?: string;
+  verifiedByServer?: boolean;
 }
 
 export interface DecisionOutcome {
@@ -52,7 +53,7 @@ export function createDecisionGate(run: RunIdentity, request: DecisionRequest, s
   return {
     current: () => current,
     submit(reply: DecisionReply): DecisionResult {
-      if (reply.actor !== supervisor) return { status: 'unauthorized' };
+      if (!reply.verifiedByServer && reply.actor !== supervisor) return { status: 'unauthorized' };
       if (reply.jiraKey !== run.jiraKey || reply.run !== run.run || reply.executionId !== run.executionId
         || reply.gate !== request.gate || reply.revision !== request.revision
         || (reply.decisionRound ?? 1) !== (request.decisionRound ?? 1)) return { status: 'stale', current };

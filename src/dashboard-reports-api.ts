@@ -25,6 +25,7 @@ export interface ReadDashboardReportsOptions {
   project?: string;
   month?: string;
   outcome?: ReportOutcome;
+  allowedProjects?: 'all' | Set<string>;
 }
 
 function projectKeyFromJira(jiraKey: string): string {
@@ -59,15 +60,19 @@ export async function readDashboardReports(options: ReadDashboardReportsOptions)
     scorecardStore.listMonths().catch(() => []),
   ]);
 
+  const allowed = options.allowedProjects ?? 'all';
+  const isAllowed = (projectKey: string): boolean => allowed === 'all' || allowed.has(projectKey);
+
   const projects = [...new Set([
     ...projectRows,
     ...allRunKeys.map((key) => projectKeyFromJira(key.jiraKey)),
     ...(selectedProject ? [selectedProject] : []),
-  ])].sort();
+  ])].filter(isAllowed).sort();
 
+  const authorizedRunKeys = allRunKeys.filter((key) => isAllowed(projectKeyFromJira(key.jiraKey)));
   const filteredRunKeys = selectedProject
-    ? allRunKeys.filter((key) => projectKeyFromJira(key.jiraKey) === selectedProject)
-    : allRunKeys;
+    ? authorizedRunKeys.filter((key) => projectKeyFromJira(key.jiraKey) === selectedProject)
+    : authorizedRunKeys;
 
   const evidences = await Promise.all(filteredRunKeys.map((key) => reportStore.readRunEvidence(key)));
   const rawReports = evidences
@@ -134,7 +139,7 @@ export async function readDashboardReports(options: ReadDashboardReportsOptions)
                 };
               }
               const parsed = parseRunKey(runKey);
-              if (!parsed) return null;
+              if (!parsed || !isAllowed(parsed.projectKey)) return null;
               return {
                 runKey,
                 jiraKey: parsed.jiraKey,
@@ -150,8 +155,16 @@ export async function readDashboardReports(options: ReadDashboardReportsOptions)
               || right.costMicros - left.costMicros
               || left.runKey.localeCompare(right.runKey));
 
+          const allowedRuns = row.runs.filter((runKey) => {
+            const loaded = runsByKey.get(runKey);
+            if (loaded) return isAllowed(loaded.projectKey);
+            const parsed = parseRunKey(runKey);
+            return parsed !== null && isAllowed(parsed.projectKey);
+          });
+
           return {
             ...row,
+            runs: allowedRuns,
             matchedRuns,
           };
         }),

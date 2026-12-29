@@ -264,8 +264,17 @@ interface SlackDecisionOptions {
   team: string;
   supervisor: string;
   now?: () => number;
+  authorizeSlackUser?: (input: {
+    teamId: string;
+    slackUserId: string;
+    projectKey: string;
+  }) => Promise<{ actor: string } | null>;
   submit: (reply: DecisionReply) => Promise<DecisionResult>;
   submitRecovery?: (command: RecoveryCommandInput) => Promise<RecoveryCommandResult>;
+}
+
+function projectKeyFromJira(jiraKey: string): string {
+  return jiraKey.split('-', 1)[0];
 }
 
 export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = async (app, options) => {
@@ -278,8 +287,21 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
     const raw = new URLSearchParams(request.body.toString('utf8')).get('payload');
     const payload = parseJson<SlackInteraction>(raw);
     if (!payload) return reply.code(400).send();
-    const actor = payload.user?.id;
-    if (actor !== options.supervisor || payload.team?.id !== options.team) return reply.code(403).send();
+    const rawUserId = typeof payload.user?.id === 'string' ? payload.user.id : null;
+    const rawTeamId = typeof payload.team?.id === 'string' ? payload.team.id : null;
+    if (!rawUserId || !rawTeamId || rawTeamId !== options.team) return reply.code(403).send();
+
+    async function resolveSlackActor(jiraKey: string): Promise<{ actor: string; verifiedByServer: boolean } | null> {
+      if (options.authorizeSlackUser) {
+        const mapped = await options.authorizeSlackUser({
+          teamId: rawTeamId!,
+          slackUserId: rawUserId!,
+          projectKey: projectKeyFromJira(jiraKey),
+        });
+        return mapped ? { actor: mapped.actor, verifiedByServer: true } : null;
+      }
+      return rawUserId === options.supervisor ? { actor: rawUserId, verifiedByServer: false } : null;
+    }
 
     if (payload.type === 'block_actions' && Array.isArray(payload.actions) && payload.actions.length === 1) {
       const actionItem = payload.actions[0];
@@ -287,6 +309,8 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
       if (recoveryCommand && options.submitRecovery) {
         const binding = parseRecoveryBinding(actionItem?.value);
         if (!binding) return reply.code(400).send();
+        const authorized = await resolveSlackActor(binding.jiraKey);
+        if (!authorized) return reply.code(403).send();
         const responseUrl = typeof payload.response_url === 'string' ? URL.parse(payload.response_url) : null;
         if (!responseUrl || responseUrl.origin !== 'https://hooks.slack.com' || responseUrl.username
           || responseUrl.password || !responseUrl.pathname.startsWith('/actions/')) return reply.code(400).send();
@@ -301,7 +325,7 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
           executionId: binding.executionId,
           checkpointId: binding.checkpointId,
           command: recoveryCommand,
-          actor,
+          actor: authorized.actor,
           channel: 'slack',
           commandId: `slack:${binding.jiraKey}:${binding.run}:${binding.checkpointId}:${recoveryCommand}:${actionKey}`,
         });
@@ -313,6 +337,8 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
       const action = decisionActions.find((candidate) => actionItem?.action_id === actionPrefix + candidate);
       const binding = parseBinding(actionItem?.value);
       if (!action || !binding) return reply.code(400).send();
+      const authorized = await resolveSlackActor(binding.jiraKey);
+      if (!authorized) return reply.code(403).send();
       const textCallback = textCallbacks[action];
       if (textCallback) {
         if (typeof payload.trigger_id !== 'string' || !payload.trigger_id) return reply.code(400).send();
@@ -329,7 +355,12 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
       const responseUrl = typeof payload.response_url === 'string' ? URL.parse(payload.response_url) : null;
       if (!responseUrl || responseUrl.origin !== 'https://hooks.slack.com' || responseUrl.username
         || responseUrl.password || !responseUrl.pathname.startsWith('/actions/')) return reply.code(400).send();
-      const result = await options.submit({ ...binding, actor, action });
+      const result = await options.submit({
+        ...binding,
+        actor: authorized.actor,
+        action,
+        ...(authorized.verifiedByServer ? { verifiedByServer: true } : {}),
+      });
       return {
         responseUrl: responseUrl.href,
         response: { response_type: 'ephemeral', replace_original: false, text: resultText(result) },
@@ -342,11 +373,19 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
       const binding = parseBinding(payload.view.private_metadata);
       const rawReason = payload.view.state?.values?.reason?.reason?.value;
       if (!binding) return reply.code(400).send();
+      const authorized = await resolveSlackActor(binding.jiraKey);
+      if (!authorized) return reply.code(403).send();
       const limit = submittedAction === 'grill' ? 2000 : 500;
       if (typeof rawReason !== 'string' || !rawReason.trim() || rawReason.trim().length > limit) {
         return { response: { response_action: 'errors', errors: { reason: `Enter ${submittedAction === 'grill' ? 'answers' : 'a reason'} (1–${limit} characters).` } } };
       }
-      const result = await options.submit({ ...binding, actor, action: submittedAction, reason: rawReason.trim() });
+      const result = await options.submit({
+        ...binding,
+        actor: authorized.actor,
+        action: submittedAction,
+        reason: rawReason.trim(),
+        ...(authorized.verifiedByServer ? { verifiedByServer: true } : {}),
+      });
       if (result.status === 'accepted') return { response: { response_action: 'clear' } };
       return { response: { response_action: 'update', view: {
         type: 'modal', title: plain('Decision status'), close: plain('Close'),

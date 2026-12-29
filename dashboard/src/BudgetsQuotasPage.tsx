@@ -386,15 +386,12 @@ export function BudgetsQuotasPage({
 
     updatePaceForm(providerName, { submitting: true, notice: null });
     try {
-      await submitPaceDecision(
-        {
-          provider: providerName,
-          decision: form.decision,
-          actor: form.actor.trim(),
-          ...(form.reason.trim() ? { reason: form.reason.trim() } : {}),
-        },
-        config.decisionToken,
-      );
+      await submitPaceDecision({
+        provider: providerName,
+        decision: form.decision,
+        actor: form.actor.trim(),
+        ...(form.reason.trim() ? { reason: form.reason.trim() } : {}),
+      });
       updatePaceForm(providerName, {
         submitting: false,
         notice: {

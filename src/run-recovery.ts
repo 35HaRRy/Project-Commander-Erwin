@@ -1,5 +1,5 @@
 import { steps, type RunIdentity, type RunKey, type Step } from './contracts';
-import { descriptionToText } from './jira-task-input';
+import { descriptionToText, normalizedDescription } from './jira-task-input';
 
 export const recoveryCommands = ['continue', 'restart-from-plan', 'cancel'] as const;
 export type RecoveryCommand = (typeof recoveryCommands)[number];
@@ -210,25 +210,8 @@ export function buildRecoverySlackMessage({ run, checkpoint, supervisor, reminde
 }
 
 export function normalizeDescriptionForScopeComparison(value: unknown): string {
-  const raw = typeof value === 'string' ? value : (descriptionToText(value) ?? '');
-  const lines = raw
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map((line) => line
-      .trim()
-      .replace(/^#{1,6}\s+/, '')
-      .replace(/^[-*+]\s+/, '')
-      .replace(/^\d+[.)]\s+/, '')
-      .replace(/^>\s*/, '')
-      .replace(/\*\*([^*]+)\*\*/g, '$1')
-      .replace(/__([^_]+)__/g, '$1')
-      .replace(/(^|\s)\*([^*\n]+)\*(?=\s|$|[.,;:!?])/g, '$1$2')
-      .replace(/(^|\s)_([^_\n]+)_(?=\s|$|[.,;:!?])/g, '$1$2')
-      .replace(/`([^`\n]+)`/g, '$1')
-      .replace(/[ \t]+/g, ' ')
-      .trim())
-    .filter((line) => line.length > 0 && !/^[-*_]{3,}$/.test(line));
-  return lines.join('\n');
+  const raw = typeof value === 'string' ? value : descriptionToText(value);
+  return normalizedDescription(raw);
 }
 
 export function isMeaningfulDescriptionChange(fromValue: unknown, toValue: unknown): boolean {

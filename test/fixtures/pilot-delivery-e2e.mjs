@@ -11,6 +11,7 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import { Pool } from 'pg';
 import { taskQueue } from './dist/contracts.js';
 import { createActivities } from './dist/activities.js';
+import { createProjectDeliveryResolver } from './dist/project-delivery.js';
 import { decisionStore } from './dist/decision-store.js';
 import { createJiraActivities } from './dist/jira-activities.js';
 import { jiraRunStore } from './dist/jira-runs.js';
@@ -977,6 +978,38 @@ try {
     pushRemote: 'origin',
   };
 
+  const pilotCredentialNamespace = `ns-${projectKey.toLowerCase()}`;
+  const pilotProjectDelivery = createProjectDeliveryResolver({
+    readRecords: async () => [{
+      projectKey,
+      repository: githubConfig.repository,
+      status: 'ready',
+      intakeEnabled: true,
+      workspaceRoot,
+      credentialNamespace: pilotCredentialNamespace,
+      onboardingPr: null,
+      readiness: { canAcceptWork: true },
+      offboarding: null,
+      settings: {
+        repository: githubConfig.repository,
+        jira: { baseUrl: jiraBaseUrl, projectKey },
+        confidential: false,
+        permittedProviders: ['anthropic', 'openai'],
+        budget: { monthlyUsd: 100, perTaskUsd: 10 },
+        deploy: { enabled: false, target: null },
+        operations: {
+          workspaceRoot,
+          credentialNamespace: pilotCredentialNamespace,
+          repositoryPath: workRepo,
+          baseBranch: 'main',
+          apiUrl: githubApiUrl,
+          pushRemote: 'origin',
+        },
+      },
+    }],
+    projectTokens: { [pilotCredentialNamespace]: githubConfig.token },
+  });
+
   const jiraActivities = createJiraActivities(
     {
       runField,
@@ -1004,6 +1037,7 @@ try {
         workspaceRoot,
         ref: 'main',
         github: githubConfig,
+        projectDelivery: pilotProjectDelivery,
         evidenceBaseUrl: apiBaseUrl,
         reviewerCommand: codexAcpPath,
         reviewerArgs: [],
@@ -1040,6 +1074,7 @@ try {
       {},
       {
         github: githubConfig,
+        projectDelivery: pilotProjectDelivery,
         evidenceBaseUrl: apiBaseUrl,
         jira: {
           baseUrl: jiraBaseUrl,

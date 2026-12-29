@@ -21,6 +21,8 @@ In production mode (`ERWIN_DEPLOYMENT_MODE=production`), all runtime services (`
 
 ## Starting a fresh production installation
 
+`compose.production.yaml` sets `name: pc-erwin-production` so its containers, networks, and volumes stay isolated from the default local checkout project (`project-commander-erwin`). Pass `-p <project>` only if you intentionally run multiple production stacks or upgrade an existing stack under its previous Compose project name.
+
 ```bash
 docker compose -f compose.production.yaml --env-file .env.production up -d --wait
 ```

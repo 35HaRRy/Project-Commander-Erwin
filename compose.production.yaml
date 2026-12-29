@@ -1,3 +1,5 @@
+name: pc-erwin-production
+
 include:
   - compose.acceptance-tests.yaml
 

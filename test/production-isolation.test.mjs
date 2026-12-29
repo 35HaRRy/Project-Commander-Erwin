@@ -321,6 +321,7 @@ test('compose.production.yaml rejects missing secrets and isolates production se
   );
   const config = JSON.parse(rendered);
 
+  assert.equal(config.name, 'pc-erwin-production', 'production compose must use a dedicated project name isolated from local volumes');
   assert.equal(config.services['github-stub'], undefined, 'production compose must not define github-stub');
   assert.equal(config.services.api.depends_on?.['github-stub'], undefined, 'production api must not depend on github-stub');
   assert.equal(config.services.api.environment.AGENT_ASSIGNMENT_GITHUB_API_URL, 'https://api.github.com');

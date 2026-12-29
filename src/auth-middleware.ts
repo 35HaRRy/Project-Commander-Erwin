@@ -110,6 +110,18 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
     };
   }
 
+  if (pathname.startsWith('/api/emergency-controls/')) {
+    const body = asRecord(request.body);
+    const isProjectScope = body?.scope === 'project' && projectKey !== null;
+    return {
+      role: 'admin',
+      scope: 'control:kill-switch',
+      globalOnly: !isProjectScope,
+      ...(isProjectScope ? { projectKey } : {}),
+      requireFreshAuth: true,
+    };
+  }
+
   if (
     pathname === '/api/dashboard/budgets/pace-decision'
     || pathname.startsWith('/subscription-accounts')

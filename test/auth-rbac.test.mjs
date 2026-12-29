@@ -321,6 +321,23 @@ test('OAuth sign-in allows only preauthorized users, rejects unregistered users,
   });
   assert.equal(secondaryCb.statusCode, 302);
 
+  // 6d. A different GitHub account cannot hijack an already-linked user via email match
+  const hijackLogin = await replicaA.inject({ method: 'GET', url: '/api/auth/login/github' });
+  const hijackState = new URL(hijackLogin.headers.location).searchParams.get('state');
+  const hijackStateCookie = String(hijackLogin.headers['set-cookie']).split(';')[0];
+  nextOAuthIdentity = {
+    providerUserId: 'gh-attacker-999',
+    email: 'attacker@evil.example',
+    verifiedEmails: ['attacker@evil.example', 'work-alias@company.example'],
+    login: 'attacker',
+  };
+  const hijackCb = await replicaB.inject({
+    method: 'GET',
+    url: `/api/auth/callback/github?code=hijack&state=${encodeURIComponent(hijackState)}`,
+    headers: { cookie: hijackStateCookie },
+  });
+  assert.equal(hijackCb.statusCode, 403);
+
   // 7. Active session inspection & revocation requires CSRF token
   const listResp = await replicaB.inject({ method: 'GET', url: '/api/auth/sessions', headers: { cookie: cookiePair } });
   assert.equal(listResp.statusCode, 200);

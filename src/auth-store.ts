@@ -318,7 +318,10 @@ export function pgAuthStore(pool: Pool, now: () => Date = () => new Date()): Aut
       if (byProvider.rows[0]) return hydrateUser(byProvider.rows[0]);
       const candidates = [...new Set([email, ...(verifiedEmails ?? [])].map(normalizeEmail).filter(Boolean))];
       for (const candidate of candidates) {
-        const byEmail = await pool.query<UserRow>('SELECT * FROM auth_users WHERE email = $1', [candidate]);
+        const byEmail = await pool.query<UserRow>(
+          `SELECT * FROM auth_users WHERE email = $1 AND ${column} IS NULL`,
+          [candidate],
+        );
         if (byEmail.rows[0]) return hydrateUser(byEmail.rows[0]);
       }
       return null;
@@ -668,7 +671,9 @@ export function createInMemoryAuthStore(now: () => Date = () => new Date()): Aut
       const candidates = [...new Set([email, ...(verifiedEmails ?? [])].map(normalizeEmail).filter(Boolean))];
       for (const candidate of candidates) {
         const found = await this.getUserByEmail(candidate);
-        if (found) return found;
+        if (!found) continue;
+        const alreadyLinked = provider === 'github' ? found.githubUserId : found.googleSub;
+        if (!alreadyLinked) return found;
       }
       return null;
     },

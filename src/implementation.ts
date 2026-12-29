@@ -974,6 +974,7 @@ export async function runNativeImplementation(
         ...rawInput,
         repositoryPath: resolvedDelivery.repositoryPath,
         workspaceRoot: resolvedDelivery.workspaceRoot,
+        ref: resolvedDelivery.ref ?? rawInput.ref,
         github: resolvedDelivery.github,
         environmentFile: resolvedDelivery.environmentFile ?? rawInput.environmentFile,
         protectedBranches: resolvedDelivery.protectedBranches ?? rawInput.protectedBranches,

@@ -209,6 +209,7 @@ export function createTestWriterActivities(
         : null;
       const repositoryPath = resolvedDelivery?.repositoryPath ?? config.repositoryPath;
       const workspaceRoot = resolvedDelivery?.workspaceRoot ?? config.workspaceRoot;
+      const effectiveRef = resolvedDelivery?.ref ?? config.ref;
       const environmentFile = resolvedDelivery?.environmentFile ?? config.environmentFile;
       const credentialScope: CredentialScope | undefined = resolvedDelivery
         ? {
@@ -234,7 +235,7 @@ export function createTestWriterActivities(
           workspaceRoot,
           run.jiraKey,
           run.run,
-          config.ref,
+          effectiveRef,
         );
         const head = await gitOutput(worktree, ['rev-parse', 'HEAD']);
         await config.artifactRegistrar?.({

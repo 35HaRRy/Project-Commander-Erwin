@@ -396,11 +396,12 @@ test('readiness flags tracker statuses and transitions the delivery outcomes nee
   let transitions = required;
   let otherTypes = [];
   globalThis.fetch = async (url) => {
-    const { hostname, pathname } = new URL(url);
+    const { hostname, pathname, searchParams } = new URL(url);
     if (hostname !== 'pilot.atlassian.net') return new Response(null, { status: 404 });
     if (pathname.endsWith('/myself')) return Response.json({ accountId: 'a' });
     if (pathname.endsWith('/statuses')) return Response.json([{ name: 'Task', statuses: statuses.map((name) => ({ name })) }, ...otherTypes]);
-    if (pathname.endsWith('/search/jql')) return Response.json({ issues: [{ key: 'PILOT-9' }] });
+    if (pathname.endsWith('/search/jql')) return Response.json({ issues: [{ key: searchParams.get('jql').includes('issuetype = "Bug"') ? 'PILOT-8' : 'PILOT-9' }] });
+    if (pathname.endsWith('/PILOT-8/transitions')) return Response.json({ transitions: [] });
     if (pathname.endsWith('/transitions')) return Response.json({ transitions: transitions.map((name) => ({ id: name, to: { name } })) });
     return Response.json({ key: 'PILOT' });
   };
@@ -412,6 +413,9 @@ test('readiness flags tracker statuses and transitions the delivery outcomes nee
     assert.deepEqual(await inspect(), []);
     otherTypes = [{ name: 'Epic', statuses: [{ name: 'To Do' }, { name: 'Done' }] }];
     assert.deepEqual(await inspect(), [], 'a workflow that cannot reach Ready does not affect intake');
+    otherTypes = [{ name: 'Bug', statuses: required.map((name) => ({ name })) }];
+    assert.match((await inspect())[0].detail, /from Ready on PILOT-8: In Progress/, 'each intake workflow is checked');
+    otherTypes = [];
     transitions = required.filter((name) => name !== 'In Progress');
     assert.match((await inspect())[0].detail, /from Ready on PILOT-9: In Progress/);
     transitions = required;

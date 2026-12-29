@@ -111,8 +111,8 @@ async function unavailableJiraTransitions(jira: Api, projectKey: string): Promis
   });
   if (problems.length) return problems;
   // Jira lists transitions only for an existing Task, so a status without a sample Task is checked by name alone.
-  const missingFrom = async (from: string, required: string[]): Promise<string[]> => {
-    const jql = encodeURIComponent(`project = "${projectKey}" AND status = "${from}" ORDER BY updated DESC`);
+  const missingFrom = async (type: string, from: string, required: string[]): Promise<string[]> => {
+    const jql = encodeURIComponent(`project = "${projectKey}" AND issuetype = ${JSON.stringify(type)} AND status = "${from}" ORDER BY updated DESC`);
     const sample: unknown = (await jira(`/rest/api/3/search/jql?jql=${jql}&fields=status&maxResults=1`, code))?.issues?.[0]?.key;
     if (typeof sample !== 'string') return [];
     const available = await jira(`/rest/api/3/issue/${encodeURIComponent(sample)}/transitions`, code);
@@ -120,7 +120,11 @@ async function unavailableJiraTransitions(jira: Api, projectKey: string): Promis
     const missing = required.filter((status) => !targets.includes(status));
     return missing.length ? [`from ${from} on ${sample}: ${missing.join(', ')}`] : [];
   };
-  return [...await missingFrom('Ready', ['In Progress']), ...await missingFrom('In Progress', deliveryOutcomes)];
+  const missing: string[] = [];
+  for (const { name } of intakeTypes) {
+    missing.push(...await missingFrom(String(name), 'Ready', ['In Progress']), ...await missingFrom(String(name), 'In Progress', deliveryOutcomes));
+  }
+  return missing;
 }
 
 async function checkJira(project: PilotProject, env: NodeJS.ProcessEnv): Promise<{ cloudId: string | null; unavailableTransitions: string[] }> {

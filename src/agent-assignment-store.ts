@@ -599,8 +599,10 @@ export async function validateRunAgentAssignments(
   });
   if (selection.status === 'held') return { effective, validation: configured, policy, hold: selection };
   const { candidate, authorization } = selection;
+  const { agent, model, accountAlias } = effective.reviewer;
   effective.reviewer = {
     ...effective.reviewer,
+    configured: { agent, model, accountAlias },
     agent: candidate.agent,
     model: candidate.model,
     modelProvider: candidate.modelProvider,

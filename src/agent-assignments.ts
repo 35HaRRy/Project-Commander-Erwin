@@ -27,6 +27,8 @@ export interface EffectiveRoleAssignment extends RoleAssignment {
   source: AssignmentSource;
   sourceVersionId: string | null;
   modelProvider: string;
+  /** The assigned Reviewer, when intake had to pin a substitute. */
+  configured?: RoleAssignment;
 }
 
 export type EffectiveAssignmentMap = Record<AssignmentRole, EffectiveRoleAssignment>;

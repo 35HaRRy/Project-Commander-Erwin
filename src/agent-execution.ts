@@ -14,6 +14,7 @@ import {
   accountModelSelectionValue,
   accountSupportsModel,
   type AssignmentRole,
+  type RoleAssignment,
 } from './agent-assignments.js';
 import { catalogEntry } from './agent-assignments.js';
 import type { RunKey, SimulatedTaskInput } from './contracts.js';
@@ -168,8 +169,8 @@ export async function resolveReviewerExecution(
   env: NodeJS.ProcessEnv = process.env,
   task?: SimulatedTaskInput,
 ): Promise<ReviewerExecution> {
-  const { rows: pins } = await pool.query<{ role: AssignmentRole; agent: AgentProvider; model: string; account_alias: string | null; model_provider: string }>(
-    `SELECT role, agent, model, account_alias, model_provider FROM run_agent_assignment_pins
+  const { rows: pins } = await pool.query<{ role: AssignmentRole; agent: AgentProvider; model: string; account_alias: string | null; model_provider: string; configured: RoleAssignment | null }>(
+    `SELECT role, agent, model, account_alias, model_provider, assignment -> 'configured' AS configured FROM run_agent_assignment_pins
       WHERE jira_key = $1 AND run = $2 AND role IN ('implementer', 'reviewer')`,
     [run.jiraKey, run.run],
   );
@@ -184,7 +185,7 @@ export async function resolveReviewerExecution(
       agent: implementer.agent, model: implementer.model,
       modelProvider: implementer.model_provider, accountAlias: implementer.account_alias,
     },
-    preferred: { agent: reviewer.agent, model: reviewer.model, accountAlias: reviewer.account_alias },
+    preferred: reviewer.configured ?? { agent: reviewer.agent, model: reviewer.model, accountAlias: reviewer.account_alias },
     policy: await resolveRunPolicy(pool, run, task?.project),
     minimumTier,
   });

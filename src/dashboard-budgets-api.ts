@@ -239,6 +239,7 @@ export async function readDashboardBudgets(options: {
   now: Date;
   project?: string;
   queueItems: readonly DashboardQueueSummaryItem[];
+  allowedProjects?: 'all' | Set<string>;
 }): Promise<DashboardBudgetsQuotas> {
   const dayStart = new Date(Date.UTC(
     options.now.getUTCFullYear(),
@@ -378,10 +379,15 @@ export async function readDashboardBudgets(options: {
   for (const row of approvedIncreaseRows.rows) {
     approvedIncreaseByTaskAccount.set(row.task_account_id, num(row.approved_increase_micros));
   }
-  const allAccounts = accountRows.rows.map((row) => projectBudgetAccount(
-    row,
-    approvedIncreaseByTaskAccount.get(row.account_id) ?? 0,
-  ));
+  const allowed = options.allowedProjects ?? 'all';
+  const isAllowed = (projectKey: string | null): boolean => projectKey === null || allowed === 'all' || allowed.has(projectKey);
+
+  const allAccounts = accountRows.rows
+    .map((row) => projectBudgetAccount(
+      row,
+      approvedIncreaseByTaskAccount.get(row.account_id) ?? 0,
+    ))
+    .filter((account) => account.scope === 'global' || isAllowed(account.projectKey));
   const selectedProject = options.project ?? null;
 
   const runningByProvider = new Map<string, number>();
@@ -692,7 +698,11 @@ export async function readDashboardBudgets(options: {
     ...dailySpendRows.rows.map((row) => row.project_key).filter(Boolean),
     ...allBlockedReservations.map((item) => item.projectKey),
     ...options.queueItems.map((item) => item.projectKey),
-  ])].sort();
+  ])].filter((key) => isAllowed(key)).sort();
+
+  const authorizedBlocked = allBlockedReservations.filter((item) => isAllowed(item.projectKey));
+  const authorizedDecisions = allPendingDecisions.filter((item) => isAllowed(item.projectKey));
+  const authorizedDaily = dailySpendRows.rows.filter((row) => isAllowed(row.project_key));
 
   const selectedTaskAccounts = selectedProject
     ? allAccounts.filter((item) => item.scope === 'task' && item.projectKey === selectedProject)
@@ -723,15 +733,15 @@ export async function readDashboardBudgets(options: {
     ]
     : allAccounts;
   const filteredBlocked = selectedProject
-    ? allBlockedReservations.filter((item) => item.projectKey === selectedProject)
-    : allBlockedReservations;
+    ? authorizedBlocked.filter((item) => item.projectKey === selectedProject)
+    : authorizedBlocked;
   const filteredDecisions = selectedProject
-    ? allPendingDecisions.filter((item) => item.projectKey === null || item.projectKey === selectedProject)
-    : allPendingDecisions;
+    ? authorizedDecisions.filter((item) => item.projectKey === null || item.projectKey === selectedProject)
+    : authorizedDecisions;
 
   const filteredDaily = selectedProject
-    ? dailySpendRows.rows.filter((row) => row.project_key === selectedProject)
-    : dailySpendRows.rows;
+    ? authorizedDaily.filter((row) => row.project_key === selectedProject)
+    : authorizedDaily;
   let dailySubscriptionMicros = 0;
   let dailyApiMicros = 0;
   for (const row of filteredDaily) {

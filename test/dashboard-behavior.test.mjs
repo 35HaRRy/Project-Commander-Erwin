@@ -101,7 +101,6 @@ test('supervisor rejects a reviewed PR with a reason and returns to the remainin
   await click('Submit rejection');
   await sees('Decision recorded by supervisor@example.test.');
   assert.equal(state.submissions.length, 1);
-  assert.equal(state.submissions[0].token, 'test-token');
   const { action, reason, jiraKey, gate, decisionRound } = state.submissions[0].body;
   assert.deepEqual({ action, reason, jiraKey, gate, decisionRound },
     { action: 'reject', reason: 'Add a retry test', jiraKey: 'BETA-42', gate: 'pr-approval', decisionRound: 1 });

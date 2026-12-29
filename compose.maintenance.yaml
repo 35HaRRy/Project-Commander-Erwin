@@ -47,6 +47,7 @@ services:
       MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:-local-maintenance-writer}
       MAINTENANCE_BACKUP_ROOT: /backups
       MAINTENANCE_API_TOKEN: ${MAINTENANCE_API_TOKEN:-local-maintenance-token}
+      ERWIN_SERVICE_TOKENS: ${ERWIN_SERVICE_TOKENS:-[{"id":"local-dev","name":"local-dev-cli","token":"local-erwin-service-token","role":"owner","scopes":["api:read","api:write","maintenance:read","maintenance:write","control:kill-switch","auth:admin"],"projectKeys":null}]}
     volumes:
       - maintenance-backups:/backups:ro
     depends_on:

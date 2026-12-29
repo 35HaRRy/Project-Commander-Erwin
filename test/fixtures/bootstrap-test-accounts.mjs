@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { testAuthHeaders } from './test-auth.mjs';
 
 const baseUrl = process.env.PC_ERWIN_TEST_API_URL ?? 'http://127.0.0.1:3000';
 const fixture = 'test/fixtures/fake-acp-agent.mjs';
@@ -15,8 +16,8 @@ async function request(path, body) {
   const response = await fetch(baseUrl + path, {
     method: body === undefined ? 'GET' : 'POST',
     signal: AbortSignal.timeout(15_000),
+    headers: testAuthHeaders(body !== undefined ? { 'content-type': 'application/json' } : {}),
     ...(body !== undefined && {
-      headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     }),
   });

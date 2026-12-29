@@ -400,6 +400,7 @@ export function createPostMergeActivities(
             baseBranch: config.github?.baseBranch,
             apiUrl: config.github?.apiUrl,
             pushRemote: config.github?.pushRemote,
+            requireRepositoryPath: false,
           })
         : null;
       const effectiveGithub = resolvedDelivery?.github ?? config.github;

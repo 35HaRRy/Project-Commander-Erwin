@@ -93,6 +93,8 @@ export interface ProjectDeliveryResolveOptions {
   environmentFile?: string;
   protectedBranches?: string[];
   credentialBrokerCommand?: string;
+  allowOffboardingCancel?: boolean;
+  requireRepositoryPath?: boolean;
 }
 
 export interface ManagedProjectDelivery {
@@ -205,6 +207,7 @@ export function assertExclusiveProjectOwnership(
   records: readonly ProjectDeliveryRecord[],
   projectKey: string,
   expectedRepository?: string,
+  options?: { allowOffboardingCancel?: boolean },
 ): ProjectDeliveryRecord {
   if (!projectKeyPattern.test(projectKey)) {
     throw new ProjectIsolationError(`Invalid Project key "${projectKey}".`, 'ProjectKeyInvalid');
@@ -294,7 +297,7 @@ export function assertExclusiveProjectOwnership(
   }
 
   const deliverable = (target.status === 'ready' && target.intakeEnabled)
-    || (target.status === 'offboarding' && target.offboarding?.mode === 'drain');
+    || (target.status === 'offboarding' && (target.offboarding?.mode === 'drain' || options?.allowOffboardingCancel === true));
   if (!deliverable) {
     throw new ProjectIsolationError(
       `Project ${projectKey} is in lifecycle status "${target.status}" and is not deliverable.`,
@@ -564,7 +567,11 @@ export function createProjectDeliveryResolver(options: {
     return map[record.projectKey] ?? map[record.repository] ?? map[normalizeRepo(record.repository)];
   }
 
-  const resolveFn = async (run: RunIdentity, fallback: ProjectDeliveryFallbackConfig = {}): Promise<ResolvedProjectDelivery> => {
+  const resolveFn = async (
+    run: RunIdentity,
+    fallback: ProjectDeliveryFallbackConfig = {},
+    resolveOpts?: { allowOffboardingCancel?: boolean; requireRepositoryPath?: boolean },
+  ): Promise<ResolvedProjectDelivery> => {
       const records = await loadRecords();
       if (records.length === 0) {
         return {
@@ -667,14 +674,19 @@ export function createProjectDeliveryResolver(options: {
         }
       }
 
-      const record = assertExclusiveProjectOwnership(records, projectKey);
+      const record = assertExclusiveProjectOwnership(
+        records,
+        projectKey,
+        undefined,
+        { allowOffboardingCancel: resolveOpts?.allowOffboardingCancel },
+      );
       const override = findOverride(record);
       const operations = record.settings.operations;
 
       const repositoryPath = override?.repositoryPath
         ?? operations.repositoryPath
         ?? (records.length === 1 ? fallback.repositoryPath : undefined);
-      if (!repositoryPath) {
+      if (!repositoryPath && resolveOpts?.requireRepositoryPath !== false) {
         throw new ProjectIsolationError(
           `Project ${projectKey} (${record.repository}) does not have an isolated repositoryPath configured.`,
           'ProjectRepositoryPathMissing',
@@ -682,7 +694,7 @@ export function createProjectDeliveryResolver(options: {
       }
 
       // Ensure no other managed project resolves to the same repositoryPath
-      const normalizedSelfPath = cleanPath(repositoryPath);
+      const normalizedSelfPath = repositoryPath ? cleanPath(repositoryPath) : null;
       const otherProjectPaths: string[] = [];
       const otherProjectRepositories: string[] = [];
       for (const other of records) {
@@ -691,7 +703,7 @@ export function createProjectDeliveryResolver(options: {
         const otherOverride = findOverride(other);
         const otherPath = otherOverride?.repositoryPath ?? other.settings.operations.repositoryPath;
         if (otherPath) {
-          if (cleanPath(otherPath) === normalizedSelfPath) {
+          if (normalizedSelfPath && cleanPath(otherPath) === normalizedSelfPath) {
             throw new ProjectIsolationError(
               `Repository path ${normalizedSelfPath} is shared between Projects ${projectKey} and ${other.projectKey}.`,
               'ProjectRepositoryOwnershipAmbiguous',
@@ -744,6 +756,7 @@ export function createProjectDeliveryResolver(options: {
           freshRecords,
           projectKey,
           target?.repository ?? record.repository,
+          { allowOffboardingCancel: resolveOpts?.allowOffboardingCancel },
         );
         if (target?.pullRequestUrl) {
           assertPullRequestRepositoryMatch(fresh.repository, target.pullRequestUrl);
@@ -786,15 +799,21 @@ export function createProjectDeliveryResolver(options: {
         credentialBrokerCommand: req.credentialBrokerCommand,
         github: req.baseBranch
           ? {
-              repository: req.expectedRepository ?? 'unmanaged/repository',
+              repository: req.expectedRepository ?? '',
               baseBranch: req.baseBranch,
               token: '',
               apiUrl: req.apiUrl,
               pushRemote: req.pushRemote,
             }
           : undefined,
+      }, {
+        allowOffboardingCancel: req.allowOffboardingCancel,
+        requireRepositoryPath: req.requireRepositoryPath,
       });
-      if (!resolved.managed || !resolved.scope || !resolved.repositoryPath || !resolved.workspaceRoot || !resolved.github) {
+      if (!resolved.managed || !resolved.scope || !resolved.workspaceRoot || !resolved.github) {
+        return null;
+      }
+      if (!resolved.repositoryPath && req.requireRepositoryPath !== false) {
         return null;
       }
       await resolved.assertOwnership({
@@ -806,7 +825,7 @@ export function createProjectDeliveryResolver(options: {
       const token = await resolved.issueGitHubToken(req.operation);
       return {
         scope: resolved.scope,
-        repositoryPath: resolved.repositoryPath,
+        repositoryPath: resolved.repositoryPath ?? '',
         workspaceRoot: resolved.workspaceRoot,
         ref: resolved.ref,
         environmentFile: resolved.environmentFile,

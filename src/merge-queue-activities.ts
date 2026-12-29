@@ -184,6 +184,7 @@ export function createMergeQueueActivities(
     pullRequestUrl: string | undefined,
     operation: 'read' | 'write',
     expectedRepository?: string,
+    allowOffboardingCancel = false,
   ) {
     const resolved = implementationConfig.projectDelivery
       ? await implementationConfig.projectDelivery.resolveDelivery(run, {
@@ -197,6 +198,7 @@ export function createMergeQueueActivities(
           pushRemote: implementationConfig.github?.pushRemote,
           environmentFile: implementationConfig.environmentFile,
           protectedBranches: implementationConfig.protectedBranches,
+          allowOffboardingCancel,
         })
       : null;
     const github = resolved?.github ?? implementationConfig.github;
@@ -240,7 +242,7 @@ export function createMergeQueueActivities(
       if (!existing && !serializedExisting) {
         return { status: 'not-queued', detail: 'No native merge queue record exists for the cancelled Run' };
       }
-      const delivery = await resolveMergeDelivery(run, existing?.target.url ?? serializedExisting?.target.url, 'write');
+      const delivery = await resolveMergeDelivery(run, existing?.target.url ?? serializedExisting?.target.url, 'write', undefined, true);
       const serializedCancellation = await delivery.serializedCoordinator.cancel(run);
       if (!['not-queued', 'already-terminal'].includes(serializedCancellation.status)) return serializedCancellation;
       const github = delivery.github;

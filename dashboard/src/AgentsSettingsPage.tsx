@@ -543,7 +543,10 @@ export function AgentsSettingsPage({ query }: { query: URLSearchParams }) {
     }
     const effectiveKey = scopeType === 'project' ? activeProjectKey.trim().toUpperCase() : undefined;
     Promise.all([
-      listSubscriptionAccounts(true),
+      listSubscriptionAccounts(true).catch((error: unknown) => {
+        if (error instanceof AgentsApiError && error.status === 403) return [];
+        throw error;
+      }),
       readDecisionTable(),
       readModelCatalog(),
       readEffectiveAssignments(effectiveKey || undefined),

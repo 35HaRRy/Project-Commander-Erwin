@@ -6,14 +6,12 @@ services:
     command: ["node", "dist/maintenance-worker.js"]
     environment:
       TEMPORAL_ADDRESS: temporal:7233
-      MAINTENANCE_MIGRATION_DATABASE_URL: postgresql://erwin:local-postgres@postgres:5432/erwin
       MAINTENANCE_DATABASE_HOST: postgres
-      MAINTENANCE_DATABASE_NAME: erwin
+      MAINTENANCE_DATABASE_NAME: ${POSTGRES_DB:-erwin}
       MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:-local-maintenance-writer}
       MAINTENANCE_READER_PASSWORD: ${MAINTENANCE_READER_PASSWORD:-local-maintenance-reader}
       MAINTENANCE_BACKUP_ROOT: /backups
       MAINTENANCE_MEMORY_REPOSITORIES: '[{"name":"orchestrator-docs","path":"/memory-repos/orchestrator"}]'
-      MAINTENANCE_MIGRATION_PATH: /app/db/010-maintenance-backup-retention.sql
       JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:-}
       JIRA_STEP_FIELD: ${JIRA_STEP_FIELD:-}
       JIRA_EMAIL: ${JIRA_EMAIL:-}
@@ -26,7 +24,6 @@ services:
     volumes:
       - maintenance-backups:/backups
       - ./docs:/memory-repos/orchestrator:ro
-      - ./db/010-maintenance-backup-retention.sql:/app/db/010-maintenance-backup-retention.sql:ro
     depends_on:
       migrate:
         condition: service_completed_successfully

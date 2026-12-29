@@ -14,6 +14,7 @@ import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import type { RequiredVerificationCheck } from './verification';
 import { postMergeActivityConfig } from './post-merge-config';
 import { deploymentActivityConfig } from './deployment-config';
+import { assertProductionRuntimeConfig } from './deployment-security';
 import { createProjectDeliveryResolver, type ProjectDeliveryRepositoryConfig } from './project-delivery';
 import { workerDeploymentOptionsFromEnv } from './workflow-versioning';
 
@@ -236,6 +237,7 @@ function projectRepositoriesFromEnv(env: NodeJS.ProcessEnv): Record<string, Proj
 }
 
 async function main() {
+  assertProductionRuntimeConfig('worker', process.env);
   const connection = await NativeConnection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   pool.on('error', (error: Error) => console.error('Idle PostgreSQL connection lost', error));

@@ -141,6 +141,15 @@ test('a review interrupted after its own correction keeps its rounds, but an out
   assert.equal(correctionProducedHead({ rounds: [] }, null), false);
 });
 
+test('a retry reuses passing CI only for the corrected head', async () => {
+  const { verifiedNativeHead } = await import('../dist/independent-review-activities.js');
+  const record = { mode: 'native', status: 'verified', rounds: [{ assessment: { headSha: 'sha-corrected' } }] };
+  assert.equal(verifiedNativeHead(record, 'sha-corrected'), true);
+  assert.equal(verifiedNativeHead(record, 'sha-newer'), false);
+  assert.equal(verifiedNativeHead({ ...record, status: 'blocked' }, 'sha-corrected'), false);
+  assert.equal(verifiedNativeHead(null, 'sha-corrected'), false);
+});
+
 test('a resumed correction expects the corrected remote head while CI catches up', async () => {
   const { resumableCorrectionHeadSha } = await import('../dist/independent-review-activities.js');
   const correction = { status: 'corrected', headSha: 'sha-correction-pushed', tier: 'top', summary: 'corrected' };

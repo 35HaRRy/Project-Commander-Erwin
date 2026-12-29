@@ -208,6 +208,15 @@ export function correctionProducedHead(
   return verifiedHeadSha !== null && record.rounds.at(-1)?.correction?.headSha === verifiedHeadSha;
 }
 
+/** CI already passed for this exact head, so a retry must not spend another verification round on it. */
+export function verifiedNativeHead(
+  record: (Pick<VerificationLoopRecord, 'status' | 'rounds'> & { mode: string }) | null,
+  headSha: string,
+): boolean {
+  return record?.mode === 'native' && record.status === 'verified'
+    && record.rounds.at(-1)?.assessment.headSha === headSha;
+}
+
 export async function fetchVerifiedIndependentReviewHead(input: {
   repositoryPath: string;
   remote: string;
@@ -693,8 +702,11 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               source: 'independent-review',
             });
           },
-          verifier: async () => {
+          verifier: async ({ headSha }) => {
             const verificationResume = await verificationStore.read(run);
+            if (verifiedNativeHead(verificationResume, headSha)) {
+              return { status: 'verified', detail: verificationResume!.detail };
+            }
             const result = await runVerificationLoop({
               target,
               baseEffort: effortForTier(correctionTier),

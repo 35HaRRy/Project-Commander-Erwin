@@ -439,7 +439,8 @@ export function EmergencyControlsPage({
         {status.effectiveProjects.length === 0 ? (
           <p className="muted">No Projects registered yet.</p>
         ) : (
-          <table className="data-table">
+          <div className="table-wrap">
+            <table className="data-table">
             <thead>
               <tr>
                 <th>Project</th>
@@ -493,7 +494,8 @@ export function EmergencyControlsPage({
                 </tr>
               ))}
             </tbody>
-          </table>
+            </table>
+          </div>
         )}
       </section>
 
@@ -502,7 +504,8 @@ export function EmergencyControlsPage({
         {status.pausedRuns.length === 0 ? (
           <p className="muted">No Runs are currently pausing or paused.</p>
         ) : (
-          <table className="data-table">
+          <div className="table-wrap">
+            <table className="data-table">
             <thead>
               <tr>
                 <th>Task / Run</th>
@@ -547,7 +550,8 @@ export function EmergencyControlsPage({
                 );
               })}
             </tbody>
-          </table>
+            </table>
+          </div>
         )}
       </section>
 
@@ -568,7 +572,8 @@ export function EmergencyControlsPage({
         {status.queuedTasks.length === 0 ? (
           <p className="muted">No incoming Tasks are waiting in the hold queue.</p>
         ) : (
-          <table className="data-table">
+          <div className="table-wrap">
+            <table className="data-table">
             <thead>
               <tr>
                 <th>Task / Run</th>
@@ -593,7 +598,8 @@ export function EmergencyControlsPage({
                 </tr>
               ))}
             </tbody>
-          </table>
+            </table>
+          </div>
         )}
       </section>
     </main>

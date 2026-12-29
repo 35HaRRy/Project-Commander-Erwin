@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import {
+  checkPostPlanConflicts,
   chooseEligibleTasks,
   modulesForPlannerFiles,
   normalizePlannerFiles,
@@ -13,6 +14,7 @@ import {
   type SchedulerConfigEntry,
   type SchedulerConfigScope,
   type SchedulerEnqueueInput,
+  type SchedulerPlanClaimResult,
   type SchedulerTask,
   type SchedulerTerminalOutcome,
 } from './task-scheduler';
@@ -63,6 +65,7 @@ export interface SchedulerMetrics {
 export interface TaskSchedulerStore {
   enqueue(input: SchedulerEnqueueInput): Promise<{ task: SchedulerTask; created: boolean }>;
   updatePlan(key: RunKey, update: SchedulerPlanUpdate): Promise<SchedulerTask>;
+  claimPlanFiles(key: RunKey, leaseToken: string, update: { plannedFiles: string[]; planRevision: string }): Promise<SchedulerPlanClaimResult>;
   recordJiraBlocker(jiraKey: string, status: JiraTaskStatus, actor: string, occurredAt?: Date, transitionedTo?: JiraTaskStatus | null): Promise<void>;
   configureLimit(input: SchedulerConfigureInput): Promise<SchedulerConfigEntry>;
   leaseEligible(options?: SchedulerLeaseOptions): Promise<SchedulerTask[]>;
@@ -208,6 +211,41 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
       return clone(task);
     },
 
+    async claimPlanFiles(key, leaseToken, update) {
+      if (!update.planRevision?.trim() || update.planRevision.length > 200) {
+        throw new Error('planRevision must be a nonempty string of at most 200 characters');
+      }
+      const task = read(key);
+      if ((task.status !== 'leased' && task.status !== 'running') || task.leaseToken !== leaseToken) {
+        throw new Error('Scheduled Task lease is stale or missing');
+      }
+      const limits = resolveSchedulerLimits([...config.values()]);
+      const result = checkPostPlanConflicts(key, update.plannedFiles, [...tasks.values()], limits);
+      if (!result.acquired) {
+        append(task, 'plan-conflict-waiting', {
+          planRevision: update.planRevision.trim(),
+          conflictingTasks: result.conflictingTasks,
+          conflictingModules: result.conflictingModules,
+        });
+        return result;
+      }
+      const rev = update.planRevision.trim();
+      const unchanged = task.planRevision === rev
+        && task.plannedFiles.length === result.plannedFiles.length
+        && task.plannedFiles.every((file, index) => file === result.plannedFiles[index]);
+      if (!unchanged) {
+        task.plannedFiles = result.plannedFiles;
+        task.modules = result.modules;
+        task.planRevision = rev;
+        append(task, 'plan-files-claimed', {
+          modules: result.modules,
+          plannedFiles: result.plannedFiles,
+          planRevision: rev,
+        });
+      }
+      return result;
+    },
+
     async recordJiraBlocker(jiraKey, status, actor, occurredAt = clock(), transitionedTo = null) {
       if (!/^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/.test(jiraKey)) throw new Error(`Invalid Jira blocker key ${jiraKey}`);
       if (!Number.isFinite(occurredAt.getTime())) throw new Error('Jira blocker occurrence time must be a valid date');
@@ -225,8 +263,8 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
     },
 
     async configureLimit(input) {
-      if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 1000) {
-        throw new Error('Scheduler concurrency limit must be an integer between 1 and 1000');
+      if (!Number.isInteger(input.limit) || input.limit < 0 || input.limit > 1000) {
+        throw new Error('Scheduler concurrency limit must be an integer between 0 and 1000');
       }
       if (!input.actor?.trim()) throw new Error('Scheduler configuration requires an actor');
       const key = input.key?.trim() ?? '';
@@ -566,6 +604,52 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
       });
     },
 
+    async claimPlanFiles(key, leaseToken, update) {
+      if (!update.planRevision?.trim() || update.planRevision.length > 200) {
+        throw new Error('planRevision must be a nonempty string of at most 200 characters');
+      }
+      const rev = update.planRevision.trim();
+      return transact(pool, async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext('task-scheduler'))");
+        const { rows: taskRows } = await client.query<SchedulerTaskRow>(`SELECT ${schedulerTaskColumns} FROM task_scheduler_tasks`);
+        const { rows: configRows } = await client.query<SchedulerConfigRow>(
+          'SELECT scope, scope_key AS key, concurrency_limit AS limit, updated_at AS "updatedAt", updated_by AS "updatedBy" FROM task_scheduler_config',
+        );
+        const allTasks = taskRows.map(rowToTask);
+        const current = allTasks.find((task) => task.jiraKey === key.jiraKey && task.run === key.run);
+        if (!current || (current.status !== 'leased' && current.status !== 'running') || current.leaseToken !== leaseToken) {
+          throw new Error('Scheduled Task lease is stale or missing');
+        }
+        const limits = resolveSchedulerLimits(configRows.map(rowToConfig));
+        const result = checkPostPlanConflicts(key, update.plannedFiles, allTasks, limits);
+        if (!result.acquired) {
+          await insertSchedulerEvent(client, key, 'plan-conflict-waiting', {
+            planRevision: rev,
+            conflictingTasks: result.conflictingTasks,
+            conflictingModules: result.conflictingModules,
+          });
+          return result;
+        }
+        const unchanged = current.planRevision === rev
+          && current.plannedFiles.length === result.plannedFiles.length
+          && current.plannedFiles.every((file, index) => file === result.plannedFiles[index]);
+        if (!unchanged) {
+          await client.query(
+            `UPDATE task_scheduler_tasks
+             SET planned_files = $3::jsonb, modules = $4::jsonb, plan_revision = $5
+             WHERE jira_key = $1 AND run = $2`,
+            [key.jiraKey, key.run, JSON.stringify(result.plannedFiles), JSON.stringify(result.modules), rev],
+          );
+          await insertSchedulerEvent(client, key, 'plan-files-claimed', {
+            modules: result.modules,
+            plannedFiles: result.plannedFiles,
+            planRevision: rev,
+          });
+        }
+        return result;
+      });
+    },
+
     async recordJiraBlocker(jiraKey, status, actor, occurredAt = new Date(), transitionedTo = null) {
       if (!/^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/.test(jiraKey)) throw new Error(`Invalid Jira blocker key ${jiraKey}`);
       if (!actor?.trim()) throw new Error('Recording a Jira blocker requires an actor');
@@ -590,8 +674,8 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
     },
 
     async configureLimit(input) {
-      if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 1000) {
-        throw new Error('Scheduler concurrency limit must be an integer between 1 and 1000');
+      if (!Number.isInteger(input.limit) || input.limit < 0 || input.limit > 1000) {
+        throw new Error('Scheduler concurrency limit must be an integer between 0 and 1000');
       }
       if (!input.actor?.trim()) throw new Error('Scheduler configuration requires an actor');
       const key = input.key?.trim() ?? '';
@@ -641,7 +725,30 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
         for (const task of tasks) {
           if (!(task.jiraKey in blockerStates) && task.status === 'completed') blockerStates[task.jiraKey] = 'done';
         }
-        const result = chooseEligibleTasks(tasks, blockerStates, resolveSchedulerLimits(configRows.map(rowToConfig)), options.batchSize, now);
+        const heldProjects = new Set<string>();
+        await client.query('SAVEPOINT scheduler_project_holds');
+        try {
+          const { rows: lifecycleRows } = await client.query<{ projectKey: string }>(
+            `SELECT project_key AS "projectKey"
+             FROM project_lifecycle
+             WHERE lifecycle_status <> 'ready'
+                OR NOT intake_enabled
+                OR COALESCE(readiness->>'canAcceptWork', 'false') <> 'true'`,
+          );
+          for (const row of lifecycleRows) heldProjects.add(row.projectKey);
+          await client.query('RELEASE SAVEPOINT scheduler_project_holds');
+        } catch {
+          await client.query('ROLLBACK TO SAVEPOINT scheduler_project_holds');
+          await client.query('RELEASE SAVEPOINT scheduler_project_holds');
+        }
+        const result = chooseEligibleTasks(
+          tasks,
+          blockerStates,
+          resolveSchedulerLimits(configRows.map(rowToConfig)),
+          options.batchSize,
+          now,
+          heldProjects,
+        );
         const leased: SchedulerTask[] = [];
         for (const candidate of result.eligible) {
           const leaseToken = randomUUID();

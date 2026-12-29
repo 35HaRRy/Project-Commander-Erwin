@@ -96,7 +96,7 @@ const { runSimulatedVerification, verifyNativeChange } = proxyActivities<ReturnT
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
-const { finishScheduledRun, startScheduledRun } = proxyActivities<ReturnType<typeof createActivities>>({
+const { claimScheduledPlanFiles, finishScheduledRun, startScheduledRun } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumInterval: '1 minute' },
 });
@@ -1872,9 +1872,13 @@ const { admitJiraRun, projectJiraIntake, releaseJiraRun } = proxyActivities<Retu
   retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes' },
 });
 
-export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseUrl?: string): Promise<void> {
+export interface JiraLeadInput extends RunKey {
+  schedulerCapacity?: { leaseToken: string; plannedFiles?: string[] };
+}
+
+export async function jiraLead(input: JiraLeadInput, supervisor?: string, evidenceBaseUrl?: string): Promise<void> {
   const { workflowId, runId, namespace } = workflowInfo();
-  const identity = { ...input, workflowId, executionId: runId };
+  const identity = { jiraKey: input.jiraKey, run: input.run, workflowId, executionId: runId };
   const registry = installDecisionHandler(identity);
   const recoveryController = installRecoveryAndEditHandlers(identity);
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
@@ -1887,8 +1891,12 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
   let deliveries = 0;
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
+  let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
   setHandler(defineSignal(jiraDeliverySignal), () => { deliveries++; });
   try {
+    if (input.schedulerCapacity) {
+      await startScheduledRun(identity, input.schedulerCapacity.leaseToken);
+    }
     for (;;) {
       const checkedThrough = deliveries;
       const pilot = await admitJiraRun(identity);
@@ -1954,7 +1962,28 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           if (execution.implementation) planning.implementation = execution.implementation;
           if (execution.independentReview) planning.independentReview = execution.independentReview;
           if (execution.status === 'rejected') {
+            schedulerOutcome = 'failed';
             return;
+          }
+          if (step === 'plan' && input.schedulerCapacity && planning.plan) {
+            const plannedFiles = [
+              ...new Set([
+                ...planning.plan.record.plan.intendedFiles,
+                ...planning.plan.record.plan.subtasks.flatMap((subtask) => subtask.files ?? []),
+              ]),
+            ];
+            if (plannedFiles.length > 0) {
+              for (;;) {
+                const claim = await claimScheduledPlanFiles(
+                  identity,
+                  input.schedulerCapacity.leaseToken,
+                  plannedFiles,
+                  planning.plan.record.planSha256,
+                );
+                if (claim.acquired) break;
+                await sleep('2 seconds');
+              }
+            }
           }
           const restarting = execution.status === 'restart-from-plan';
           if (restarting || (workflowUpgradeV2 && recoveryController.hasPendingReplan() && stepIdx < steps.indexOf('merge-and-deploy'))) {
@@ -2004,6 +2033,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
       }
     }
   } catch (error) {
+    schedulerOutcome = isCancellation(error) ? 'cancelled' : 'failed';
     if (isCancellation(error)) {
       await CancellationScope.nonCancellable(async () => {
         await cleanupCancelledRun(identity, currentStepNumber, currentStep, undefined, 'success');
@@ -2014,5 +2044,16 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
       });
     }
     throw error;
+  } finally {
+    if (input.schedulerCapacity) {
+      await CancellationScope.nonCancellable(async () => {
+        await finishScheduledRun(
+          identity,
+          input.schedulerCapacity!.leaseToken,
+          schedulerOutcome,
+          `Jira Lead workflow finished as ${schedulerOutcome}`,
+        );
+      });
+    }
   }
 }

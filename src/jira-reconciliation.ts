@@ -3,6 +3,7 @@ import type { Step } from './contracts';
 import { descriptionSha256, matchesDescriptionSha256 } from './description-hash';
 import { isRunNumber } from './jira-webhook';
 import type { CheckpointKind } from './run-recovery';
+import type { JiraPriority, JiraTaskStatus } from './task-scheduler';
 
 export const JIRA_RECONCILIATION_SCHEDULE_ID = 'pc-erwin-jira-reconciliation-15m';
 export const JIRA_RECONCILIATION_CRON = '*/15 * * * *';
@@ -67,10 +68,15 @@ export interface ReconciliationIssueSnapshot {
   jiraKey: string;
   projectKey: string;
   statusName: string;
+  schedulerStatus?: JiraTaskStatus | null;
   labels: string[];
   run: unknown;
   step: string | null;
   description: string | null;
+  priority?: JiraPriority;
+  readyAt?: string;
+  blockedBy?: string[];
+  blockerStatuses?: { jiraKey: string; status: JiraTaskStatus }[];
 }
 
 export interface IssueReconciliationInput {

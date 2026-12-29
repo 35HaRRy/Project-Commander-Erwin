@@ -1,0 +1,312 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+test('extractJiraIssueScheduling reads priority, readyAt, and verified blocker links from Jira issues', async () => {
+  const { extractJiraIssueScheduling } = await import('../dist/jira-scheduler-intake.js');
+  const parsed = extractJiraIssueScheduling({
+    key: 'ALPHA-10',
+    fields: {
+      project: { key: 'ALPHA' },
+      priority: { name: 'Critical' },
+      updated: '2026-12-20T09:30:00.000Z',
+      issuelinks: [
+        {
+          type: { name: 'Blocks', inward: 'is blocked by', outward: 'blocks' },
+          inwardIssue: {
+            key: 'DEP-1',
+            fields: { status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } },
+          },
+        },
+        {
+          type: { name: 'Blocks', inward: 'is blocked by', outward: 'blocks' },
+          inwardIssue: {
+            key: 'DEP-2',
+            fields: { status: { name: 'Done', statusCategory: { key: 'done' } } },
+          },
+        },
+        {
+          type: { name: 'Blocks', inward: 'is blocked by', outward: 'blocks' },
+          inwardIssue: {
+            key: 'DEP-3',
+            fields: { status: { name: 'Done' } },
+          },
+        },
+        {
+          type: { name: 'Blocks', inward: 'is blocked by', outward: 'blocks' },
+          outwardIssue: { key: 'DOWNSTREAM-1' },
+        },
+        {
+          type: { name: 'Relates', inward: 'relates to', outward: 'relates to' },
+          inwardIssue: { key: 'RELATED-1' },
+        },
+      ],
+    },
+  });
+
+  assert.equal(parsed.projectKey, 'ALPHA');
+  assert.equal(parsed.priority, 'highest');
+  assert.equal(parsed.readyAt, '2026-12-20T09:30:00.000Z');
+  assert.deepEqual(parsed.blockedBy, ['DEP-1', 'DEP-2', 'DEP-3']);
+  assert.deepEqual(parsed.blockerStatuses, [
+    { jiraKey: 'DEP-1', status: 'in-progress' },
+    { jiraKey: 'DEP-2', status: 'done' },
+    { jiraKey: 'DEP-3', status: 'waiting' },
+  ]);
+});
+
+test('webhook and reconciliation race deduplicates into one durable queue entry and dispatches jiraLead once', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { evaluateSchedulerTasks } = await import('../dist/task-scheduler-api.js');
+  const { createTaskSchedulerDispatcher } = await import('../dist/task-scheduler-dispatch.js');
+  const { enqueueJiraRun } = await import('../dist/jira-scheduler-intake.js');
+  const { createJiraReconciliationActivities } = await import('../dist/jira-reconciliation-activities.js');
+
+  const now = new Date('2026-12-20T10:00:00.000Z');
+  const store = inMemoryTaskSchedulerStore({ clock: () => now });
+  const started = [];
+  const temporal = {
+    workflow: {
+      async signalWithStart(name, options) {
+        started.push({ name, options });
+        return { signaledRunId: `exec-${started.length}`, async cancel() {} };
+      },
+      async start() {
+        throw new Error('jira dispatch must use signalWithStart on jiraLead');
+      },
+      getHandle() {
+        return {
+          async describe() {
+            const err = new Error('workflow not found');
+            err.name = 'WorkflowNotFoundError';
+            throw err;
+          },
+        };
+      },
+    },
+  };
+  const cancellationStore = {
+    async readCancellation() { return null; },
+    async unrecoveredKillSwitchForTask() { return false; },
+    async registerLeadDispatch() {},
+    async attachCancellationExecution() {},
+    async deleteLeadDispatch() {},
+  };
+  const dispatcher = createTaskSchedulerDispatcher({ temporal, cancellationStore });
+
+  const reconciliationStore = {
+    async listManagedProjects() {
+      return [{
+        projectKey: 'ALPHA',
+        baseUrl: 'https://jira.example.test',
+        ready: true,
+      }];
+    },
+    async startRun() { return 'rec-1'; },
+    async finishRun() {},
+    async recordAction() {},
+    async readRunDbState() {
+      return {
+        admittedExecutionId: null,
+        cancelledInDb: false,
+        killSwitchActive: false,
+        currentStep: null,
+        openRecoveryCheckpointKind: null,
+        awaitingHuman: false,
+        closedMerged: false,
+        intakeOnly: false,
+        lastKnownDescriptionSha256: null,
+      };
+    },
+    async recordCancellation() {},
+    async recordDescriptionEditSignaled() {},
+    async registerLeadDispatch() {},
+    async reserveComment() { return true; },
+    async releaseComment() {},
+    async previewRepair() { return null; },
+    async settleRepair() {},
+    async recordCorrection() {},
+  };
+  const send = async () => new Response(JSON.stringify({
+    isLast: true,
+    issues: [{
+      key: 'ALPHA-1',
+      fields: {
+        project: { key: 'ALPHA' },
+        status: { name: 'Ready', statusCategory: { key: 'new' } },
+        labels: ['agent-ready'],
+        priority: { name: 'High' },
+        updated: '2026-12-20T09:50:00.000Z',
+        issuelinks: [],
+        customfield_10042: 1,
+        customfield_10043: null,
+        description: 'Implement feature',
+      },
+    }],
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  const reconciler = createJiraReconciliationActivities({
+    config: {
+      runField: 'customfield_10042',
+      stepField: 'customfield_10043',
+      temporalUi: 'http://temporal-ui.example.test',
+      authorization: 'Basic dGVzdDp0ZXN0',
+    },
+    store: reconciliationStore,
+    temporal,
+    send,
+    schedulerStore: store,
+  });
+
+  // Race webhook enqueue and reconciliation sweep concurrently for the exact same Run.
+  const [webhookResult, reconcileResult] = await Promise.all([
+    enqueueJiraRun(store, {
+      jiraKey: 'ALPHA-1',
+      run: 1,
+      projectKey: 'ALPHA',
+      priority: 'high',
+      readyAt: '2026-12-20T09:50:00.000Z',
+      blockedBy: [],
+    }),
+    reconciler.reconcileJiraWithTemporal({ trigger: 'test-race' }),
+  ]);
+
+  assert.equal(reconcileResult.summary.intakeStarted, 1);
+  assert.equal(started.length, 0, 'reconciliation must enqueue rather than directly start jiraLead');
+  assert.equal(webhookResult.task.status, 'queued');
+
+  const firstPass = await evaluateSchedulerTasks(store, dispatcher, { now });
+  assert.equal(firstPass.started.length, 1);
+  assert.equal(started.length, 1);
+  assert.equal(started[0].name, 'jiraLead');
+  assert.equal(started[0].options.workflowId, 'jira-lead/ALPHA-1/1');
+  assert.equal(started[0].options.args[0].jiraKey, 'ALPHA-1');
+  assert.equal(started[0].options.args[0].run, 1);
+  assert.ok(started[0].options.args[0].schedulerCapacity.leaseToken);
+  assert.equal(started[0].options.memo.schedulerLeaseToken, started[0].options.args[0].schedulerCapacity.leaseToken);
+
+  // Second webhook & reconciliation pass must not duplicate dispatch.
+  const dup = await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-1',
+    run: 1,
+    projectKey: 'ALPHA',
+    priority: 'high',
+    readyAt: '2026-12-20T09:50:00.000Z',
+    blockedBy: [],
+  });
+  assert.equal(dup.created, false);
+  const secondPass = await evaluateSchedulerTasks(store, dispatcher, { now });
+  assert.equal(secondPass.started.length, 0);
+  assert.equal(started.length, 1);
+});
+
+test('enforces priority then age, competing projects, scoped holds, and verified Done blockers for Jira tasks', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { enqueueJiraRun } = await import('../dist/jira-scheduler-intake.js');
+
+  let tick = 0;
+  const store = inMemoryTaskSchedulerStore({
+    clock: () => new Date(Date.parse('2026-12-20T10:00:00.000Z') + (++tick) * 1000),
+  });
+  await store.configureLimit({ scope: 'global', limit: 2, actor: 'ops' });
+  await store.configureLimit({ scope: 'project', limit: 1, actor: 'ops' });
+
+  // Enqueue newer task BEFORE older task (e.g. Jira ORDER BY updated DESC) to prove readyAt age wins.
+  await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-2', run: 1, projectKey: 'ALPHA', priority: 'high', readyAt: '2026-12-20T09:55:00.000Z',
+  });
+  await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-1', run: 1, projectKey: 'ALPHA', priority: 'high', readyAt: '2026-12-20T09:40:00.000Z',
+  });
+  await enqueueJiraRun(store, {
+    jiraKey: 'BETA-1', run: 1, projectKey: 'BETA', priority: 'medium', readyAt: '2026-12-20T09:30:00.000Z',
+  });
+  await enqueueJiraRun(store, {
+    jiraKey: 'GAMMA-1', run: 1, projectKey: 'GAMMA', priority: 'highest', readyAt: '2026-12-20T09:30:00.000Z',
+    blockedBy: ['DEP-1'],
+    blockerStatuses: [{ jiraKey: 'DEP-1', status: 'waiting' }],
+  });
+
+  // Scoped hold on ALPHA (limit 0) keeps ALPHA held while BETA progresses and GAMMA waits on unverified blocker.
+  await store.configureLimit({ scope: 'project', key: 'ALPHA', limit: 0, actor: 'ops' });
+  const pass1 = await store.leaseEligible({ now: new Date('2026-12-20T10:05:00.000Z') });
+  assert.deepEqual(pass1.map((t) => t.jiraKey), ['BETA-1']);
+  assert.equal(await store.markStarted(pass1[0], pass1[0].leaseToken, 'exec-beta-1', new Date('2026-12-20T10:05:01.000Z')), true);
+
+  // Release ALPHA hold; older ALPHA-1 must beat newer ALPHA-2 despite being enqueued second.
+  await store.configureLimit({ scope: 'project', key: 'ALPHA', limit: 1, actor: 'ops' });
+  const pass2 = await store.leaseEligible({ now: new Date('2026-12-20T10:06:00.000Z') });
+  assert.deepEqual(pass2.map((t) => t.jiraKey), ['ALPHA-1']);
+  assert.equal(await store.markStarted(pass2[0], pass2[0].leaseToken, 'exec-alpha-1', new Date('2026-12-20T10:06:01.000Z')), true);
+
+  // Finish BETA-1; GAMMA-1 still blocked until DEP-1 is verified done.
+  await store.finishLease(pass1[0], pass1[0].leaseToken, 'completed');
+  await store.recordJiraBlocker('DEP-1', 'cancelled', 'jira-webhook', new Date('2026-12-20T10:06:30.000Z'));
+  const stillBlocked = await store.leaseEligible({ now: new Date('2026-12-20T10:07:00.000Z') });
+  assert.deepEqual(stillBlocked.map((t) => t.jiraKey), []);
+
+  // Verified Done unblocks GAMMA-1 (highest priority).
+  await store.recordJiraBlocker('DEP-1', 'done', 'jira-webhook', new Date('2026-12-20T10:07:30.000Z'));
+  const pass3 = await store.leaseEligible({ now: new Date('2026-12-20T10:08:00.000Z') });
+  assert.deepEqual(pass3.map((t) => t.jiraKey), ['GAMMA-1']);
+});
+
+test('post-plan file/module exclusion serializes overlapping writes while unrelated work progresses', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { enqueueJiraRun } = await import('../dist/jira-scheduler-intake.js');
+
+  const now = new Date('2026-12-20T10:00:00.000Z');
+  const store = inMemoryTaskSchedulerStore({ clock: () => now });
+  await store.configureLimit({ scope: 'global', limit: 3, actor: 'ops' });
+  await store.configureLimit({ scope: 'project', limit: 1, actor: 'ops' });
+
+  await enqueueJiraRun(store, { jiraKey: 'ALPHA-1', run: 1, projectKey: 'ALPHA', priority: 'high', readyAt: '2026-12-20T09:50:00.000Z' });
+  await enqueueJiraRun(store, { jiraKey: 'BETA-1', run: 1, projectKey: 'BETA', priority: 'high', readyAt: '2026-12-20T09:51:00.000Z' });
+  await enqueueJiraRun(store, { jiraKey: 'GAMMA-1', run: 1, projectKey: 'GAMMA', priority: 'high', readyAt: '2026-12-20T09:52:00.000Z' });
+
+  const leased = await store.leaseEligible({ now });
+  assert.deepEqual(leased.map((t) => t.jiraKey), ['ALPHA-1', 'BETA-1', 'GAMMA-1']);
+  for (const task of leased) {
+    assert.equal(await store.markStarted(task, task.leaseToken, `exec-${task.jiraKey}`), true);
+  }
+
+  const [alpha, beta, gamma] = leased;
+  // ALPHA-1 plans writes to src/payments/ledger.ts and claims the module.
+  const alphaClaim = await store.claimPlanFiles(alpha, alpha.leaseToken, {
+    plannedFiles: ['src/payments/ledger.ts'],
+    planRevision: 'sha-alpha',
+  });
+  assert.equal(alphaClaim.acquired, true);
+  assert.deepEqual(alphaClaim.modules, ['src/payments']);
+
+  // BETA-1 plans overlapping writes in src/payments/v2/refund.ts -> serialized (must wait).
+  const betaConflict = await store.claimPlanFiles(beta, beta.leaseToken, {
+    plannedFiles: ['src/payments/v2/refund.ts'],
+    planRevision: 'sha-beta',
+  });
+  assert.equal(betaConflict.acquired, false);
+  assert.deepEqual(betaConflict.conflictingTasks, ['ALPHA-1/1']);
+  assert.deepEqual(betaConflict.conflictingModules, ['src/payments']);
+
+  // GAMMA-1 plans unrelated writes in src/reporting/summary.ts -> progresses immediately!
+  const gammaClaim = await store.claimPlanFiles(gamma, gamma.leaseToken, {
+    plannedFiles: ['src/reporting/summary.ts'],
+    planRevision: 'sha-gamma',
+  });
+  assert.equal(gammaClaim.acquired, true);
+  assert.deepEqual(gammaClaim.modules, ['src/reporting']);
+
+  // Re-claiming identically for ALPHA-1 is idempotent (activity retry safe).
+  const alphaRetry = await store.claimPlanFiles(alpha, alpha.leaseToken, {
+    plannedFiles: ['src/payments/ledger.ts'],
+    planRevision: 'sha-alpha',
+  });
+  assert.equal(alphaRetry.acquired, true);
+
+  // Once ALPHA-1 finishes and releases capacity, BETA-1 acquires its post-plan claim.
+  await store.finishLease(alpha, alpha.leaseToken, 'completed');
+  const betaAcquired = await store.claimPlanFiles(beta, beta.leaseToken, {
+    plannedFiles: ['src/payments/v2/refund.ts'],
+    planRevision: 'sha-beta',
+  });
+  assert.equal(betaAcquired.acquired, true);
+  assert.deepEqual(betaAcquired.modules, ['src/payments/v2']);
+});

@@ -204,6 +204,19 @@ export function modulesOverlap(left: string, right: string): boolean {
   return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
 }
 
+export interface SchedulerPlanClaimResult {
+  acquired: boolean;
+  plannedFiles: string[];
+  modules: string[];
+  conflictingTasks: string[];
+  conflictingModules: string[];
+}
+
+export function isJiraDispatchPayload(payload: Record<string, unknown>): boolean {
+  const dispatch = payload.dispatch;
+  return objectRecord(dispatch) && dispatch.type === 'jira';
+}
+
 export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSchedulerEnqueueInput {
   assertRunKey(input);
   assertProjectKey(input.projectKey);
@@ -219,8 +232,11 @@ export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSch
     throw new Error('planRevision must be a nonempty string of at most 200 characters');
   }
   const payload = input.payload ? structuredClone(input.payload) : {};
-  const plannedFiles = normalizePlannerFiles(input.plannedFiles ?? payloadPlannerFiles(payload));
-  if (!planFilesCoverPayload(plannedFiles, payload)) {
+  const rawFiles = input.plannedFiles ?? payloadPlannerFiles(payload);
+  const plannedFiles = isJiraDispatchPayload(payload) && rawFiles.length === 0
+    ? []
+    : normalizePlannerFiles(rawFiles);
+  if (plannedFiles.length > 0 && !planFilesCoverPayload(plannedFiles, payload)) {
     throw new Error('plannedFiles must cover the dispatch plan fixture files');
   }
   return {
@@ -238,8 +254,8 @@ export function validateEnqueueInput(input: SchedulerEnqueueInput): ValidatedSch
 
 export function compareQueuedTasks(left: SchedulerTask, right: SchedulerTask): number {
   return left.priorityRank - right.priorityRank
-    || Date.parse(left.enqueuedAt) - Date.parse(right.enqueuedAt)
     || Date.parse(left.readyAt) - Date.parse(right.readyAt)
+    || Date.parse(left.enqueuedAt) - Date.parse(right.enqueuedAt)
     || left.jiraKey.localeCompare(right.jiraKey)
     || left.run - right.run;
 }
@@ -288,12 +304,64 @@ function configuredModuleLimit(module: string, limits: SchedulerLimits): number 
   return limit;
 }
 
+export function checkPostPlanConflicts(
+  self: RunKey,
+  rawPlannedFiles: string[],
+  activeTasks: SchedulerTask[],
+  limits: SchedulerLimits,
+): SchedulerPlanClaimResult {
+  const plannedFiles = normalizePlannerFiles(rawPlannedFiles);
+  const modules = modulesForPlannerFiles(plannedFiles);
+  const fileSet = new Set(plannedFiles);
+  const others = activeTasks.filter(
+    (candidate) => (candidate.status === 'leased' || candidate.status === 'running')
+      && !(candidate.jiraKey === self.jiraKey && candidate.run === self.run),
+  );
+  const conflictingTaskIds = new Set<string>();
+  const conflictingModuleSet = new Set<string>();
+
+  for (const other of others) {
+    if (other.plannedFiles.some((file) => fileSet.has(file))) {
+      conflictingTaskIds.add(`${other.jiraKey}/${other.run}`);
+    }
+  }
+
+  const candidateSelf = { modules } as SchedulerTask;
+  const occupied = [candidateSelf, ...others];
+  const constrainedModules = new Set<string>();
+  for (const item of occupied) {
+    for (const mod of item.modules) {
+      if (modules.some((m) => modulesOverlap(mod, m))) constrainedModules.add(mod);
+    }
+  }
+  for (const mod of constrainedModules) {
+    const users = occupied.filter((item) => item.modules.some((m) => modulesOverlap(m, mod)));
+    if (users.length > configuredModuleLimit(mod, limits)) {
+      conflictingModuleSet.add(mod);
+      for (const user of users) {
+        if (user !== candidateSelf) conflictingTaskIds.add(`${user.jiraKey}/${user.run}`);
+      }
+    }
+  }
+
+  const conflictingTasks = [...conflictingTaskIds].sort();
+  const conflictingModules = collapseModules([...conflictingModuleSet]);
+  return {
+    acquired: conflictingTasks.length === 0 && conflictingModules.length === 0,
+    plannedFiles,
+    modules,
+    conflictingTasks,
+    conflictingModules,
+  };
+}
+
 export function chooseEligibleTasks(
   tasks: SchedulerTask[],
   blockerStates: Record<string, JiraTaskStatus>,
   limits: SchedulerLimits,
   batchSize = Number.POSITIVE_INFINITY,
   now = new Date(),
+  heldProjects?: ReadonlySet<string>,
 ): SchedulerEligibilityResult {
   const active = tasks.filter(({ status }) => status === 'leased' || status === 'running');
   const queued = tasks.filter(({ status }) => status === 'queued').sort(compareQueuedTasks);
@@ -308,6 +376,7 @@ export function chooseEligibleTasks(
     }
     const reasons: string[] = [];
     if (Date.parse(task.readyAt) > now.getTime()) reasons.push('not-ready');
+    if (heldProjects?.has(task.projectKey)) reasons.push('project-hold');
     const blockers = task.blockedBy.filter((key) => blockerStates[key] !== 'done');
     if (blockers.length) reasons.push(`jira-blockers:${blockers.join(',')}`);
     const globalUsed = effectiveActive.length;

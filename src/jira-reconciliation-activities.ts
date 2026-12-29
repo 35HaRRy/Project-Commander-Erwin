@@ -21,6 +21,9 @@ import type {
   RunDbReconciliationState,
 } from './jira-reconciliation-store';
 import { jiraEditSignalName } from './run-recovery';
+import { enqueueJiraRun, extractJiraIssueScheduling } from './jira-scheduler-intake';
+import { jiraSchedulerStatus } from './jira-webhook';
+import type { TaskSchedulerStore } from './task-scheduler-store';
 
 export interface JiraReconciliationConfig {
   runField: string;
@@ -152,6 +155,7 @@ export function createJiraReconciliationActivities(deps: {
   >;
   temporal: Pick<Client, 'workflow'>;
   send?: typeof fetch;
+  schedulerStore?: TaskSchedulerStore;
 }) {
   const send = deps.send ?? fetch;
 
@@ -200,7 +204,7 @@ export function createJiraReconciliationActivities(deps: {
     config: JiraReconciliationConfig,
   ): Promise<ReconciliationIssueSnapshot[]> {
     const request = jiraRequest(project, config);
-    const fields = ['project', 'status', 'labels', 'description', config.runField, config.stepField].join(',');
+    const fields = ['project', 'status', 'labels', 'description', 'priority', 'issuelinks', 'created', 'updated', config.runField, config.stepField].join(',');
     const issues: ReconciliationIssueSnapshot[] = [];
     let nextPageToken: string | undefined;
 
@@ -219,14 +223,20 @@ export function createJiraReconciliationActivities(deps: {
           ? rawFields.labels.filter((item): item is string => typeof item === 'string')
           : [];
         const stepValue = rawFields[config.stepField];
+        const scheduling = extractJiraIssueScheduling(raw);
         issues.push({
           jiraKey: raw.key,
           projectKey: rawFields.project?.key ?? project.projectKey,
           statusName: rawFields.status?.name ?? '',
+          schedulerStatus: jiraSchedulerStatus(rawFields.status),
           labels,
           run: rawFields[config.runField],
           step: typeof stepValue === 'string' && stepValue.trim() ? stepValue.trim() : null,
           description: extractDescriptionText(rawFields.description),
+          priority: scheduling.priority,
+          readyAt: scheduling.readyAt,
+          blockedBy: scheduling.blockedBy,
+          blockerStatuses: scheduling.blockerStatuses,
         });
       }
       if (page.isLast !== false || !page.nextPageToken) break;
@@ -398,6 +408,9 @@ export function createJiraReconciliationActivities(deps: {
           summary.issuesChecked += issues.length;
 
           for (const issue of issues) {
+            if (deps.schedulerStore && issue.schedulerStatus) {
+              await deps.schedulerStore.recordJiraBlocker(issue.jiraKey, issue.schedulerStatus, 'jira-reconciliation');
+            }
             const runNumber = typeof issue.run === 'number' && Number.isInteger(issue.run) && issue.run >= 1
               ? issue.run
               : null;
@@ -459,28 +472,49 @@ export function createJiraReconciliationActivities(deps: {
 
             if (planned.action === 'intake-started') {
               const workflowId = `jira-lead/${planned.jiraKey}/${planned.run}`;
-              await deps.store.registerLeadDispatch({ jiraKey: planned.jiraKey, run: planned.run, workflowId });
-              try {
-                await deps.temporal.workflow.signalWithStart('jiraLead', {
-                  args: config.supervisor || config.evidenceBaseUrl
-                    ? [{ jiraKey: planned.jiraKey, run: planned.run }, config.supervisor, config.evidenceBaseUrl]
-                    : [{ jiraKey: planned.jiraKey, run: planned.run }],
-                  taskQueue,
-                  workflowId,
-                  workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
-                  signal: jiraDeliverySignal,
+              if (deps.schedulerStore) {
+                const { task, created } = await enqueueJiraRun(deps.schedulerStore, {
+                  jiraKey: planned.jiraKey,
+                  run: planned.run,
+                  projectKey: issue.projectKey,
+                  priority: issue.priority,
+                  readyAt: issue.readyAt,
+                  blockedBy: issue.blockedBy,
+                  blockerStatuses: issue.blockerStatuses,
+                  actor: 'jira-reconciliation',
                 });
-              } catch (error) {
-                if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+                summary.intakeStarted += 1;
+                await deps.store.recordAction(reconciliationId, {
+                  projectKey: project.projectKey,
+                  jiraKey: planned.jiraKey,
+                  run: planned.run,
+                  action: 'intake-started',
+                  detail: { workflowId, queued: true, created, schedulerStatus: task.status },
+                });
+              } else {
+                await deps.store.registerLeadDispatch({ jiraKey: planned.jiraKey, run: planned.run, workflowId });
+                try {
+                  await deps.temporal.workflow.signalWithStart('jiraLead', {
+                    args: config.supervisor || config.evidenceBaseUrl
+                      ? [{ jiraKey: planned.jiraKey, run: planned.run }, config.supervisor, config.evidenceBaseUrl]
+                      : [{ jiraKey: planned.jiraKey, run: planned.run }],
+                    taskQueue,
+                    workflowId,
+                    workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
+                    signal: jiraDeliverySignal,
+                  });
+                } catch (error) {
+                  if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+                }
+                summary.intakeStarted += 1;
+                await deps.store.recordAction(reconciliationId, {
+                  projectKey: project.projectKey,
+                  jiraKey: planned.jiraKey,
+                  run: planned.run,
+                  action: 'intake-started',
+                  detail: { workflowId },
+                });
               }
-              summary.intakeStarted += 1;
-              await deps.store.recordAction(reconciliationId, {
-                projectKey: project.projectKey,
-                jiraKey: planned.jiraKey,
-                run: planned.run,
-                action: 'intake-started',
-                detail: { workflowId },
-              });
             } else if (planned.action === 'historical-done-discrepancy') {
               const repair = await deps.store.previewRepair({
                 projectKey: project.projectKey,

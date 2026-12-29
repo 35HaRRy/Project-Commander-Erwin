@@ -30,7 +30,7 @@ const schedulerPayloadSchema = {
       required: ['type', 'input'],
       additionalProperties: false,
       properties: {
-        type: { type: 'string', enum: ['simulated'] },
+        type: { type: 'string', enum: ['simulated', 'jira'] },
         input: {
           type: 'object',
           required: ['jiraKey', 'run'],
@@ -52,7 +52,7 @@ const enqueueSchema = {
     priority: { type: 'string', enum: [...jiraPriorities, ...jiraPriorities.map((priority) => priority.toUpperCase())] },
     readyAt: { type: 'string', minLength: 1, maxLength: 100 },
     blockedBy: { type: 'array', maxItems: 100, uniqueItems: true, items: jiraKeySchema },
-    plannedFiles: { type: 'array', minItems: 1, maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
+    plannedFiles: { type: 'array', minItems: 0, maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
     planRevision: { type: 'string', minLength: 1, maxLength: 200 },
     payload: schedulerPayloadSchema,
   },
@@ -61,6 +61,7 @@ const enqueueSchema = {
 export interface SchedulerEvaluationOptions {
   batchSize?: number;
   leaseMs?: number;
+  now?: Date;
 }
 
 export interface SchedulerEvaluationResult {
@@ -147,7 +148,7 @@ export async function registerTaskScheduler(
         properties: {
           scope: { type: 'string', enum: ['global', 'project', 'module'] },
           key: { type: 'string', minLength: 1, maxLength: 200 },
-          limit: { type: 'integer', minimum: 1, maximum: 1000 },
+          limit: { type: 'integer', minimum: 0, maximum: 1000 },
           actor: actorSchema,
         },
       },

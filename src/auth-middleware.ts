@@ -112,12 +112,14 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
 
   if (pathname.startsWith('/api/emergency-controls/')) {
     const body = asRecord(request.body);
-    const isProjectScope = body?.scope === 'project' && projectKey !== null;
+    const rawBodyProject = typeof body?.projectKey === 'string' ? body.projectKey.trim().toUpperCase() : '';
+    const bodyProjectKey = /^[A-Z][A-Z0-9_]+$/.test(rawBodyProject) ? rawBodyProject : null;
+    const isProjectScope = body?.scope === 'project' && bodyProjectKey !== null;
     return {
       role: 'admin',
       scope: 'control:kill-switch',
       globalOnly: !isProjectScope,
-      ...(isProjectScope ? { projectKey } : {}),
+      ...(isProjectScope ? { projectKey: bodyProjectKey } : {}),
       requireFreshAuth: true,
     };
   }

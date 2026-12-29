@@ -30,7 +30,7 @@ function legacyPilotReader(env: NodeJS.ProcessEnv): () => Promise<unknown> {
   };
 }
 
-function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv, readLegacyPilot: () => Promise<unknown>) {
+function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv, readLegacyPilot: () => Promise<unknown>): Partial<ReturnType<typeof createJiraActivities>> {
   if (!env.JIRA_PILOT_RECORD && !env.JIRA_STEP_FIELD) return {};
   const { JIRA_RUN_FIELD, JIRA_STEP_FIELD, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, TEMPORAL_UI_URL } = env;
   if (!JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD) || !JIRA_STEP_FIELD
@@ -222,6 +222,11 @@ async function main() {
     const implementation = implementationConfig(process.env);
     const readLegacyPilot = legacyPilotReader(process.env);
     const readProjectRouting = createProjectRoutingReader(pool, readLegacyPilot);
+    const jira = jiraActivities(pool, process.env, readLegacyPilot);
+    const recheck = jira.recheckTaskDescription;
+    if (recheck) {
+      implementation.descriptionChanged = async (run, description) => (await recheck(run, description)).status === 'changed';
+    }
     const postMerge = {
       ...postMergeActivityConfig(process.env, implementation, { readPilot: readProjectRouting }),
       fencePool: postMergeFencePool,
@@ -238,7 +243,7 @@ async function main() {
       ...(workerDeploymentOptions ? { workerDeploymentOptions } : {}),
       activities: {
         ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMerge, deployment),
-        ...jiraActivities(pool, process.env, readLegacyPilot), recordHumanDecision,
+        ...jira, recordHumanDecision,
         ...slackActivities(process.env),
       },
     });

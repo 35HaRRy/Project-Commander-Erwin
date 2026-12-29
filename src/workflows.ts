@@ -3,7 +3,7 @@ import {
   proxyActivities, setHandler, workflowInfo,
 } from '@temporalio/workflow';
 import type { createActivities, ProducedTaskPlan } from './activities';
-import { jiraDeliverySignal, steps, type RunIdentity, type RunKey, type Simulation, type Step } from './contracts';
+import { jiraDeliverySignal, steps, type RunIdentity, type RunKey, type SimulatedTaskInput, type Simulation, type Step } from './contracts';
 import type { decisionStore } from './decision-store';
 import {
   createDecisionGate, decisionUpdateName, waitForDecision, type DecisionNotification, type DecisionOutcome,
@@ -1286,7 +1286,10 @@ async function runBudgetedStep(
           initialConflictRound: conflictRound,
           mergeApprovedRevision: async ({ revision, conflictRound }): Promise<MergeQueueMergeResult> => {
             await assertCurrent();
-            const result = await mergeNativeApprovedPr(identity, index, revision, conflictRound);
+            const result = planning.descriptionRecheck
+              ? await mergeNativeApprovedPr(identity, index, revision, conflictRound, input.task?.description)
+              : await mergeNativeApprovedPr(identity, index, revision, conflictRound);
+            if (result.status === 'stale') await assertCurrent();
             if (result.status === 'merged') {
               return {
                 status: 'merged',

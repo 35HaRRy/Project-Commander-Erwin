@@ -41,6 +41,7 @@ export interface SimulatedTaskInput {
   affectedPaths?: string[];
   estimatedFileCount?: number;
   project?: {
+    repository?: string;
     confidential?: boolean;
     permittedProviders?: string[];
     standardsOverrides?: PlanningStandardOverrides;

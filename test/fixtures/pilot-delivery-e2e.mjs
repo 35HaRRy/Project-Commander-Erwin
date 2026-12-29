@@ -11,6 +11,7 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import { Pool } from 'pg';
 import { taskQueue } from './dist/contracts.js';
 import { createActivities } from './dist/activities.js';
+import { createProjectDeliveryResolver } from './dist/project-delivery.js';
 import { decisionStore } from './dist/decision-store.js';
 import { createJiraActivities } from './dist/jira-activities.js';
 import { jiraRunStore } from './dist/jira-runs.js';
@@ -830,6 +831,20 @@ const nativeConnection = await NativeConnection.connect({ address });
 const connection = await Connection.connect({ address });
 const temporal = new Client({ connection });
 
+const pilotServiceToken = 'pilot-e2e-token';
+const _rawFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+  if (url.startsWith(apiBaseUrl)) {
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    if (!headers.has('authorization') && !headers.has('cookie')) {
+      headers.set('authorization', `Bearer ${pilotServiceToken}`);
+    }
+    return _rawFetch(input, { ...init, headers });
+  }
+  return _rawFetch(input, init);
+};
+
 const apiProc = spawn(process.execPath, ['dist/api.js'], {
   env: {
     ...process.env,
@@ -844,6 +859,21 @@ const apiProc = spawn(process.execPath, ['dist/api.js'], {
     SLACK_SIGNING_SECRET: slackSigningSecret,
     SLACK_TEAM_ID: slackTeamId,
     SLACK_SUPERVISOR_ID: slackSupervisorId,
+    ERWIN_SERVICE_TOKENS: JSON.stringify([{
+      id: 'pilot-e2e',
+      name: 'pilot-e2e',
+      token: pilotServiceToken,
+      role: 'owner',
+      scopes: ['api:read', 'api:write', 'control:kill-switch', 'auth:admin'],
+      projectKeys: null,
+    }]),
+    ERWIN_PREAUTHORIZED_USERS: JSON.stringify([{
+      email: 'pilot-supervisor@example.test',
+      displayName: 'Pilot Supervisor',
+      globalRole: 'owner',
+      slackTeamId,
+      slackUserId: slackSupervisorId,
+    }]),
     PC_ERWIN_PUBLIC_API_URL: apiBaseUrl,
     DASHBOARD_DIST_DIR: '/app/dashboard/dist',
   },
@@ -948,6 +978,38 @@ try {
     pushRemote: 'origin',
   };
 
+  const pilotCredentialNamespace = `ns-${projectKey.toLowerCase()}`;
+  const pilotProjectDelivery = createProjectDeliveryResolver({
+    readRecords: async () => [{
+      projectKey,
+      repository: githubConfig.repository,
+      status: 'ready',
+      intakeEnabled: true,
+      workspaceRoot,
+      credentialNamespace: pilotCredentialNamespace,
+      onboardingPr: null,
+      readiness: { canAcceptWork: true },
+      offboarding: null,
+      settings: {
+        repository: githubConfig.repository,
+        jira: { baseUrl: jiraBaseUrl, projectKey },
+        confidential: false,
+        permittedProviders: ['anthropic', 'openai'],
+        budget: { monthlyUsd: 100, perTaskUsd: 10 },
+        deploy: { enabled: false, target: null },
+        operations: {
+          workspaceRoot,
+          credentialNamespace: pilotCredentialNamespace,
+          repositoryPath: workRepo,
+          baseBranch: 'main',
+          apiUrl: githubApiUrl,
+          pushRemote: 'origin',
+        },
+      },
+    }],
+    projectTokens: { [pilotCredentialNamespace]: githubConfig.token },
+  });
+
   const jiraActivities = createJiraActivities(
     {
       runField,
@@ -975,6 +1037,7 @@ try {
         workspaceRoot,
         ref: 'main',
         github: githubConfig,
+        projectDelivery: pilotProjectDelivery,
         evidenceBaseUrl: apiBaseUrl,
         reviewerCommand: codexAcpPath,
         reviewerArgs: [],
@@ -1011,6 +1074,7 @@ try {
       {},
       {
         github: githubConfig,
+        projectDelivery: pilotProjectDelivery,
         evidenceBaseUrl: apiBaseUrl,
         jira: {
           baseUrl: jiraBaseUrl,

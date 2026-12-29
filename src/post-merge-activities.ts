@@ -4,6 +4,7 @@ import { Pool, type PoolClient } from 'pg';
 import type { RunIdentity, RunKey, SimulatedTaskInput } from './contracts';
 import { readTimeline as readStoredTimeline, recordOutcome, recordStart } from './events';
 import type { ImplementationGitHubConfig } from './implementation';
+import { assertPullRequestRepositoryMatch, type ProjectDeliveryResolver } from './project-delivery';
 import { pgVerificationStore, type VerificationStore } from './verification-store';
 import { pgIndependentReviewStore, type IndependentReviewStore } from './independent-review-store';
 import { pgPrApprovalStore, type PrApprovalStore } from './pr-approval-store';
@@ -40,6 +41,7 @@ import {
 
 export interface PostMergeActivityConfig {
   github?: ImplementationGitHubConfig;
+  projectDelivery?: ProjectDeliveryResolver;
   jira?: Omit<JiraPostMergeConfig, 'baseUrl'> & { baseUrl?: string };
   evidenceBaseUrl?: string;
   readPilot?: (run?: RunIdentity) => Promise<unknown>;
@@ -312,6 +314,7 @@ export function createPostMergeActivities(
     confirmation: Awaited<ReturnType<PostMergeGitHubProvider['confirmMerge']>>,
     target: { number: number },
     storedMergeCommitSha: string | null,
+    repository: string,
   ): ConfirmedMergeEvent {
     if (!confirmation.merged || !confirmation.mergedAt) {
       throw new Error(`GitHub has not confirmed the merge of PR #${target.number}; retrying post-merge reconciliation`);
@@ -319,8 +322,8 @@ export function createPostMergeActivities(
     const mergeCommitSha = confirmation.mergeCommitSha ?? storedMergeCommitSha;
     const mergeSha = confirmation.headSha;
     return {
-      eventId: `github:${config.github?.repository ?? 'fixture/repository'}:${target.number}:${mergeSha}`,
-      repository: config.github?.repository ?? 'fixture/repository',
+      eventId: `github:${repository}:${target.number}:${mergeSha}`,
+      repository,
       pullRequest: {
         number: target.number,
         url: confirmation.url,
@@ -375,7 +378,7 @@ export function createPostMergeActivities(
     throw new Error('The post-merge deployment did not reach a terminal result before the activity deadline; retrying continues reconciliation');
   }
 
-  async function confirmedMergeRecord(run: RunKey): Promise<{ target: { number: number }; mergedRevision: string; mergeCommitSha: string | null } | null> {
+  async function confirmedMergeRecord(run: RunKey): Promise<{ target: { number: number; url?: string }; mergedRevision: string; mergeCommitSha: string | null } | null> {
     const queued = await mergeQueueStore.read(run);
     if (queued?.status === 'merged' && queued.mergedRevision) return { ...queued, mergedRevision: queued.mergedRevision };
     const serialized = await serializedMergeStore?.read(run);
@@ -385,13 +388,32 @@ export function createPostMergeActivities(
 
   async function complete(run: RunIdentity, index: number, task?: SimulatedTaskInput, spendProjection?: PostMergeSpendProjection): Promise<CompletePostMergeResult> {
     try {
-      if (!provider) return { status: 'unavailable', detail: 'GitHub post-merge evidence is not configured' };
       const mergeRecord = await confirmedMergeRecord(run);
       if (!mergeRecord) {
         return { status: 'unavailable', detail: 'No confirmed merged revision exists in the durable merge evidence' };
       }
+      const resolvedDelivery = config.projectDelivery
+        ? await config.projectDelivery.resolveDelivery(run, {
+            operation: 'read',
+            expectedRepository: task?.project?.repository,
+            pullRequestUrl: mergeRecord.target.url,
+            baseBranch: config.github?.baseBranch,
+            apiUrl: config.github?.apiUrl,
+            pushRemote: config.github?.pushRemote,
+            requireRepositoryPath: false,
+          })
+        : null;
+      const effectiveGithub = resolvedDelivery?.github ?? config.github;
+      const effectiveProvider = options.provider ?? (effectiveGithub ? githubPostMergeProvider(effectiveGithub) : provider);
+      if (!effectiveProvider) return { status: 'unavailable', detail: 'GitHub post-merge evidence is not configured' };
+      if (effectiveGithub && mergeRecord.target.url) {
+        assertPullRequestRepositoryMatch(effectiveGithub.repository, mergeRecord.target.url);
+      }
       if (pool && recordEvents) await recordStart(pool, run, index, 'post-merge', false);
-      const confirmation = await provider.confirmMerge(mergeRecord.target);
+      const confirmation = await effectiveProvider.confirmMerge(mergeRecord.target);
+      if (effectiveGithub) {
+        assertPullRequestRepositoryMatch(effectiveGithub.repository, confirmation.url);
+      }
       if (confirmation.merged && confirmation.headSha.toLowerCase() !== mergeRecord.mergedRevision.toLowerCase()) {
         throw ApplicationFailure.nonRetryable(
           `Confirmed PR head ${confirmation.headSha} does not match the approved revision ${mergeRecord.mergedRevision}`,
@@ -405,7 +427,8 @@ export function createPostMergeActivities(
           'PostMergeCommitMismatch',
         );
       }
-      const event = confirmedEvent(confirmation, mergeRecord.target, mergeRecord.mergeCommitSha);
+      const repository = effectiveGithub?.repository ?? 'fixture/repository';
+      const event = confirmedEvent(confirmation, mergeRecord.target, mergeRecord.mergeCommitSha, repository);
       const existing = await postMergeStore.read(run);
       const ingestion = ingestConfirmedMerge(existing, event);
       if (ingestion.status === 'duplicate' && existing && ['summarized', 'closing', 'closed'].includes(existing.status)) {
@@ -430,7 +453,7 @@ export function createPostMergeActivities(
           }
         : await terminalDeployment(deployRequired, ingestion.mergeEvent.mergeCommitSha, deploymentTarget);
       const outcome = deliveryJiraStatus(deployment) === 'Done' ? 'merged' : 'failed';
-      const changedFiles = await provider.listChangedFiles(mergeRecord.target);
+      const changedFiles = await effectiveProvider.listChangedFiles(mergeRecord.target);
       const timelineRows = await timeline(run);
       const intakeStartedAt = timelineRows.find((event) => event.step === 'intake' && event.outcome === 'started')?.occurredAt;
       const [mergeReadyAt, decisionWaits, reservations, verification, independentReview, prApproval, proposals] = await Promise.all([

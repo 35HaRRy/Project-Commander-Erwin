@@ -1,6 +1,7 @@
+import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
@@ -18,15 +19,34 @@ async function composeSql(sql) {
   await execFileAsync('docker', ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-v', 'ON_ERROR_STOP=1', '-c', sql]);
 }
 
-async function dashboardDecisionToken() {
-  const response = await fetch(`${baseUrl}/api/dashboard/config`, { signal: AbortSignal.timeout(5_000) });
-  assert.equal(response.status, 200);
-  return (await response.json()).decisionToken;
+let cachedComposeSessionToken = null;
+async function ensureComposeSessionToken() {
+  if (cachedComposeSessionToken) return cachedComposeSessionToken;
+  const userId = randomUUID();
+  const sessionId = randomUUID();
+  const rawToken = randomBytes(32).toString('base64url');
+  const tokenHash = createHash('sha256').update(rawToken).digest('hex');
+  const csrfToken = randomBytes(24).toString('base64url');
+  const email = `dashboard-compose-${suffix}@example.test`;
+  await composeSql(`
+    INSERT INTO auth_users (user_id, email, display_name, global_role, status)
+    VALUES (${sqlLiteral(userId)}, ${sqlLiteral(email)}, 'Dashboard Compose Owner', 'owner', 'active');
+    INSERT INTO auth_sessions (session_id, user_id, token_hash, csrf_token, provider, authenticated_at, last_active_at, expires_at)
+    VALUES (${sqlLiteral(sessionId)}, ${sqlLiteral(userId)}, ${sqlLiteral(tokenHash)}, ${sqlLiteral(csrfToken)}, 'github', now(), now(), now() + interval '12 hours');
+  `);
+  cachedComposeSessionToken = rawToken;
+  return rawToken;
+}
+
+async function launchAuthenticatedPage() {
+  const token = await ensureComposeSessionToken();
+  const page = await launchChromePage();
+  await page.setCookie({ name: 'erwin_session', value: token, url: baseUrl, httpOnly: true, sameSite: 'Lax' });
+  return page;
 }
 
 async function request(path, body) {
   const headers = { 'content-type': 'application/json' };
-  if (path === '/api/dashboard/decisions') headers['x-dashboard-token'] = await dashboardDecisionToken();
   const response = await fetch(baseUrl + path, {
     signal: AbortSignal.timeout(5_000),
     ...(body && {
@@ -108,7 +128,7 @@ test('a real pending plan decision can be rejected once and duplicate replies ar
   const rejected = await request('/api/dashboard/decisions', reply);
   assert.equal(rejected.status, 200);
   assert.equal(rejected.body.status, 'accepted');
-  assert.equal(rejected.body.current.actor, 'dashboard-supervisor');
+  assert.equal(rejected.body.current.actor, 'service:local-dev-cli');
 
   await until(
     async () => (await request('/api/dashboard/queue')).body,
@@ -117,7 +137,7 @@ test('a real pending plan decision can be rejected once and duplicate replies ar
   const duplicate = await request('/api/dashboard/decisions', reply);
   assert.equal(duplicate.status, 200);
   assert.equal(duplicate.body.status, 'duplicate');
-  assert.equal(duplicate.body.current.actor, 'dashboard-supervisor');
+  assert.equal(duplicate.body.current.actor, 'service:local-dev-cli');
   assert.equal(duplicate.body.current.reason, reply.reason);
 });
 
@@ -143,7 +163,7 @@ test('browser-driven detail inspection rejects a real pending plan and returns t
     (body) => Array.isArray(body.items) && body.items.some((item) => item.jiraKey === jiraKey && item.gate === 'plan-approval'),
   );
 
-  const page = await launchChromePage();
+  const page = await launchAuthenticatedPage();
   t.after(() => page.close());
   await page.navigate(`${baseUrl}/dashboard/`);
   await untilBrowser(page, `document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the real pending plan in the rendered queue');
@@ -298,7 +318,7 @@ test('browser-driven Agents & Subscriptions screen exercises real Fastify accoun
     await composeSql(`DELETE FROM agent_assignment_versions WHERE project_key = ${sqlLiteral(projectKey)}`);
   });
 
-  const page = await launchChromePage();
+  const page = await launchAuthenticatedPage();
   t.after(() => page.close());
   await page.setViewport(1440, 1000);
   await page.navigate(`${baseUrl}/dashboard/settings/agents?project=${projectKey}`);
@@ -417,7 +437,7 @@ test('project health overview renders real Fastify Task counts, overdue decision
   assert.equal(healthRes.body.stalledRuns.length, 1);
   assert.equal(healthRes.body.stalledRuns[0].jiraKey, stalledKey);
 
-  const page = await launchChromePage();
+  const page = await launchAuthenticatedPage();
   t.after(() => page.close());
   await page.setViewport(1440, 1000);
   await page.navigate(`${baseUrl}/dashboard/health?project=${projectKey}`);
@@ -529,7 +549,7 @@ test('budgets and provider quotas screen renders real Fastify spend, measured vs
   assert.ok(budgetsRes.body.blockedReservations.some((b) => b.jiraKey === taskJiraKey && b.waitKind === 'human-approval'));
   assert.ok(budgetsRes.body.blockedReservations.some((b) => b.jiraKey === waitJiraKey && b.waitKind === 'timed-wait'));
 
-  const page = await launchChromePage();
+  const page = await launchAuthenticatedPage();
   t.after(() => page.close());
   await page.setViewport(1440, 1000);
   await page.navigate(`${baseUrl}/dashboard/budgets?project=${projectKey}`);
@@ -710,7 +730,7 @@ test('run reports and role scorecards endpoint and browser screen serve real Pos
   assert.equal(reportsRes.body.scorecard.month, month);
   assert.equal(reportsRes.body.scorecard.proposal.proposalId, proposalId);
 
-  const page = await launchChromePage();
+  const page = await launchAuthenticatedPage();
   t.after(() => page.close());
   await page.setViewport(1440, 1000);
   await page.navigate(`${baseUrl}/dashboard/reports?project=${projectKey}&month=${month}`);

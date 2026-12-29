@@ -1,3 +1,4 @@
+import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomInt, randomUUID } from 'node:crypto';
@@ -109,7 +110,7 @@ test('single Run cancellation stops active work, marks artifacts idempotently an
 
   const record = await until(() => cancellation(active), ({ status, body }) =>
     status === 200 && body.cleanupCompletedAt && body);
-  assert.equal(record.body.actor, 'operator@example.com');
+  assert.equal(record.body.actor, 'service:local-dev-cli');
   assert.equal(record.body.reason, 'stop this Run only');
   assert.equal(record.body.scope, 'run');
   assert.equal(record.body.artifacts.length, 3);
@@ -124,7 +125,7 @@ test('single Run cancellation stops active work, marks artifacts idempotently an
   const duplicate = await request(`/runs/${jiraKey}/1/cancel`, { actor: 'someone-else@example.com' });
   assert.equal(duplicate.status, 200);
   const afterDuplicate = await cancellation(active);
-  assert.equal(afterDuplicate.body.actor, 'operator@example.com');
+  assert.equal(afterDuplicate.body.actor, 'service:local-dev-cli');
   assert.equal(afterDuplicate.body.cleanupCompletedAt, record.body.cleanupCompletedAt);
 
   const rows = await events(active);
@@ -180,7 +181,7 @@ test('cancellation finalizes an active subagent execution record', async () => {
     status === 200 && body.cleanupCompletedAt && body);
   const execution = await until(async () => request(`/runs/${jiraKey}/1/subagent-execution`), ({ status, body }) =>
     status === 200 && body.status === 'failed');
-  assert.match(execution.body.detail, /cancelled by operator@example\.com/);
+  assert.match(execution.body.detail, /cancelled by service:local-dev-cli/);
   assert.equal(execution.body.children.every(({ status }) => status === 'succeeded' || status === 'failed'), true);
   const childActualCost = execution.body.children.reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0);
   assert.ok(childActualCost >= 80_000, `child actual cost ${childActualCost} includes completed siblings`);
@@ -205,12 +206,12 @@ test('cancellation while waiting records the human actor', async () => {
   assert.equal(cancelled.status, 202, JSON.stringify(cancelled.body));
   const record = await until(() => cancellation(waiting), ({ status, body }) =>
     status === 200 && body.cleanupCompletedAt && body);
-  assert.equal(record.body.actor, 'supervisor@example.com');
+  assert.equal(record.body.actor, 'service:local-dev-cli');
 
   const rows = await until(() => events(waiting), (timeline) =>
     timeline.some(({ step, outcome }) => step === 'clarity-gate' && outcome === 'cancelled'));
   const cancelledRow = rows.find(({ step, outcome }) => step === 'clarity-gate' && outcome === 'cancelled');
-  assert.match(cancelledRow.detail, /supervisor@example\.com/);
+  assert.match(cancelledRow.detail, /service:local-dev-cli/);
   assert.ok(!rows.some(({ step }) => step === 'plan'));
 });
 
@@ -255,7 +256,7 @@ test('kill switch cancels active workflows and recovery is deliberate for each T
   for (const identity of [first, second]) {
     const record = await until(() => cancellation(identity), ({ status, body }) =>
       status === 200 && body.cleanupCompletedAt && body);
-    assert.equal(record.body.actor, 'ops@example.com');
+    assert.equal(record.body.actor, 'service:local-dev-cli');
     assert.equal(record.body.scope, 'kill-switch');
     assert.ok(!(await events(identity)).some(({ step, outcome }) => step === 'verify' && outcome !== 'cancelled'));
   }

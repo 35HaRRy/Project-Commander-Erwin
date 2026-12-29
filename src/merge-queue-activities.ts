@@ -4,6 +4,7 @@ import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { recordOutcome, recordStart } from './events';
 import type { ImplementationGitHubConfig } from './implementation';
 import { runNativeImplementation } from './implementation';
+import { assertPullRequestRepositoryMatch } from './project-delivery';
 import { ImplementerCancelledError } from './claude-implementer';
 import { pgCancellationStore } from './cancellation-store';
 import { pgImplementationStore, type ImplementationStore } from './implementation-store';
@@ -158,21 +159,73 @@ export function createMergeQueueActivities(
     await new Promise((resolve) => setTimeout(resolve, milliseconds));
   });
   const maxPolls = options.maxPolls ?? 120;
-  const serializedCoordinator = createSerializedMergeCoordinator({
+  const buildSerializedCoordinator = (github?: ImplementationGitHubConfig, repositoryPath?: string) => createSerializedMergeCoordinator({
     provider: options.serializedProvider,
-    providerFactory: implementationConfig.github ? () => githubSerializedMergeProvider(implementationConfig.github!) : undefined,
+    providerFactory: github ? () => githubSerializedMergeProvider(github) : undefined,
     approvalStore,
     store: serializedMergeStore,
-    repository: implementationConfig.github?.repository ?? '',
+    repository: github?.repository ?? '',
     sleep,
     maxCiPolls: maxPolls,
-    validateMechanicalMerge: implementationConfig.repositoryPath
+    validateMechanicalMerge: repositoryPath
       ? gitMechanicalMergeValidator({
-          repositoryPath: implementationConfig.repositoryPath,
-          remote: implementationConfig.github?.pushRemote ?? 'origin',
+          repositoryPath,
+          remote: github?.pushRemote ?? 'origin',
         })
       : undefined,
   });
+  const defaultSerializedCoordinator = buildSerializedCoordinator(
+    implementationConfig.github,
+    implementationConfig.repositoryPath,
+  );
+
+  async function resolveMergeDelivery(
+    run: RunIdentity,
+    pullRequestUrl: string | undefined,
+    operation: 'read' | 'write',
+    expectedRepository?: string,
+    allowOffboardingCancel = false,
+  ) {
+    const resolved = implementationConfig.projectDelivery
+      ? await implementationConfig.projectDelivery.resolveDelivery(run, {
+          operation,
+          expectedRepository,
+          pullRequestUrl,
+          repositoryPath: implementationConfig.repositoryPath,
+          workspaceRoot: implementationConfig.workspaceRoot,
+          baseBranch: implementationConfig.github?.baseBranch,
+          apiUrl: implementationConfig.github?.apiUrl,
+          pushRemote: implementationConfig.github?.pushRemote,
+          environmentFile: implementationConfig.environmentFile,
+          protectedBranches: implementationConfig.protectedBranches,
+          allowOffboardingCancel,
+        })
+      : null;
+    const github = resolved?.github ?? implementationConfig.github;
+    const repositoryPath = resolved?.repositoryPath ?? implementationConfig.repositoryPath;
+    const workspaceRoot = resolved?.workspaceRoot ?? implementationConfig.workspaceRoot;
+    if (github && pullRequestUrl) {
+      assertPullRequestRepositoryMatch(github.repository, pullRequestUrl);
+    }
+    return {
+      resolved,
+      github,
+      repositoryPath,
+      workspaceRoot,
+      environmentFile: resolved?.environmentFile ?? implementationConfig.environmentFile,
+      protectedBranches: resolved?.protectedBranches ?? implementationConfig.protectedBranches,
+      credentialScope: resolved
+        ? {
+            projectKey: resolved.scope.projectKey,
+            credentialNamespace: resolved.scope.credentialNamespace,
+            repository: resolved.scope.repository,
+          }
+        : undefined,
+      serializedCoordinator: resolved
+        ? buildSerializedCoordinator(github, repositoryPath)
+        : defaultSerializedCoordinator,
+    };
+  }
 
   async function save(record: MergeQueueLoopRecord, run: RunIdentity) {
     return mergeQueueStore.save(run, record);
@@ -184,11 +237,16 @@ export function createMergeQueueActivities(
 
   return {
     async cancelNativeMergeQueue(run: RunIdentity): Promise<CancelNativeMergeQueueResult> {
-      const serializedCancellation = await serializedCoordinator.cancel(run);
-      if (!['not-queued', 'already-terminal'].includes(serializedCancellation.status)) return serializedCancellation;
-      const github = implementationConfig.github;
-      if (!github) return { status: 'unavailable', detail: 'GitHub merge queue is not configured' };
       const existing = await mergeQueueStore.read(run);
+      const serializedExisting = await serializedMergeStore.read(run);
+      if (!existing && !serializedExisting) {
+        return { status: 'not-queued', detail: 'No native merge queue record exists for the cancelled Run' };
+      }
+      const delivery = await resolveMergeDelivery(run, existing?.target.url ?? serializedExisting?.target.url, 'write', undefined, true);
+      const serializedCancellation = await delivery.serializedCoordinator.cancel(run);
+      if (!['not-queued', 'already-terminal'].includes(serializedCancellation.status)) return serializedCancellation;
+      const github = delivery.github;
+      if (!github) return { status: 'unavailable', detail: 'GitHub merge queue is not configured' };
       if (!existing) return { status: 'not-queued', detail: 'No native merge queue record exists for the cancelled Run' };
       const provider = options.provider ?? githubMergeQueueProvider(github);
       const firstSnapshot = await provider.readPullRequest(existing.target);
@@ -243,6 +301,12 @@ export function createMergeQueueActivities(
         return { status: 'not-queued', detail };
       }
       try {
+        if (implementationConfig.projectDelivery) {
+          await implementationConfig.projectDelivery.assertGitHubWriteAllowed(run, {
+            repository: github.repository,
+            pullRequestUrl: existing.target.url,
+          });
+        }
         await provider.dequeuePullRequest({
           pullRequestNodeId: firstSnapshot.pullRequest.nodeId,
           clientMutationId: `${clientMutationId(run, existing.approvedRevision)}-cancel`.slice(0, 120),
@@ -268,12 +332,13 @@ export function createMergeQueueActivities(
       const descriptionChanged = async () => description !== undefined
         && await implementationConfig.descriptionChanged?.(run, description) === true;
       if (pool && recordEvents) await recordStart(pool, run, index, 'merge-and-deploy', false);
-      const github = implementationConfig.github;
-      if (!github) return { status: 'configuration-error', detail: 'GitHub merge queue is not configured' };
       const approval = await approvalStore.read(run);
       if (!approval?.approvedRevision || !approval.approvedBy || approval.status !== 'approved') {
         return { status: 'configuration-error', detail: 'No current supervisor-approved PR revision exists for the native merge queue' };
       }
+      const delivery = await resolveMergeDelivery(run, approval.target.url, 'write');
+      const github = delivery.github;
+      if (!github) return { status: 'configuration-error', detail: 'GitHub merge queue is not configured' };
       const approvedTarget = approval.target;
       const approvedRevision = approval.approvedRevision;
       if (expectedRevision && !sameSha(expectedRevision, approvedRevision)) {
@@ -302,7 +367,13 @@ export function createMergeQueueActivities(
         const inconclusiveIssue = inspection.issues.find((candidate) => candidate.category === 'inconclusive');
         const unsupportedIssue = inspection.issues.find((candidate) => candidate.category === 'unsupported');
         if (!serviceIssue && !inconclusiveIssue && unsupportedIssue) {
-          const serialized = await serializedCoordinator.merge(run, index, {
+          if (implementationConfig.projectDelivery) {
+            await implementationConfig.projectDelivery.assertGitHubWriteAllowed(run, {
+              repository: github.repository,
+              pullRequestUrl: target.url,
+            });
+          }
+          const serialized = await delivery.serializedCoordinator.merge(run, index, {
             target,
             approvedRevision,
             approvedBy: approval.approvedBy,
@@ -388,6 +459,12 @@ export function createMergeQueueActivities(
       if (evaluation.status === 'not-queued' && await descriptionChanged()) return descriptionStale(false);
       if (evaluation.status === 'not-queued') {
         try {
+          if (implementationConfig.projectDelivery) {
+            await implementationConfig.projectDelivery.assertGitHubWriteAllowed(run, {
+              repository: github.repository,
+              pullRequestUrl: target.url,
+            });
+          }
           entry = await provider.enqueuePullRequest({
             pullRequestNodeId: firstSnapshot.pullRequest.nodeId,
             expectedHeadSha: approvedRevision,
@@ -501,7 +578,7 @@ export function createMergeQueueActivities(
         await recordStart(pool, run, index, 'merge-and-deploy', false);
         await recordOutcome(pool, run, index, outcome, detail.slice(0, 500), false);
       }
-      await serializedCoordinator.finish(run, outcome, detail);
+      await defaultSerializedCoordinator.finish(run, outcome, detail);
       const existing = await mergeQueueStore.read(run);
       if (existing && existing.status !== 'merged') {
         await mergeQueueStore.save(run, {
@@ -521,15 +598,24 @@ export function createMergeQueueActivities(
       effort: Effort,
     ): Promise<CorrectMergeQueueConflictResult> {
       const command = implementationConfig.command;
-      const repositoryPath = implementationConfig.repositoryPath;
-      const workspaceRoot = implementationConfig.workspaceRoot;
-      const github = implementationConfig.github;
-      if (!command || !repositoryPath || !workspaceRoot || !github || !implementationStore) {
+      if (!command || !implementationStore) {
         return { status: 'unavailable', detail: 'Native merge conflict correction is not configured' };
       }
       const implementation = await implementationStore.read(run);
       if (!implementation?.pullRequest || !implementation.branch) {
         return { status: 'unavailable', detail: 'Native implementation state is missing its branch or PR' };
+      }
+      const delivery = await resolveMergeDelivery(
+        run,
+        implementation.pullRequest.url,
+        'write',
+        task?.project?.repository,
+      );
+      const repositoryPath = delivery.repositoryPath;
+      const workspaceRoot = delivery.workspaceRoot;
+      const github = delivery.github;
+      if (!repositoryPath || !workspaceRoot || !github) {
+        return { status: 'unavailable', detail: 'Native merge conflict correction is not configured' };
       }
       const existing = await mergeQueueStore.read(run);
       const serializedRecord = await serializedMergeStore.read(run);
@@ -612,11 +698,13 @@ export function createMergeQueueActivities(
           workspaceRoot,
           ref: implementationConfig.ref,
           correctionHeadSha: serializedExisting?.mergeHeadSha ?? input.revision,
-          environmentFile: implementationConfig.environmentFile,
-          protectedBranches: implementationConfig.protectedBranches,
+          environmentFile: delivery.environmentFile,
+          protectedBranches: delivery.protectedBranches,
           github,
           evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
           credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+          credentialScope: delivery.credentialScope,
+          projectDelivery: implementationConfig.projectDelivery,
           dependencyApproval: implementation.dependency.approval ? {
             gate: 'dependency-approval',
             revision: implementation.dependency.approval.revision,

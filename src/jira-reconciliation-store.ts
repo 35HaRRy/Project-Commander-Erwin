@@ -131,7 +131,8 @@ export interface JiraReconciliationStore {
   previewRepair(input: JiraStatusTransition & { projectKey: string; evidence: Record<string, unknown> }): Promise<{ repairId: string }>;
   settleRepair(repairId: string, status: 'applied' | 'superseded'): Promise<void>;
   recordCorrection(input: JiraStatusTransition): Promise<void>;
-  listRepairs(status: JiraStatusRepair['status'], limit?: number): Promise<JiraStatusRepair[]>;
+  listRepairs(status: JiraStatusRepair['status'], limit?: number, projectKeys?: readonly string[]): Promise<JiraStatusRepair[]>;
+  readRepairProjects?(repairIds: string[]): Promise<Array<{ repairId: string; projectKey: string }>>;
   approveRepairs(repairIds: string[], actor: string): Promise<JiraStatusRepair[]>;
   listRuns(limit?: number): Promise<ReconciliationRunRecord[]>;
   getRunWithActions(reconciliationId: string): Promise<{ run: ReconciliationRunRecord; actions: ReconciliationActionRecord[] } | null>;
@@ -526,10 +527,31 @@ export function pgJiraReconciliationStore(
       );
     },
 
-    async listRepairs(status, limit = 100) {
+    async listRepairs(status, limit = 100, projectKeys) {
+      if (projectKeys !== undefined) {
+        if (projectKeys.length === 0) return [];
+        const { rows } = await pool.query<JiraStatusRepair>(
+          `SELECT ${repairColumns} FROM jira_status_repairs
+           WHERE status = $1 AND UPPER(project_key) = ANY($2::text[])
+           ORDER BY detected_at, repair_id LIMIT $3`,
+          [status, projectKeys.map((key) => key.toUpperCase()), limit],
+        );
+        return rows;
+      }
       const { rows } = await pool.query<JiraStatusRepair>(
         `SELECT ${repairColumns} FROM jira_status_repairs WHERE status = $1 ORDER BY detected_at, repair_id LIMIT $2`,
         [status, limit],
+      );
+      return rows;
+    },
+
+    async readRepairProjects(repairIds) {
+      if (repairIds.length === 0) return [];
+      const { rows } = await pool.query<{ repairId: string; projectKey: string }>(
+        `SELECT repair_id AS "repairId", project_key AS "projectKey"
+         FROM jira_status_repairs
+         WHERE repair_id = ANY($1::uuid[])`,
+        [repairIds],
       );
       return rows;
     },

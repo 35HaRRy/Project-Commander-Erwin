@@ -1,4 +1,5 @@
 import { ApplicationFailure } from '@temporalio/activity';
+import type { DeliveryJiraStatus } from './post-merge';
 import type { ImplementationGitHubConfig } from './implementation';
 import type { RunIdentity } from './contracts';
 
@@ -167,6 +168,7 @@ export interface JiraPostMergeCloseInput {
   summary: string;
   summaryUrl: string;
   reportSha256: string;
+  targetStatus?: DeliveryJiraStatus;
 }
 
 export interface JiraPostMergeCloseResult {
@@ -331,7 +333,7 @@ export function jiraPostMergeClient(
 
       const currentIssue = await request(input.run.jiraKey, '') as JiraIssueState | null;
       assertOwnership(currentIssue);
-      const targetStatus = input.outcome === 'failed' ? 'Failed' : 'Done';
+      const targetStatus = input.targetStatus ?? (input.outcome === 'failed' ? 'Failed' : 'Done');
       const currentStatus = currentIssue?.fields?.status?.name;
       let transitioned = false;
       if (currentStatus !== targetStatus) {

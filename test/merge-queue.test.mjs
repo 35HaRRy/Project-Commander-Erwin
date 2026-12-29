@@ -1220,3 +1220,37 @@ test('the merge activity reports conflicts and never enqueues a stale approved h
   assert.equal(staleFixture.calls.enqueue, 0);
   assert.match(stale.detail, /changed|stale/i);
 });
+
+test('a Task description edit while the PR is queued removes it from the merge queue', async (t) => {
+  const { createMergeQueueActivities } = await import('../dist/merge-queue-activities.js');
+  const { inMemoryMergeQueueStore } = await import('../dist/merge-queue-store.js');
+  const { inMemoryPrApprovalStore } = await import('../dist/pr-approval-store.js');
+  const approvalStore = inMemoryPrApprovalStore();
+  approvalStore.read = async () => ({ status: 'approved', approvedRevision: headSha, approvedBy: 'U123456', target });
+  let queued = false;
+  let enqueues = 0;
+  let edited = false;
+  const provider = {
+    async inspectTarget() { return nativeInspection(); },
+    async readPullRequest() {
+      return queued
+        ? snapshot({ pullRequest: { ...snapshot().pullRequest, isInMergeQueue: true }, entry: entry({ state: 'QUEUED' }) })
+        : snapshot();
+    },
+    async enqueuePullRequest() { enqueues += 1; queued = true; return entry({ state: 'QUEUED' }); },
+    async dequeuePullRequest() { queued = false; },
+  };
+  const activities = createMergeQueueActivities(null, {
+    github: githubConfig,
+    descriptionChanged: async (_run, description) => edited && description === 'Add check',
+  }, { provider, approvalStore, mergeQueueStore: inMemoryMergeQueueStore(), sleep: async () => { edited = true; } });
+  t.after(() => activities.close?.());
+
+  const merge = () => activities.mergeNativeApprovedPr(run, 10, headSha, 0, 'Add check');
+  const result = await merge();
+  assert.equal(result.status, 'stale');
+  assert.match(result.detail, /description changed/);
+  assert.equal(queued, false);
+  assert.equal((await merge()).status, 'stale');
+  assert.equal(enqueues, 1, 'a retry must not queue the outdated revision again');
+});

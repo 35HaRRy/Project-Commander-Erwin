@@ -353,6 +353,52 @@ async function runReconciliationTest() {
     assert.equal(detailBody.run.reconciliationId, first.reconciliationId);
     assert.ok(detailBody.actions.some((a) => a.jiraKey === disengagedKey && a.action === 'skipped-disengaged'));
 
+    const verifyHistoricalRepair = async () => {
+      driftedIssue.fields.status.name = 'Done';
+      const reconcile = () => reconcileActivities.reconcileJiraWithTemporal({ trigger: 'compose-repair', projectKeys: [projectKey] });
+      const listRepairs = async (status) => {
+        const res = await fetch(`${api}/reconciliation/jira/repairs?status=${status}`);
+        assert.equal(res.status, 200);
+        return (await res.json()).repairs.filter((repair) => repair.jiraKey === driftedKey);
+      };
+      const approve = (repairIds) => fetch(`${api}/reconciliation/jira/repairs/approve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ repairIds, actor: SUPERVISOR }),
+      });
+
+      await reconcile();
+      await reconcile();
+      const pending = await listRepairs('pending');
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].fromStatus, 'Done');
+      assert.equal(pending[0].toStatus, 'Failed');
+      assert.equal(driftedIssue.fields.status.name, 'Done', 'A preview must not change Jira');
+
+      assert.equal((await approve([pending[0].repairId])).status, 200);
+      assert.equal((await approve([pending[0].repairId])).status, 409);
+      await reconcile();
+      await reconcile();
+      assert.equal(driftedIssue.fields.status.name, 'Failed');
+      assert.equal((await listRepairs('applied')).length, 1);
+      assert.equal((await listRepairs('pending')).length, 0);
+      assert.equal(mockJira.state.transitions.filter((t) => t.key === driftedKey && t.to === 'Failed').length, 1);
+      const latest = await temporal.workflow.getHandle(`lead/${driftedKey}/1`).describe();
+      assert.equal(latest.runId, driftedHandle.firstExecutionRunId, 'A repair must not start a new Run');
+
+      const { pgRunRecoveryStore } = await import('/app/dist/run-recovery-store.js');
+      const controlPool = new Pool({ connectionString: 'postgresql://control_writer:local-control-writer@postgres:5432/erwin' });
+      try {
+        const recovery = pgRunRecoveryStore(controlPool);
+        const webhook = { jiraKey: driftedKey, run: 1, fromStatus: 'Done', toStatus: 'Failed' };
+        assert.equal(await recovery.consumeReconcilerCorrection({ ...webhook, eventId: 'evt-1' }), true);
+        assert.equal(await recovery.consumeReconcilerCorrection({ ...webhook, eventId: 'evt-1' }), true);
+        assert.equal(await recovery.consumeReconcilerCorrection({ ...webhook, eventId: 'evt-2' }), false);
+      } finally {
+        await controlPool.end();
+      }
+    };
+
     const decisionResult = await driftedHandle.executeUpdate(decisionUpdateName, {
       args: [{
         jiraKey: driftedKey,
@@ -367,6 +413,7 @@ async function runReconciliationTest() {
     });
     assert.equal(decisionResult.status, 'accepted');
     await driftedHandle.result();
+    await verifyHistoricalRepair();
     console.log('RECONCILIATION_COMPOSE_OK');
   } finally {
     if (worker) {

@@ -32,6 +32,8 @@ export interface VerificationActivityConfig {
   evidenceBaseUrl?: string;
   credentialBrokerCommand?: string;
   requiredVerificationChecks?: RequiredVerificationCheck[];
+  /** Whether the live Task description differs in meaning from the one the PR was planned from. */
+  descriptionChanged?: (run: RunIdentity, description: string) => Promise<boolean>;
 }
 
 export interface VerificationProducedTaskPlan {

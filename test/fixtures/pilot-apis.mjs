@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 
+const workflowStatuses = [{ name: 'Task', statuses: ['Ready', 'In Progress', 'Awaiting Human', 'Blocked', 'Failed', 'Done', 'Cancelled'].map((name) => ({ name })) }];
+
 const scenario = process.env.PILOT_TEST_SCENARIO;
 const cloudId = '12345678-1234-1234-1234-123456789abc';
 globalThis.fetch = async (url, options) => {
@@ -16,11 +18,15 @@ globalThis.fetch = async (url, options) => {
     if (scenario === 'scoped-jira') return new Response(null, { status: 401 });
     if (pathname === '/rest/api/3/myself') return Response.json({ accountId: 'fixture' });
     if (pathname === '/rest/api/3/project/PILOT') return Response.json({ key: 'PILOT' });
+    if (pathname === '/rest/api/3/project/PILOT/statuses') return Response.json(workflowStatuses);
+    if (pathname === '/rest/api/3/search/jql') return Response.json({ issues: [] });
   }
   if (origin === 'https://api.atlassian.com' && scenario === 'scoped-jira') {
     assert.equal(options.headers.Authorization, jiraAuthorization);
     if (pathname === `/ex/jira/${cloudId}/rest/api/3/myself`) return Response.json({ accountId: 'fixture' });
     if (pathname === `/ex/jira/${cloudId}/rest/api/3/project/PILOT`) return Response.json({ key: 'PILOT' });
+    if (pathname === `/ex/jira/${cloudId}/rest/api/3/project/PILOT/statuses`) return Response.json(workflowStatuses);
+    if (pathname === `/ex/jira/${cloudId}/rest/api/3/search/jql`) return Response.json({ issues: [] });
   }
   assert.equal(origin, 'https://api.github.com');
   assert.equal(options.headers.Authorization, 'Bearer fixture-github');

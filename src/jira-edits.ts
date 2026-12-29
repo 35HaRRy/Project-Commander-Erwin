@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { descriptionSha256 } from './description-hash';
+import { sameDescriptionMeaning } from './jira-task-input';
 import { jiraSchedulerStatus } from './jira-webhook';
 import { parseJiraRecoveryLabel, type RecoveryCommand } from './run-recovery';
 
@@ -57,10 +58,6 @@ export interface ClassifiedJiraEdit {
 
 const terminalStatuses = new Set(['done', 'cancelled', 'canceled', 'failed']);
 const nonTerminalReopenTargets = new Set(['ready', 'in progress', 'to do', 'reopened', 'open', 'waiting']);
-
-function sha256(value: string): string {
-  return createHash('sha256').update(value, 'utf8').digest('hex');
-}
 
 function actorFromEvent(event: JiraWebhookPayload): string {
   const user = event.user;
@@ -121,9 +118,9 @@ export function classifyJiraEditEvent(event: JiraWebhookPayload, runField: strin
     const fromString = typeof item.fromString === 'string' ? item.fromString : '';
     const toString = typeof item.toString === 'string' ? item.toString : '';
 
-    if (field === 'description' && fromString !== toString) {
+    if (field === 'description' && !sameDescriptionMeaning(fromString, toString)) {
       const description = typeof fields?.description === 'string' ? fields.description : toString;
-      const hash = sha256(description);
+      const hash = descriptionSha256(description);
       descriptionChanged = {
         eventId: chgId ?? `desc:${jiraKey}:${run ?? 0}:${hash.slice(0, 16)}`,
         description,

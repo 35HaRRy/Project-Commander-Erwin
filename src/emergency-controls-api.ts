@@ -790,7 +790,7 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
           skippedRestarts.push({
             jiraKey: action.jiraKey,
             run: action.run,
-            reason: `Jira-backed Run kept paused: update Jira Run field to ${nextRun} and return the issue to Ready before restarting from beginning, or choose restart-from-plan to restart in place`,
+            reason: `Jira-backed Run kept paused: choose restart-from-plan to restart in place, or cancel Run ${action.run} first (to release its scheduler slot) before updating Jira Run to ${nextRun} and returning the issue to Ready`,
           });
           continue;
         }

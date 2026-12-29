@@ -832,7 +832,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         ...(scopeType === 'project' && normalizedProject ? { projectKey: normalizedProject } : {}),
         ...(projectPolicy ? { project: projectPolicy } : {}),
         overrides: buildOverridesPayload(nextDrafts, scopeType),
-        ...(fallbackImplementerProvider ? { implementerActualProvider: fallbackImplementerProvider } : {}),
+        ...(scopeType === 'project' && fallbackImplementerProvider ? { implementerActualProvider: fallbackImplementerProvider } : {}),
       });
       if (requestId !== previewRequestSeqRef.current || targetRevision !== draftRevisionRef.current) return;
       setState((current) => (current.status === 'ready' ? { ...current, data: { ...current.data, effective: result } } : current));

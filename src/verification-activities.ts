@@ -174,6 +174,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
           requiredChecks,
           provider,
           preservedRounds,
+          allowExtraRound: forceRefresh,
           corrector: async (request) => {
             const latest = await implementationStore.read(run);
             if (!latest?.pullRequest || !latest.branch) {

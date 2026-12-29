@@ -670,9 +670,10 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           resume: resumeRecord,
           preservedRounds: previous?.mode === 'native'
             && (previous.status === 'approved' || previous.status === 'blocked')
-            && !previousMatchesVerifiedHead
+            && (!previousMatchesVerifiedHead || forceRefresh)
             ? previous.rounds
             : [],
+          allowExtraRound: forceRefresh,
         });
         await persist(result);
         await recordOutcome(pool, run, index, result.status === 'approved' ? 'succeeded' : 'failed', result.detail, false);

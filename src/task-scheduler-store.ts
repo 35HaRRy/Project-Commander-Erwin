@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import {
   checkPostPlanConflicts,
   chooseEligibleTasks,
+  isJiraDispatchPayload,
   modulesForPlannerFiles,
   normalizePlannerFiles,
   planFilesCoverPayload,
@@ -153,7 +154,41 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
       const valid = validateEnqueueInput(input);
       const key = eventKey(valid);
       const existing = tasks.get(key);
-      if (existing) return { task: clone(existing), created: false };
+      if (existing) {
+        if (
+          existing.status === 'failed'
+          && existing.terminalReason === 'JiraIntakeNotAdmitted'
+          && isJiraDispatchPayload(existing.payload)
+          && isJiraDispatchPayload(valid.payload)
+        ) {
+          existing.projectKey = valid.projectKey;
+          existing.priority = valid.priority;
+          existing.priorityRank = priorityRank(valid.priority);
+          existing.readyAt = valid.readyAt;
+          existing.blockedBy = valid.blockedBy;
+          existing.plannedFiles = valid.plannedFiles;
+          existing.modules = modulesForPlannerFiles(valid.plannedFiles);
+          existing.planRevision = valid.planRevision;
+          existing.payload = valid.payload;
+          existing.status = 'queued';
+          existing.enqueuedAt = iso(clock());
+          existing.leaseToken = null;
+          existing.leaseExpiresAt = null;
+          existing.startedAt = null;
+          existing.finishedAt = null;
+          existing.queueTimeMs = null;
+          existing.executionId = null;
+          existing.terminalReason = null;
+          append(existing, 'requeued', {
+            reason: 'JiraIntakeNotAdmitted',
+            priority: existing.priority,
+            readyAt: existing.readyAt,
+            blockedBy: existing.blockedBy,
+          });
+          return { task: clone(existing), created: false };
+        }
+        return { task: clone(existing), created: false };
+      }
       const now = iso(clock());
       const task: SchedulerTask = {
         jiraKey: valid.jiraKey,
@@ -548,6 +583,41 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
         if (!inserted.rows[0]) {
           const existing = await readSchedulerTask(client, valid);
           if (!existing) throw new Error(`Failed to read scheduled Task ${valid.jiraKey} Run ${valid.run}`);
+          if (
+            existing.status === 'failed'
+            && existing.terminalReason === 'JiraIntakeNotAdmitted'
+            && isJiraDispatchPayload(existing.payload)
+            && isJiraDispatchPayload(valid.payload)
+          ) {
+            const requeued = await client.query<SchedulerTaskRow>(
+              `UPDATE task_scheduler_tasks
+               SET project_key = $3, priority = $4, priority_rank = $5, ready_at = $6,
+                   blocked_by = $7::jsonb, planned_files = $8::jsonb, modules = $9::jsonb,
+                   plan_revision = $10, payload = $11::jsonb, status = 'queued',
+                   enqueued_at = clock_timestamp(), lease_token = NULL, lease_expires_at = NULL,
+                   started_at = NULL, finished_at = NULL, queue_time_ms = NULL,
+                   execution_id = NULL, terminal_reason = NULL
+               WHERE jira_key = $1 AND run = $2
+                 AND status = 'failed' AND terminal_reason = 'JiraIntakeNotAdmitted'
+               RETURNING ${schedulerTaskColumns}`,
+              [valid.jiraKey, valid.run, valid.projectKey, valid.priority, priorityRank(valid.priority), valid.readyAt,
+                JSON.stringify(valid.blockedBy), JSON.stringify(valid.plannedFiles), JSON.stringify(modules),
+                valid.planRevision, JSON.stringify(valid.payload)],
+            );
+            if (requeued.rows[0]) {
+              const task = rowToTask(requeued.rows[0]);
+              await insertSchedulerEvent(client, task, 'requeued', {
+                reason: 'JiraIntakeNotAdmitted',
+                priority: task.priority,
+                readyAt: task.readyAt,
+                blockedBy: task.blockedBy,
+              });
+              return { task, created: false };
+            }
+            const refreshed = await readSchedulerTask(client, valid);
+            if (!refreshed) throw new Error(`Failed to read scheduled Task ${valid.jiraKey} Run ${valid.run}`);
+            return { task: refreshed, created: false };
+          }
           return { task: existing, created: false };
         }
         const task = rowToTask(inserted.rows[0]);

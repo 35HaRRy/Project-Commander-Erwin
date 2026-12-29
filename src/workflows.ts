@@ -1892,6 +1892,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
   let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
+  let schedulerTerminalReason: string | null = null;
   setHandler(defineSignal(jiraDeliverySignal), () => { deliveries++; });
   try {
     if (input.schedulerCapacity) {
@@ -2029,6 +2030,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
         return;
       }
       if (deliveries === checkedThrough) {
+        schedulerTerminalReason = 'JiraIntakeNotAdmitted';
         throw ApplicationFailure.nonRetryable('Task is not eligible for Jira intake', 'JiraIntakeNotAdmitted');
       }
     }
@@ -2051,7 +2053,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
           identity,
           input.schedulerCapacity!.leaseToken,
           schedulerOutcome,
-          `Jira Lead workflow finished as ${schedulerOutcome}`,
+          schedulerTerminalReason ?? `Jira Lead workflow finished as ${schedulerOutcome}`,
         );
       });
     }

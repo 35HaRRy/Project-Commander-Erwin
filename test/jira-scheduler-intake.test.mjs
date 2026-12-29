@@ -310,3 +310,38 @@ test('post-plan file/module exclusion serializes overlapping writes while unrela
   assert.equal(betaAcquired.acquired, true);
   assert.deepEqual(betaAcquired.modules, ['src/payments/v2']);
 });
+
+test('pre-Ready JiraIntakeNotAdmitted failure requeues when a later Ready delivery arrives', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { enqueueJiraRun } = await import('../dist/jira-scheduler-intake.js');
+
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-20T10:00:00.000Z') });
+  const first = await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-9',
+    run: 1,
+    projectKey: 'ALPHA',
+    priority: 'medium',
+    readyAt: '2026-12-20T09:50:00.000Z',
+  });
+  assert.equal(first.created, true);
+  const [leased] = await store.leaseEligible({ now: new Date('2026-12-20T10:01:00.000Z') });
+  await store.markStarted(leased, leased.leaseToken, 'exec-pre-ready');
+  await store.finishLease(leased, leased.leaseToken, 'failed', 'JiraIntakeNotAdmitted');
+
+  const afterFail = await store.readTask({ jiraKey: 'ALPHA-9', run: 1 });
+  assert.equal(afterFail.status, 'failed');
+
+  // Later Ready delivery re-enqueues the same Run so it can be leased and dispatched.
+  const second = await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-9',
+    run: 1,
+    projectKey: 'ALPHA',
+    priority: 'high',
+    readyAt: '2026-12-20T10:02:00.000Z',
+  });
+  assert.equal(second.created, false);
+  assert.equal(second.task.status, 'queued');
+  assert.equal(second.task.priority, 'high');
+  const leasedAgain = await store.leaseEligible({ now: new Date('2026-12-20T10:03:00.000Z') });
+  assert.deepEqual(leasedAgain.map((t) => t.jiraKey), ['ALPHA-9']);
+});

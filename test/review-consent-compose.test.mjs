@@ -148,4 +148,17 @@ test('review consent survives restart and ends on revocation, restoration and th
   setOpenAiHealth('outage');
   const fifth = await startRun(5);
   assert.equal((await held(fifth)).reason, 'provider-outage');
+
+  const control = (action) => request(`/api/emergency-controls/${action}`, {
+    scope: 'project', projectKey, actor: 'operator@example.test', confirmation: `${action}:${projectKey}`,
+  });
+  const paused = await control('emergency-pause');
+  assert.ok(paused.status < 300, JSON.stringify(paused.body));
+  await until(() => psql(`SELECT status FROM paused_runs WHERE jira_key = '${fifth}'`) === 'paused', `${fifth} to pause while held`);
+  assert.equal((await request(consentPath, undefined, 'POST')).status, 201);
+  await delay(3_000);
+  assert.equal((await request(`/runs/${fifth}/1/agent-assignments`)).status, 404);
+  const resumed = await control('resume');
+  assert.ok(resumed.status < 300, JSON.stringify(resumed.body));
+  assert.equal((await pinned(fifth)).reviewer.modelProvider, 'anthropic');
 });

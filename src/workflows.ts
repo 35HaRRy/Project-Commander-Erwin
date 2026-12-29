@@ -244,6 +244,7 @@ const submitHumanDecision = defineUpdate<DecisionResult, [DecisionReply]>(decisi
 
 interface ReviewHoldController {
   changes: number;
+  emergencyPause?: EmergencyPauseController;
 }
 
 function installReviewHoldHandler(): ReviewHoldController {
@@ -281,7 +282,11 @@ async function untilReviewPermitted<T>(
     const { held, result, notices } = await attempt();
     await deliverReviewNotices(notices, supervisor, evidenceBaseUrl);
     if (!held) return result;
-    await condition(() => controller.changes !== seen, Math.min(2 ** waits, 15) * 60_000);
+    await condition(
+      () => controller.changes !== seen || Boolean(controller.emergencyPause?.isPauseRequested()),
+      Math.min(2 ** waits, 15) * 60_000,
+    );
+    await controller.emergencyPause?.waitWithinStep();
   }
 }
 
@@ -852,6 +857,8 @@ interface EmergencyPauseController {
   registerChild: (childId: string, handle: ChildWorkflowHandle<typeof subagentImplementation>) => void;
   unregisterChild: (childId: string) => void;
   waitIfPaused: (stepNumber: number, step: Step) => Promise<EmergencyResumeSignal | null>;
+  /** Pauses without consuming the resume choice, so a restart still applies before the next step. */
+  waitWithinStep: () => Promise<void>;
 }
 
 function installEmergencyPauseController(identity: RunIdentity): EmergencyPauseController {
@@ -860,6 +867,8 @@ function installEmergencyPauseController(identity: RunIdentity): EmergencyPauseC
   let checkpointStep: string | null = null;
   let checkpointStepNumber: number | null = null;
   let resumeDirective: EmergencyResumeSignal | null = null;
+  let currentStepNumber = 1;
+  let currentStep: Step = 'intake';
   const activeChildren = new Map<string, ChildWorkflowHandle<typeof subagentImplementation>>();
 
   setHandler(emergencyPauseStateQuery, () => ({
@@ -922,7 +931,27 @@ function installEmergencyPauseController(identity: RunIdentity): EmergencyPauseC
     unregisterChild(childId) {
       activeChildren.delete(childId);
     },
+    async waitWithinStep(): Promise<void> {
+      if (!pauseRequested) return;
+      const activeSignal = pauseRequested;
+      paused = true;
+      checkpointStep = currentStep;
+      checkpointStepNumber = currentStepNumber;
+      await recordRunSafeCheckpointPaused({
+        run: identity,
+        checkpointStep: currentStep,
+        checkpointStepNumber: currentStepNumber,
+        checkpointDetail: `Paused safely while step ${currentStepNumber} (${currentStep}) waits for a permitted review; no review will start while paused`,
+        holdScope: activeSignal.scope,
+        holdScopeKey: activeSignal.scopeKey,
+        actor: activeSignal.actor,
+        reason: activeSignal.reason ?? null,
+      });
+      await condition(() => pauseRequested === null);
+    },
     async waitIfPaused(stepNumber: number, step: Step): Promise<EmergencyResumeSignal | null> {
+      currentStepNumber = stepNumber;
+      currentStep = step;
       if (resumeDirective !== null) {
         const directive = resumeDirective;
         resumeDirective = null;
@@ -1940,6 +1969,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const jiraRecoveryAndScopeV1 = patched('jira-run-recovery-and-scope-recheck');
   const emergencyControlsEnabled = patched(EMERGENCY_PAUSE_PATCH_ID);
   const emergencyPause = installEmergencyPauseController(identity);
+  if (emergencyControlsEnabled) planning.reviewHolds.emergencyPause = emergencyPause;
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -2388,6 +2418,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
   const jiraRecoveryAndScopeV1 = patched('jira-run-recovery-and-scope-recheck');
   const emergencyControlsEnabled = patched(EMERGENCY_PAUSE_PATCH_ID);
   const emergencyPause = installEmergencyPauseController(identity);
+  if (emergencyControlsEnabled) reviewHolds.emergencyPause = emergencyPause;
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let deliveries = 0;
   let currentStepNumber = 1;

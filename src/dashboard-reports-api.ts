@@ -155,8 +155,16 @@ export async function readDashboardReports(options: ReadDashboardReportsOptions)
               || right.costMicros - left.costMicros
               || left.runKey.localeCompare(right.runKey));
 
+          const allowedRuns = row.runs.filter((runKey) => {
+            const loaded = runsByKey.get(runKey);
+            if (loaded) return isAllowed(loaded.projectKey);
+            const parsed = parseRunKey(runKey);
+            return parsed !== null && isAllowed(parsed.projectKey);
+          });
+
           return {
             ...row,
+            runs: allowedRuns,
             matchedRuns,
           };
         }),

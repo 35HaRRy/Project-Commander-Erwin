@@ -175,7 +175,7 @@ The Lead updates the Jira status from the agent's action, its result, or the sup
 - **Fallback:** the first suitable model in the project's provider allowlist. Confidential projects never use free models, so cheap-tier work falls back to the mid tier.
 - **Escalation:** CI failure (a missed detail) → same model, one effort level up. Reviewer rejects the approach (wrong method) → one tier up. Top tier also fails → human.
 - The model never changes mid-session; escalation starts a new session with a handoff summary.
-- The reviewer always uses a different provider from the implementer, at least mid tier; top tier for security-sensitive review.
+- The reviewer uses a different provider from the implementer unless a Project admin consents ([ADR-0013](architecture/0013-review-consent-without-second-provider.md)), at least mid tier; top tier for security-sensitive review.
 - **Stage 1:** deterministic rule table, no prompt. **Stage 2:** JEV input `{work type, labels, risk, estimated file count, role scorecard}`, output `{tier, model, effort, rationale}`.
 - Choose by cost per task, not per token. Verify prices and benchmarks with our own evals. New models enter the table only after an eval.
 

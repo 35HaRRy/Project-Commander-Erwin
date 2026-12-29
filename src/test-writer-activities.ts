@@ -5,7 +5,7 @@ import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { invokeCredentialBroker } from './credential-broker';
-import { anthropicProviderPermitted } from './provider-policy';
+import { configuredClaudeAuthorization } from './agent-execution';
 import { runIsolatedBuild, type IsolatedBuildInput, type IsolatedRunArtifact } from './isolated-build';
 import type { TaskPlanRecord } from './planner-store';
 import {
@@ -193,9 +193,8 @@ export function createTestWriterActivities(
           detail: `Acceptance tests recorded before implementation step ${index}.`,
         });
       }
-      if (!anthropicProviderPermitted(task)) {
-        throw ApplicationFailure.nonRetryable('The project does not permit anthropic for Claude Code acceptance test writing', 'TestWriterProviderNotPermitted');
-      }
+      const authorize = configuredClaudeAuthorization(pool, run, task);
+      await authorize();
       if (!config.repositoryPath || !config.workspaceRoot) {
         throw ApplicationFailure.nonRetryable('ACP acceptance test writing requires repositoryPath and workspaceRoot.', 'AcceptanceTestWriterConfigInvalid');
       }
@@ -230,6 +229,7 @@ export function createTestWriterActivities(
             env: config.env ?? {},
             jiraKey: run.jiraKey,
             prompt: createTestWriterPrompt(run.jiraKey, record.plan),
+            authorize,
             cancellationSignal,
           });
           throwIfTestWriterCancelled(cancellationSignal);

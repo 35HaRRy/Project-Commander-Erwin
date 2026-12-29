@@ -40,6 +40,8 @@ import {
   type WorkflowVersionInfo,
 } from './workflow-versioning';
 import { extractAcceptanceCriteria } from './jira-task-input';
+import type { ReviewPolicyNotice } from './review-consent-store';
+import { reviewPolicyChangedSignalName } from './review-consent';
 
 const workflowVersionQuery = defineQuery<WorkflowVersionInfo>(workflowVersionQueryName);
 
@@ -184,6 +186,15 @@ const { notifyIndependentReviewEscalation } = proxyActivities<ReturnType<typeof 
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
+const { claimPendingReviewNotices, confirmReviewNotice } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+const { notifyReviewPolicy } = proxyActivities<ReturnType<typeof createSlackActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
 const { notifyMergeProtectionEscalation, notifyDeploymentIntervention } = proxyActivities<ReturnType<typeof createSlackActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -206,6 +217,94 @@ const { notifyHumanDecision } = proxyActivities<{ notifyHumanDecision(input: Dec
   retry: { initialInterval: '2 seconds', maximumInterval: '1 minute' },
 });
 const submitHumanDecision = defineUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName);
+
+interface ReviewHoldController {
+  changes: number;
+}
+
+function installReviewHoldHandler(): ReviewHoldController {
+  const controller: ReviewHoldController = { changes: 0 };
+  setHandler(defineSignal(reviewPolicyChangedSignalName), () => { controller.changes++; });
+  return controller;
+}
+
+async function deliverReviewNotices(
+  notices: ReviewPolicyNotice[],
+  supervisor: string | undefined,
+  evidenceBaseUrl: string | undefined,
+): Promise<void> {
+  if (!supervisor) return;
+  for (const notice of notices) {
+    try {
+      await notifyReviewPolicy({ notice, supervisor, evidenceBaseUrl });
+      await confirmReviewNotice(notice.noticeId);
+    } catch (error) {
+      if (isCancellation(error)) throw error;
+      log.warn('Review policy notice was not delivered; it stays pending', { noticeId: notice.noticeId });
+    }
+  }
+}
+
+/** Repeats an attempt until it is no longer held. Continue wakes it at once; provider restoration is found by polling. */
+async function untilReviewPermitted<T>(
+  controller: ReviewHoldController,
+  attempt: () => Promise<{ held: boolean; result: T; notices: ReviewPolicyNotice[] }>,
+  supervisor: string | undefined,
+  evidenceBaseUrl: string | undefined,
+): Promise<T> {
+  for (let waits = 0; ; waits++) {
+    const seen = controller.changes;
+    const { held, result, notices } = await attempt();
+    await deliverReviewNotices(notices, supervisor, evidenceBaseUrl);
+    if (!held) return result;
+    await condition(() => controller.changes !== seen, Math.min(2 ** waits, 15) * 60_000);
+  }
+}
+
+async function pinUnderPolicy(
+  controller: ReviewHoldController,
+  identity: RunIdentity,
+  task: Simulation['task'],
+  supervisor: string | undefined,
+  evidenceBaseUrl: string | undefined,
+  requirePolicy = false,
+): Promise<void> {
+  if (!patched('scoped-review-consent')) {
+    await pinRunAssignments(identity, task);
+    return;
+  }
+  await untilReviewPermitted(controller, async () => {
+    const pinned = await pinRunAssignments(identity, task, { holdSupported: true, requirePolicy });
+    return { held: pinned.status === 'held', result: undefined, notices: pinned.notices };
+  }, supervisor, evidenceBaseUrl);
+}
+
+type NativeReview = Awaited<ReturnType<typeof reviewNativeChange>>;
+type ReviewWaiting = Extract<NativeReview, { status: 'held' | 'reselect-reviewer' }>;
+
+async function reviewUnderPolicy(
+  controller: ReviewHoldController,
+  supervisor: string | undefined,
+  evidenceBaseUrl: string | undefined,
+  review: () => Promise<NativeReview>,
+  identity: RunIdentity,
+): Promise<Exclude<NativeReview, ReviewWaiting>> {
+  const waiting = (outcome: NativeReview): outcome is ReviewWaiting =>
+    outcome.status === 'held' || outcome.status === 'reselect-reviewer';
+  const first = await review();
+  if (!waiting(first)) return first;
+  let pending: NativeReview | null = first;
+  return untilReviewPermitted(controller, async () => {
+    let outcome = pending ?? await review();
+    pending = null;
+    while (outcome.status === 'reselect-reviewer') outcome = await review();
+    return {
+      held: outcome.status === 'held',
+      result: outcome as Exclude<NativeReview, ReviewWaiting>,
+      notices: await claimPendingReviewNotices(identity),
+    };
+  }, supervisor, evidenceBaseUrl);
+}
 
 type DecisionGate = ReturnType<typeof createDecisionGate>;
 
@@ -699,6 +798,7 @@ async function runSubagentExecution(
 }
 
 interface PlanningState {
+  reviewHolds: ReviewHoldController;
   clarity?: { assessment: ReadinessAssessment; decision?: DecisionOutcome };
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
@@ -866,6 +966,7 @@ async function refreshReviewedNativePr(
   identity: RunIdentity,
   supervisor: string | undefined,
   planning: PlanningState,
+  evidenceBaseUrl: string | undefined,
 ): Promise<{ status: 'approved' | 'rejected'; detail: string }> {
   if (!planning.plan) {
     throw ApplicationFailure.nonRetryable('The Task plan is required to refresh PR approval evidence', 'PrApprovalPlanMissing');
@@ -889,14 +990,14 @@ async function refreshReviewedNativePr(
   }
 
   const reviewIndex = steps.indexOf('independent-review') + 1;
-  const review = await reviewNativeChange(
+  const review = await reviewUnderPolicy(planning.reviewHolds, supervisor, evidenceBaseUrl, () => reviewNativeChange(
     identity,
     reviewIndex,
     input.task,
-    planning.plan,
+    planning.plan!,
     planning.triageOutcome?.routing.tier ?? 'mid',
     planning.triageOutcome?.risk.isRisky === true,
-  );
+  ), identity);
   if (review.status === 'unavailable') {
     throw ApplicationFailure.nonRetryable(
       review.detail ?? 'Independent review became unavailable while refreshing PR approval evidence',
@@ -935,7 +1036,7 @@ async function runNativePrApprovalLoop(
       throw ApplicationFailure.nonRetryable(prepared.detail, 'PrApprovalEvidenceUnavailable');
     }
     if (prepared.status === 'stale') {
-      const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning);
+      const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl);
       if (refreshed.status === 'rejected') return refreshed;
       continue;
     }
@@ -958,14 +1059,14 @@ async function runNativePrApprovalLoop(
       planning.triageOutcome?.routing.effort ?? 'medium',
     );
     if (correction.status === 'stale') {
-      const staleRefresh = await refreshReviewedNativePr(input, identity, supervisor, planning);
+      const staleRefresh = await refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl);
       if (staleRefresh.status === 'rejected') return staleRefresh;
       continue;
     }
     if (correction.status !== 'corrected') {
       return { status: 'rejected', detail: correction.detail };
     }
-    const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning);
+    const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl);
     if (refreshed.status === 'rejected') return refreshed;
   }
 }
@@ -1229,14 +1330,14 @@ async function runBudgetedStep(
     }
 
     if (patched('independent-review-loop') && step === 'independent-review' && planning.implementation?.pullRequest) {
-      const review = await reviewNativeChange(
+      const review = await reviewUnderPolicy(planning.reviewHolds, supervisor, evidenceBaseUrl, () => reviewNativeChange(
         identity,
         index,
         input.task,
         planning.plan!,
         planning.triageOutcome?.routing.tier ?? 'mid',
         planning.triageOutcome?.risk.isRisky === true,
-      );
+      ), identity);
       if (review.status === 'unavailable') {
         const detail = review.detail ?? 'Independent review became unavailable after implementation produced a verified PR';
         await settleCurrentStep('failed');
@@ -1323,7 +1424,7 @@ async function runBudgetedStep(
             request,
             planning.triageOutcome?.routing.effort ?? 'medium',
           ),
-          verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, planning),
+          verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl),
           renewApproval: async () => {
             const renewed = await runNativePrApprovalLoop(
               input,
@@ -1543,7 +1644,10 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const nativeImplementationEnabled = patched('native-implementation-pilot');
   const verificationLoopEnabled = patched('ci-verification-loop');
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
-  const planning: PlanningState = { descriptionRecheck: patched('description-recheck-before-merge') };
+  const planning: PlanningState = {
+    descriptionRecheck: patched('description-recheck-before-merge'),
+    reviewHolds: installReviewHoldHandler(),
+  };
   const prApprovalEnabled = patched('pr-approval-loop');
   const subagentChildWorkflowsEnabled = patched('subagent-child-workflows');
   const postMergeCloseEnabled = patched('post-merge-close');
@@ -1567,7 +1671,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
     if (effectiveInput.schedulerCapacity) {
       await startScheduledRun(identity, effectiveInput.schedulerCapacity.leaseToken);
     }
-    if (assignmentPinsEnabled) await pinRunAssignments(identity, effectiveInput.task);
+    if (assignmentPinsEnabled) await pinUnderPolicy(planning.reviewHolds, identity, effectiveInput.task, supervisor, evidenceBaseUrl);
     let stepIdx = 0;
     while (stepIdx < steps.length) {
       const step = steps[stepIdx];
@@ -1877,6 +1981,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
   const identity = { ...input, workflowId, executionId: runId };
   const registry = installDecisionHandler(identity);
   const recoveryController = installRecoveryAndEditHandlers(identity);
+  const reviewHolds = installReviewHoldHandler();
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
   const fullDeliveryEnabled = patched('jira-lead-full-delivery');
   const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
@@ -1898,7 +2003,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
         }
         if (assignmentPinsEnabled) {
           try {
-            await pinRunAssignments(identity, pilot.task);
+            await pinUnderPolicy(reviewHolds, identity, pilot.task, supervisor, evidenceBaseUrl, fullDeliveryEnabled && Boolean(pilot.task));
           } catch (error) {
             await releaseJiraRun(identity);
             throw error;
@@ -1915,7 +2020,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           task: pilot.task,
           budget: { projectAccountId: `project:${pilot.projectKey}` },
         };
-        const planning: PlanningState = { descriptionRecheck: patched('description-recheck-before-merge') };
+        const planning: PlanningState = { descriptionRecheck: patched('description-recheck-before-merge'), reviewHolds };
         const stepAttempts = new Map<number, number>();
         let stepIdx = 1;
         while (stepIdx < steps.length) {

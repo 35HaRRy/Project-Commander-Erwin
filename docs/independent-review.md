@@ -38,3 +38,15 @@ curl -fsS http://127.0.0.1:3000/runs/DEMO-123/1/independent-review
 The endpoint returns HTTP 404 until a native independent review record exists. Activity retries resume incomplete correction and CI verification work before dispatching the next fresh reviewer session. Simulated runs continue to simulate the lifecycle step because no real Claude Code PR exists to review.
 
 Compose applies `015-independent-review.sql` automatically through the `migrate` service.
+
+## Review without a second provider
+
+When no separate provider can review, the Run is held and the supervisor is told in Slack. A Project admin can connect or restore a provider, or select **Continue** in *Settings > Agents & Subscriptions > Role assignments*. The same card revokes the consent and shows its history. [ADR-0013](architecture/0013-review-consent-without-second-provider.md) defines the rules.
+
+| Endpoint | Role | Effect |
+| --- | --- | --- |
+| `GET /agent-assignments/review-consent/{projectKey}` | viewer | Current reviewer, holds and consent history |
+| `POST /agent-assignments/review-consent/{projectKey}` | admin, fresh sign-in | Continue |
+| `DELETE /agent-assignments/review-consent/{projectKey}` | admin, fresh sign-in | Revoke |
+
+Continue resumes held Runs at once. A restored provider is found by a check that runs at most every 15 minutes.

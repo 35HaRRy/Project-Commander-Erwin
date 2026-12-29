@@ -535,7 +535,7 @@ test('a transient native CI error is retried without first writing a terminal ti
       github: { repository: 'example/project', baseBranch: 'main', token: 'token', apiUrl: 'https://github.example.test/api' },
     });
     await assert.rejects(
-      () => activities.verifyNativeChange(run, 5, undefined, { record: { planSha256: 'plan-sha', plan: { subtasks: [] } } }, 'medium'),
+      () => activities.verifyNativeChange(run, 5, { project: { confidential: true, permittedProviders: ['anthropic'] } }, { record: { planSha256: 'plan-sha', plan: { subtasks: [] } } }, 'medium'),
       (error) => error instanceof TransientVerificationError,
     );
   } finally {
@@ -645,7 +645,7 @@ test('terminal native verification is reused only while the PR head is unchanged
         workspaceRoot: '/workspace',
         github: { repository: 'example/project', baseBranch: 'main', token: 'token', apiUrl: 'https://github.example.test/api' },
       });
-      const result = await activities.verifyNativeChange(run, 6, undefined, { record: { planSha256: 'plan-sha', plan: { subtasks: [] } } }, 'medium');
+      const result = await activities.verifyNativeChange(run, 6, { project: { confidential: true, permittedProviders: ['anthropic'] } }, { record: { planSha256: 'plan-sha', plan: { subtasks: [] } } }, 'medium');
       return { result, saves, requested, stored: verificationStoredRow };
     } finally {
       globalThis.fetch = originalFetch;
@@ -762,7 +762,7 @@ test('an in-progress native verification retry preserves completed correction ro
       workspaceRoot: '/workspace',
       github: { repository: 'example/project', baseBranch: 'main', token: 'token', apiUrl: 'https://github.example.test/api' },
     });
-    const result = await activities.verifyNativeChange(run, 6, undefined, { record: { planSha256: 'plan-sha', plan: { subtasks: [] } } }, 'medium');
+    const result = await activities.verifyNativeChange(run, 6, { project: { confidential: true, permittedProviders: ['anthropic'] } }, { record: { planSha256: 'plan-sha', plan: { subtasks: [] } } }, 'medium');
     assert.equal(result.status, 'verified');
     assert.equal(result.rounds.length, 2);
     assert.deepEqual(result.rounds[0], completedRound);

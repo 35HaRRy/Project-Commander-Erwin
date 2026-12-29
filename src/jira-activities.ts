@@ -20,6 +20,17 @@ interface JiraPilot {
   task?: SimulatedTaskInput;
 }
 
+/** The registered Project policy. Jira content never supplies or changes it. */
+function registeredPolicy(record: unknown): SimulatedTaskInput['project'] {
+  const project = (record as { project?: { confidential?: unknown; permittedProviders?: unknown } } | null)?.project;
+  return {
+    ...(typeof project?.confidential === 'boolean' ? { confidential: project.confidential } : {}),
+    ...(Array.isArray(project?.permittedProviders)
+      ? { permittedProviders: project.permittedProviders.filter((entry): entry is string => typeof entry === 'string') }
+      : {}),
+  };
+}
+
 interface Issue {
   key?: string;
   fields?: {
@@ -171,7 +182,8 @@ export function createJiraActivities(
 
   return {
     async admitJiraRun(run: RunIdentity): Promise<JiraPilot | null> {
-      const pilot = readyPilot(await readPilot(run));
+      const record = await readPilot(run);
+      const pilot = readyPilot(record);
       if (!pilot || run.jiraKey.split('-')[0] !== pilot.projectKey) return null;
       try {
         const issue = await readIssue(issueApi(pilot, run.jiraKey));
@@ -183,7 +195,7 @@ export function createJiraActivities(
           return null;
         }
         const task = extractJiraTaskInput(issue);
-        return await store.claim(run) ? (task ? { ...pilot, task } : pilot) : null;
+        return await store.claim(run) ? (task ? { ...pilot, task: { ...task, project: registeredPolicy(record) } } : pilot) : null;
       } catch (error) {
         jiraFailure(error);
       }

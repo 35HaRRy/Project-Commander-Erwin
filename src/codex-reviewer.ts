@@ -11,8 +11,15 @@ import {
 
 export class ReviewerCancelledError extends Error {
   constructor() {
-    super('Codex reviewer cancelled before finishing the independent review.');
+    super('Reviewer cancelled before finishing the independent review.');
     this.name = 'ReviewerCancelledError';
+  }
+}
+
+export class ReviewConsentChangedError extends Error {
+  constructor() {
+    super('The review consent ended before the review session started.');
+    this.name = 'ReviewConsentChangedError';
   }
 }
 
@@ -40,6 +47,8 @@ export interface CodexReviewerOptions {
   request: IndependentReviewRequest;
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
+  /** Rechecks Project policy, account and billing immediately before each prompt. */
+  authorize?: () => Promise<void>;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -162,13 +171,13 @@ function reviewerFileSystemHandlers(cwd: string, currentSessionId: () => string)
   };
 }
 
-export async function runCodexReviewer(options: CodexReviewerOptions): Promise<IndependentReviewResult> {
+export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promise<IndependentReviewResult> {
   throwIfReviewerCancelled(options.cancellationSignal);
   let responseText = '';
   let sessionId = '';
   let closeSupported = false;
   const reviewerProvider = options.request.reviewerProvider ?? 'codex';
-  if (reviewerProvider !== 'codex') {
+  if (reviewerProvider !== 'codex' && reviewerProvider !== 'claude-code') {
     throw new Error(`Pinned reviewer '${reviewerProvider}' is not executable as an enforced read-only reviewer.`);
   }
   const client = AcpClient.start({
@@ -215,17 +224,28 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
       ...(options.model && initialModelSelectionSupported
         ? { configOptions: [{ configId: modelConfigId, value: options.model }] }
         : {}),
-      _meta: {
-        codex: {
-          sandbox: 'read-only',
-          approvalPolicy: 'never',
-          ephemeral: true,
-          config: { model_reasoning_effort: reviewerEffortForTier(options.request.reviewerTier) },
+      _meta: reviewerProvider === 'claude-code'
+        ? {
+          claudeCode: {
+            options: {
+              tools: ['Read', 'Glob', 'Grep'],
+              disallowedTools: ['Bash', 'Edit', 'MultiEdit', 'NotebookEdit', 'Task', 'WebFetch', 'WebSearch', 'Write'],
+              settingSources: [],
+              persistSession: false,
+            },
+          },
+        }
+        : {
+          codex: {
+            sandbox: 'read-only',
+            approvalPolicy: 'never',
+            ephemeral: true,
+            config: { model_reasoning_effort: reviewerEffortForTier(options.request.reviewerTier) },
+          },
         },
-      },
     }, options.timeoutMs ?? 60_000);
     if (!isObject(created) || typeof created.sessionId !== 'string' || !created.sessionId) {
-      throw new Error('Codex reviewer did not return an ACP session id.');
+      throw new Error('Reviewer did not return an ACP session id.');
     }
     sessionId = created.sessionId;
     await ensureAcpModelSelection(client, created, {
@@ -236,6 +256,7 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
       role: 'reviewer',
       timeoutMs: options.timeoutMs,
     });
+    await options.authorize?.();
     await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: createCodexReviewPrompt(options.request) }],
@@ -260,7 +281,7 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
   } catch (error) {
     if (options.cancellationSignal?.aborted || error instanceof ReviewerCancelledError) throw cancellation;
     if (error instanceof AcpRpcError) {
-      throw new Error(`Codex reviewer ACP request failed (${error.code}): provider details omitted.`);
+      throw new Error(`Reviewer ACP request failed (${error.code}): provider details omitted.`);
     }
     throw error;
   } finally {

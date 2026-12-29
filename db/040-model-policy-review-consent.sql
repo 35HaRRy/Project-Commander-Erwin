@@ -1,0 +1,189 @@
+CREATE TABLE run_policy_pins (
+    jira_key text NOT NULL,
+    run integer NOT NULL CHECK (run > 0),
+    project_key text NOT NULL,
+    policy_missing boolean NOT NULL,
+    confidential boolean NOT NULL,
+    permitted_providers text[] NOT NULL,
+    pinned_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (jira_key, run),
+    CHECK (NOT policy_missing OR cardinality(permitted_providers) = 0)
+);
+
+-- Reviewer rows that run only when provider separation has been waived by consent.
+-- They stay out of the operator-facing decision table.
+ALTER TABLE agent_assignment_decision_options
+    ADD COLUMN operator_selectable boolean NOT NULL DEFAULT true;
+
+INSERT INTO agent_assignment_decision_options
+    (decision_key, role, agent, model, model_provider, tier, default_rank, execution, operator_selectable)
+VALUES
+    ('consent-reviewer-claude-opus', 'reviewer', 'claude-code', 'Opus', 'anthropic', 'top', 1, '{"protocol":"acp","modelConfigId":"model"}', false),
+    ('consent-reviewer-claude-sonnet', 'reviewer', 'claude-code', 'Sonnet', 'anthropic', 'mid', 2, '{"protocol":"acp","modelConfigId":"model"}', false);
+
+CREATE TABLE project_review_consents (
+    consent_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_key text NOT NULL CHECK (project_key ~ '^[A-Z][A-Z0-9_]{0,39}$'),
+    kind text NOT NULL CHECK (kind IN ('standing', 'outage')),
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked', 'expired')),
+    awaited_providers text[] NOT NULL,
+    granted_by text NOT NULL CHECK (length(trim(granted_by)) > 0),
+    granted_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
+    ended_by text,
+    ended_at timestamptz(3),
+    end_reason text CHECK (end_reason IN ('revoked', 'second-provider-available', 'interruption-ended')),
+    CHECK ((status = 'active') = (ended_at IS NULL)),
+    CHECK ((status = 'active') = (end_reason IS NULL)),
+    CHECK ((status = 'revoked') = (ended_by IS NOT NULL))
+);
+
+CREATE UNIQUE INDEX project_review_consents_one_active
+    ON project_review_consents (project_key) WHERE status = 'active';
+CREATE INDEX project_review_consents_history
+    ON project_review_consents (project_key, granted_at DESC);
+
+CREATE TABLE run_review_holds (
+    jira_key text NOT NULL,
+    run integer NOT NULL CHECK (run > 0),
+    project_key text NOT NULL,
+    workflow_id text NOT NULL,
+    stage text NOT NULL CHECK (stage IN ('intake', 'independent-review')),
+    reason text NOT NULL CHECK (reason IN ('no-second-provider', 'provider-outage')),
+    continue_available boolean NOT NULL,
+    status text NOT NULL DEFAULT 'held' CHECK (status IN ('held', 'released')),
+    held_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
+    released_at timestamptz(3),
+    PRIMARY KEY (jira_key, run),
+    CHECK ((status = 'held') = (released_at IS NULL))
+);
+
+CREATE INDEX run_review_holds_open ON run_review_holds (project_key) WHERE status = 'held';
+
+CREATE TABLE review_policy_notices (
+    notice_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_key text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('hold', 'consent-expired')),
+    detail text NOT NULL,
+    created_at timestamptz(3) NOT NULL DEFAULT clock_timestamp(),
+    claimed_at timestamptz(3),
+    sent_at timestamptz(3)
+);
+
+CREATE INDEX review_policy_notices_unsent
+    ON review_policy_notices (project_key, created_at) WHERE sent_at IS NULL;
+
+CREATE FUNCTION notice_expired_review_consent() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+BEGIN
+    INSERT INTO public.review_policy_notices (project_key, kind, detail)
+    VALUES (NEW.project_key, 'consent-expired', CASE NEW.end_reason
+        WHEN 'second-provider-available' THEN 'A second provider is available again. Review consent expired and reviews use a separate provider.'
+        ELSE 'The provider interruption changed. The temporary review consent expired.'
+    END);
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER project_review_consents_expired
+    AFTER UPDATE OF status ON project_review_consents
+    FOR EACH ROW WHEN (OLD.status = 'active' AND NEW.status = 'expired')
+    EXECUTE FUNCTION notice_expired_review_consent();
+
+-- Restoration is recorded when it happens. Consent must not survive a provider that
+-- returned and failed again while no Run was evaluating it.
+CREATE FUNCTION expire_review_consent_for(restored_provider text) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+    UPDATE public.project_review_consents
+    SET status = 'expired', ended_at = clock_timestamp(), end_reason = 'second-provider-available'
+    WHERE status = 'active' AND restored_provider = ANY (awaited_providers);
+$$;
+
+CREATE FUNCTION expire_review_consent_on_account() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    restored text;
+BEGIN
+    IF NEW.connection_state <> 'available' OR NEW.validation_status <> 'available' THEN RETURN NULL; END IF;
+    IF TG_OP = 'UPDATE' AND OLD.connection_state = 'available' AND OLD.validation_status = 'available' THEN RETURN NULL; END IF;
+    FOR restored IN
+        SELECT DISTINCT model_provider FROM public.agent_assignment_decision_options
+        WHERE role = 'reviewer' AND agent = NEW.provider
+    LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM public.provider_routing_health WHERE provider = restored AND state <> 'healthy'
+        ) THEN
+            PERFORM public.expire_review_consent_for(restored);
+        END IF;
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER subscription_accounts_restore_review_separation
+    AFTER INSERT OR UPDATE OF connection_state, validation_status ON subscription_accounts
+    FOR EACH ROW EXECUTE FUNCTION expire_review_consent_on_account();
+
+CREATE FUNCTION expire_review_consent_on_health() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM public.subscription_accounts account
+        JOIN public.agent_assignment_decision_options decision
+          ON decision.role = 'reviewer' AND decision.agent = account.provider
+        WHERE decision.model_provider = NEW.provider
+          AND account.connection_state = 'available' AND account.validation_status = 'available'
+    ) THEN
+        PERFORM public.expire_review_consent_for(NEW.provider);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER provider_routing_health_restore_review_separation
+    AFTER UPDATE OF state ON provider_routing_health
+    FOR EACH ROW WHEN (OLD.state <> 'healthy' AND NEW.state = 'healthy')
+    EXECUTE FUNCTION expire_review_consent_on_health();
+
+REVOKE ALL ON FUNCTION expire_review_consent_for(text) FROM PUBLIC;
+
+ALTER TABLE independent_review_runs
+    ADD COLUMN reviewer_model text,
+    ADD COLUMN reviewer_separation text NOT NULL DEFAULT 'different-provider'
+        CHECK (reviewer_separation IN ('different-provider', 'different-model', 'isolated-session')),
+    ADD COLUMN review_consent_id uuid REFERENCES project_review_consents (consent_id),
+    DROP CONSTRAINT independent_review_runs_check,
+    ADD CONSTRAINT independent_review_runs_separation_check CHECK (
+        (lower(implementation_provider) <> lower(reviewer_provider)
+            AND reviewer_separation = 'different-provider' AND review_consent_id IS NULL)
+        OR (lower(implementation_provider) = lower(reviewer_provider)
+            AND reviewer_separation <> 'different-provider' AND review_consent_id IS NOT NULL)
+    );
+
+ALTER TABLE provider_routing_sessions
+    ADD COLUMN review_consent_id uuid REFERENCES project_review_consents (consent_id),
+    ADD CONSTRAINT provider_routing_sessions_review_separation_check CHECK (
+        role <> 'reviewer' OR implementer_actual_provider IS NULL
+        OR lower(provider) <> lower(implementer_actual_provider) OR review_consent_id IS NOT NULL
+    ) NOT VALID;
+
+GRANT SELECT, INSERT ON run_policy_pins TO event_writer;
+GRANT SELECT ON run_policy_pins TO control_writer, event_reader;
+GRANT SELECT ON project_review_consents TO event_writer, event_reader;
+GRANT UPDATE (status, ended_at, end_reason) ON project_review_consents TO event_writer;
+GRANT SELECT, INSERT ON project_review_consents TO control_writer;
+GRANT UPDATE (status, ended_by, ended_at, end_reason) ON project_review_consents TO control_writer;
+GRANT SELECT, INSERT ON run_review_holds TO event_writer;
+GRANT UPDATE (stage, reason, continue_available, status, held_at, released_at) ON run_review_holds TO event_writer;
+GRANT SELECT ON run_review_holds TO control_writer, event_reader;
+GRANT SELECT, INSERT ON review_policy_notices TO event_writer;
+GRANT UPDATE (claimed_at, sent_at) ON review_policy_notices TO event_writer;
+GRANT SELECT ON review_policy_notices TO control_writer, event_reader;
+GRANT UPDATE (reviewer_model, reviewer_separation, review_consent_id) ON independent_review_runs TO event_writer;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'maintenance_reader') THEN
+        GRANT SELECT ON run_policy_pins, project_review_consents, run_review_holds, review_policy_notices TO maintenance_reader;
+    END IF;
+END;
+$$;

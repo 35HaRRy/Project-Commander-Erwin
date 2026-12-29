@@ -142,7 +142,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       };
       let pinnedImplementer: PinnedAgentExecution;
       try {
-        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer');
+        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         await recordOutcome(pool, run, index, 'failed', detail, false);
@@ -199,6 +199,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
                 modelConfigId: pinnedImplementer.modelConfigId,
                 modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
                 modelProvider: pinnedImplementer.modelProvider,
+                authorize: pinnedImplementer.authorize,
               },
               repositoryPath,
               workspaceRoot,

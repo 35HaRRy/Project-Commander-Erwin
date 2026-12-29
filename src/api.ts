@@ -40,6 +40,7 @@ import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-
 import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import { registerAgentAssignments } from './agent-assignment-api';
+import { registerReviewConsentApi } from './review-consent-api';
 import { validateRunAgentAssignments } from './agent-assignment-store';
 import { pgPostMergeStore } from './post-merge-store';
 import { registerPostMergeApi } from './post-merge-api';
@@ -264,6 +265,7 @@ async function main() {
     allowUnsignedJiraEdits: !JIRA_WEBHOOK_SECRET,
   });
   await app.register(registerAgentAssignments, { pool });
+  await app.register(registerReviewConsentApi, { pool, temporal });
   await app.register(registerPostMergeApi, { store: pgPostMergeStore(pool) });
   await app.register(registerDeploymentApi, { store: pgDeploymentStore(pool) });
   await app.register(registerRetroMemoryApi, { pool });
@@ -763,7 +765,7 @@ async function main() {
     let executionId = await findRecordedExecution(pool, input, workflowId);
     if (!executionId) {
       const assignmentPreflight = await validateRunAgentAssignments(pool, input);
-      if (assignmentPreflight.validation.status === 'invalid') {
+      if (assignmentPreflight.validation.status === 'invalid' && !assignmentPreflight.hold) {
         return reply.code(422).send({
           message: 'Agent assignments are not executable from the assignment decision table',
           setup: { action: 'connect-subscription-accounts' },

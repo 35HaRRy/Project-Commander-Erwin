@@ -1,5 +1,6 @@
 import type { Tier } from './triage-rules';
 import type { VerificationTarget } from './verification';
+import type { ReviewAuthorization } from './review-consent';
 
 export const blockingReviewSeverities = ['critical', 'major'] as const;
 export type ReviewSeverity = 'critical' | 'major' | 'minor' | 'note';
@@ -107,6 +108,8 @@ export interface IndependentReviewLoopRecord {
   implementationTier: Tier;
   reviewerProvider: string;
   reviewerTier: Tier;
+  reviewerModel?: string | null;
+  reviewAuthorization?: ReviewAuthorization | null;
   target: VerificationTarget;
   context: IndependentReviewContext;
   rounds: IndependentReviewRoundRecord[];
@@ -118,6 +121,9 @@ export interface IndependentReviewLoopInput extends IndependentReviewContext {
   implementationProvider: string;
   implementationTier: Tier;
   reviewerProvider: string;
+  reviewerModel?: string | null;
+  /** Consent evidence. Required when the Reviewer shares the Implementer's provider. */
+  reviewAuthorization?: ReviewAuthorization | null;
   securitySensitive: boolean;
   target: VerificationTarget;
   reviewer: IndependentReviewer;
@@ -151,17 +157,14 @@ export function reviewerTierForIndependentReview(securitySensitive: boolean): Ti
   return securitySensitive ? 'top' : 'mid';
 }
 
-export function codexReviewerPermitted(permittedProviders: readonly string[] | null | undefined): boolean {
-  if (!permittedProviders) return true;
-  return permittedProviders.some((provider) => provider.trim().toLowerCase() === 'openai');
-}
-
 export function assertIndependentReviewerAssignment(input: {
   implementationProvider: string;
   reviewerProvider: string;
   reviewerTier: Tier;
+  authorization?: ReviewAuthorization | null;
 }): void {
-  if (input.implementationProvider.trim().toLowerCase() === input.reviewerProvider.trim().toLowerCase()) {
+  if (input.implementationProvider.trim().toLowerCase() === input.reviewerProvider.trim().toLowerCase()
+    && !input.authorization?.consentId) {
     throw new Error('The independent reviewer must use a different provider from the implementer.');
   }
   if (!tierAtLeast(input.reviewerTier, 'mid')) {
@@ -257,6 +260,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     implementationProvider: input.implementationProvider,
     reviewerProvider: input.reviewerProvider,
     reviewerTier,
+    authorization: input.reviewAuthorization,
   });
   const maxRounds = input.maxRounds ?? 3;
   if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 3) {
@@ -282,6 +286,8 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
   record.implementationProvider = input.implementationProvider;
   record.reviewerProvider = input.reviewerProvider;
   record.reviewerTier = reviewerTier;
+  record.reviewerModel = input.reviewerModel ?? null;
+  record.reviewAuthorization = input.reviewAuthorization ?? null;
   record.target = input.target;
   record.context = {
     specification: input.specification,

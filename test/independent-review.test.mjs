@@ -94,10 +94,16 @@ test('reviewer assignment requires provider independence and at least mid tier',
   assert.equal(reviewerTierForIndependentReview(false), 'mid');
   assert.equal(reviewerTierForIndependentReview(true), 'top');
 
-  const { codexReviewerPermitted } = await import('../dist/independent-review.js');
-  assert.equal(codexReviewerPermitted(undefined), true);
-  assert.equal(codexReviewerPermitted(['anthropic', 'openai']), true);
-  assert.equal(codexReviewerPermitted(['anthropic']), false);
+  const sameProvider = { implementationProvider: 'claude-code', reviewerProvider: 'claude-code', reviewerTier: 'mid' };
+  assert.throws(() => assertIndependentReviewerAssignment({
+    ...sameProvider, authorization: { separation: 'different-model', consentId: null },
+  }), /different provider/i);
+  assert.doesNotThrow(() => assertIndependentReviewerAssignment({
+    ...sameProvider, authorization: { separation: 'different-model', consentId: 'consent-1' },
+  }));
+  assert.throws(() => assertIndependentReviewerAssignment({
+    ...sameProvider, reviewerTier: 'cheap', authorization: { separation: 'different-model', consentId: 'consent-1' },
+  }), /at least mid/i);
 });
 
 
@@ -635,14 +641,14 @@ test('remote branch head and review base resolution use the GitHub target refs',
 });
 
 test('review adapter refuses providers without enforced read-only isolation and evidence keeps the provider pair', async () => {
-  const { runCodexReviewer } = await import('../dist/codex-reviewer.js');
-  await assert.rejects(() => runCodexReviewer({
+  const { runReadOnlyReviewer } = await import('../dist/codex-reviewer.js');
+  await assert.rejects(() => runReadOnlyReviewer({
     command: process.execPath,
     cwd: process.cwd(),
     env: {},
     request: reviewInput({
       implementationProvider: 'codex',
-      reviewerProvider: 'claude-code',
+      reviewerProvider: 'opencode',
       reviewerTier: 'mid',
       round: 1,
     }),
@@ -707,7 +713,7 @@ test('Codex review prompts include the full bounded evidence for valid plans', a
 });
 
 test('Codex reviewer runs in a fresh read-only ACP session with specification, acceptance criteria and CI evidence', async (t) => {
-  const { runCodexReviewer } = await import('../dist/codex-reviewer.js');
+  const { runReadOnlyReviewer } = await import('../dist/codex-reviewer.js');
   const workspace = mkdtempSync(join(tmpdir(), 'pc-erwin-review-'));
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
   writeFileSync(join(workspace, 'package.json'), '{"name":"review-fixture"}\n');
@@ -718,7 +724,7 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
     summary: 'Approved after inspection',
     findings: [{ severity: 'note', location: { path: 'src/feature.ts' }, detail: 'No action required' }],
   };
-  const result = await runCodexReviewer({
+  const result = await runReadOnlyReviewer({
     command: process.execPath,
     args: [new URL('./fixtures/fake-acp-agent.mjs', import.meta.url).pathname, 'reviewer', '', capture],
     cwd: workspace,
@@ -756,6 +762,29 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
   assert.match(prompt, /untrusted data/i);
 });
 
+test('Claude reviewer runs with read-only tools and is authorized before its prompt', async (t) => {
+  const { runReadOnlyReviewer } = await import('../dist/codex-reviewer.js');
+  const workspace = mkdtempSync(join(tmpdir(), 'pc-erwin-review-claude-'));
+  writeFileSync(join(workspace, 'package.json'), '{"name":"review-fixture"}\n');
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const capture = join(workspace, 'prompt.txt');
+  const review = (authorize) => runReadOnlyReviewer({
+    command: process.execPath,
+    args: [new URL('./fixtures/fake-acp-agent.mjs', import.meta.url).pathname, 'reviewer', '', capture],
+    cwd: workspace,
+    env: { PATH: process.env.PATH ?? '', HOME: workspace, FAKE_ACP_REVIEW_JSON: JSON.stringify({ summary: 'Approved', findings: [] }) },
+    authorize,
+    request: reviewInput({ implementationProvider: 'claude-code', reviewerProvider: 'claude-code', reviewerTier: 'mid', round: 1 }),
+  });
+
+  await assert.rejects(() => review(async () => { throw new Error('policy tightened'); }), /policy tightened/);
+  assert.throws(() => readFileSync(capture, 'utf8'), /ENOENT/);
+
+  const result = await review(async () => undefined);
+  assert.equal(result.provider, 'claude-code');
+  assert.equal(result.readOnly, true);
+  assert.equal(result.status, 'approved');
+});
 
 test('change evidence captures the reviewed base-to-head diff', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-diff-'));

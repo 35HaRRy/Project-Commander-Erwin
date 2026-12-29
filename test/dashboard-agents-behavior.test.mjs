@@ -87,6 +87,24 @@ async function startAgentsDashboard(t) {
     return { ...state.effective, projectKey: request.query.projectKey ?? null };
   });
 
+  const reviewConsent = (active) => ({
+    projectKey: 'PILOT',
+    policyMissing: false,
+    reviewer: active
+      ? { status: 'selected', agent: 'claude-code', model: 'Opus', separation: 'different-model' }
+      : { status: 'held', reason: 'no-second-provider', continueAvailable: true },
+    activeConsent: active,
+    history: active ? [active] : [],
+    holds: active ? [] : [{ jiraKey: 'PILOT-7', run: 1, stage: 'intake', reason: 'no-second-provider', heldAt: '2026-12-16T12:00:00.000Z' }],
+  });
+  const consent = {
+    consentId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', kind: 'standing', status: 'active',
+    grantedBy: 'supervisor@example.test', grantedAt: '2026-12-16T12:00:00.000Z', endedBy: null, endedAt: null, endReason: null,
+  };
+  app.get('/agent-assignments/review-consent/:projectKey', async () => reviewConsent(null));
+  app.post('/agent-assignments/review-consent/:projectKey', async () => reviewConsent(consent));
+  app.delete('/agent-assignments/review-consent/:projectKey', async () => reviewConsent(null));
+
   app.post('/agent-assignments/preview', async (request) => {
     const body = request.body;
     state.previewPayloads.push(body);
@@ -369,4 +387,16 @@ test('settings screen handles error retry and 409 stale conflict recovery', asyn
   state.staleTestConflict = false;
   await click('Load current state');
   await untilBrowser(page, `!document.querySelector('input[name="operatorActor"]').disabled`, 'unlocked controls after reload');
+});
+
+test('operator continues held work with same-provider review and revokes the consent', async (t) => {
+  const { page, baseUrl, sees, click } = await startAgentsDashboard(t);
+  await page.navigate(`${baseUrl}settings/agents?view=roles`);
+  await sees('New work is held');
+  await sees('PILOT-7 Run 1');
+  await click('Continue');
+  await sees('Same-provider review is active');
+  await sees('Granted by supervisor@example.test');
+  await click('Revoke consent');
+  await sees('New work is held');
 });

@@ -40,9 +40,11 @@ function executablePinRow(overrides = {}) {
   };
 }
 
-function poolReturning(rows) {
+function poolReturning(rows, policy = { policy_missing: false, confidential: true, permitted_providers: ['anthropic', 'openai'] }) {
   return {
-    async query() {
+    async query(sql) {
+      if (sql.includes('run_policy_pins')) return { rows: policy ? [policy] : [], rowCount: policy ? 1 : 0 };
+      if (sql.includes('project_lifecycle')) return { rows: [], rowCount: 0 };
       return { rows, rowCount: rows.length };
     },
   };
@@ -246,4 +248,17 @@ test('ACP model confirmation is exact for Codex and canonical for Claude family 
     model: 'gpt-5.1-codex',
     role: 'implementer',
   }), /did not confirm/);
+});
+
+test('every model call rechecks the pinned policy and fails closed', async () => {
+  const { resolvePinnedAgentExecution } = await import('../dist/agent-execution.js');
+  const policy = { policy_missing: false, confidential: true, permitted_providers: ['anthropic'] };
+  const run = { jiraKey: 'PILOT-20', run: 1 };
+  const execution = await resolvePinnedAgentExecution(poolReturning([executablePinRow()], policy), run, 'planner', {});
+  await execution.authorize();
+  policy.permitted_providers = [];
+  await assert.rejects(() => execution.authorize(), (error) => error.type === 'ModelCallNotAuthorized' && error.nonRetryable
+    && error.details[0].code === 'provider-not-permitted');
+  await assert.rejects(() => resolvePinnedAgentExecution(poolReturning([executablePinRow()], null), run, 'planner', {}),
+    (error) => error.code === 'project-policy-missing');
 });

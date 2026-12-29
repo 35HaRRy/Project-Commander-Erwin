@@ -1,4 +1,5 @@
 import { Context, sleep as activitySleep } from '@temporalio/activity';
+import { configuredClaudeAuthorization } from './agent-execution';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { recordOutcome, recordStart } from './events';
@@ -316,6 +317,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
             command,
             args: implementationConfig.args,
             env: correctionAcpEnv(implementationConfig.env, effort),
+            authorize: configuredClaudeAuthorization(pool, run, task),
           },
           repositoryPath,
           workspaceRoot,

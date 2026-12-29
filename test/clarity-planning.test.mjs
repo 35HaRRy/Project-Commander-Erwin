@@ -206,10 +206,9 @@ test('Claude planning is refused when the project excludes anthropic', async () 
 
   await assert.rejects(
     () => activities.produceTaskPlan(run, 3, task, undefined, clarity),
-    (error) => error.type === 'PlannerProviderNotPermitted',
+    (error) => error.type === 'PlannerAssignmentInvalid',
   );
-  assert.equal(queries.length, 3);
-  assert.match(String(queries[2].params.at(-1)), /does not permit anthropic/i);
+  assert.match(String(queries.at(-1).params.at(-1)), /does not permit 'anthropic'/i);
 });
 
 
@@ -278,7 +277,7 @@ test('artifact publication failure happens before the plan is stored', async () 
   const clarity = { assessment: { status: 'complete', missing: [], standards, summary: 'complete' } };
 
   await assert.rejects(
-    () => activities.produceTaskPlan(run, 3, completeTask, undefined, clarity),
+    () => activities.produceTaskPlan(run, 3, { ...completeTask, project: { confidential: true, permittedProviders: ['anthropic'] } }, undefined, clarity),
     /linked directories/,
   );
   assert.ok(!queries.some(({ text }) => /INSERT INTO task_plans/i.test(text)), 'the plan must not be stored before artifact publication');

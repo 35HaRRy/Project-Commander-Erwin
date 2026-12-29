@@ -13,7 +13,7 @@ The notes listed many candidate roles (scrum master/planner, test writer, coder,
 - **Planner:** read-only for code; writes only to `specs/<JIRA-KEY>/`; uses spec kit.
 - **Implementer:** builds from the planner's spec and may also produce its own spec and todos with superpowers brainstorming. Writes its own tests via TDD.
 - **Test writer:** only for risk-labelled tasks; writes acceptance tests from the spec before implementation, without seeing the implementation, with write access to tests only.
-- **Reviewer:** read-only, different provider. Skills: `code-review`, the `code-reviewer.md` template from `superpowers:requesting-code-review` (dispatch by Temporal), `security-review`, `ponytail-review`, `github` (read/comment), `codegraph`, `graphify`, `find-docs` (context7), `modern-web-guidance` for frontend. The rest of superpowers and ponytail's write mode are excluded; `receiving-code-review` belongs to the implementer.
+- **Reviewer:** read-only, different provider unless [ADR-0013](0013-review-consent-without-second-provider.md) consent applies. Skills: `code-review`, the `code-reviewer.md` template from `superpowers:requesting-code-review` (dispatch by Temporal), `security-review`, `ponytail-review`, `github` (read/comment), `codegraph`, `graphify`, `find-docs` (context7), `modern-web-guidance` for frontend. The rest of superpowers and ponytail's write mode are excluded; `receiving-code-review` belongs to the implementer.
 - **Ops-triage:** read-only investigation of live incidents.
 - **Retro:** drafts skill proposals that go through consolidation.
 

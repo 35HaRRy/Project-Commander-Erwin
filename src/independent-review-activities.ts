@@ -15,14 +15,24 @@ import { githubCiVerificationProvider } from './github-verification';
 import { defaultRequiredVerificationChecks } from './verification-simulation';
 import { correctionAcpEnv, type VerificationActivityConfig } from './verification-activities';
 import { runVerificationLoop, TransientVerificationError, type VerificationLoopRecord } from './verification';
-import { runCodexReviewer, ReviewerCancelledError } from './codex-reviewer';
+import { ReviewConsentChangedError, runReadOnlyReviewer, ReviewerCancelledError } from './codex-reviewer';
 import {
   runIndependentReviewLoop,
   type IndependentReviewContext,
   type IndependentReviewLoopRecord,
 } from './independent-review';
 import { pgIndependentReviewStore } from './independent-review-store';
-import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
+import { resolvePinnedAgentExecution, resolveReviewerExecution, type PinnedAgentExecution } from './agent-execution';
+import type { ReviewAuthorization } from './review-consent';
+import { readActiveReviewConsent, recordReviewHold, releaseReviewHold } from './review-consent-store';
+import { projectKeyFromJiraKey } from './auth';
+
+/** A revoked or expired consent stops the session before its prompt; the next attempt selects again. */
+async function assertReviewStillAuthorized(pool: Pool, run: RunIdentity, authorization: ReviewAuthorization): Promise<void> {
+  if (!authorization.consentId) return;
+  const active = await readActiveReviewConsent(pool, projectKeyFromJiraKey(run.jiraKey));
+  if (active?.consentId !== authorization.consentId) throw new ReviewConsentChangedError();
+}
 
 export interface IndependentReviewActivityConfig extends VerificationActivityConfig {
   reviewerCommand?: string;
@@ -288,7 +298,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       produced: IndependentReviewProducedTaskPlan,
       implementationTier: Tier,
       securitySensitive: boolean,
-    ): Promise<IndependentReviewLoopRecord | { status: 'unavailable'; detail?: string }> {
+    ): Promise<IndependentReviewLoopRecord | { status: 'unavailable'; detail?: string } | { status: 'held' | 'reselect-reviewer' }> {
       const command = implementationConfig.command;
       const reviewerCommand = implementationConfig.reviewerCommand;
       const repositoryPath = implementationConfig.repositoryPath;
@@ -316,28 +326,19 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       await recordStart(pool, run, index, 'independent-review', false);
       let pinnedImplementer: PinnedAgentExecution;
       let pinnedReviewer: PinnedAgentExecution;
+      let reviewAuthorization: ReviewAuthorization;
       try {
-        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer');
-        pinnedReviewer = await resolvePinnedAgentExecution(pool, run, 'reviewer');
+        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task);
+        const reviewer = await resolveReviewerExecution(pool, run, securitySensitive ? 'top' : 'mid', process.env, task);
+        if (reviewer.status === 'held') {
+          await recordReviewHold(pool, run, 'independent-review', reviewer.hold);
+          return { status: 'held' };
+        }
+        await releaseReviewHold(pool, run);
+        pinnedReviewer = reviewer.execution;
+        reviewAuthorization = reviewer.authorization;
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
-        await recordOutcome(pool, run, index, 'failed', detail, false);
-        throw ApplicationFailure.nonRetryable(detail, 'ReviewerAssignmentInvalid');
-      }
-      if (pinnedReviewer.agent !== 'codex') {
-        const detail = `Pinned reviewer ${pinnedReviewer.agent} is not executable as an enforced read-only reviewer`;
-        await recordOutcome(pool, run, index, 'failed', detail, false);
-        throw ApplicationFailure.nonRetryable(detail, 'ReviewerAssignmentInvalid');
-      }
-      if (securitySensitive && pinnedReviewer.tier !== 'top') {
-        const detail = `Security-sensitive independent review requires a top-tier reviewer, but the pinned reviewer is ${pinnedReviewer.tier} tier`;
-        await recordOutcome(pool, run, index, 'failed', detail, false);
-        throw ApplicationFailure.nonRetryable(detail, 'SecurityReviewerTierInvalid');
-      }
-      const permittedProviders = task?.project?.permittedProviders;
-      if (permittedProviders?.length
-        && !permittedProviders.some((provider) => provider.trim().toLowerCase() === pinnedReviewer.modelProvider.trim().toLowerCase())) {
-        const detail = `The project provider allowlist does not permit ${pinnedReviewer.modelProvider} for pinned independent review`;
         await recordOutcome(pool, run, index, 'failed', detail, false);
         throw ApplicationFailure.nonRetryable(detail, 'ReviewerAssignmentInvalid');
       }
@@ -390,6 +391,8 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           implementationTier: record.implementationTier,
           reviewerProvider: record.reviewerProvider,
           reviewerTier: record.reviewerTier,
+          reviewerModel: record.reviewerModel,
+          reviewAuthorization: record.reviewAuthorization,
           target: record.target,
           context: record.context,
           rounds: record.rounds,
@@ -457,6 +460,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
             modelProvider: pinnedImplementer.modelProvider,
+            authorize: pinnedImplementer.authorize,
           },
           repositoryPath,
           workspaceRoot,
@@ -556,6 +560,8 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           implementationProvider: pinnedImplementer.agent,
           implementationTier,
           reviewerProvider: pinnedReviewer.agent,
+          reviewerModel: pinnedReviewer.model,
+          reviewAuthorization,
           securitySensitive,
           target,
           specification: resumedContext?.specification ?? context.specification,
@@ -590,7 +596,18 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 headSha,
                 intendedFiles: produced.record.plan.intendedFiles,
               });
-              const reviewed = await runCodexReviewer({
+              const workspaceState = async () => [
+                await gitOutput(['rev-parse', 'HEAD'], workspace),
+                await gitOutput(['status', '--porcelain', '--untracked-files=all'], workspace),
+                await gitOutput(['diff', 'HEAD', '--no-ext-diff', '--no-color'], workspace),
+              ].join('\n');
+              const stateBeforeReview = await workspaceState();
+              const assertWorkspaceUnchanged = async () => {
+                if (await workspaceState() !== stateBeforeReview) {
+                  throw new Error('The reviewer changed the review workspace; its read-only evidence is invalid.');
+                }
+              };
+              const reviewed = await runReadOnlyReviewer({
                 command: pinnedReviewer.command,
                 args: pinnedReviewer.agent === 'codex'
                   ? [...(implementationConfig.reviewerArgs ?? []), ...pinnedReviewer.args]
@@ -600,6 +617,10 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 model: pinnedReviewer.model,
                 modelConfigId: pinnedReviewer.modelConfigId,
                 modelSelectionMode: pinnedReviewer.agent === 'codex' ? 'exact' : 'family',
+                authorize: async () => {
+                  await pinnedReviewer.authorize();
+                  await assertReviewStillAuthorized(pool, run, reviewAuthorization);
+                },
                 request: {
                   ...request,
                   ciEvidence: {
@@ -614,6 +635,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 },
                 cancellationSignal: activity?.cancellationSignal,
               });
+              await assertWorkspaceUnchanged();
               await assertReviewedHeadCurrent();
               const postReviewBaseRef = await resolveCurrentReviewBaseRef();
               if (postReviewBaseRef !== roundBaseRef) {
@@ -678,6 +700,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         return result;
       } catch (error) {
         if (error instanceof ImplementerCancelledError || error instanceof ReviewerCancelledError || error instanceof TransientVerificationError) throw error;
+        if (error instanceof ReviewConsentChangedError) return { status: 'reselect-reviewer' };
         const message = error instanceof Error ? error.message : String(error);
         const latest = await reviewStore.read(run).catch(() => null);
         if (latest) {
@@ -689,6 +712,8 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
             implementationTier: latest.implementationTier,
             reviewerProvider: latest.reviewerProvider,
             reviewerTier: latest.reviewerTier,
+            reviewerModel: latest.reviewerModel,
+            reviewAuthorization: latest.reviewAuthorization,
             target: latest.target,
             context: latest.context,
             rounds: latest.rounds,

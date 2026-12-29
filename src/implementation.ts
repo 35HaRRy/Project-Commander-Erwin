@@ -29,6 +29,7 @@ export interface ImplementationAcpConfig {
   modelConfigId?: string;
   modelSelectionMode?: 'exact' | 'family';
   modelProvider?: string;
+  authorize?: () => Promise<void>;
 }
 
 export interface ImplementationGitHubConfig {
@@ -1007,6 +1008,7 @@ export async function runNativeImplementation(
       model: input.acp.model,
       modelConfigId: input.acp.modelConfigId,
       modelSelectionMode: input.acp.modelSelectionMode,
+      authorize: input.acp.authorize,
       writeScope: input.plan.plan.intendedFiles,
       prompts: pendingPrompts,
       cancellationSignal: input.cancellationSignal,

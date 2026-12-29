@@ -28,6 +28,9 @@ import { pgMergeQueueStore } from './merge-queue-store';
 import { pgTriageStore } from './triage-store';
 import { pgTaskPlanStore } from './planner-store';
 import { pgCancellationStore, type RunCancellation } from './cancellation-store';
+import { pgEmergencyControlsStore } from './emergency-controls-store';
+import { registerEmergencyControlsApi } from './emergency-controls-api';
+import { projectKeyFromJiraKey } from './auth';
 import { createRunRecoveryController, registerRunRecoveryRoutes } from './run-recovery-api';
 import { pgImplementationStore } from './implementation-store';
 import { registerSubscriptionAccounts } from './subscription-accounts';
@@ -320,6 +323,15 @@ async function main() {
 
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
+  const emergencyControlsStore = pgEmergencyControlsStore(pool);
+  await app.register(registerEmergencyControlsApi, {
+    pool,
+    temporal,
+    cancellationStore,
+    emergencyControlsStore,
+    supervisor: SLACK_SUPERVISOR_ID,
+    decisionEvidenceBaseUrl,
+  });
 
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
     if (!JIRA_WEBHOOK_SECRET || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
@@ -338,6 +350,19 @@ async function main() {
         if (await findJiraExecution(pool, input)) return;
         if (await cancellationStore.readCancellation(input)) return;
         if (await cancellationStore.unrecoveredKillSwitchForTask(input.jiraKey)) return;
+        const effective = await emergencyControlsStore.effectiveControlForTask(input.jiraKey);
+        if (!effective.intakeOpen) {
+          await emergencyControlsStore.enqueueHeldTask({
+            jiraKey: input.jiraKey,
+            run: input.run,
+            ...(metadata?.priority ? { priority: metadata.priority } : {}),
+            ...(metadata?.blockedBy ? { blockedBy: metadata.blockedBy } : {}),
+            source: 'jira-webhook',
+            holdReason: effective.visibleReason ?? 'Intake is paused by an active control hold',
+            payload: { input, ...(metadata ? { metadata } : {}) },
+          });
+          return;
+        }
         const { task, created } = await enqueueJiraRun(taskSchedulerStore, {
           ...input,
           ...(metadata ? {
@@ -366,6 +391,7 @@ async function main() {
   const taskSchedulerDispatch = createTaskSchedulerDispatcher({
     temporal,
     cancellationStore,
+    emergencyControlsStore,
     supervisor: SLACK_SUPERVISOR_ID,
     decisionEvidenceBaseUrl,
   });
@@ -528,6 +554,9 @@ async function main() {
     'agent_assignment_decision_options',
     'run_agent_assignment_pins',
     'stuck_work_incidents',
+    'control_holds',
+    'paused_runs',
+    'intake_hold_queue',
     ...(JIRA_WEBHOOK_SECRET ? ['jira_runs'] : []),
     ...(SLACK_SIGNING_SECRET ? ['human_decisions'] : []),
   ];
@@ -780,6 +809,27 @@ async function main() {
     if (unrecoveredKillSwitch) {
       return reply.code(409).send({
         message: 'Task has a kill-switch cancellation; deliberate per-Task recovery is required before dispatching a new Run',
+      });
+    }
+    const effectiveControl = await emergencyControlsStore.effectiveControlForProject(projectKeyFromJiraKey(input.jiraKey));
+    if (!effectiveControl.intakeOpen) {
+      const queued = await emergencyControlsStore.enqueueHeldTask({
+        jiraKey: input.jiraKey,
+        run: input.run,
+        source: 'simulated-run',
+        priority: 'P2',
+        holdReason: effectiveControl.visibleReason ?? 'Intake is paused by an active control hold',
+        payload: input as unknown as Record<string, unknown>,
+      });
+      return reply.code(202).send({
+        status: 'queued-due-to-hold',
+        queued: true,
+        jiraKey: input.jiraKey,
+        run: input.run,
+        holdType: effectiveControl.activeHold?.holdType ?? null,
+        holdScope: effectiveControl.activeHold?.scope ?? null,
+        reason: effectiveControl.visibleReason ?? 'Intake is paused by an active control hold',
+        enqueuedAt: queued.task.enqueuedAt,
       });
     }
     if (input.decision && !supervisor) return reply.code(503).send({ message: 'Slack decisions are disabled' });

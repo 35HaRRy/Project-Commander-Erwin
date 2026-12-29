@@ -447,6 +447,24 @@ test('isMeaningfulDescriptionChange ignores formatting-only edits and detects sc
   );
   assert.equal(
     isMeaningfulDescriptionChange(
+      '```python\nif ok:\n  run()\n```',
+      '```python\nif ok:\nrun()\n```',
+    ),
+    true,
+  );
+  const changelogOnly = classifyJiraEditEvent({
+    webhookEvent: 'jira:issue_updated',
+    timestamp: 1766000014000,
+    user: { emailAddress: 'editor@example.com' },
+    issue: { key: 'PILOT-39', fields: { customfield_10001: 1 } },
+    changelog: {
+      id: 'chg-changelog-only-1',
+      items: [{ field: 'description', fromString: 'Old scope', toString: 'Updated scope from changelog' }],
+    },
+  }, 'customfield_10001');
+  assert.equal(changelogOnly.descriptionChanged?.description, 'Updated scope from changelog');
+  assert.equal(
+    isMeaningfulDescriptionChange(
       {
         type: 'doc',
         version: 1,

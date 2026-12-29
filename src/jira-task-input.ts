@@ -22,7 +22,8 @@ function asNonEmptyString(value: unknown): string | undefined {
 
 function renderAdfMarks(text: string, marks: unknown): string {
   if (!Array.isArray(marks)) return text;
-  let rendered = text;
+  const fence = text.includes('`') ? '``' : '`';
+  let rendered = marks.some((mark) => mark?.type === 'code') && text.trim() ? `${fence}${text}${fence}` : text;
   const link = marks.find((mark) => mark?.type === 'link');
   if (typeof link?.attrs?.href === 'string' && link.attrs.href !== text) rendered = `[${rendered}](${link.attrs.href})`;
   return marks.some((mark) => mark?.type === 'strike') ? `~~${rendered}~~` : rendered;
@@ -76,14 +77,19 @@ export function descriptionToText(value: unknown): string {
 }
 
 function plainInlineText(line: string): string {
+  // Code literals are set aside so that neither markup removal nor whitespace collapsing alters them.
+  const literals: string[] = [];
+  const setAside = (_match: string, ...groups: string[]) => `\uE000${literals.push(groups[1]) - 1}\uE001`;
   return line
+    .replace(/(`+)(.+?)\1/g, setAside)
+    .replace(/(\{\{)(.+?)\}\}/g, setAside)
     .replace(/\\([\\`*_{}[\]()#+.!~-])/g, '$1')
-    .replace(/\{\{(.+?)\}\}/g, '$1')
-    .replace(/(`+)(.+?)\1/g, '$2')
     .replace(/\[([^\]|]+)\]\(([^)\s]+)\)/g, '$1 ($2)')
     .replace(/\[([^\]|]+)\|([^\]\s]+)\]/g, '$1 ($2)')
     .replace(/(^|[^\w*])(\*{1,3})(?=\S)(.+?)(?<=\S)\2(?=$|[^\w*])/g, '$1$3')
-    .replace(/(^|[^\w])(_{1,3})(?=\S)(.+?)(?<=\S)\2(?=$|[^\w])/g, '$1$3');
+    .replace(/(^|[^\w])(_{1,3})(?=\S)(.+?)(?<=\S)\2(?=$|[^\w])/g, '$1$3')
+    .replace(/\s+/g, ' ').trim()
+    .replace(/\uE000(\d+)\uE001/g, (match, index) => literals[Number(index)] ?? match);
 }
 
 /** Reduces Markdown, Jira wiki markup and rendered ADF to text whose changes alter meaning. Code keeps its indentation. */
@@ -103,7 +109,7 @@ export function normalizedDescription(value: string): string {
     const text = line
       .replace(/^\s*(?:>\s?)*\s*/, '')
       .replace(/^(?:h[1-6]\.|[-*+•#]+|\d+[.)])\s+/, '');
-    prose.push(plainInlineText(text).replace(/\s+/g, ' ').trim());
+    prose.push(plainInlineText(text));
   }
   return prose.filter(Boolean).join(' ').trim();
 }

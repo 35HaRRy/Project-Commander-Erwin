@@ -11,5 +11,6 @@ export function descriptionSha256(description: string): string {
 
 /** Runs started before hashes ignored formatting stored a hash of the raw text. */
 export function matchesDescriptionSha256(description: string, known: string): boolean {
-  return known === descriptionSha256(description) || known === sha256(description);
+  return known === descriptionSha256(description) || known === sha256(description)
+    || known === sha256(description.replace(/(`+)(.+?)\1/g, '$2'));
 }

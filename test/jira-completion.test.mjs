@@ -324,6 +324,14 @@ test('formatting, whitespace and line-ending edits keep the description meaning'
     ['Keep this', '~~Keep this~~'],
     ['[spec](https://a.test)', '[spec](https://b.test)'],
   ];
+  different.push(
+    ['Split on `a  b`', 'Split on `a b`'],
+    ['Match `*x*`', 'Match `x`'],
+    ['Split on {{a  b}}', 'Split on {{a b}}'],
+  );
+  const inlineCode = (text) => descriptionToText({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text, marks: [{ type: 'code' }] }] }] });
+  different.push([inlineCode('a  b'), inlineCode('a b')]);
+  assert.equal(sameDescriptionMeaning(inlineCode('a  b'), '`a  b`'), true);
   for (const [before, after] of different) assert.equal(sameDescriptionMeaning(before, after), false, after);
   assert.equal(descriptionSha256('a  b\r\n'), descriptionSha256('a b'));
 });

@@ -187,6 +187,23 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
           });
           return { task: clone(existing), created: false };
         }
+        if (
+          existing.status === 'queued'
+          && isJiraDispatchPayload(existing.payload)
+          && isJiraDispatchPayload(valid.payload)
+        ) {
+          const blockersChanged = existing.blockedBy.length !== valid.blockedBy.length
+            || existing.blockedBy.some((b, idx) => b !== valid.blockedBy[idx]);
+          if (existing.priority !== valid.priority || blockersChanged) {
+            existing.priority = valid.priority;
+            existing.priorityRank = priorityRank(valid.priority);
+            existing.blockedBy = valid.blockedBy;
+            append(existing, 'metadata-updated', {
+              priority: existing.priority,
+              blockedBy: existing.blockedBy,
+            });
+          }
+        }
         return { task: clone(existing), created: false };
       }
       const now = iso(clock());
@@ -617,6 +634,31 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
             const refreshed = await readSchedulerTask(client, valid);
             if (!refreshed) throw new Error(`Failed to read scheduled Task ${valid.jiraKey} Run ${valid.run}`);
             return { task: refreshed, created: false };
+          }
+          if (
+            existing.status === 'queued'
+            && isJiraDispatchPayload(existing.payload)
+            && isJiraDispatchPayload(valid.payload)
+          ) {
+            const blockersChanged = existing.blockedBy.length !== valid.blockedBy.length
+              || existing.blockedBy.some((b, idx) => b !== valid.blockedBy[idx]);
+            if (existing.priority !== valid.priority || blockersChanged) {
+              const updated = await client.query<SchedulerTaskRow>(
+                `UPDATE task_scheduler_tasks
+                 SET priority = $3, priority_rank = $4, blocked_by = $5::jsonb
+                 WHERE jira_key = $1 AND run = $2 AND status = 'queued'
+                 RETURNING ${schedulerTaskColumns}`,
+                [valid.jiraKey, valid.run, valid.priority, priorityRank(valid.priority), JSON.stringify(valid.blockedBy)],
+              );
+              if (updated.rows[0]) {
+                const task = rowToTask(updated.rows[0]);
+                await insertSchedulerEvent(client, task, 'metadata-updated', {
+                  priority: task.priority,
+                  blockedBy: task.blockedBy,
+                });
+                return { task, created: false };
+              }
+            }
           }
           return { task: existing, created: false };
         }

@@ -426,3 +426,50 @@ test('Jira erwin:cancel on a queued Run cancels the scheduler entry so it never 
   const leased = await store.leaseEligible({ now: new Date('2026-12-20T10:02:00.000Z') });
   assert.deepEqual(leased, []);
 });
+
+test('queued Jira tasks refresh priority and blocker edits before dispatch', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { enqueueJiraRun } = await import('../dist/jira-scheduler-intake.js');
+
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-20T10:00:00.000Z') });
+  await store.configureLimit({ scope: 'global', limit: 1, actor: 'ops' });
+
+  await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-1', run: 1, projectKey: 'ALPHA', priority: 'medium', readyAt: '2026-12-20T09:40:00.000Z', blockedBy: [],
+  });
+  await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-2', run: 1, projectKey: 'ALPHA', priority: 'low', readyAt: '2026-12-20T09:50:00.000Z', blockedBy: [],
+  });
+
+  // Add a blocker to ALPHA-1 and bump ALPHA-2 priority to highest.
+  const blocked = await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-1',
+    run: 1,
+    projectKey: 'ALPHA',
+    priority: 'medium',
+    readyAt: '2026-12-20T10:00:00.000Z',
+    blockedBy: ['DEP-9'],
+    blockerStatuses: [{ jiraKey: 'DEP-9', status: 'in-progress' }],
+  });
+  assert.deepEqual(blocked.task.blockedBy, ['DEP-9']);
+  const raised = await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-2', run: 1, projectKey: 'ALPHA', priority: 'highest', readyAt: '2026-12-20T10:00:00.000Z', blockedBy: [],
+  });
+  assert.equal(raised.task.priority, 'highest');
+
+  // ALPHA-2 leases because ALPHA-1 is now blocked and ALPHA-2 has highest priority.
+  const [first] = await store.leaseEligible({ now: new Date('2026-12-20T10:01:00.000Z') });
+  assert.equal(first.jiraKey, 'ALPHA-2');
+  await store.finishLease(first, first.leaseToken, 'completed');
+
+  // ALPHA-1 remains held while DEP-9 is still in blockedBy.
+  assert.deepEqual(await store.leaseEligible({ now: new Date('2026-12-20T10:02:00.000Z') }), []);
+
+  // Removing the blocker link from ALPHA-1 unblocks it immediately.
+  const unblocked = await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-1', run: 1, projectKey: 'ALPHA', priority: 'medium', readyAt: '2026-12-20T10:02:00.000Z', blockedBy: [],
+  });
+  assert.deepEqual(unblocked.task.blockedBy, []);
+  const [second] = await store.leaseEligible({ now: new Date('2026-12-20T10:03:00.000Z') });
+  assert.equal(second.jiraKey, 'ALPHA-1');
+});

@@ -514,7 +514,7 @@ export function evaluateQueuedIntakeAdmission<T extends QueuedIntakeCandidate>(
     if (context.readyProjects.size > 0 && !context.readyProjects.has(task.projectKey)) {
       remaining.push({
         task,
-        status: 'skipped-ineligible',
+        status: 'queued',
         reason: `Project ${task.projectKey} is not ready for intake`,
       });
       continue;

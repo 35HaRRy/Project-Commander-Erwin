@@ -21,6 +21,7 @@ import {
   BaselineShowcasePage,
   FIXTURES_ENABLED,
   fixtureQueue,
+  fixtureStaleDecisionOutcome,
   fixtureTaskDetail,
   readFixtureSelector,
   withFixtureQuery,
@@ -267,15 +268,7 @@ function DecisionPanel({ detail, fixture, query, onReload }: { detail: Dashboard
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [result, setResult] = useState<DecisionOutcome | null>(() => fixture === 'stale' ? {
-    status: 'stale',
-    current: {
-      actor: 'U123456',
-      action: 'reject',
-      reason: 'Already rejected in Slack',
-      decidedAt: '2026-12-16T11:00:00.000Z',
-    },
-  } : null);
+  const [result, setResult] = useState<DecisionOutcome | null>(() => (fixture === 'stale' ? fixtureStaleDecisionOutcome() : null));
   const bindingKey = pending ? `${pending.gate}:${pending.revision}:${pending.decisionRound}` : null;
   const bindingRef = useRef(bindingKey);
 

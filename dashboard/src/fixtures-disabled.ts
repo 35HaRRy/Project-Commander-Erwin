@@ -6,6 +6,7 @@ import type {
   DashboardReportsPayload,
 } from '../../src/dashboard-reports-contract';
 import type { DashboardQueue, DashboardTaskDetail } from '../../src/dashboard-ui-contract';
+import type { DecisionOutcome } from './api';
 import type { NavItem } from './components';
 
 export const FIXTURES_ENABLED = false;
@@ -21,6 +22,8 @@ export function withFixtureQuery(query: URLSearchParams, path: string): string {
   const suffix = next.toString() ? `?${next.toString()}` : '';
   return `${path}${suffix}`;
 }
+
+export const fixtureStaleDecisionOutcome: () => DecisionOutcome | null = () => null;
 
 export function baselineNavItems(): readonly NavItem[] {
   return [];

@@ -16,6 +16,7 @@ import {
   fixtureQueueItems,
   fixtureTaskDetail,
 } from '../../src/dashboard-ui-contract';
+import type { DecisionOutcome } from './api';
 import { BaselineShowcasePage } from './BaselineShowcasePage';
 import type { NavItem } from './components';
 
@@ -30,6 +31,18 @@ export function readFixtureSelector(query: URLSearchParams): string | null {
 export function withFixtureQuery(query: URLSearchParams, path: string): string {
   const suffix = query.toString() ? `?${query.toString()}` : '';
   return `${path}${suffix}`;
+}
+
+export function fixtureStaleDecisionOutcome(): DecisionOutcome | null {
+  return {
+    status: 'stale',
+    current: {
+      actor: 'U123456',
+      action: 'reject',
+      reason: 'Already rejected in Slack',
+      decidedAt: '2026-12-16T11:00:00.000Z',
+    },
+  };
 }
 
 export function baselineNavItems(): readonly NavItem[] {

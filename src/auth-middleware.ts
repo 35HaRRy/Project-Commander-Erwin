@@ -87,6 +87,13 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
   const projectKey = extractProjectKey(request);
 
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    if (pathname.startsWith('/subscription-accounts')) {
+      return {
+        role: 'viewer',
+        scope: 'api:read',
+        globalOnly: true,
+      };
+    }
     return {
       role: 'viewer',
       scope: 'api:read',

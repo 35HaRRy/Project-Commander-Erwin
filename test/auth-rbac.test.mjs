@@ -357,6 +357,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   }));
   app.post('/kill-switch', async (request) => ({ recordedActor: request.body.actor }));
   app.put('/scheduler/config', async (request) => ({ recordedActor: request.body.actor }));
+  app.get('/subscription-accounts', async () => ({ accounts: [] }));
 
   // Unauthenticated request -> 401
   assert.equal((await app.inject({ method: 'GET', url: '/runs/ALPHA-1/1/plan' })).statusCode, 401);
@@ -376,6 +377,20 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
     headers: { cookie: `erwin_session=${alphaSession.rawToken}` },
   });
   assert.equal(gammaRead.statusCode, 403);
+
+  // Project-scoped user cannot read unscoped global subscription accounts -> 403; global Admin -> 200
+  const scopedSubs = await app.inject({
+    method: 'GET',
+    url: '/subscription-accounts',
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}` },
+  });
+  assert.equal(scopedSubs.statusCode, 403);
+  const globalSubs = await app.inject({
+    method: 'GET',
+    url: '/subscription-accounts',
+    headers: { cookie: `erwin_session=${adminSession.rawToken}` },
+  });
+  assert.equal(globalSubs.statusCode, 200);
 
   // Viewer trying Operator action on BETA -> 403
   const betaCancel = await app.inject({

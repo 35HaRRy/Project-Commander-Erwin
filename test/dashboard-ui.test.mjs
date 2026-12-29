@@ -217,6 +217,20 @@ test('agents and subscriptions fixtures use fixed synthetic data and time for re
   assert.match(agentsEffectiveTimingCopy.routingChange, /new(?:ly started)? Runs/i);
 });
 
+test('countAffectedPinnedRuns counts distinct pinned Runs across role references', async () => {
+  const { countAffectedPinnedRuns } = await import('../dist/dashboard-agents-contract.js');
+
+  assert.equal(countAffectedPinnedRuns([]), 0);
+  assert.equal(
+    countAffectedPinnedRuns([
+      { jiraKey: 'BETA-42', run: 2, role: 'planner', pinnedAt: '2026-12-16T08:00:00.000Z' },
+      { jiraKey: 'BETA-42', run: 2, role: 'implementer', pinnedAt: '2026-12-16T08:00:00.000Z' },
+      { jiraKey: 'GAMMA-7', run: 1, role: 'implementer', pinnedAt: '2026-12-16T09:00:00.000Z' },
+    ]),
+    2,
+  );
+});
+
 test('agents settings validators check connect subscription and routing PR inputs', async () => {
   const {
     validateConnectSubscriptionInput,

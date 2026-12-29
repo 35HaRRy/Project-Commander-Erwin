@@ -268,6 +268,36 @@ test('OAuth sign-in allows only preauthorized users, rejects unregistered users,
   });
   assert.equal(disabledResp.statusCode, 403);
 
+  // 6b. Re-authentication with a different preauthorized account must NOT refresh the original session
+  await sharedStore.createUser({
+    email: 'viewer@example.com',
+    displayName: 'Project Viewer',
+    projectRoles: { ALPHA: 'viewer' },
+    status: 'active',
+  });
+  const initialAuthAt = sessionBody.authenticatedAt;
+  currentNow += 20 * 60 * 1000;
+  const reauthStart = await replicaA.inject({
+    method: 'GET',
+    url: '/api/auth/login/github?reauth=1',
+    headers: { cookie: cookiePair },
+  });
+  assert.equal(reauthStart.statusCode, 302);
+  const reauthState = new URL(reauthStart.headers.location).searchParams.get('state');
+  const reauthStateCookie = String(reauthStart.headers['set-cookie']).split(';')[0];
+  nextOAuthIdentity = { providerUserId: 'gh-viewer', email: 'viewer@example.com', login: 'viewer' };
+  const wrongReauth = await replicaB.inject({
+    method: 'GET',
+    url: `/api/auth/callback/github?code=wrong&state=${encodeURIComponent(reauthState)}`,
+    headers: { cookie: `${cookiePair}; ${reauthStateCookie}` },
+  });
+  assert.equal(wrongReauth.statusCode, 403);
+  assert.equal(wrongReauth.json().code, 'REAUTH_USER_MISMATCH');
+  const stillStaleSession = await replicaA.inject({ method: 'GET', url: '/api/auth/session', headers: { cookie: cookiePair } });
+  assert.equal(stillStaleSession.statusCode, 200);
+  assert.equal(stillStaleSession.json().authenticatedAt, initialAuthAt);
+  assert.equal(stillStaleSession.json().isFresh, false);
+
   // 7. Active session inspection & revocation requires CSRF token
   const listResp = await replicaB.inject({ method: 'GET', url: '/api/auth/sessions', headers: { cookie: cookiePair } });
   assert.equal(listResp.statusCode, 200);
@@ -422,7 +452,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   assert.equal(staleCfg.json().code, 'FRESH_AUTH_REQUIRED');
 
   // After re-authentication refreshes authenticatedAt, critical config succeeds again
-  await store.refreshSessionAuth(adminSession.session.sessionId);
+  await store.refreshSessionAuth(adminSession.session.sessionId, adminSession.session.userId);
   const refreshedCfg = await app.inject({
     method: 'PUT',
     url: '/scheduler/config',

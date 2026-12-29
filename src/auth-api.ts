@@ -268,18 +268,29 @@ export async function registerAuthApi(app: FastifyInstance, options: AuthApiOpti
       await options.store.linkProviderIdentity(preauthorized.userId, provider, identity.providerUserId, identity.login);
 
       if (stateRecord.reauthSessionId) {
-        const refreshed = await options.store.refreshSessionAuth(stateRecord.reauthSessionId);
-        if (refreshed && refreshed.userId === preauthorized.userId) {
+        const refreshed = await options.store.refreshSessionAuth(stateRecord.reauthSessionId, preauthorized.userId);
+        reply.header('set-cookie', clearOAuthCookie);
+        if (!refreshed) {
           await options.store.recordAuditEvent({
             actor: preauthorized.email,
-            action: 'auth.reauthenticated',
+            action: 'auth.reauthentication.denied',
             targetType: 'session',
-            targetId: refreshed.sessionId,
-            detail: { provider },
+            targetId: stateRecord.reauthSessionId,
+            detail: { provider, reason: 'session-user-mismatch-or-inactive' },
           });
-          reply.header('set-cookie', clearOAuthCookie);
-          return reply.redirect(stateRecord.redirectTo);
+          return reply.code(403).send({
+            code: 'REAUTH_USER_MISMATCH',
+            message: 'Re-authentication must be completed with the same account that owns the current session.',
+          });
         }
+        await options.store.recordAuditEvent({
+          actor: preauthorized.email,
+          action: 'auth.reauthenticated',
+          targetType: 'session',
+          targetId: refreshed.sessionId,
+          detail: { provider },
+        });
+        return reply.redirect(stateRecord.redirectTo);
       }
 
       const created = await options.store.createSession({

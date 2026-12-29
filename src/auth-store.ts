@@ -82,7 +82,7 @@ export interface AuthStore {
     ipAddress?: string | null;
   }): Promise<CreatedSessionResult>;
   readActiveSessionByToken(rawToken: string, options?: { touch?: boolean }): Promise<ActiveSessionLookup | null>;
-  refreshSessionAuth(sessionId: string): Promise<AuthSessionRecord | null>;
+  refreshSessionAuth(sessionId: string, expectedUserId: string): Promise<AuthSessionRecord | null>;
   listUserSessions(userId: string): Promise<AuthSessionRecord[]>;
   revokeSession(sessionId: string, options?: { userId?: string }): Promise<boolean>;
   revokeAllUserSessions(userId: string): Promise<number>;
@@ -408,14 +408,14 @@ export function pgAuthStore(pool: Pool, now: () => Date = () => new Date()): Aut
       return { session, user };
     },
 
-    async refreshSessionAuth(sessionId) {
+    async refreshSessionAuth(sessionId, expectedUserId) {
       const current = now();
       const { rows } = await pool.query<SessionRow>(
         `UPDATE auth_sessions
          SET authenticated_at = $2, last_active_at = $2
-         WHERE session_id = $1 AND revoked_at IS NULL AND expires_at > $2
+         WHERE session_id = $1 AND user_id = $3 AND revoked_at IS NULL AND expires_at > $2
          RETURNING *`,
-        [sessionId, current],
+        [sessionId, current, expectedUserId],
       );
       return rows[0] ? mapSessionRow(rows[0]) : null;
     },
@@ -705,10 +705,12 @@ export function createInMemoryAuthStore(now: () => Date = () => new Date()): Aut
       return null;
     },
 
-    async refreshSessionAuth(sessionId) {
+    async refreshSessionAuth(sessionId, expectedUserId) {
       const entry = sessions.get(sessionId);
       const current = now();
-      if (!entry || !isSessionActive(entry.record, current.getTime())) return null;
+      if (!entry || entry.record.userId !== expectedUserId || !isSessionActive(entry.record, current.getTime())) {
+        return null;
+      }
       entry.record.authenticatedAt = current.toISOString();
       entry.record.lastActiveAt = current.toISOString();
       return { ...entry.record };

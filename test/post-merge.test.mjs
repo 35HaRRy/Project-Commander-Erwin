@@ -842,7 +842,7 @@ test('the workflow and activity registry expose the real post-merge and close pa
   assert.equal(typeof activities.completePostMerge, 'function');
   assert.equal(typeof activities.closeMergedRun, 'function');
   const workflowSource = await readFile(new URL('../src/workflows.ts', import.meta.url), 'utf8');
-  assert.match(workflowSource, /step === 'post-merge'[\s\S]{0,900}completePostMerge\(identity, index, input\.task, \{ projectedPostCloseSpendMicros \}\)/);
+  assert.match(workflowSource, /step === 'post-merge'[\s\S]{0,900}completePostMerge\(identity, index, withLiveLabels\(input\.task, planning\), \{ projectedPostCloseSpendMicros \}\)/);
   assert.match(workflowSource, /costForStep\(input\.budget, 'post-merge', 'actual', scenario, 'succeeded'\)[\s\S]{0,200}costForStep\(input\.budget, 'close', 'actual', scenario, 'succeeded'\)/);
   assert.match(workflowSource, /step === 'close'[\s\S]{0,800}closeMergedRun\(identity, index\)/);
   assert.match(workflowSource, /completePostMerge[\s\S]{0,200}heartbeatTimeout: '2 minutes'/);

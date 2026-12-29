@@ -473,3 +473,80 @@ test('queued Jira tasks refresh priority and blocker edits before dispatch', asy
   const [second] = await store.leaseEligible({ now: new Date('2026-12-20T10:03:00.000Z') });
   assert.equal(second.jiraKey, 'ALPHA-1');
 });
+
+test('stale reconciliation blocker snapshot does not overwrite a newer webhook reopening the blocker', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { enqueueJiraRun } = await import('../dist/jira-scheduler-intake.js');
+  const { createJiraReconciliationActivities } = await import('../dist/jira-reconciliation-activities.js');
+
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-20T10:05:00.000Z') });
+  await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-1',
+    run: 1,
+    projectKey: 'ALPHA',
+    priority: 'high',
+    readyAt: '2026-12-20T09:50:00.000Z',
+    blockedBy: ['DEP-1'],
+  });
+
+  // Newer webhook reopens DEP-1 to in-progress at 10:01:00Z.
+  await store.recordJiraBlocker('DEP-1', 'in-progress', 'jira-webhook', new Date('2026-12-20T10:01:00.000Z'));
+
+  // Reconciliation returns a stale snapshot of DEP-1 whose updated timestamp was 10:00:00Z (Done).
+  const reconcileActivities = createJiraReconciliationActivities({
+    store: {
+      async startRun() { return 'rec-stale-1'; },
+      async finishRun() {},
+      async listManagedProjects() {
+        return [{ projectKey: 'ALPHA', baseUrl: 'https://jira.example.test', ready: true }];
+      },
+      async readRunDbState() {
+        return {
+          admittedExecutionId: null, cancelledInDb: false, killSwitchActive: false, currentStep: null,
+          openRecoveryCheckpointKind: null, awaitingHuman: false, closedMerged: false, intakeOnly: false,
+          lastKnownDescriptionSha256: null,
+        };
+      },
+      async recordAction() {},
+      async registerLeadDispatch() {},
+      async recordCorrection() {},
+      async previewRepair() { return null; },
+      async settleRepair() {},
+    },
+    temporal: {
+      workflow: {
+        getHandle() { return { async describe() { throw new Error('Workflow not found'); } }; },
+        async signalWithStart() {},
+      },
+    },
+    schedulerStore: store,
+    config: {
+      runField: 'customfield_10010',
+      stepField: 'customfield_10011',
+      temporalUi: 'http://temporal-ui.example.test',
+      authorization: 'Basic dGVzdDp0ZXN0',
+    },
+    send: async () => new Response(JSON.stringify({
+      isLast: true,
+      issues: [{
+        key: 'DEP-1',
+        fields: {
+          project: { key: 'ALPHA' },
+          status: { name: 'Done', statusCategory: { key: 'done' } },
+          labels: [],
+          description: '',
+          priority: { name: 'High' },
+          issuelinks: [],
+          created: '2026-12-20T09:00:00.000Z',
+          updated: '2026-12-20T10:00:00.000Z',
+        },
+      }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }),
+  });
+
+  await reconcileActivities.reconcileJiraWithTemporal({ trigger: 'scheduled-15m' });
+
+  // ALPHA-1 must STILL be blocked because the 10:01Z webhook is newer than the 10:00Z snapshot.
+  const leased = await store.leaseEligible({ now: new Date('2026-12-20T10:06:00.000Z') });
+  assert.deepEqual(leased, []);
+});

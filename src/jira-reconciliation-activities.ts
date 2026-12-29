@@ -404,12 +404,22 @@ export function createJiraReconciliationActivities(deps: {
         summary.projectsChecked = projects.length;
 
         for (const project of projects) {
+          const fetchedAt = new Date();
           const issues = await searchProjectIssues(project, config);
           summary.issuesChecked += issues.length;
 
           for (const issue of issues) {
             if (deps.schedulerStore && issue.schedulerStatus) {
-              await deps.schedulerStore.recordJiraBlocker(issue.jiraKey, issue.schedulerStatus, 'jira-reconciliation');
+              const parsedUpdated = issue.readyAt ? Date.parse(issue.readyAt) : Number.NaN;
+              const observedAt = Number.isFinite(parsedUpdated) && parsedUpdated <= fetchedAt.getTime()
+                ? new Date(parsedUpdated)
+                : fetchedAt;
+              await deps.schedulerStore.recordJiraBlocker(
+                issue.jiraKey,
+                issue.schedulerStatus,
+                'jira-reconciliation',
+                observedAt,
+              );
             }
             const runNumber = typeof issue.run === 'number' && Number.isInteger(issue.run) && issue.run >= 1
               ? issue.run
@@ -482,6 +492,7 @@ export function createJiraReconciliationActivities(deps: {
                   blockedBy: issue.blockedBy,
                   blockerStatuses: issue.blockerStatuses,
                   actor: 'jira-reconciliation',
+                  occurredAt: fetchedAt,
                 });
                 summary.intakeStarted += 1;
                 await deps.store.recordAction(reconciliationId, {

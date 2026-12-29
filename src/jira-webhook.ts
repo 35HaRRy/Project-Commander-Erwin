@@ -31,7 +31,7 @@ export function jiraSchedulerStatus(value: unknown): JiraTaskStatus | null {
   if (category === 'done') {
     if (name.includes('cancel')) return 'cancelled';
     if (name.includes('fail')) return 'failed';
-    return 'done';
+    if (name === 'done') return 'done';
   }
   if (name.includes('blocked')) return 'blocked';
   if (name.includes('human')) return 'awaiting-human';

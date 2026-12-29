@@ -1144,7 +1144,7 @@ try {
   const configResp = await fetch(`${apiBaseUrl}/api/dashboard/config`, { headers: dashboardHeaders });
   assert.equal(configResp.status, 200);
   const dashboardConfig = await configResp.json();
-  const approveResp = await fetch(`${apiBaseUrl}/api/dashboard/decisions`, {
+  const approve = (decision) => fetch(`${apiBaseUrl}/api/dashboard/decisions`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -1154,15 +1154,48 @@ try {
     body: JSON.stringify({
       jiraKey,
       run: runNumber,
-      executionId: pendingDecision.executionId,
+      executionId: decision.executionId,
       gate: 'pr-approval',
-      revision: approvedHeadSha,
-      decisionRound: pendingDecision.decisionRound,
+      revision: decision.revision,
+      decisionRound: decision.decisionRound,
       action: 'approve',
       actor: dashboardConfig.supervisor ?? 'U01PILOTSUP',
       reason: 'Approved after correction and fresh Codex review',
     }),
   });
+
+  if (process.env.EDIT_DESCRIPTION_BEFORE_MERGE === '1') {
+    // No webhook is sent: only the pre-merge recheck can notice this edit.
+    jiraState.description += '\n- Trim whitespace-only names.';
+    assert.equal((await approve(pendingDecision)).status, 200);
+    const renewedDecision = await waitFor(async () => {
+      const res = await fetch(`${apiBaseUrl}/api/dashboard/queue?project=${encodeURIComponent(projectKey)}`, { headers: dashboardHeaders });
+      const items = res.ok ? (await res.json()).items ?? [] : [];
+      return items.find((item) => item.jiraKey === jiraKey && item.gate === 'pr-approval'
+        && item.decisionRound > pendingDecision.decisionRound) ?? null;
+    }, 'a new PR approval after the description changed', 90_000);
+    assert.equal(githubState.pullRequests[0].merged ?? false, false, 'The outdated approval must not merge the PR');
+    assert.equal(jiraState.status, 'In Progress');
+
+    const { rows: replans } = await pool.query(
+      `SELECT detail FROM run_recovery_events WHERE jira_key = $1 AND run = $2 AND event_type = 'replan-executed'`,
+      [jiraKey, runNumber],
+    );
+    assert.equal(replans.length, 1);
+    const { rows: approvals } = await pool.query('SELECT rounds FROM pr_approval_runs WHERE jira_key = $1 AND run = $2', [jiraKey, runNumber]);
+    assert.equal(approvals[0].rounds[0].status, 'invalidated');
+    assert.match(approvals[0].rounds[0].invalidationReason, /description changed/);
+
+    // Formatting alone must not trigger another replan.
+    jiraState.description = jiraState.description.replaceAll('\n- ', '\r\n*   ');
+    assert.equal((await approve(renewedDecision)).status, 200);
+    await temporal.workflow.getHandle(`jira-lead/${jiraKey}/${runNumber}`).result();
+    assert.equal(jiraState.status, 'Done');
+    assert.equal(githubState.pullRequests.length, 1);
+    assert.equal(githubState.pullRequests[0].merged, true);
+    console.log('PRE_MERGE_DESCRIPTION_EDIT_OK');
+  } else {
+  const approveResp = await approve(pendingDecision);
   const approveText = await approveResp.text();
   assert.equal(approveResp.status, 200, `dashboard approve failed: ${approveText}`);
   const approveBody = JSON.parse(approveText);
@@ -1285,6 +1318,7 @@ try {
   console.log(report);
   console.log('PILOT_DELIVERY_E2E_JSON=' + JSON.stringify(evidence));
   console.log('Pilot delivery end-to-end acceptance scenario passed.');
+  }
 } catch (error) {
   console.error('API logs:\n' + apiLogs);
   throw error;

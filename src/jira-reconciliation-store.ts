@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { steps, type RunIdentity, type RunKey, type Step } from './contracts';
 import { isValidJiraPilotBaseUrl } from './jira-task-input';
+import type { DeliveryEvidence } from './jira-reconciliation';
+import { deliveryJiraStatus, type PostMergeDeployment } from './post-merge';
 import type { CheckpointKind } from './run-recovery';
 
 const stepSet = new Set<string>(steps);
@@ -11,6 +13,28 @@ export interface ManagedJiraProject {
   baseUrl: string;
   cloudId: string | null;
   ready: boolean;
+}
+
+export interface JiraStatusRepair {
+  repairId: string;
+  projectKey: string;
+  jiraKey: string;
+  run: number;
+  fromStatus: string;
+  toStatus: string;
+  evidence: Record<string, unknown>;
+  status: 'pending' | 'approved' | 'applied' | 'superseded';
+  detectedAt: string;
+  approvedBy: string | null;
+  approvedAt: string | null;
+  settledAt: string | null;
+}
+
+export interface JiraStatusTransition {
+  jiraKey: string;
+  run: number;
+  fromStatus: string;
+  toStatus: string;
 }
 
 export interface RunDbReconciliationState {
@@ -24,6 +48,8 @@ export interface RunDbReconciliationState {
   closedMerged: boolean;
   intakeOnly: boolean;
   lastKnownDescriptionSha256: string | null;
+  delivery?: DeliveryEvidence;
+  openRepair?: Pick<JiraStatusRepair, 'repairId' | 'status' | 'toStatus'> | null;
 }
 
 export interface ReconciliationSummary {
@@ -102,6 +128,11 @@ export interface JiraReconciliationStore {
   registerLeadDispatch(input: { jiraKey: string; run: number; workflowId: string }): Promise<void>;
   reserveComment(run: RunIdentity): Promise<boolean>;
   releaseComment(run: RunIdentity): Promise<void>;
+  previewRepair(input: JiraStatusTransition & { projectKey: string; evidence: Record<string, unknown> }): Promise<{ repairId: string }>;
+  settleRepair(repairId: string, status: 'applied' | 'superseded'): Promise<void>;
+  recordCorrection(input: JiraStatusTransition): Promise<void>;
+  listRepairs(status: JiraStatusRepair['status'], limit?: number): Promise<JiraStatusRepair[]>;
+  approveRepairs(repairIds: string[], actor: string): Promise<JiraStatusRepair[]>;
   listRuns(limit?: number): Promise<ReconciliationRunRecord[]>;
   getRunWithActions(reconciliationId: string): Promise<{ run: ReconciliationRunRecord; actions: ReconciliationActionRecord[] } | null>;
   recordWorkflowVersion(input: {
@@ -162,6 +193,39 @@ function parseRunRow(row: {
     summary: row.summary,
     errorMessage: row.error_message,
   };
+}
+
+const repairColumns = `repair_id AS "repairId", project_key AS "projectKey", jira_key AS "jiraKey", run,
+  from_status AS "fromStatus", to_status AS "toStatus", evidence, status, detected_at AS "detectedAt",
+  approved_by AS "approvedBy", approved_at AS "approvedAt", settled_at AS "settledAt"`;
+
+interface DeliveryRow {
+  postMergeDeployment: PostMergeDeployment | null;
+  deployRequired: boolean | null;
+  deploymentStatus: string | null;
+  smokeStatus: string | null;
+  attemptsExhausted: boolean;
+}
+
+export function deliveryEvidence(row: DeliveryRow | undefined): DeliveryEvidence {
+  const evidence = { attemptsExhausted: row?.attemptsExhausted === true };
+  if (row?.deployRequired) {
+    const deployment = ({
+      succeeded: row.smokeStatus === 'passed' ? 'succeeded' : 'none',
+      deploying: 'pending',
+      deployed: 'pending',
+      'rolling-back': 'pending',
+      'rollback-proposed': 'rollback-pending',
+      'rolled-back': 'rolled-back',
+    } as Record<string, DeliveryEvidence['deployment']>)[row.deploymentStatus ?? ''] ?? 'intervention';
+    return { ...evidence, deployRequired: true, deployment };
+  }
+  const summarized = row?.postMergeDeployment;
+  if (!summarized?.required) return { ...evidence, deployRequired: false, deployment: 'none' };
+  const deployment = ({
+    Done: 'succeeded', Blocked: 'intervention', 'Awaiting Human': 'rollback-pending', Failed: 'rolled-back',
+  } as const)[deliveryJiraStatus(summarized)];
+  return { ...evidence, deployRequired: true, deployment };
 }
 
 export function pgJiraReconciliationStore(
@@ -251,6 +315,8 @@ export function pgJiraReconciliationStore(
         postMerge,
         lastEdit,
         initialDesc,
+        delivery,
+        openRepair,
       ] = await Promise.all([
         pool.query<{ execution_id: string }>(
           'SELECT execution_id FROM jira_runs WHERE jira_key = $1 AND run = $2',
@@ -298,7 +364,7 @@ export function pgJiraReconciliationStore(
         }),
         pool.query<{ status: string }>(
           `SELECT status FROM post_merge_runs
-           WHERE jira_key = $1 AND run = $2
+           WHERE jira_key = $1 AND run = $2 AND jira_sync->>'status' = 'done'
            ORDER BY updated_at DESC
            LIMIT 1`,
           [jiraKey, run],
@@ -329,6 +395,22 @@ export function pgJiraReconciliationStore(
           }
           throw error;
         }),
+        pool.query<DeliveryRow>(
+          `SELECT p.deployment AS "postMergeDeployment", d.deploy_required AS "deployRequired",
+             d.status AS "deploymentStatus", d.smoke_check->>'status' AS "smokeStatus",
+             COALESCE(v.status = 'blocked', false) OR COALESCE(r.status = 'blocked', false) AS "attemptsExhausted"
+           FROM (SELECT $1::text AS jira_key, $2::integer AS run) k
+           LEFT JOIN post_merge_runs p USING (jira_key, run)
+           LEFT JOIN deployment_runs d USING (jira_key, run)
+           LEFT JOIN verification_runs v USING (jira_key, run)
+           LEFT JOIN independent_review_runs r USING (jira_key, run)`,
+          [jiraKey, run],
+        ),
+        pool.query<Pick<JiraStatusRepair, 'repairId' | 'status' | 'toStatus'>>(
+          `SELECT repair_id AS "repairId", status, to_status AS "toStatus" FROM jira_status_repairs
+           WHERE jira_key = $1 AND run = $2 AND status IN ('pending', 'approved')`,
+          [jiraKey, run],
+        ),
       ]);
 
       const admittedExecutionId = admitted.rows[0]?.execution_id ?? null;
@@ -337,8 +419,7 @@ export function pgJiraReconciliationStore(
         ? (latestStepRaw as Step)
         : (admittedExecutionId ? 'intake' : null);
       const rejectedInDb = latestEvent.rows[0]?.outcome === 'rejected';
-      const closedMerged = (latestEvent.rows[0]?.step === 'close' && latestEvent.rows[0]?.outcome === 'succeeded')
-        || postMerge.rows[0]?.status === 'closed';
+      const closedMerged = postMerge.rows[0]?.status === 'closed';
       const intakeOnly = Boolean(admittedExecutionId && latestEvent.rows.length === 0 && !closedMerged);
 
       return {
@@ -352,6 +433,8 @@ export function pgJiraReconciliationStore(
         closedMerged,
         intakeOnly,
         lastKnownDescriptionSha256: lastEdit.rows[0]?.sha ?? initialDesc.rows[0]?.sha ?? null,
+        delivery: deliveryEvidence(delivery.rows[0]),
+        openRepair: openRepair.rows[0] ?? null,
       };
     },
 
@@ -409,6 +492,57 @@ export function pgJiraReconciliationStore(
          WHERE jira_key = $1 AND run = $2 AND execution_id = $3`,
         [run.jiraKey, run.run, run.executionId],
       );
+    },
+
+    async previewRepair({ projectKey, jiraKey, run, fromStatus, toStatus, evidence }) {
+      await pool.query(
+        `UPDATE jira_status_repairs SET status = 'superseded', settled_at = clock_timestamp()
+         WHERE jira_key = $1 AND run = $2 AND status IN ('pending', 'approved') AND to_status <> $3`,
+        [jiraKey, run, toStatus],
+      );
+      const { rows } = await pool.query<{ repairId: string }>(
+        `INSERT INTO jira_status_repairs (repair_id, project_key, jira_key, run, from_status, to_status, evidence)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (jira_key, run) WHERE status IN ('pending', 'approved')
+         DO UPDATE SET evidence = EXCLUDED.evidence
+         RETURNING repair_id AS "repairId"`,
+        [randomUUID(), projectKey, jiraKey, run, fromStatus, toStatus, JSON.stringify(evidence)],
+      );
+      return rows[0];
+    },
+
+    async settleRepair(repairId, status) {
+      await pool.query(
+        `UPDATE jira_status_repairs SET status = $2, settled_at = clock_timestamp()
+         WHERE repair_id = $1 AND status IN ('pending', 'approved')`,
+        [repairId, status],
+      );
+    },
+
+    async recordCorrection({ jiraKey, run, fromStatus, toStatus }) {
+      await pool.query(
+        'INSERT INTO jira_status_corrections (jira_key, run, from_status, to_status) VALUES ($1, $2, $3, $4)',
+        [jiraKey, run, fromStatus, toStatus],
+      );
+    },
+
+    async listRepairs(status, limit = 100) {
+      const { rows } = await pool.query<JiraStatusRepair>(
+        `SELECT ${repairColumns} FROM jira_status_repairs WHERE status = $1 ORDER BY detected_at, repair_id LIMIT $2`,
+        [status, limit],
+      );
+      return rows;
+    },
+
+    async approveRepairs(repairIds, actor) {
+      const { rows } = await pool.query<JiraStatusRepair>(
+        `UPDATE jira_status_repairs
+         SET status = 'approved', approved_by = $2, approved_at = clock_timestamp()
+         WHERE repair_id = ANY($1::uuid[]) AND status = 'pending'
+         RETURNING ${repairColumns}`,
+        [repairIds, actor],
+      );
+      return rows;
     },
 
     async listRuns(limit = 20) {

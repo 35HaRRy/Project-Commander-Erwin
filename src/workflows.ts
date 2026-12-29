@@ -2576,12 +2576,13 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
       }
     }
   } catch (error) {
-    schedulerOutcome = isCancellation(error) ? 'cancelled' : 'failed';
+    const cancelledByRecovery = error instanceof ApplicationFailure && error.type === 'RunCancelledByRecovery';
+    schedulerOutcome = isCancellation(error) || cancelledByRecovery ? 'cancelled' : 'failed';
     if (isCancellation(error)) {
       await CancellationScope.nonCancellable(async () => {
         await cleanupCancelledRun(identity, currentStepNumber, currentStep, undefined, 'success');
       });
-    } else if (currentStepNumber > 1) {
+    } else if (!cancelledByRecovery && currentStepNumber > 1) {
       await CancellationScope.nonCancellable(async () => {
         await cleanupFailedRunArtifacts(identity);
       });

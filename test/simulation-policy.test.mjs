@@ -235,6 +235,83 @@ test('scheduler simulated write endpoints and dispatcher reject simulated payloa
   assert.equal(queuedAfterPause?.status, 'queued');
 });
 
+test('emergency-controls admission defers queued simulated runs without starting workflows when simulations are disabled', async (t) => {
+  const { registerEmergencyControlsApi } = await import('../dist/emergency-controls-api.js');
+  let temporalStarts = 0;
+  let leadDispatches = 0;
+  const statusUpdates = [];
+  const app = Fastify();
+  await app.register(registerEmergencyControlsApi, {
+    pool: {
+      async query(sql) {
+        if (sql.includes('FROM project_lifecycle')) return { rows: [{ project_key: 'PROD', state: 'ready' }] };
+        return { rows: [] };
+      },
+    },
+    temporal: {
+      workflow: {
+        async start() {
+          temporalStarts += 1;
+          throw new Error('Temporal must not start simulated workflow when simulations are disabled');
+        },
+        async signalWithStart() {
+          temporalStarts += 1;
+          throw new Error('Temporal must not signalWithStart simulated workflow when simulations are disabled');
+        },
+        getHandle() {
+          throw new Error('unexpected getHandle');
+        },
+        async *list() {},
+      },
+    },
+    cancellationStore: {
+      async registerLeadDispatch() { leadDispatches += 1; },
+      async deleteLeadDispatch() {},
+      async activeLeadRuns() { return []; },
+    },
+    emergencyControlsStore: {
+      async listActiveHolds() { return []; },
+      async listQueuedTasks() {
+        return [{
+          jiraKey: 'PROD-301',
+          run: 1,
+          projectKey: 'PROD',
+          priority: 'P2',
+          priorityRank: 2,
+          blockedBy: [],
+          source: 'simulated-run',
+          status: 'queued',
+          holdReason: 'Paused earlier',
+          payload: { jiraKey: 'PROD-301', run: 1 },
+          enqueuedAt: '2026-12-16T12:00:00.000Z',
+        }];
+      },
+      async updateQueuedTaskStatus(key, status, reason) {
+        statusUpdates.push({ key, status, reason });
+      },
+      async markQueuedTaskAdmitted() {
+        throw new Error('must not mark simulated run admitted when simulations are disabled');
+      },
+    },
+  });
+  t.after(() => app.close());
+
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/emergency-controls/admit-queued',
+    payload: { scope: 'global', maxAdmitBatch: 5 },
+  });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.equal(body.admittedTasks.length, 0);
+  assert.equal(body.deferredTasks.length, 1);
+  assert.match(body.deferredTasks[0].reason, /simulated writes are disabled/i);
+  assert.equal(temporalStarts, 0);
+  assert.equal(leadDispatches, 0);
+  assert.equal(statusUpdates.length, 1);
+  assert.equal(statusUpdates[0].status, 'deferred');
+});
+
 test('production dashboard bundle omits synthetic fixture data and the design baseline view', () => {
   const bundle = readProductionBundleText();
   const forbiddenFixtureMarkers = [

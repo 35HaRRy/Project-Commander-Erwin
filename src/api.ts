@@ -170,6 +170,7 @@ async function main() {
     temporal,
     cancellationStore,
     emergencyControlsStore,
+    allowSimulatedWrites: simulationPolicy.allowSimulatedWrites,
     supervisor: SLACK_SUPERVISOR_ID,
     decisionEvidenceBaseUrl,
   });

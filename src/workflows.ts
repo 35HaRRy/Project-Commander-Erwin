@@ -295,7 +295,12 @@ async function reviewUnderPolicy(
   const waiting = (outcome: NativeReview): outcome is ReviewWaiting =>
     outcome.status === 'held' || outcome.status === 'reselect-reviewer';
   const first = await review();
-  if (!waiting(first)) return first;
+  if (!waiting(first)) {
+    if (patched('scoped-review-consent')) {
+      await deliverReviewNotices(await claimPendingReviewNotices(identity), supervisor, evidenceBaseUrl);
+    }
+    return first;
+  }
   let pending: NativeReview | null = first;
   return untilReviewPermitted(controller, async () => {
     let outcome = pending ?? await review();

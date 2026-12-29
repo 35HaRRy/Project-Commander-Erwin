@@ -107,10 +107,18 @@ test('review consent survives restart and ends on revocation, restoration and th
   const firstPins = await pinned(first);
   assert.equal(firstPins.reviewer.modelProvider, 'anthropic');
   assert.notEqual(firstPins.reviewer.model, firstPins.implementer.model);
+  assert.equal(psql(`SELECT assignment->'configured'->>'agent' FROM run_agent_assignment_pins WHERE jira_key = '${first}' AND role = 'reviewer'`), 'codex');
   assert.equal(psql(`SELECT confidential || ' ' || array_to_string(permitted_providers, ',') FROM run_policy_pins WHERE jira_key = '${first}'`), 'true anthropic');
 
   await pinned(await startRun(2));
   assert.equal(psql(`SELECT count(*) FROM review_policy_notices WHERE project_key = '${projectKey}' AND kind = 'hold'`), '1');
+
+  setPolicy({ permittedProviders: ['anthropic', 'openai'] });
+  setPolicy({ permittedProviders: ['anthropic'] });
+  const widened = await request(consentPath);
+  assert.equal(widened.body.activeConsent, null);
+  assert.equal(widened.body.history[0].endReason, 'second-provider-available');
+  assert.equal((await request(consentPath, undefined, 'POST')).status, 201);
 
   const revoked = await request(consentPath, undefined, 'DELETE');
   assert.equal(revoked.body.activeConsent, null);
@@ -129,7 +137,10 @@ test('review consent survives restart and ends on revocation, restoration and th
   assert.equal(outage.body.activeConsent.kind, 'outage');
   assert.equal((await pinned(fourth)).reviewer.modelProvider, 'anthropic');
 
+  setPolicy({ permittedProviders: ['anthropic'] });
   setOpenAiHealth('healthy');
+  assert.equal((await request(consentPath)).body.activeConsent.kind, 'outage');
+  setPolicy({ permittedProviders: ['anthropic', 'openai'] });
   const restored = await request(consentPath);
   assert.equal(restored.body.activeConsent, null);
   assert.equal(restored.body.history[0].endReason, 'second-provider-available');

@@ -8,7 +8,6 @@ import {
 } from './agent-assignments.js';
 import { projectKeyFromJiraKey } from './auth.js';
 import type { RunIdentity, RunKey } from './contracts.js';
-import { modelPolicyViolation } from './provider-policy.js';
 import {
   consentApplies,
   selectReviewer,
@@ -246,19 +245,16 @@ export async function grantReviewConsent(
     }
     if (!selection.continueAvailable) return { status: 'not-eligible' };
     const kind: ReviewConsentKind = selection.reason === 'provider-outage' ? 'outage' : 'standing';
-    const { rows: options } = await client.query<{ model: string; model_provider: string }>(
-      `SELECT model, model_provider FROM agent_assignment_decision_options WHERE role = 'reviewer'`,
+    // Policy is checked when a provider returns, so one permitted later still ends this consent.
+    const { rows: awaited } = await client.query<{ model_provider: string }>(
+      `SELECT DISTINCT model_provider FROM agent_assignment_decision_options
+        WHERE role = 'reviewer' AND model_provider <> $1`,
+      [input.implementer.modelProvider.trim().toLowerCase()],
     );
-    const awaited = new Set(options
-      .filter((option) => option.model_provider !== input.implementer.modelProvider.trim().toLowerCase()
-        && (input.policy === null || modelPolicyViolation(input.policy, {
-          provider: option.model_provider, model: option.model, free: catalogEntry(option.model)?.free ?? true,
-        }) === null))
-      .map((option) => option.model_provider));
     const { rows } = await client.query<{ consent_id: string }>(
       `INSERT INTO project_review_consents (project_key, kind, awaited_providers, granted_by)
        VALUES ($1, $2, $3, $4) RETURNING consent_id`,
-      [projectKey, kind, [...awaited], actor],
+      [projectKey, kind, awaited.map((option) => option.model_provider), actor],
     );
     return { status: 'granted', consent: { consentId: rows[0].consent_id, kind } };
   });

@@ -90,12 +90,40 @@ CREATE TRIGGER project_review_consents_expired
     EXECUTE FUNCTION notice_expired_review_consent();
 
 -- Restoration is recorded when it happens. Consent must not survive a provider that
--- returned and failed again while no Run was evaluating it.
-CREATE FUNCTION expire_review_consent_for(restored_provider text) RETURNS void
+-- returned and failed again while no Run was evaluating it. A provider counts as returned
+-- only while current Project policy permits it. Null arguments match every provider or Project.
+CREATE FUNCTION expire_restored_review_consents(restored_provider text, changed_project text) RETURNS void
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
-    UPDATE public.project_review_consents
+    UPDATE public.project_review_consents consent
     SET status = 'expired', ended_at = clock_timestamp(), end_reason = 'second-provider-available'
-    WHERE status = 'active' AND restored_provider = ANY (awaited_providers);
+    WHERE consent.status = 'active'
+      AND (changed_project IS NULL OR consent.project_key = changed_project)
+      AND EXISTS (
+        SELECT 1 FROM unnest(consent.awaited_providers) AS awaited(provider)
+        WHERE (restored_provider IS NULL OR awaited.provider = restored_provider)
+          AND NOT EXISTS (
+            SELECT 1 FROM public.provider_routing_health health
+            WHERE health.provider = awaited.provider AND health.state <> 'healthy')
+          AND EXISTS (
+            SELECT 1 FROM public.subscription_accounts account
+            JOIN public.agent_assignment_decision_options decision
+              ON decision.role = 'reviewer' AND decision.agent = account.provider
+            WHERE decision.model_provider = awaited.provider
+              AND account.connection_state = 'available' AND account.validation_status = 'available')
+          AND (
+            SELECT COALESCE(bool_and(EXISTS (
+                SELECT 1 FROM jsonb_array_elements_text(source.providers) AS permitted(provider)
+                WHERE lower(trim(permitted.provider)) = awaited.provider)), false)
+            FROM (
+                SELECT settings -> 'permittedProviders' AS providers
+                FROM public.project_lifecycle WHERE project_key = consent.project_key
+                UNION ALL
+                SELECT project_policy -> 'permittedProviders'
+                FROM public.agent_assignment_versions
+                WHERE scope_type = 'project' AND project_key = consent.project_key AND status = 'active'
+            ) source
+            WHERE jsonb_typeof(source.providers) = 'array')
+      );
 $$;
 
 CREATE FUNCTION expire_review_consent_on_account() RETURNS trigger
@@ -109,11 +137,7 @@ BEGIN
         SELECT DISTINCT model_provider FROM public.agent_assignment_decision_options
         WHERE role = 'reviewer' AND agent = NEW.provider
     LOOP
-        IF NOT EXISTS (
-            SELECT 1 FROM public.provider_routing_health WHERE provider = restored AND state <> 'healthy'
-        ) THEN
-            PERFORM public.expire_review_consent_for(restored);
-        END IF;
+        PERFORM public.expire_restored_review_consents(restored, NULL);
     END LOOP;
     RETURN NULL;
 END;
@@ -126,15 +150,7 @@ CREATE TRIGGER subscription_accounts_restore_review_separation
 CREATE FUNCTION expire_review_consent_on_health() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
-    IF EXISTS (
-        SELECT 1 FROM public.subscription_accounts account
-        JOIN public.agent_assignment_decision_options decision
-          ON decision.role = 'reviewer' AND decision.agent = account.provider
-        WHERE decision.model_provider = NEW.provider
-          AND account.connection_state = 'available' AND account.validation_status = 'available'
-    ) THEN
-        PERFORM public.expire_review_consent_for(NEW.provider);
-    END IF;
+    PERFORM public.expire_restored_review_consents(NEW.provider, NULL);
     RETURN NULL;
 END;
 $$;
@@ -144,7 +160,26 @@ CREATE TRIGGER provider_routing_health_restore_review_separation
     FOR EACH ROW WHEN (OLD.state <> 'healthy' AND NEW.state = 'healthy')
     EXECUTE FUNCTION expire_review_consent_on_health();
 
-REVOKE ALL ON FUNCTION expire_review_consent_for(text) FROM PUBLIC;
+CREATE FUNCTION expire_review_consent_on_policy() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+BEGIN
+    PERFORM public.expire_restored_review_consents(NULL, NEW.project_key);
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER project_lifecycle_restore_review_separation
+    AFTER UPDATE OF settings ON project_lifecycle
+    FOR EACH ROW WHEN (OLD.settings -> 'permittedProviders' IS DISTINCT FROM NEW.settings -> 'permittedProviders')
+    EXECUTE FUNCTION expire_review_consent_on_policy();
+
+CREATE TRIGGER agent_assignment_versions_restore_review_separation
+    AFTER UPDATE OF status ON agent_assignment_versions
+    FOR EACH ROW WHEN (NEW.scope_type = 'project' AND NEW.status = 'active' AND OLD.status <> 'active'
+        AND NEW.project_policy IS NOT NULL)
+    EXECUTE FUNCTION expire_review_consent_on_policy();
+
+REVOKE ALL ON FUNCTION expire_restored_review_consents(text, text) FROM PUBLIC;
 
 ALTER TABLE independent_review_runs
     ADD COLUMN reviewer_model text,

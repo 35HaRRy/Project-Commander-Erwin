@@ -326,6 +326,11 @@ test('compose.production.yaml rejects missing secrets and isolates production se
   assert.equal(config.services.api.environment.AGENT_ASSIGNMENT_GITHUB_API_URL, 'https://api.github.com');
   assert.equal(config.services.worker.environment.IMPLEMENTATION_GITHUB_API_URL, 'https://api.github.com');
   assert.match(config.services.temporal.image, /^temporalio\/server:/);
+  assert.equal(
+    config.services['temporal-schema-setup'].depends_on?.migrate?.condition,
+    'service_completed_successfully',
+    'temporal-schema-setup must wait for migrate to finish rotating owner credentials',
+  );
   assert.equal(config.services['maintenance-worker'].environment.MAINTENANCE_MIGRATION_DATABASE_URL, undefined);
   assert.equal(config.services['maintenance-worker'].environment.MAINTENANCE_MIGRATION_PATH, undefined);
 

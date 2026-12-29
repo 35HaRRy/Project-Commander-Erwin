@@ -58,6 +58,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   temporal:
     image: temporalio/server:1.29.1

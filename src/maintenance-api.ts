@@ -11,6 +11,7 @@ import {
   parseEnvServiceTokenEntries,
   type ServicePrincipal,
 } from './auth';
+import { pgAuthStore } from './auth-store';
 import { maintenanceDatabaseConfig, maintenanceTaskQueue } from './maintenance';
 
 type JobRow = {
@@ -51,13 +52,11 @@ async function main(): Promise<void> {
   const temporal = new Client({ connection });
   const schedules = new ScheduleClient({ connection });
   const app = Fastify({ logger: true });
+  const authStore = pgAuthStore(pool);
   const envServiceTokens = parseEnvServiceTokenEntries(process.env.ERWIN_SERVICE_TOKENS);
   const legacyToken = process.env.MAINTENANCE_API_TOKEN?.trim() || null;
-  if (!legacyToken && envServiceTokens.length === 0) {
-    throw new Error('ERWIN_SERVICE_TOKENS or MAINTENANCE_API_TOKEN is required for the maintenance API.');
-  }
 
-  function authenticateMaintenanceToken(authorization: string | undefined): ServicePrincipal | null {
+  async function authenticateMaintenanceToken(authorization: string | undefined): Promise<ServicePrincipal | null> {
     const bearer = extractBearerToken(authorization);
     if (!bearer) return null;
     const matched = matchEnvServiceToken(bearer, envServiceTokens, Date.now());
@@ -74,11 +73,11 @@ async function main(): Promise<void> {
         expiresAt: null,
       };
     }
-    return null;
+    return authStore.authenticateServiceToken(bearer);
   }
 
   app.addHook('onRequest', async (request, reply) => {
-    const principal = authenticateMaintenanceToken(request.headers.authorization);
+    const principal = await authenticateMaintenanceToken(request.headers.authorization);
     if (!principal) {
       return reply.code(401).send({ message: 'Maintenance API bearer token is missing or invalid' });
     }

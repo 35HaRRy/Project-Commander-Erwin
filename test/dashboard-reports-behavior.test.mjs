@@ -184,13 +184,24 @@ test('navigates to Reports & Scorecards, explores progressive views, traces cost
   })()`);
   await sees('Monthly role scorecard (2026-11)');
 
+  // The URL changes before the filtered report arrives, so hold the response to cover that window
+  let releaseAlpha;
+  state.releaseReports = new Promise((resolve) => { releaseAlpha = resolve; });
   await page.evaluate(`(() => {
     const button = [...document.querySelectorAll('.project-filter button')].find((el) => el.textContent.trim() === 'ALPHA');
-    button?.click();
+    button.click();
   })()`);
   await untilBrowser(
     page,
-    `window.location.search.includes('project=ALPHA')`,
+    `window.location.search.includes('project=ALPHA') && document.body.innerText.includes('Loading run reports and role scorecards')`,
+    'loading state for the ALPHA filter',
+  );
+  assert.equal(await page.evaluate(`Boolean(document.querySelector('button[aria-label="Inspect run BETA-42#2"]'))`), false);
+  releaseAlpha();
+  state.releaseReports = null;
+  await untilBrowser(
+    page,
+    `document.body.innerText.includes('2 runs · $6.05') && Boolean(document.querySelector('button[aria-label="Inspect run BETA-42#2"]'))`,
     'ALPHA-filtered run reports',
   );
   assert.ok(state.requests.some((req) => req.project === 'ALPHA'));
@@ -198,7 +209,7 @@ test('navigates to Reports & Scorecards, explores progressive views, traces cost
   // Cross-project scorecard trace: clicking BETA-42#2 while filtered to ALPHA clears filter and opens BETA-42#2 drawer
   await page.evaluate(`(() => {
     const button = document.querySelector('button[aria-label="Inspect run BETA-42#2"]');
-    button?.click();
+    button.click();
   })()`);
   await untilBrowser(
     page,

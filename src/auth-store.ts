@@ -907,6 +907,9 @@ export async function bootstrapPreauthorizedUsers(store: AuthStore, rawJson: str
     if (typeof entry.email !== 'string' || !entry.email.trim()) continue;
     const existing = await store.getUserByEmail(entry.email);
     if (existing) continue;
+    const slackTeamId = typeof entry.slackTeamId === 'string' ? entry.slackTeamId : null;
+    const slackUserId = typeof entry.slackUserId === 'string' ? entry.slackUserId : null;
+    if (slackTeamId && slackUserId && await store.findUserBySlack(slackTeamId, slackUserId)) continue;
     await store.createUser({
       email: entry.email,
       displayName: typeof entry.displayName === 'string' && entry.displayName.trim() ? entry.displayName : entry.email,
@@ -914,8 +917,8 @@ export async function bootstrapPreauthorizedUsers(store: AuthStore, rawJson: str
       projectRoles: entry.projectRoles && typeof entry.projectRoles === 'object' && !Array.isArray(entry.projectRoles)
         ? entry.projectRoles as Record<string, AuthRole>
         : undefined,
-      slackTeamId: typeof entry.slackTeamId === 'string' ? entry.slackTeamId : null,
-      slackUserId: typeof entry.slackUserId === 'string' ? entry.slackUserId : null,
+      slackTeamId,
+      slackUserId,
       grantedBy: 'bootstrap',
     });
   }

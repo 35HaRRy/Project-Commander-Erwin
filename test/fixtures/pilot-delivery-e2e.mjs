@@ -867,7 +867,7 @@ const apiProc = spawn(process.execPath, ['dist/api.js'], {
       projectKeys: null,
     }]),
     ERWIN_PREAUTHORIZED_USERS: JSON.stringify([{
-      email: `pilot-supervisor-${suffix}@example.test`,
+      email: 'pilot-supervisor@example.test',
       displayName: 'Pilot Supervisor',
       globalRole: 'owner',
       slackTeamId,

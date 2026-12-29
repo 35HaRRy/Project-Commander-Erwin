@@ -7,7 +7,7 @@
 PC Erwin is an AI agent orchestration environment that runs the software development life cycle of **multiple projects**. Engineers act as supervisors: agent orchestration does most of the SDLC work for a task, and the system's job is to monitor, review and correct that work (the feedback loop) and to make supervision cheap for the human.
 
 **In scope**
-- Taking Jira tasks from intake to merge, deploy and close.
+- Taking Tasks from Jira or GitHub Issues through merge, optional deployment and closure. See [production readiness decisions](briefs/production-readiness-decisions.md) for rollout scope.
 - Planning, implementing, verifying and independently reviewing code changes.
 - Routing work to the right model, provider and effort within a budget.
 - Agent memory, retro and continuous improvement.
@@ -30,9 +30,17 @@ PC Erwin is an AI agent orchestration environment that runs the software develop
 
 | Term | Meaning |
 | --- | --- |
-| **Task** | A Jira issue of any type. "Story", "ticket" and "issue" are not used. |
-| **Lead** | The Temporal workflow of one task. Runs the task step by step, dispatches work to agents and updates Jira. Deterministic code, not an LLM. |
-| **Run** | One execution of a task. A reopened task starts a new run. |
+| **Project** | A unit of work with its own repository, access permissions, workspace, budget and provider policy. Each repository belongs to at most one Project. |
+| **Issue Tracker** | The single source of Tasks selected for a Project: Jira or GitHub Issues. |
+| **Task** | A unit of work represented by a Jira issue of any type or a GitHub issue in the Project's Issue Tracker. |
+| **Lead** | The deterministic workflow that runs a Task step by step, dispatches work to agents and updates the Project's Issue Tracker. |
+| **Task ID** | Erwin's permanent identifier for a Task across Runs and repository renames. |
+| **Task reference** | The current human-readable tracker reference, such as `PROJ-123` or `owner/repo#123`. |
+| **Run** | One numbered execution of a Task. A reopened Task starts a new Run when eligible. |
+| **Pause Intake** | Prevents new Runs from starting while active Runs continue. |
+| **Emergency Pause** | Prevents new Runs from starting and suspends active Runs without cancelling them. |
+| **Emergency Stop** | The kill switch. Prevents new Runs from starting and cancels active Runs. |
+| **Resume** | Reopens intake and allows paused work to continue or restart. Cancelled Runs stay cancelled. |
 | **Stage 1 / Stage 2** | How decision points are made. Stage 1: rule tables and the human. Stage 2: JEV. (Not to be confused with roadmap phases.) |
 | **Tier** | Model class in LLM routing: cheap, mid, top. |
 | **Risk label** | Marks a task whose change touches authorization, payments, data deletion/migration, CI/deploy/infrastructure configuration, or files containing secrets. Set by triage or by a human. |
@@ -85,13 +93,13 @@ Rule: anything a tool can enforce (lint, CI, hook) lives in that tool, not in ma
 
 Every transition is written to the append-only event log. ([ADR-0004](architecture/0004-task-lifecycle-and-gates.md))
 
-1. **Intake** — A Jira task in Ready without `disengaged` → n8n → Temporal starts the Lead. Idempotency key: `Jira key + run number`.
+1. **Intake** — Queue eligible Ready Tasks from the Project's Issue Tracker. `disengaged` always excludes a Task. An additional trigger label is optional per Project. See [intake rules](briefs/production-readiness-decisions.md#task-intake-a4-a5-a6-h1-h2).
 2. **Triage** — Type, risk, tier, execution mode. Stage 1: rule table. Stage 2: JEV.
 3. **Clarity gate** — DoR check. If something is missing, the user is notified and answers "grill" or "start as is". Grilling questions go to the user via n8n; the workflow waits for the answer (Temporal signal).
 4. **Plan** — The read-only planner produces the spec, acceptance criteria and task list in `specs/<JIRA-KEY>/`. For risk-labelled work the plan goes to the human for approval.
 5. **Implement** — Worktree + sandbox, TDD. Budget check before every step.
 6. **Verify** — CI: tests, lint, security scan. Failure → step 5.
-7. **Independent review** — Model from a different provider. Rejection → step 5.
+7. **Independent review** — Different provider by default; see [ADR-0013](architecture/0013-single-provider-review.md) for the consent rule. Rejection → step 5.
 8. **Human approval** — Approve → merge. Reject → step 5 with the reason.
 9. **Merge and deploy** — Through the GitHub merge queue. Deployed if the task has the `deploy` label.
 10. **Post-merge** — Change summary, README and related docs updated; retro; memory proposals.
@@ -154,7 +162,7 @@ The Lead updates the Jira status from the agent's action, its result, or the sup
 | **Planner** | Decides the work to be done; the agent and model for each piece follow from the work type and the routing table. Read-only for code; writes only to `specs/<JIRA-KEY>/`. | spec kit |
 | **Implementer** | Builds frontend and backend changes from the planner's spec; may also produce its own spec and todos with superpowers brainstorming while developing. Writes tests via TDD. Does not miss security details. Opens the PR. | superpowers (worktrees managed by Temporal, not `using-git-worktrees`; subagents via Temporal, not `subagent-driven-development`; `receiving-code-review` for review findings), ponytail, github, find-docs (context7), modern-web-guidance, graphify, codegraph, impeccable, ui-ux pro |
 | **Test writer** | Only for risk-labelled tasks. Writes acceptance tests from the spec before implementation, without seeing the implementation. Write access to the test directory only. | — |
-| **Reviewer** | Independent and read-only. Uses a different provider from the implementer. | `code-review` (standards and spec: DoD, acceptance criteria); the `code-reviewer.md` template from `superpowers:requesting-code-review` (dispatch is done by Temporal, not by the skill); `security-review`; `ponytail-review`; `github` (read and comment only); `codegraph`, `graphify` (blast radius); `find-docs` (context7); `modern-web-guidance` (frontend changes only) |
+| **Reviewer** | Independent and read-only. Provider selection follows [ADR-0013](architecture/0013-single-provider-review.md). | `code-review` (standards and spec: DoD, acceptance criteria); the `code-reviewer.md` template from `superpowers:requesting-code-review` (dispatch is done by Temporal, not by the skill); `security-review`; `ponytail-review`; `github` (read and comment only); `codegraph`, `graphify` (blast radius); `find-docs` (context7); `modern-web-guidance` (frontend changes only) |
 | **Ops-triage** | Read-only. Investigates live incidents; never writes to production. See §9, S2. | — |
 | **Retro** | After merge, distills lessons and drafts skill proposals with superpowers `writing-skills`; proposals go through consolidation. | superpowers `writing-skills` |
 
@@ -175,7 +183,7 @@ The Lead updates the Jira status from the agent's action, its result, or the sup
 - **Fallback:** the first suitable model in the project's provider allowlist. Confidential projects never use free models, so cheap-tier work falls back to the mid tier.
 - **Escalation:** CI failure (a missed detail) → same model, one effort level up. Reviewer rejects the approach (wrong method) → one tier up. Top tier also fails → human.
 - The model never changes mid-session; escalation starts a new session with a handoff summary.
-- The reviewer always uses a different provider from the implementer, at least mid tier; top tier for security-sensitive review.
+- The Reviewer follows [ADR-0013](architecture/0013-single-provider-review.md) and uses at least mid tier; top tier for security-sensitive review.
 - **Stage 1:** deterministic rule table, no prompt. **Stage 2:** JEV input `{work type, labels, risk, estimated file count, role scorecard}`, output `{tier, model, effort, rationale}`.
 - Choose by cost per task, not per token. Verify prices and benchmarks with our own evals. New models enter the table only after an eval.
 
@@ -233,7 +241,7 @@ The Lead updates the Jira status from the agent's action, its result, or the sup
 - **Supply chain:** adding a dependency needs human approval.
 - **Data privacy:** a per-project provider allowlist defines which provider may receive which project's code. Free models are never used for confidential projects.
 - **Destructive commands:** blocked by hooks (`git-guardrails`).
-- **Kill switch:** cancels all workflows with one command; the cleanup rule applies to them.
+- **Emergency Stop:** cancels active Runs in scope, applies cleanup and holds intake. See [operational controls](briefs/production-readiness-decisions.md#operational-controls-c3-h2).
 - **Audit trail:** who (agent or human) approved what is recorded in the event log.
 
 **Actions that require user approval**
@@ -245,6 +253,7 @@ The Lead updates the Jira status from the agent's action, its result, or the sup
 - Rollback after deploy
 - Continuing past the budget
 - The choice when the weekly pace is exceeded
+- Switching a Task from subscription billing to paid API access
 
 ### 8.2 Error handling
 
@@ -253,10 +262,10 @@ The Lead updates the Jira status from the agent's action, its result, or the sup
 - An agent's work is always checked by another agent in a fresh session.
 - **Error classes:** transient (rate limit, network) → automatic retry with backoff. Deterministic (CI broke) → back to the agent, 3-round limit. Permanent (permissions, budget) → human.
 - **Stuck agents:** Temporal activity timeouts and heartbeats.
-- **Idempotency:** the same PR, Jira task or comment is never created twice; key: `Jira key + run number + step name`.
+- **Idempotency:** retries never duplicate a PR, Task or comment. On both trackers, publish a new comment for each distinct workflow step occurrence within a Run. Retrying delivery of that comment preserves its identity.
 - **Cleanup:** the worktree, branch and open PR of a cancelled or failed workflow are cleaned up or marked.
 - **Provider outage:** switch to the routing table's fallback model.
-- **Correlation ID:** every log line carries the Jira key and workflow ID.
+- **Correlation ID:** Task logs carry the stable Task ID, current Task reference and workflow ID.
 
 ### 8.3 Monitoring
 
@@ -294,7 +303,7 @@ The Lead updates the Jira status from the agent's action, its result, or the sup
 - **S9. Version management.** Each workflow pins the skill, prompt and routing-table versions it starts with and logs them. Changes to these go through PR and human approval. When workflow code changes, running workflows finish on the old version via Temporal versioning. New models enter the routing table only after an eval.
 - **S10. Scheduled jobs** (all Temporal schedules): weekly memory consolidation, monthly role scorecard, monthly budget reset, quota pace reset, log cleanup, S8 reconciliation, S3 reminders.
 - **S11. Backups.** Temporal database, event log and memory repos are backed up daily; restore is tested monthly. The backup policy will be detailed later.
-- **S12. Kill switch and token refresh.** The kill switch cancels all workflows (§8.1). Short-lived tokens refresh at the start of each step; if refresh fails the task becomes Blocked.
+  - **S12. Kill switch and token refresh.** Emergency Stop cancels active Runs in scope (§8.1). Short-lived tokens refresh at the start of each step; if refresh fails the task becomes Blocked.
 
 ## 10. Open items
 
@@ -322,3 +331,4 @@ The Lead updates the Jira status from the agent's action, its result, or the sup
 | [0009](architecture/0009-budget-vs-provider-quota.md) | Budget vs provider quota |
 | [0010](architecture/0010-merge-queue-and-reapproval.md) | Merge queue and re-approval after conflicts |
 | [0011](architecture/0011-no-automatic-cancellation.md) | No automatic cancellation; kill switch cancels |
+| [0013](architecture/0013-single-provider-review.md) | Same-provider review with explicit Project consent |

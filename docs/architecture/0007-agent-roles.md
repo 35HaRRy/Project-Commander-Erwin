@@ -1,6 +1,7 @@
 # ADR-0007: Agent roles
 
 - Status: Accepted
+- Provider separation amended by [ADR-0013](0013-single-provider-review.md).
 - Date: 2026-12-01 (spec ownership and planner write scope 2026-12-03)
 
 ## Context

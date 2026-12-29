@@ -480,7 +480,7 @@ test('rejects untrusted adapter commands, symlink escapes, arguments, workspaces
   const created = await request('/subscription-accounts', connectionPayload(`vanish-${suffix}@example.test`));
   assert.equal(created.status, 201, JSON.stringify(created.body));
   assert.equal(created.body.connectionState, 'available');
-  compose('exec', '-T', 'api', 'rm', '-f', '/tmp/claude-agent-acp');
+  compose('exec', '-T', '-u', 'root', 'api', 'rm', '-f', '/tmp/claude-agent-acp');
   try {
     const retested = await request(`/subscription-accounts/${created.body.accountId}/test`, {});
     assert.equal(retested.status, 200, JSON.stringify(retested.body));

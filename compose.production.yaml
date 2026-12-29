@@ -8,9 +8,9 @@ services:
     image: postgres:18
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-erwin}
+      POSTGRES_USER: erwin
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the PostgreSQL database owner}
-      POSTGRES_DB: ${POSTGRES_DB:-erwin}
+      POSTGRES_DB: erwin
     volumes:
       - postgres-data:/var/lib/postgresql
     healthcheck:
@@ -26,7 +26,7 @@ services:
     command: ["node", "dist/migrate.js"]
     environment:
       ERWIN_DEPLOYMENT_MODE: production
-      MIGRATION_DATABASE_URL: postgresql://${POSTGRES_USER:-erwin}@postgres:5432/${POSTGRES_DB:-erwin}
+      MIGRATION_DATABASE_URL: postgresql://erwin@postgres:5432/erwin
       MIGRATION_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the PostgreSQL database owner}
       MIGRATION_PREVIOUS_DATABASE_URL: ${MIGRATION_PREVIOUS_DATABASE_URL:-}
       MIGRATION_PREVIOUS_DATABASE_PASSWORD: ${MIGRATION_PREVIOUS_DATABASE_PASSWORD:-}
@@ -55,7 +55,7 @@ services:
         temporal-sql-tool --plugin postgres12 --ep postgres -p 5432 -u "$$POSTGRES_USER" --db "$$VISIBILITY_DBNAME" setup-schema -v 0.0
         temporal-sql-tool --plugin postgres12 --ep postgres -p 5432 -u "$$POSTGRES_USER" --db "$$VISIBILITY_DBNAME" update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-erwin}
+      POSTGRES_USER: erwin
       POSTGRES_PWD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the PostgreSQL database owner}
       DBNAME: ${TEMPORAL_DB_NAME:-temporal}
       VISIBILITY_DBNAME: ${TEMPORAL_VISIBILITY_DB_NAME:-temporal_visibility}
@@ -71,7 +71,7 @@ services:
     environment:
       DB: postgres12
       DB_PORT: "5432"
-      POSTGRES_USER: ${POSTGRES_USER:-erwin}
+      POSTGRES_USER: erwin
       POSTGRES_PWD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the PostgreSQL database owner}
       POSTGRES_SEEDS: postgres
       DBNAME: ${TEMPORAL_DB_NAME:-temporal}
@@ -113,7 +113,7 @@ services:
       ERWIN_DEPLOYMENT_MODE: production
       TEMPORAL_ADDRESS: temporal:7233
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
-      DATABASE_URL: postgresql://event_writer@postgres:5432/${POSTGRES_DB:-erwin}
+      DATABASE_URL: postgresql://event_writer@postgres:5432/erwin
       DATABASE_PASSWORD: ${EVENT_WRITER_PASSWORD:?Set EVENT_WRITER_PASSWORD for the event_writer role}
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:?Set PC_ERWIN_PUBLIC_API_URL to the production API URL}
       CLAUDE_CODE_ACP_COMMAND: ${CLAUDE_CODE_ACP_COMMAND:-}
@@ -178,7 +178,7 @@ services:
       ERWIN_DEPLOYMENT_MODE: production
       TEMPORAL_ADDRESS: temporal:7233
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
-      DATABASE_URL: postgresql://control_writer@postgres:5432/${POSTGRES_DB:-erwin}
+      DATABASE_URL: postgresql://control_writer@postgres:5432/erwin
       DATABASE_PASSWORD: ${CONTROL_WRITER_PASSWORD:?Set CONTROL_WRITER_PASSWORD for the control_writer role}
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:?Set PC_ERWIN_PUBLIC_API_URL to the production API URL}
       ERWIN_SERVICE_TOKENS: ${ERWIN_SERVICE_TOKENS:?Set ERWIN_SERVICE_TOKENS to a JSON array of production service tokens}
@@ -229,7 +229,7 @@ services:
       TEMPORAL_ADDRESS: temporal:7233
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       MAINTENANCE_DATABASE_HOST: postgres
-      MAINTENANCE_DATABASE_NAME: ${POSTGRES_DB:-erwin}
+      MAINTENANCE_DATABASE_NAME: erwin
       MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:?Set MAINTENANCE_WRITER_PASSWORD for the maintenance_writer role}
       MAINTENANCE_READER_PASSWORD: ${MAINTENANCE_READER_PASSWORD:?Set MAINTENANCE_READER_PASSWORD for the maintenance_reader role}
       MAINTENANCE_BACKUP_ROOT: /backups
@@ -265,7 +265,7 @@ services:
       TEMPORAL_ADDRESS: temporal:7233
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       MAINTENANCE_DATABASE_HOST: postgres
-      MAINTENANCE_DATABASE_NAME: ${POSTGRES_DB:-erwin}
+      MAINTENANCE_DATABASE_NAME: erwin
       MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:?Set MAINTENANCE_WRITER_PASSWORD for the maintenance_writer role}
       MAINTENANCE_BACKUP_ROOT: /backups
       MAINTENANCE_API_TOKEN: ${MAINTENANCE_API_TOKEN:?Set MAINTENANCE_API_TOKEN for maintenance API authentication}

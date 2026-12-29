@@ -29,6 +29,7 @@ export interface SerializedMergeInput {
   inspection: MergeQueueInspection;
   firstSnapshot: SerializedMergeSnapshot;
   conflictRound?: number;
+  descriptionChanged?: () => Promise<boolean>;
 }
 
 export type SerializedMergeActivityResult =
@@ -270,6 +271,7 @@ export function createSerializedMergeCoordinator(options: {
     run: RunIdentity,
     initial: SerializedMergeRunRecord,
     github: SerializedMergeProvider,
+    descriptionChanged: SerializedMergeInput['descriptionChanged'],
   ): Promise<SerializedMergeActivityResult> {
     let record = initial;
     const context = currentActivityContext();
@@ -518,6 +520,7 @@ export function createSerializedMergeCoordinator(options: {
         throw new Error(`Required checks changed or became pending on serialized merge head ${mergeHead}; retry reassesses the updated protection requirements`);
       }
 
+      if (await descriptionChanged?.()) return staleResult(run, record, 'The Task description changed before merge');
       context?.heartbeat('Merging the verified serialized merge head');
       let direct;
       try {
@@ -679,7 +682,7 @@ export function createSerializedMergeCoordinator(options: {
       record = { ...record, protection: currentInspection.protection };
       record = await saveProgress(run, record);
       try {
-        return await attemptActiveMerge(run, record, github);
+        return await attemptActiveMerge(run, record, github, input.descriptionChanged);
       } catch (error) {
         if (!(error instanceof MechanicalMergeValidationConfigurationError)) throw error;
         const detail = `Serialized merge cannot validate the mechanical target merge in this environment: ${error.message}`;

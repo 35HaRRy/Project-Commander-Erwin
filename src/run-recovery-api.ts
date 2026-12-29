@@ -163,7 +163,15 @@ export function createRunRecoveryController({
       return active?.run ?? null;
     };
 
-    if (edit.reopened) {
+    const reconcilerCorrection = edit.reopened !== null && edit.reopened.previousRun !== null
+      && await store.consumeReconcilerCorrection({
+        jiraKey: edit.jiraKey,
+        run: edit.reopened.previousRun,
+        fromStatus: edit.reopened.fromStatus,
+        toStatus: edit.reopened.toStatus,
+        eventId: edit.reopened.eventId,
+      });
+    if (edit.reopened && !reconcilerCorrection) {
       await store.allocateReopenRun({
         reopenEventId: edit.reopened.eventId,
         jiraKey: edit.jiraKey,
@@ -188,29 +196,25 @@ export function createRunRecoveryController({
     if (edit.descriptionChanged) {
       const targetRun = await resolveTargetRun();
       if (targetRun !== null) {
-        const handle = client.workflow.getHandle(workflowIdFor({ jiraKey: edit.jiraKey, run: targetRun }));
-        try {
-          await handle.signal(jiraEditSignalName, {
-            kind: 'description-changed',
-            eventId: edit.descriptionChanged.eventId,
-            description: edit.descriptionChanged.description,
-            descriptionSha256: edit.descriptionChanged.descriptionSha256,
-            actor: edit.descriptionChanged.actor,
-            occurredAt: edit.occurredAt,
-          });
+        const { eventId, description, descriptionSha256, actor } = edit.descriptionChanged;
+        for (const workflowId of [workflowIdFor({ jiraKey: edit.jiraKey, run: targetRun }), `jira-lead/${edit.jiraKey}/${targetRun}`]) {
+          try {
+            await client.workflow.getHandle(workflowId).signal(jiraEditSignalName, {
+              kind: 'description-changed', eventId, description, descriptionSha256, actor, occurredAt: edit.occurredAt,
+            });
+          } catch (error) {
+            if (!isWorkflowClosedError(error)) throw error;
+            continue;
+          }
           await store.recordEvent({
             jiraKey: edit.jiraKey,
             run: targetRun,
             eventType: 'replan-queued',
-            actor: edit.descriptionChanged.actor,
+            actor,
             channel: 'jira',
-            detail: {
-              eventId: edit.descriptionChanged.eventId,
-              descriptionSha256: edit.descriptionChanged.descriptionSha256,
-            },
+            detail: { eventId, descriptionSha256 },
           });
-        } catch (error) {
-          if (!isWorkflowClosedError(error)) throw error;
+          break;
         }
       }
     }

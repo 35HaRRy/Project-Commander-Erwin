@@ -326,7 +326,9 @@ export function createMergeQueueActivities(
       return finishDequeued(false);
     },
 
-    async mergeNativeApprovedPr(run: RunIdentity, index: number, expectedRevision?: string, conflictRound = 0): Promise<MergeNativeApprovedPrResult> {
+    async mergeNativeApprovedPr(run: RunIdentity, index: number, expectedRevision?: string, conflictRound = 0, description?: string): Promise<MergeNativeApprovedPrResult> {
+      const descriptionChanged = async () => description !== undefined
+        && await implementationConfig.descriptionChanged?.(run, description) === true;
       if (pool && recordEvents) await recordStart(pool, run, index, 'merge-and-deploy', false);
       const approval = await approvalStore.read(run);
       if (!approval?.approvedRevision || !approval.approvedBy || approval.status !== 'approved') {
@@ -376,6 +378,7 @@ export function createMergeQueueActivities(
             inspection,
             firstSnapshot,
             conflictRound,
+            descriptionChanged,
           });
           if (serialized.status === 'merged') await finishEvent(run, index, 'succeeded', serialized.detail);
           return {
@@ -441,6 +444,17 @@ export function createMergeQueueActivities(
       };
       let evaluation = evaluateForTarget(firstSnapshot);
       let queueObserved = 'entry' in evaluation && evaluation.entry !== null;
+      const descriptionStale = async (dequeued: boolean): Promise<MergeNativeApprovedPrResult> => {
+        record = {
+          ...record!,
+          status: 'failed',
+          detail: `The Task description changed before merge${dequeued ? '; the PR was removed from the merge queue' : ''}`,
+        };
+        const stored = await save(record, run);
+        return { status: 'stale', detail: stored.detail, record: stored };
+      };
+      // A retry after a dequeue must not put the outdated revision back in the queue.
+      if (evaluation.status === 'not-queued' && await descriptionChanged()) return descriptionStale(false);
       if (evaluation.status === 'not-queued') {
         try {
           if (implementationConfig.projectDelivery) {
@@ -537,6 +551,16 @@ export function createMergeQueueActivities(
             ? 'GitHub Merge Queue is merging the approved revision'
             : 'The approved revision is waiting in the native GitHub merge queue';
         await save(record, run);
+        if (await descriptionChanged()) {
+          await provider.dequeuePullRequest({
+            pullRequestNodeId: firstSnapshot.pullRequest.nodeId,
+            clientMutationId: `${clientMutationId(run, approvedRevision)}-edit`.slice(0, 120),
+          });
+          evaluation = evaluateForTarget(await provider.readPullRequest(target));
+          if (evaluation.status === 'not-queued') return descriptionStale(true);
+          if (evaluation.status !== 'merged') throw new Error('GitHub still reports the outdated PR in the merge queue; retry removes it again');
+          continue;
+        }
         await sleep(5_000);
         evaluation = evaluateForTarget(await provider.readPullRequest(target));
       }

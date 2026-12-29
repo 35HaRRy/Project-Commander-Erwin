@@ -109,12 +109,14 @@ test('a fresh volume applies every migration once and repeated runs change nothi
   ]);
 });
 
-const without = (...names) => migrationFiles.filter((name) => !names.includes(name));
+/** Volumes set up through initdb predate automated migrations, so they never received a later file. */
+const initdbFiles = migrationFiles.filter((name) => name < '038');
+const without = (...names) => initdbFiles.filter((name) => !names.includes(name));
 /** Safe to re-run. They skip the maintenance role grants when 010 has not created the roles yet. */
 const grantsMaintenanceRoles = ['031-memory-consolidation.sql', '036-role-scorecards.sql', '037-jira-reconciliation.sql'];
 for (const [label, initFiles] of [
   ['only earlier migrations', migrationFiles.filter((name) => name < '010')],
-  ['every migration the previous Compose files mounted', migrationFiles],
+  ['every migration the previous Compose files mounted', initdbFiles],
   ['only the migrations the previous default Compose file mounted',
     without('010-maintenance-backup-retention.sql', '018-acceptance-tests.sql')],
   ['no overlay, run recovery or Jira reconciliation migrations', without('013-project-lifecycle.sql',

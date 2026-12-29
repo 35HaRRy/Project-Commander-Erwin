@@ -95,7 +95,39 @@ async function checkEligibility(github: Api, repository: {
   return 'unknown';
 }
 
-async function checkJira(project: PilotProject, env: NodeJS.ProcessEnv): Promise<{ cloudId: string | null }> {
+const requiredJiraStatuses = ['Ready', 'In Progress', 'Awaiting Human', 'Blocked', 'Failed', 'Done', 'Cancelled'];
+const deliveryOutcomes = ['Awaiting Human', 'Blocked', 'Failed', 'Done', 'Cancelled'];
+
+async function unavailableJiraTransitions(jira: Api, projectKey: string): Promise<string[]> {
+  const code = 'jira-transitions-unavailable';
+  const names = (items: unknown): unknown[] => (Array.isArray(items) ? items.map((item) => item?.name) : []);
+  const issueTypes = await jira(`/rest/api/3/project/${projectKey}/statuses`, code);
+  if (!Array.isArray(issueTypes) || !issueTypes.length) return inconclusive(code, 'Jira did not return the project workflow statuses.');
+  const intakeTypes = issueTypes.filter((type) => type?.subtask !== true && names(type?.statuses).includes('Ready'));
+  if (!intakeTypes.length) return ['no issue type has the Ready status'];
+  const problems = intakeTypes.flatMap((type) => {
+    const missing = requiredJiraStatuses.filter((status) => !names(type?.statuses).includes(status));
+    return missing.length ? [`${type?.name}: ${missing.join(', ')}`] : [];
+  });
+  if (problems.length) return problems;
+  // Jira lists transitions only for an existing Task, so a status without a sample Task is checked by name alone.
+  const missingFrom = async (type: string, from: string, required: string[]): Promise<string[]> => {
+    const jql = encodeURIComponent(`project = "${projectKey}" AND issuetype = ${JSON.stringify(type)} AND status = "${from}" ORDER BY updated DESC`);
+    const sample: unknown = (await jira(`/rest/api/3/search/jql?jql=${jql}&fields=status&maxResults=1`, code))?.issues?.[0]?.key;
+    if (typeof sample !== 'string') return [];
+    const available = await jira(`/rest/api/3/issue/${encodeURIComponent(sample)}/transitions`, code);
+    const targets = Array.isArray(available?.transitions) ? names(available.transitions.map((item: { to?: unknown }) => item?.to)) : [];
+    const missing = required.filter((status) => !targets.includes(status));
+    return missing.length ? [`from ${from} on ${sample}: ${missing.join(', ')}`] : [];
+  };
+  const missing: string[] = [];
+  for (const { name } of intakeTypes) {
+    missing.push(...await missingFrom(String(name), 'Ready', ['In Progress']), ...await missingFrom(String(name), 'In Progress', deliveryOutcomes));
+  }
+  return missing;
+}
+
+async function checkJira(project: PilotProject, env: NodeJS.ProcessEnv): Promise<{ cloudId: string | null; unavailableTransitions: string[] }> {
   if (!env.JIRA_EMAIL || !env.JIRA_API_TOKEN) {
     throw new ProbeError({ code: 'jira-access', category: 'access', detail: 'Set JIRA_EMAIL and JIRA_API_TOKEN.' });
   }
@@ -124,7 +156,7 @@ async function checkJira(project: PilotProject, env: NodeJS.ProcessEnv): Promise
   if (!user?.accountId || result?.key !== project.jira.projectKey) {
     inconclusive('jira-access', 'Jira did not verify the authenticated account and configured project.');
   }
-  return { cloudId };
+  return { cloudId, unavailableTransitions: await unavailableJiraTransitions(jira, project.jira.projectKey) };
 }
 
 async function branchRequirements(github: Api, repo: string, branch: string) {
@@ -197,6 +229,10 @@ export async function inspectPilot(project: PilotProject, env: NodeJS.ProcessEnv
   await Promise.all([
     checkJira(project, env).then((result) => {
       jiraCloudId = result.cloudId;
+      if (result.unavailableTransitions.length) {
+        configuration('jira-transitions-unavailable',
+          `Jira cannot move Tasks to every required status. ${result.unavailableTransitions.join('; ')}`);
+      }
     }).catch((error: unknown) => recordError(error, 'jira-access')),
     (async () => {
       const token = env.GH_TOKEN ?? env.GITHUB_TOKEN;

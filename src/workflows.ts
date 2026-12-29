@@ -686,23 +686,20 @@ export async function subagentImplementation(input: SubagentImplementationInput)
   reviewStatus: 'not-required' | 'approved' | 'rejected';
 }> {
   const { workflowId, runId } = workflowInfo();
-  const emergencyControlsEnabled = patched(EMERGENCY_PAUSE_PATCH_ID);
   let pauseRequested: EmergencyPauseSignal | null = null;
   let resumeDirective: EmergencyResumeSignal | null = null;
 
-  if (emergencyControlsEnabled) {
-    setHandler(emergencyPauseSignal, (signal) => {
-      pauseRequested = signal;
-      resumeDirective = null;
-    });
-    setHandler(emergencyResumeSignal, (signal) => {
-      resumeDirective = signal;
-      pauseRequested = null;
-    });
-  }
+  setHandler(emergencyPauseSignal, (signal) => {
+    pauseRequested = signal;
+    resumeDirective = null;
+  });
+  setHandler(emergencyResumeSignal, (signal) => {
+    resumeDirective = signal;
+    pauseRequested = null;
+  });
 
   const pauseIfNeeded = async (stage: string) => {
-    if (!emergencyControlsEnabled || !pauseRequested) return;
+    if (!pauseRequested) return;
     await recordChildSafeCheckpoint({
       parentJiraKey: input.parent.jiraKey,
       parentRun: input.parent.run,
@@ -746,7 +743,7 @@ interface EmergencyPauseController {
   waitIfPaused: (stepNumber: number, step: Step) => Promise<EmergencyResumeSignal | null>;
 }
 
-function installEmergencyPauseController(identity: RunIdentity, enabled: boolean): EmergencyPauseController {
+function installEmergencyPauseController(identity: RunIdentity): EmergencyPauseController {
   let pauseRequested: EmergencyPauseSignal | null = null;
   let paused = false;
   let checkpointStep: string | null = null;
@@ -754,40 +751,53 @@ function installEmergencyPauseController(identity: RunIdentity, enabled: boolean
   let resumeDirective: EmergencyResumeSignal | null = null;
   const activeChildren = new Map<string, ChildWorkflowHandle<typeof subagentImplementation>>();
 
-  if (enabled) {
-    setHandler(emergencyPauseStateQuery, () => ({
-      paused,
-      pausing: Boolean(pauseRequested) && !paused,
-      checkpointStep,
-      checkpointStepNumber,
-      reason: pauseRequested?.reason ?? null,
-    }));
+  setHandler(emergencyPauseStateQuery, () => ({
+    paused,
+    pausing: Boolean(pauseRequested) && !paused,
+    checkpointStep,
+    checkpointStepNumber,
+    reason: pauseRequested?.reason ?? null,
+  }));
 
-    setHandler(emergencyPauseSignal, async (signal) => {
-      pauseRequested = signal;
-      resumeDirective = null;
-      for (const handle of activeChildren.values()) {
-        try {
-          await handle.signal(emergencyPauseSignal, signal);
-        } catch {
-          // Child may have already completed.
-        }
+  setHandler(emergencyPauseSignal, async (signal) => {
+    pauseRequested = signal;
+    resumeDirective = null;
+    for (const handle of activeChildren.values()) {
+      try {
+        await handle.signal(emergencyPauseSignal, signal);
+      } catch {
+        // Child may have already completed.
       }
-    });
+    }
+    if (activeChildren.size > 0 && !paused) {
+      paused = true;
+      checkpointStep = 'implement';
+      checkpointStepNumber = steps.indexOf('implement') + 1;
+      await recordRunSafeCheckpointPaused({
+        run: identity,
+        checkpointStep,
+        checkpointStepNumber,
+        checkpointDetail: 'Parent Run paused while awaiting subagent children at safe checkpoints',
+        holdScope: signal.scope,
+        holdScopeKey: signal.scopeKey,
+        actor: signal.actor,
+        reason: signal.reason ?? null,
+      });
+    }
+  });
 
-    setHandler(emergencyResumeSignal, async (signal) => {
-      resumeDirective = signal;
-      pauseRequested = null;
-      paused = false;
-      for (const handle of activeChildren.values()) {
-        try {
-          await handle.signal(emergencyResumeSignal, signal);
-        } catch {
-          // Child may have already completed.
-        }
+  setHandler(emergencyResumeSignal, async (signal) => {
+    resumeDirective = signal;
+    pauseRequested = null;
+    paused = false;
+    for (const handle of activeChildren.values()) {
+      try {
+        await handle.signal(emergencyResumeSignal, signal);
+      } catch {
+        // Child may have already completed.
       }
-    });
-  }
+    }
+  });
 
   return {
     isPauseRequested: () => Boolean(pauseRequested),
@@ -801,7 +811,14 @@ function installEmergencyPauseController(identity: RunIdentity, enabled: boolean
       activeChildren.delete(childId);
     },
     async waitIfPaused(stepNumber: number, step: Step): Promise<EmergencyResumeSignal | null> {
-      if (!enabled || !pauseRequested) return null;
+      if (resumeDirective !== null) {
+        const directive = resumeDirective;
+        resumeDirective = null;
+        pauseRequested = null;
+        paused = false;
+        return directive;
+      }
+      if (!pauseRequested) return null;
       const activeSignal = pauseRequested;
       paused = true;
       checkpointStep = step;
@@ -1804,7 +1821,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const workflowUpgradeV2 = patched(WORKFLOW_UPGRADE_PATCH_ID);
   const jiraRecoveryAndScopeV1 = patched('jira-run-recovery-and-scope-recheck');
   const emergencyControlsEnabled = patched(EMERGENCY_PAUSE_PATCH_ID);
-  const emergencyPause = installEmergencyPauseController(identity, emergencyControlsEnabled);
+  const emergencyPause = installEmergencyPauseController(identity);
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -2247,7 +2264,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
   const workflowUpgradeV2 = patched(WORKFLOW_UPGRADE_PATCH_ID);
   const jiraRecoveryAndScopeV1 = patched('jira-run-recovery-and-scope-recheck');
   const emergencyControlsEnabled = patched(EMERGENCY_PAUSE_PATCH_ID);
-  const emergencyPause = installEmergencyPauseController(identity, emergencyControlsEnabled);
+  const emergencyPause = installEmergencyPauseController(identity);
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let deliveries = 0;
   let currentStepNumber = 1;

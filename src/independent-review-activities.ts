@@ -8,6 +8,7 @@ import type { Tier, Effort } from './triage-rules';
 import type { TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
 import { runNativeImplementation, type NativeImplementationOptions } from './implementation';
+import { assertPullRequestRepositoryMatch } from './project-delivery';
 import { ImplementerCancelledError } from './claude-implementer';
 import { pgImplementationStore } from './implementation-store';
 import { pgVerificationStore } from './verification-store';
@@ -291,10 +292,6 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
     ): Promise<IndependentReviewLoopRecord | { status: 'unavailable'; detail?: string }> {
       const command = implementationConfig.command;
       const reviewerCommand = implementationConfig.reviewerCommand;
-      const repositoryPath = implementationConfig.repositoryPath;
-      const workspaceRoot = implementationConfig.workspaceRoot;
-      const github = implementationConfig.github;
-      if (!command || !reviewerCommand || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
       const implementation = await implementationStore.read(run);
       const verified = await verificationStore.read(run);
       const previous = await reviewStore.read(run);
@@ -312,6 +309,34 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       if (!resumedContext && (verified?.status !== 'verified' || verified.mode !== 'native')) {
         return { status: 'unavailable' };
       }
+      const resolvedDelivery = implementationConfig.projectDelivery
+        ? await implementationConfig.projectDelivery.resolveDelivery(run, {
+            operation: 'write',
+            expectedRepository: task?.project?.repository,
+            pullRequestUrl: implementation.pullRequest.url,
+            repositoryPath: implementationConfig.repositoryPath,
+            workspaceRoot: implementationConfig.workspaceRoot,
+            baseBranch: implementationConfig.github?.baseBranch,
+            apiUrl: implementationConfig.github?.apiUrl,
+            pushRemote: implementationConfig.github?.pushRemote,
+            environmentFile: implementationConfig.environmentFile,
+            protectedBranches: implementationConfig.protectedBranches,
+          })
+        : null;
+      const repositoryPath = resolvedDelivery?.repositoryPath ?? implementationConfig.repositoryPath;
+      const workspaceRoot = resolvedDelivery?.workspaceRoot ?? implementationConfig.workspaceRoot;
+      const github = resolvedDelivery?.github ?? implementationConfig.github;
+      const environmentFile = resolvedDelivery?.environmentFile ?? implementationConfig.environmentFile;
+      const protectedBranches = resolvedDelivery?.protectedBranches ?? implementationConfig.protectedBranches;
+      const credentialScope = resolvedDelivery
+        ? {
+            projectKey: resolvedDelivery.scope.projectKey,
+            credentialNamespace: resolvedDelivery.scope.credentialNamespace,
+            repository: resolvedDelivery.scope.repository,
+          }
+        : undefined;
+      if (!command || !reviewerCommand || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
+      assertPullRequestRepositoryMatch(github.repository, implementation.pullRequest.url);
       const workspace = join(workspaceRoot, run.jiraKey, String(run.run), 'implementer', 'worktree');
       await recordStart(pool, run, index, 'independent-review', false);
       let pinnedImplementer: PinnedAgentExecution;
@@ -462,11 +487,13 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           workspaceRoot,
           ref: implementationConfig.ref,
           correctionHeadSha: input.headSha,
-          environmentFile: implementationConfig.environmentFile,
-          protectedBranches: implementationConfig.protectedBranches,
+          environmentFile,
+          protectedBranches,
           github,
           evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
           credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+          credentialScope,
+          projectDelivery: implementationConfig.projectDelivery,
           dependencyApproval: approval ? {
             gate: 'dependency-approval',
             revision: approval.revision,

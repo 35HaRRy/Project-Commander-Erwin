@@ -1,5 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { Client } from '@temporalio/client';
+import { authorizedProjectSet } from './auth';
+import { allowedProjectsForRequest, verifiedActor } from './auth-middleware';
 import { workflowIdFor } from './contracts';
 import type { JiraReconciliationStore } from './jira-reconciliation-store';
 import { workflowVersionQueryName, type WorkflowVersionInfo } from './workflow-versioning';
@@ -29,6 +31,68 @@ export const registerJiraReconciliationRoutes: FastifyPluginAsync<{
     const detail = await store.getRunWithActions(request.params.reconciliationId);
     if (!detail) return reply.code(404).send({ error: 'Reconciliation run not found' });
     return detail;
+  });
+
+  app.get<{ Querystring: { status?: 'pending' | 'approved' | 'applied' | 'superseded'; limit?: number } }>('/reconciliation/jira/repairs', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { type: 'string', enum: ['pending', 'approved', 'applied', 'superseded'] },
+          limit: { type: 'integer', minimum: 1, maximum: 500 },
+        },
+      },
+    },
+  }, async (request) => {
+    const allowed = allowedProjectsForRequest(request);
+    if (allowed && allowed !== 'all') {
+      const repairs = await store.listRepairs(request.query.status ?? 'pending', request.query.limit, [...allowed]);
+      return { repairs: repairs.filter((repair) => allowed.has(repair.projectKey.toUpperCase())) };
+    }
+    return { repairs: await store.listRepairs(request.query.status ?? 'pending', request.query.limit) };
+  });
+
+  app.post<{ Body: { repairIds: string[]; actor?: string } }>('/reconciliation/jira/repairs/approve', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['repairIds'],
+        additionalProperties: false,
+        properties: {
+          repairIds: { type: 'array', minItems: 1, maxItems: 500, uniqueItems: true, items: { type: 'string', pattern: uuidPattern } },
+          actor: { type: 'string', minLength: 1, maxLength: 200, pattern: '\\S' },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const { repairIds, actor } = request.body;
+    if (request.auth) {
+      const allowed = authorizedProjectSet(request.auth, 'operator');
+      if (allowed !== 'all') {
+        if (allowed.size === 0) {
+          return reply.code(403).send({
+            code: 'FORBIDDEN',
+            message: 'Insufficient permission (operator role required)',
+          });
+        }
+        if (store.readRepairProjects) {
+          const targets = await store.readRepairProjects(repairIds);
+          const forbidden = targets.find((target) => !allowed.has(target.projectKey.toUpperCase()));
+          if (forbidden) {
+            return reply.code(403).send({
+              code: 'FORBIDDEN',
+              message: `Insufficient permission (operator required on Project ${forbidden.projectKey})`,
+            });
+          }
+        }
+      }
+    }
+    const resolvedActor = verifiedActor(request, actor?.trim());
+    const approved = await store.approveRepairs(repairIds, resolvedActor);
+    const approvedIds = new Set(approved.map(({ repairId }) => repairId));
+    const notPending = repairIds.filter((id) => !approvedIds.has(id));
+    return reply.code(approved.length ? 200 : 409).send({ approved, notPending });
   });
 
   app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/workflow-version', {

@@ -4,6 +4,7 @@ interface AdfNode {
   type?: unknown;
   text?: unknown;
   content?: unknown;
+  marks?: unknown;
 }
 
 export interface JiraTaskIssueLike {
@@ -19,8 +20,17 @@ function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+function renderAdfMarks(text: string, marks: unknown): string {
+  if (!Array.isArray(marks)) return text;
+  const fence = text.includes('`') ? '``' : '`';
+  let rendered = marks.some((mark) => mark?.type === 'code') && text.trim() ? `${fence}${text}${fence}` : text;
+  const link = marks.find((mark) => mark?.type === 'link');
+  if (typeof link?.attrs?.href === 'string' && link.attrs.href !== text) rendered = `[${rendered}](${link.attrs.href})`;
+  return marks.some((mark) => mark?.type === 'strike') ? `~~${rendered}~~` : rendered;
+}
+
 function renderAdfInline(node: AdfNode): string {
-  if (typeof node.text === 'string') return node.text;
+  if (typeof node.text === 'string') return renderAdfMarks(node.text, node.marks);
   if (node.type === 'hardBreak') return '\n';
   if (!Array.isArray(node.content)) return '';
   return node.content.map((child) => (child && typeof child === 'object' ? renderAdfInline(child as AdfNode) : '')).join('');
@@ -38,6 +48,10 @@ function renderAdfNode(node: AdfNode): string[] {
   if (type === 'heading') {
     const text = renderAdfInline(node).trim();
     return text ? [`## ${text}`] : [];
+  }
+  if (type === 'codeBlock') {
+    const text = renderAdfInline(node);
+    return text.trim() ? ['```\n' + text + '\n```'] : [];
   }
   if (type === 'paragraph') {
     const text = renderAdfInline(node).trim();
@@ -60,6 +74,51 @@ export function descriptionToText(value: unknown): string {
     return renderAdfNode(value as AdfNode).join('\n').trim();
   }
   return '';
+}
+
+function plainInlineText(line: string): string {
+  // Code literals are set aside so that neither markup removal nor whitespace collapsing alters them.
+  const literals: string[] = [];
+  const setAside = (_match: string, ...groups: string[]) => `\uE000${literals.push(groups[1]) - 1}\uE001`;
+  return line
+    .replace(/(`+)(.+?)\1/g, setAside)
+    .replace(/(\{\{)(.+?)\}\}/g, setAside)
+    .replace(/\\([\\`*_{}[\]()#+.!~-])/g, '$1')
+    .replace(/\[([^\]|]+)\]\(([^)\s]+)\)/g, '$1 ($2)')
+    .replace(/\[([^\]|]+)\|([^\]\s]+)\]/g, '$1 ($2)')
+    .replace(/(^|[^\w*])(\*{1,3})(?=\S)(.+?)(?<=\S)\2(?=$|[^\w*])/g, '$1$3')
+    .replace(/(^|[^\w])(_{1,3})(?=\S)(.+?)(?<=\S)\2(?=$|[^\w])/g, '$1$3')
+    .replace(/\s+/g, ' ').trim()
+    .replace(/\uE000(\d+)\uE001/g, (match, index) => literals[Number(index)] ?? match);
+}
+
+/** Reduces Markdown, Jira wiki markup and rendered ADF to text whose changes alter meaning. Code keeps its indentation. */
+export function normalizedDescription(value: string): string {
+  const prose: string[] = [];
+  let openFence = '';
+  for (const line of value.normalize('NFC').replace(/\r\n?|[\u2028\u2029]/g, '\n').replace(/\u00a0/g, ' ').split('\n')) {
+    const fence = /^\s*(?:(`{3,})[^`]*|(~{3,}).*|(\{(?:code|noformat))(?::[^}]*)?\}\s*)$/.exec(line);
+    const marker = fence?.[1] ?? fence?.[2] ?? fence?.[3];
+    // A block closes only with its own kind of fence, at least as long as the one that opened it.
+    if (marker && (!openFence || marker.startsWith(openFence))) {
+      openFence = openFence ? '' : marker;
+      continue;
+    }
+    if (openFence) {
+      prose.push(`\n${line.trimEnd()}\n`);
+      continue;
+    }
+    if (/^\s*(?:=+|-{3,}|\*{3,}|_{3,})\s*$/.test(line)) continue;
+    const text = line
+      .replace(/^\s*(?:>\s?)*\s*/, '')
+      .replace(/^(?:h[1-6]\.|[-*+•#]+|\d+[.)])\s+/, '');
+    prose.push(plainInlineText(text));
+  }
+  return prose.filter(Boolean).join(' ').trim();
+}
+
+export function sameDescriptionMeaning(left: string, right: string): boolean {
+  return normalizedDescription(left) === normalizedDescription(right);
 }
 
 export function extractAcceptanceCriteria(description: string): string[] {

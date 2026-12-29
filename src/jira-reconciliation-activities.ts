@@ -18,6 +18,7 @@ import type {
   JiraReconciliationStore,
   ManagedJiraProject,
   ReconciliationSummary,
+  RunDbReconciliationState,
 } from './jira-reconciliation-store';
 import { jiraEditSignalName } from './run-recovery';
 
@@ -145,6 +146,9 @@ export function createJiraReconciliationActivities(deps: {
     | 'registerLeadDispatch'
     | 'reserveComment'
     | 'releaseComment'
+    | 'previewRepair'
+    | 'settleRepair'
+    | 'recordCorrection'
   >;
   temporal: Pick<Client, 'workflow'>;
   send?: typeof fetch;
@@ -319,25 +323,30 @@ export function createJiraReconciliationActivities(deps: {
       executionId: string | null;
       toStatus: CanonicalJiraStatus;
       targetStep: Step | null;
+      fromStatus: string;
     },
-  ): Promise<void> {
+  ): Promise<'corrected' | 'transition-unavailable' | 'status-changed'> {
     const request = jiraRequest(project, config);
     const issuePath = `/rest/api/3/issue/${encodeURIComponent(input.jiraKey)}`;
     const live = await request<JiraSearchIssue | null>(
-      `${issuePath}?fields=status,${config.stepField}`,
+      `${issuePath}?fields=status,${config.runField},${config.stepField}`,
       'GET',
       undefined,
       true,
     );
-    if (!live) return;
+    if (!live || live.fields?.[config.runField] !== input.run) return 'status-changed';
 
     const currentStatus = live.fields?.status?.name ?? '';
+    const isStatus = (name: string) => currentStatus.trim().toLowerCase() === name.trim().toLowerCase();
+    if (!isStatus(input.fromStatus) && !isStatus(input.toStatus)) return 'status-changed';
     if (currentStatus.trim().toLowerCase() !== input.toStatus.toLowerCase()) {
       const { transitions } = await request<{ transitions: { id: string; to: { name: string } }[] }>(`${issuePath}/transitions`);
       const target = transitions.find(({ to }) => to.name.trim().toLowerCase() === input.toStatus.toLowerCase());
-      if (target) {
-        await request(`${issuePath}/transitions`, 'POST', { transition: { id: target.id } });
-      }
+      if (!target) return 'transition-unavailable';
+      await deps.store.recordCorrection({
+        jiraKey: input.jiraKey, run: input.run, fromStatus: currentStatus, toStatus: input.toStatus,
+      });
+      await request(`${issuePath}/transitions`, 'POST', { transition: { id: target.id } });
     }
 
     if (input.targetStep && live.fields?.[config.stepField] !== input.targetStep) {
@@ -358,6 +367,7 @@ export function createJiraReconciliationActivities(deps: {
         config,
       );
     }
+    return 'corrected';
   }
 
   return {
@@ -392,21 +402,9 @@ export function createJiraReconciliationActivities(deps: {
               ? issue.run
               : null;
             let temporalState: TemporalRunState | null = null;
-            let dbState: {
-              admittedExecutionId: string | null;
-              cancelledInDb: boolean;
-              rejectedInDb?: boolean;
-              killSwitchActive: boolean;
-              currentStep: Step | null;
-              openRecoveryCheckpointKind: TemporalRunState['openRecoveryCheckpointKind'];
-              awaitingHuman: boolean;
-              closedMerged: boolean;
-              intakeOnly: boolean;
-              lastKnownDescriptionSha256: string | null;
-            } = {
+            let dbState: RunDbReconciliationState = {
               admittedExecutionId: null,
               cancelledInDb: false,
-              rejectedInDb: false,
               killSwitchActive: false,
               currentStep: null,
               openRecoveryCheckpointKind: null,
@@ -433,10 +431,12 @@ export function createJiraReconciliationActivities(deps: {
                   awaitingHuman: dbState.awaitingHuman,
                   closedMerged: dbState.closedMerged,
                   intakeOnly: dbState.intakeOnly,
+                  delivery: dbState.delivery,
                 };
               }
             }
 
+            const openRepair = dbState.openRepair ?? null;
             const planned = planIssueReconciliation({
               projectReady: project.ready,
               issue,
@@ -445,7 +445,17 @@ export function createJiraReconciliationActivities(deps: {
               killSwitchActive: dbState.killSwitchActive,
               admittedExecutionId: dbState.admittedExecutionId,
               lastKnownDescriptionSha256: dbState.lastKnownDescriptionSha256,
+              endedRun: dbState,
+              approvedRepair: openRepair?.status === 'approved' ? openRepair : null,
             });
+
+            if (openRepair && issue.statusName.trim().toLowerCase() !== 'done') {
+              const applied = openRepair.status === 'approved'
+                && issue.statusName.trim().toLowerCase() === openRepair.toStatus.toLowerCase();
+              await deps.store.settleRepair(openRepair.repairId, applied ? 'applied' : 'superseded');
+            } else if (openRepair && planned.action === 'already-in-sync') {
+              await deps.store.settleRepair(openRepair.repairId, 'superseded');
+            }
 
             if (planned.action === 'intake-started') {
               const workflowId = `jira-lead/${planned.jiraKey}/${planned.run}`;
@@ -471,19 +481,49 @@ export function createJiraReconciliationActivities(deps: {
                 action: 'intake-started',
                 detail: { workflowId },
               });
-            } else if (planned.action === 'status-corrected') {
-              await correctJiraStatus(project, config, planned);
-              summary.statusCorrected += 1;
+            } else if (planned.action === 'historical-done-discrepancy') {
+              const repair = await deps.store.previewRepair({
+                projectKey: project.projectKey,
+                jiraKey: planned.jiraKey,
+                run: planned.run,
+                fromStatus: planned.fromStatus,
+                toStatus: planned.toStatus,
+                evidence: {
+                  workflowId: planned.workflowId,
+                  workflowStatus: temporalState?.workflowStatus ?? null,
+                  cancelled: dbState.cancelledInDb,
+                  mergedAndClosed: dbState.closedMerged,
+                  delivery: dbState.delivery ?? null,
+                },
+              });
+              summary.skipped += 1;
               await deps.store.recordAction(reconciliationId, {
                 projectKey: project.projectKey,
                 jiraKey: planned.jiraKey,
                 run: planned.run,
-                action: 'status-corrected',
+                action: planned.action,
+                detail: { repairId: repair.repairId, fromStatus: planned.fromStatus, toStatus: planned.toStatus },
+              });
+            } else if (planned.action === 'status-corrected') {
+              const result = await correctJiraStatus(project, config, planned);
+              if (result === 'corrected') {
+                summary.statusCorrected += 1;
+                if (planned.repairId) await deps.store.settleRepair(planned.repairId, 'applied');
+              } else {
+                summary.skipped += 1;
+              }
+              await deps.store.recordAction(reconciliationId, {
+                projectKey: project.projectKey,
+                jiraKey: planned.jiraKey,
+                run: planned.run,
+                action: result === 'corrected' ? 'status-corrected'
+                  : result === 'status-changed' ? 'skipped-status-changed' : result,
                 detail: {
                   fromStatus: planned.fromStatus,
                   toStatus: planned.toStatus,
                   targetStep: planned.targetStep,
                   workflowId: planned.workflowId,
+                  ...(planned.repairId ? { repairId: planned.repairId } : {}),
                 },
               });
             } else if (planned.action === 'jira-cancel-synced') {

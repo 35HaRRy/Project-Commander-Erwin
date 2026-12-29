@@ -1,3 +1,4 @@
+import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
@@ -239,8 +240,16 @@ test('smoke: API and worker survive an idle PostgreSQL disconnect', { skip: proc
      SELECT DISTINCT usename FROM idle_clients WHERE pg_terminate_backend(pid) ORDER BY usename`);
   assert.deepEqual(disconnected.trim().split('\n'), ['control_writer', 'event_writer']);
   const after = await start(before.jiraKey, 2);
+  assert.deepEqual(await start(before.jiraKey, 2), after);
   verifyTimeline(await until(() => events(after), (timeline) => timeline.length >= 22), after);
   assert.equal(startedAt(), originalStarts);
+});
+
+test('API pool replaces terminated idle connections without replaying statements', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
+  const fixture = await readFile(new URL('./fixtures/postgres-disconnect.mjs', import.meta.url));
+  const output = execFileSync('docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node',
+    'api', '--input-type=module', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
+  assert.match(output, /in-flight statements were not replayed/);
 });
 
 test('Jira intake rechecks a Ready update delivered during an in-flight rejection', { skip: process.env.REPLAY_CHECK === '1' }, async () => {

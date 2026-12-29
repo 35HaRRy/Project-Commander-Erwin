@@ -14,6 +14,7 @@ import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import type { RequiredVerificationCheck } from './verification';
 import { postMergeActivityConfig } from './post-merge-config';
 import { deploymentActivityConfig } from './deployment-config';
+import { createProjectDeliveryResolver, type ProjectDeliveryRepositoryConfig } from './project-delivery';
 import { workerDeploymentOptionsFromEnv } from './workflow-versioning';
 
 function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stage1Bundle> {
@@ -30,7 +31,7 @@ function legacyPilotReader(env: NodeJS.ProcessEnv): () => Promise<unknown> {
   };
 }
 
-function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv, readLegacyPilot: () => Promise<unknown>) {
+function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv, readLegacyPilot: () => Promise<unknown>): Partial<ReturnType<typeof createJiraActivities>> {
   if (!env.JIRA_PILOT_RECORD && !env.JIRA_STEP_FIELD) return {};
   const { JIRA_RUN_FIELD, JIRA_STEP_FIELD, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, TEMPORAL_UI_URL } = env;
   if (!JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD) || !JIRA_STEP_FIELD
@@ -46,7 +47,7 @@ function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv, readLegacyPilot: () 
   return createJiraActivities({
     runField: JIRA_RUN_FIELD, stepField: JIRA_STEP_FIELD, temporalUi: ui.href.replace(/\/$/, ''),
     authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'), cloudId: JIRA_CLOUD_ID,
-  }, jiraRunStore(pool), createProjectAdmissionReader(pool, readLegacyPilot));
+  }, jiraRunStore(pool), createProjectAdmissionReader(pool, readLegacyPilot), fetch, createProjectRoutingReader(pool, readLegacyPilot));
 }
 
 function slackActivities({ N8N_DECISION_URL, N8N_DECISION_TOKEN }: NodeJS.ProcessEnv) {
@@ -115,7 +116,7 @@ function verificationChecks(value: string | undefined): RequiredVerificationChec
 function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityConfig {
   const keys = [
     'CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND', 'IMPLEMENTATION_REPOSITORY_PATH', 'IMPLEMENTATION_WORKSPACE_ROOT',
-    'IMPLEMENTATION_GITHUB_REPOSITORY', 'IMPLEMENTATION_GITHUB_BASE_BRANCH',
+    'IMPLEMENTATION_GITHUB_REPOSITORY', 'IMPLEMENTATION_GITHUB_BASE_BRANCH', 'PC_ERWIN_PROJECT_REPOSITORIES',
   ];
   if (!keys.some((key) => env[key])) return {};
   const command = nonempty(env.CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND) ?? nonempty(env.CLAUDE_CODE_ACP_COMMAND);
@@ -124,9 +125,20 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
   const repository = nonempty(env.IMPLEMENTATION_GITHUB_REPOSITORY);
   const baseBranch = nonempty(env.IMPLEMENTATION_GITHUB_BASE_BRANCH);
   const token = nonempty(env.GH_TOKEN) ?? nonempty(env.GITHUB_TOKEN);
-  if (!command || !repositoryPath || !workspaceRoot || !repository || !baseBranch || !token
-    || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
-    throw new Error('Native implementation requires CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND, IMPLEMENTATION_REPOSITORY_PATH, IMPLEMENTATION_WORKSPACE_ROOT, IMPLEMENTATION_GITHUB_REPOSITORY, IMPLEMENTATION_GITHUB_BASE_BRANCH and GH_TOKEN or GITHUB_TOKEN.');
+  const hasProjectScopedConfig = Boolean(
+    nonempty(env.PC_ERWIN_PROJECT_REPOSITORIES)
+    || nonempty(env.PC_ERWIN_CREDENTIAL_BROKER_COMMAND)
+    || Object.keys(env).some((key) => key.startsWith('PC_ERWIN_GITHUB_TOKEN_') && nonempty(env[key])),
+  );
+  const hasSharedConfig = Boolean(
+    repositoryPath && workspaceRoot && repository && baseBranch && token
+    && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository),
+  );
+  if (!command || (!hasSharedConfig && !hasProjectScopedConfig)) {
+    throw new Error('Native implementation requires CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND and either shared IMPLEMENTATION_* + GH_TOKEN/GITHUB_TOKEN or Project-scoped PC_ERWIN_PROJECT_REPOSITORIES / credential broker configuration.');
+  }
+  if (repository && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+    throw new Error(`Invalid IMPLEMENTATION_GITHUB_REPOSITORY: ${repository}.`);
   }
   const args = jsonStringArray(
     nonempty(env.CLAUDE_CODE_IMPLEMENTER_ACP_ARGS) ?? nonempty(env.CLAUDE_CODE_ACP_ARGS),
@@ -143,7 +155,7 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
   }
   const protectedBranches = env.IMPLEMENTATION_PROTECTED_BRANCHES
     ? jsonStringArray(env.IMPLEMENTATION_PROTECTED_BRANCHES, 'IMPLEMENTATION_PROTECTED_BRANCHES')
-    : [baseBranch];
+    : (baseBranch ? [baseBranch] : undefined);
   const reviewerArgs = ['--sandbox=read-only', ...jsonStringArray(
     nonempty(env.CODEX_REVIEWER_ACP_ARGS),
     'CODEX_REVIEWER_ACP_ARGS',
@@ -168,13 +180,15 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
     ref: nonempty(env.IMPLEMENTATION_REF),
     environmentFile: nonempty(env.IMPLEMENTATION_ENVIRONMENT_FILE),
     protectedBranches,
-    github: {
-      repository,
-      baseBranch,
-      token,
-      apiUrl: nonempty(env.IMPLEMENTATION_GITHUB_API_URL),
-      pushRemote: nonempty(env.IMPLEMENTATION_GITHUB_PUSH_REMOTE),
-    },
+    github: (repository || baseBranch || nonempty(env.IMPLEMENTATION_GITHUB_API_URL) || nonempty(env.IMPLEMENTATION_GITHUB_PUSH_REMOTE))
+      ? {
+          repository: repository ?? '',
+          baseBranch: baseBranch ?? 'main',
+          token: token ?? '',
+          apiUrl: nonempty(env.IMPLEMENTATION_GITHUB_API_URL),
+          pushRemote: nonempty(env.IMPLEMENTATION_GITHUB_PUSH_REMOTE),
+        }
+      : undefined,
     evidenceBaseUrl: nonempty(env.PC_ERWIN_PUBLIC_API_URL),
     credentialBrokerCommand: nonempty(env.PC_ERWIN_CREDENTIAL_BROKER_COMMAND),
     requiredVerificationChecks: verificationChecks(env.VERIFICATION_REQUIRED_CHECKS),
@@ -211,6 +225,16 @@ function plannerConfig(env: NodeJS.ProcessEnv): PlannerActivityConfig {
   };
 }
 
+function projectRepositoriesFromEnv(env: NodeJS.ProcessEnv): Record<string, ProjectDeliveryRepositoryConfig> | undefined {
+  const raw = nonempty(env.PC_ERWIN_PROJECT_REPOSITORIES);
+  if (!raw) return undefined;
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('PC_ERWIN_PROJECT_REPOSITORIES must be a JSON object keyed by Project key.');
+  }
+  return parsed as Record<string, ProjectDeliveryRepositoryConfig>;
+}
+
 async function main() {
   const connection = await NativeConnection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -219,11 +243,28 @@ async function main() {
   postMergeFencePool.on('error', (error: Error) => console.error('Idle PostgreSQL post-merge fence connection lost', error));
   try {
     const { recordHumanDecision } = decisionStore(pool);
-    const implementation = implementationConfig(process.env);
     const readLegacyPilot = legacyPilotReader(process.env);
+    const implementationBase = implementationConfig(process.env);
+    const projectDelivery = createProjectDeliveryResolver({
+      pool,
+      readLegacyPilot,
+      projectRepositories: projectRepositoriesFromEnv(process.env),
+      credentialBrokerCommand: implementationBase.credentialBrokerCommand ?? nonempty(process.env.PC_ERWIN_CREDENTIAL_BROKER_COMMAND),
+      env: process.env,
+    });
+    const implementation: ImplementationActivityConfig = {
+      ...implementationBase,
+      projectDelivery,
+    };
     const readProjectRouting = createProjectRoutingReader(pool, readLegacyPilot);
+    const jira = jiraActivities(pool, process.env, readLegacyPilot);
+    const recheck = jira.recheckTaskDescription;
+    if (recheck) {
+      implementation.descriptionChanged = async (run, description) => (await recheck(run, description)).status === 'changed';
+    }
     const postMerge = {
       ...postMergeActivityConfig(process.env, implementation, { readPilot: readProjectRouting }),
+      projectDelivery,
       fencePool: postMergeFencePool,
     };
     const deployment = deploymentActivityConfig(process.env, {
@@ -238,7 +279,7 @@ async function main() {
       ...(workerDeploymentOptions ? { workerDeploymentOptions } : {}),
       activities: {
         ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMerge, deployment),
-        ...jiraActivities(pool, process.env, readLegacyPilot), recordHumanDecision,
+        ...jira, recordHumanDecision,
         ...slackActivities(process.env),
       },
     });

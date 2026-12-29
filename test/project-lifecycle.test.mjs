@@ -554,6 +554,10 @@ test('readiness inspection uses the configured GitHub Enterprise API root', asyn
     if (parsed.origin === 'https://second.atlassian.net') {
       if (parsed.pathname === '/rest/api/3/myself') return Response.json({ accountId: 'fixture' });
       if (parsed.pathname === '/rest/api/3/project/SECOND') return Response.json({ key: 'SECOND' });
+      if (parsed.pathname === '/rest/api/3/project/SECOND/statuses') {
+        return Response.json([{ name: 'Task', statuses: ['Ready', 'In Progress', 'Awaiting Human', 'Blocked', 'Failed', 'Done', 'Cancelled'].map((name) => ({ name })) }]);
+      }
+      if (parsed.pathname === '/rest/api/3/search/jql') return Response.json({ issues: [] });
     }
     assert.equal(parsed.origin, 'https://ghe.example.test');
     if (parsed.pathname === '/api/graphql') {

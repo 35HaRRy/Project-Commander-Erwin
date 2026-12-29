@@ -1,3 +1,4 @@
+import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -41,6 +42,35 @@ test('the private webhook verifies raw Jira bytes before routing a Run to Tempor
   assert.equal((await send(doneWithoutRun, signature(doneWithoutRun))).statusCode, 204);
   assert.deepEqual(routes, [{ jiraKey: 'PILOT-1', run: 1 }]);
   assert.deepEqual(statuses, [['PILOT-2', 'done', new Date(1766000000000).toISOString()]]);
+});
+
+test('the Jira webhook acknowledges only after the Run is durably routed and accepts a redelivery after a failure', async (t) => {
+  const { registerJiraWebhook } = await import('../dist/jira-webhook.js');
+  const app = Fastify();
+  t.after(() => app.close());
+  const routed = Promise.withResolvers();
+  let attempts = 0;
+  await app.register(registerJiraWebhook, {
+    secret,
+    runField: 'customfield_10001',
+    async routeRun() {
+      attempts += 1;
+      if (attempts === 1) throw new Error('terminating connection due to administrator command');
+      await routed.promise;
+    },
+  });
+  const send = () => app.inject({
+    method: 'POST', url: '/webhooks/jira', payload: raw,
+    headers: { 'content-type': 'application/json', 'x-hub-signature': signature(raw) },
+  });
+  assert.equal((await send()).statusCode, 500);
+  let acknowledged = false;
+  const redelivery = send().then((response) => { acknowledged = true; return response; });
+  while (attempts < 2) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(acknowledged, false);
+  routed.resolve();
+  assert.equal((await redelivery).statusCode, 202);
 });
 
 test('the importable n8n workflow routes only the named POST webhook and forwards unmodified bytes', async () => {

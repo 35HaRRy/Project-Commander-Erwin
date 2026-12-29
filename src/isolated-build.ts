@@ -25,6 +25,15 @@ export interface CredentialRequest {
   env: string;
   scopes: string[];
   ttlSeconds: number;
+  credentialNamespace?: string;
+  projectKey?: string;
+  repository?: string;
+}
+
+export interface CredentialScope {
+  credentialNamespace: string;
+  projectKey: string;
+  repository: string;
 }
 
 export interface ProjectEnvironment {
@@ -43,12 +52,16 @@ export interface IsolatedBuildInput {
   workspaceRoot: string;
   environmentFile?: string;
   cleanup?: boolean;
+  credentialScope?: CredentialScope;
 }
 
 export interface CredentialMaterial {
   env: Record<string, string>;
   expiresAt: string;
   scopes: string[];
+  credentialNamespace?: string;
+  projectKey?: string;
+  repository?: string;
 }
 
 export interface IsolatedRunArtifact {
@@ -1197,6 +1210,7 @@ async function refreshCredentials(
   command: EnvironmentCommand,
   options: IsolatedBuildOptions,
   now: Date,
+  credentialScope?: CredentialScope,
 ): Promise<{ credentials: Map<string, Record<string, string>>; secrets: string[]; problem: Prerequisite | null }> {
   const credentials = new Map<string, Record<string, string>>();
   const secrets: string[] = [];
@@ -1216,9 +1230,17 @@ async function refreshCredentials(
     };
   }
   for (const request of unique.values()) {
+    const scopedRequest: CredentialRequest = credentialScope
+      ? {
+          ...request,
+          credentialNamespace: credentialScope.credentialNamespace,
+          projectKey: credentialScope.projectKey,
+          repository: credentialScope.repository,
+        }
+      : request;
     let material: CredentialMaterial;
     try {
-      material = await options.credentialBroker(request);
+      material = await options.credentialBroker(scopedRequest);
     } catch (error) {
       return {
         credentials, secrets,
@@ -1226,6 +1248,21 @@ async function refreshCredentials(
           'credential-refresh-failed',
           `Credential ${request.name} could not be refreshed: ${error instanceof Error ? error.message : String(error)}`,
           'Repair the credential broker or refresh the underlying operator access, then retry.',
+        ),
+      };
+    }
+    if (credentialScope && (
+      material.credentialNamespace !== credentialScope.credentialNamespace
+      || material.projectKey !== credentialScope.projectKey
+      || !material.repository
+      || material.repository.trim().toLowerCase() !== credentialScope.repository.trim().toLowerCase()
+    )) {
+      return {
+        credentials, secrets,
+        problem: prerequisite(
+          'credential-scope-denied',
+          `Credential ${request.name} was issued for a different Project scope than ${credentialScope.projectKey} (${credentialScope.credentialNamespace}).`,
+          'Issue a credential scoped exclusively to the owning Project namespace and repository.',
         ),
       };
     }
@@ -1811,7 +1848,7 @@ export async function runIsolatedBuild(
     }
 
     for (const [commandIndex, { phase, command }] of commands.entries()) {
-      const credentialResult = await refreshCredentials(command, options, options.now?.() ?? new Date());
+      const credentialResult = await refreshCredentials(command, options, options.now?.() ?? new Date(), input.credentialScope);
       if (credentialResult.problem) {
         report.prerequisites.push(credentialResult.problem);
         await finalizeEvidence(report, paths.evidenceDirectory, environment);

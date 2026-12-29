@@ -1,6 +1,7 @@
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { AgentProvider } from './acp-validation';
 import type { Pool } from 'pg';
+import type { DescriptionRecheckResult } from './jira-activities';
 import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, SimulationBudget, Step } from './contracts';
 import { recordCancellationOutcome, recordOutcome, recordStart, recordUnstartedFailure } from './events';
 import type { DecisionOutcome, DecisionRequest } from './human-decision';
@@ -48,6 +49,7 @@ import {
 import { createPostMergeActivities, type PostMergeActivityConfig } from './post-merge-activities';
 import { createDeploymentActivities } from './deployment-activities';
 import type { DeploymentActivityConfig } from './deployment-config';
+import { createProjectDeliveryResolver } from './project-delivery';
 
 
 async function runBudgetActivity<T>(work: () => Promise<T>): Promise<T> {
@@ -128,14 +130,23 @@ export function createActivities(
   const cancellationStore = pgCancellationStore(pool);
   const implementationStore = pgImplementationStore(pool);
   const subagentExecutionStore = pgSubagentExecutionStore(pool);
-  const mergeQueueActivities = createMergeQueueActivities(pool, implementationConfig);
+  const projectDelivery = implementationConfig.projectDelivery ?? createProjectDeliveryResolver({
+    pool,
+    credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+  });
+  const scopedImplementationConfig: ImplementationActivityConfig = {
+    ...implementationConfig,
+    projectDelivery,
+  };
+  const mergeQueueActivities = createMergeQueueActivities(pool, scopedImplementationConfig);
   const memoryConsolidationActivities = createMemoryConsolidationActivities(pool);
   return {
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
+      projectDelivery: testWriterConfig.projectDelivery ?? projectDelivery,
       artifactRegistrar: (artifact) => cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail),
     }),
-    ...createVerificationActivities(pool, implementationConfig),
+    ...createVerificationActivities(pool, scopedImplementationConfig),
     ...mergeQueueActivities,
     async pinRunAssignments(run: RunIdentity, task?: SimulatedTaskInput) {
       try {
@@ -148,6 +159,10 @@ export function createActivities(
         throw error;
       }
     },
+    /** Replaced by the Jira activity when Jira is configured. */
+    recheckTaskDescription: (async () => ({ status: 'unavailable' })) as (
+      run: RunIdentity, description?: string,
+    ) => Promise<DescriptionRecheckResult>,
     async recordJiraIntakeStep(run: RunIdentity, detail: string) {
       await recordStart(pool, run, 1, 'intake', false);
       await recordOutcome(pool, run, 1, 'succeeded', detail, false);
@@ -371,10 +386,31 @@ export function createActivities(
       forceReimplement = false,
     ): Promise<NativeImplementationResult | { status: 'unavailable' }> {
       const command = implementationConfig.command;
-      const repositoryPath = implementationConfig.repositoryPath;
-      const workspaceRoot = implementationConfig.workspaceRoot;
-      const github = implementationConfig.github;
-      if (!command || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
+      if (!command) return { status: 'unavailable' };
+      const resolvedDelivery = await projectDelivery.resolveDelivery(run, {
+        operation: 'write',
+        expectedRepository: task?.project?.repository,
+        repositoryPath: implementationConfig.repositoryPath,
+        workspaceRoot: implementationConfig.workspaceRoot,
+        baseBranch: implementationConfig.github?.baseBranch,
+        apiUrl: implementationConfig.github?.apiUrl,
+        pushRemote: implementationConfig.github?.pushRemote,
+        environmentFile: implementationConfig.environmentFile,
+        protectedBranches: implementationConfig.protectedBranches,
+      });
+      const repositoryPath = resolvedDelivery?.repositoryPath ?? implementationConfig.repositoryPath;
+      const workspaceRoot = resolvedDelivery?.workspaceRoot ?? implementationConfig.workspaceRoot;
+      const github = resolvedDelivery?.github ?? implementationConfig.github;
+      const environmentFile = resolvedDelivery?.environmentFile ?? implementationConfig.environmentFile;
+      const protectedBranches = resolvedDelivery?.protectedBranches ?? implementationConfig.protectedBranches;
+      const credentialScope = resolvedDelivery
+        ? {
+            projectKey: resolvedDelivery.scope.projectKey,
+            credentialNamespace: resolvedDelivery.scope.credentialNamespace,
+            repository: resolvedDelivery.scope.repository,
+          }
+        : undefined;
+      if (!repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
       let pinnedImplementer: PinnedAgentExecution;
       try {
         pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer');
@@ -424,11 +460,13 @@ export function createActivities(
           repositoryPath,
           workspaceRoot,
           ref: implementationConfig.ref,
-          environmentFile: implementationConfig.environmentFile,
-          protectedBranches: implementationConfig.protectedBranches,
+          environmentFile,
+          protectedBranches,
           github,
           evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
           credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+          credentialScope,
+          projectDelivery,
           dependencyApproval,
           agentTaskProposalsEnabled: Boolean(agentTaskProposalConfig.jira && agentTaskProposalConfig.slack),
           cancellationSignal: activity?.cancellationSignal,
@@ -700,11 +738,12 @@ export function createActivities(
       }
       return { triageOutcome };
     },
-    ...createPrApprovalActivities(pool, implementationConfig),
-    ...createIndependentReviewActivities(pool, implementationConfig),
+    ...createPrApprovalActivities(pool, scopedImplementationConfig),
+    ...createIndependentReviewActivities(pool, scopedImplementationConfig),
     ...createSubagentExecutionActivities(pool),
     ...createPostMergeActivities(pool, {
       github: implementationConfig.github,
+      projectDelivery,
       evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
       ...postMergeConfig,
     }),

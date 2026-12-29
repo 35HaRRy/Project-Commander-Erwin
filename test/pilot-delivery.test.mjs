@@ -1,3 +1,4 @@
+import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
@@ -190,6 +191,24 @@ test('repeatable end-to-end pilot delivery runs from Jira intake through correct
     assert.ok(evidence.timings.reviewRounds >= 2);
     assert.ok(evidence.timings.ciRounds >= 2);
     assert.ok(evidence.cost.spendMicros > 0);
+  } finally {
+    execFileSync('docker', ['compose', 'start', 'worker'], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
+  }
+});
+
+test('a substantive description edit after PR approval replans and needs a new approval before merge', {
+  skip: process.env.SKIP_COMPOSE === '1' || process.env.REPLAY_CHECK === '1',
+  timeout: 240_000,
+}, async () => {
+  const fixture = await readFile(new URL('./fixtures/pilot-delivery-e2e.mjs', import.meta.url));
+  execFileSync('docker', ['compose', 'stop', 'worker'], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
+  try {
+    const output = execFileSync(
+      'docker',
+      ['compose', 'run', '--rm', '--no-deps', '-T', '-e', 'EDIT_DESCRIPTION_BEFORE_MERGE=1', '--entrypoint', 'node', 'worker', '--input-type=module', '-'],
+      { input: fixture, encoding: 'utf8', timeout: 210_000 },
+    );
+    assert.match(output, /PRE_MERGE_DESCRIPTION_EDIT_OK/);
   } finally {
     execFileSync('docker', ['compose', 'start', 'worker'], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
   }

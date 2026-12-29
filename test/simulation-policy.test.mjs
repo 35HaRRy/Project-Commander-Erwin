@@ -105,9 +105,10 @@ test('POST /simulated-runs rejects simulated writes by default with zero databas
 });
 
 test('scheduler simulated write endpoints and dispatcher reject simulated payloads by default with zero database writes', async (t) => {
-  const { registerTaskScheduler } = await import('../dist/task-scheduler-api.js');
+  const { evaluateSchedulerTasks, registerTaskScheduler } = await import('../dist/task-scheduler-api.js');
   const { createTaskSchedulerDispatcher } = await import('../dist/task-scheduler-dispatch.js');
   const { SchedulerPermanentDispatchError } = await import('../dist/task-scheduler.js');
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
 
   let writeCalls = 0;
   let dispatchCalls = 0;
@@ -210,10 +211,28 @@ test('scheduler simulated write endpoints and dispatcher reject simulated payloa
   });
   await assert.rejects(
     () => dispatcher(existingTask),
-    (error) => error instanceof SchedulerPermanentDispatchError && /simulated writes are disabled/i.test(error.message),
+    (error) => !(error instanceof SchedulerPermanentDispatchError) && /simulated writes are disabled/i.test(error.message),
   );
   assert.equal(dispatcherDbCalls, 0);
   assert.equal(dispatcherTemporalCalls, 0);
+
+  const memoryStore = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-16T12:00:00.000Z') });
+  await memoryStore.enqueue({
+    jiraKey: 'PROD-202',
+    run: 1,
+    projectKey: 'PROD',
+    priority: 'high',
+    readyAt: '2026-12-16T12:00:00.000Z',
+    plannedFiles: ['src/api.ts'],
+    planRevision: 'rev-1',
+    payload: { dispatch: { type: 'simulated', input: { jiraKey: 'PROD-202', run: 1 } } },
+  });
+  const evaluation = await evaluateSchedulerTasks(memoryStore, dispatcher);
+  assert.equal(evaluation.started.length, 0);
+  assert.equal(evaluation.dispatchErrors.length, 1);
+  assert.match(evaluation.dispatchErrors[0].message, /simulated writes are disabled/i);
+  const queuedAfterPause = await memoryStore.readTask({ jiraKey: 'PROD-202', run: 1 });
+  assert.equal(queuedAfterPause?.status, 'queued');
 });
 
 test('production dashboard bundle omits synthetic fixture data and the design baseline view', () => {

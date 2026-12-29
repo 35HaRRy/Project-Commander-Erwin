@@ -81,7 +81,7 @@ export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOp
   return async (task) => {
     const dispatch = dispatchFor(task);
     if (!allowSimulatedWrites && dispatch.type === 'simulated') {
-      throw new SchedulerPermanentDispatchError(SIMULATED_WRITES_DISABLED_MESSAGE);
+      throw new Error(SIMULATED_WRITES_DISABLED_MESSAGE);
     }
     if (await options.cancellationStore.readCancellation(task)) {
       throw new Error('Scheduled Task already has a cancellation record');

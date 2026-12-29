@@ -550,3 +550,56 @@ test('stale reconciliation blocker snapshot does not overwrite a newer webhook r
   const leased = await store.leaseEligible({ now: new Date('2026-12-20T10:06:00.000Z') });
   assert.deepEqual(leased, []);
 });
+
+test('pre-planned Jira runs sharing a file serialize at lease time even when module limit is two', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-20T10:00:00.000Z') });
+  await store.configureLimit({ scope: 'global', limit: 3, actor: 'ops' });
+  await store.configureLimit({ scope: 'project', key: 'ALPHA', limit: 3, actor: 'ops' });
+  await store.configureLimit({ scope: 'module', key: 'src/payments', limit: 2, actor: 'ops' });
+
+  await store.enqueue({
+    jiraKey: 'ALPHA-1',
+    run: 1,
+    projectKey: 'ALPHA',
+    priority: 'high',
+    readyAt: '2026-12-20T09:40:00.000Z',
+    plannedFiles: ['src/payments/ledger.ts'],
+    payload: { dispatch: { type: 'jira', input: { jiraKey: 'ALPHA-1', run: 1 } } },
+  });
+  await store.enqueue({
+    jiraKey: 'ALPHA-2',
+    run: 1,
+    projectKey: 'ALPHA',
+    priority: 'high',
+    readyAt: '2026-12-20T09:45:00.000Z',
+    plannedFiles: ['src/payments/ledger.ts'],
+    payload: { dispatch: { type: 'jira', input: { jiraKey: 'ALPHA-2', run: 1 } } },
+  });
+  await store.enqueue({
+    jiraKey: 'ALPHA-3',
+    run: 1,
+    projectKey: 'ALPHA',
+    priority: 'medium',
+    readyAt: '2026-12-20T09:50:00.000Z',
+    plannedFiles: ['src/payments/refund.ts'],
+    payload: { dispatch: { type: 'jira', input: { jiraKey: 'ALPHA-3', run: 1 } } },
+  });
+
+  // ALPHA-1 and ALPHA-3 (distinct files in src/payments) lease together; ALPHA-2 (same file as ALPHA-1) waits.
+  const leased = await store.leaseEligible({ now: new Date('2026-12-20T10:01:00.000Z') });
+  assert.deepEqual(leased.map((t) => t.jiraKey), ['ALPHA-1', 'ALPHA-3']);
+  await store.markStarted(leased[1], leased[1].leaseToken, 'exec-alpha-3', new Date('2026-12-20T10:01:05.000Z'));
+
+  // ALPHA-1 can immediately claim its planned file with zero deadlock.
+  const claim1 = await store.claimPlanFiles(leased[0], leased[0].leaseToken, {
+    plannedFiles: ['src/payments/ledger.ts'],
+    planRevision: 'rev-1',
+  });
+  assert.equal(claim1.acquired, true);
+
+  await store.finishLease(leased[0], leased[0].leaseToken, 'completed');
+  const next = await store.leaseEligible({ now: new Date('2026-12-20T10:02:00.000Z') });
+  assert.deepEqual(next.map((t) => t.jiraKey), ['ALPHA-2']);
+});

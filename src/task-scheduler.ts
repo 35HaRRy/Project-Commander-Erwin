@@ -385,6 +385,12 @@ export function chooseEligibleTasks(
     const projectLimit = limits.projectLimits[task.projectKey] ?? limits.defaultProjectLimit;
     if (projectUsed >= projectLimit) reasons.push('project-limit');
     if (moduleLimitExceeded(task, effectiveActive, limits)) reasons.push('module-limit');
+    if (task.plannedFiles.length > 0) {
+      const taskFiles = new Set(task.plannedFiles);
+      if (effectiveActive.some((candidate) => candidate.plannedFiles.some((file) => taskFiles.has(file)))) {
+        reasons.push('file-conflict');
+      }
+    }
 
     if (reasons.length) {
       waiting.push({ task, reasons });

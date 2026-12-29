@@ -48,6 +48,12 @@ function poolReturning(rows) {
   };
 }
 
+const trustedPolicyEnv = {
+  PC_ERWIN_ALLOWED_ADAPTER_DIRS: '/opt',
+  PC_ERWIN_ALLOWED_CONFIG_HOMES: '/srv/erwin',
+  PC_ERWIN_ALLOWED_ADAPTER_ARGS: '--profile,planner',
+};
+
 test('pinned execution resolves the account adapter, model and isolated credential-store environment', async () => {
   const { resolvePinnedAgentExecution } = await import('../dist/agent-execution.js');
   const execution = await resolvePinnedAgentExecution(
@@ -55,6 +61,7 @@ test('pinned execution resolves the account adapter, model and isolated credenti
     { jiraKey: 'PILOT-20', run: 1 },
     'planner',
     {
+      ...trustedPolicyEnv,
       PATH: '/usr/bin',
       ANTHROPIC_API_KEY: 'must-not-leak-for-subscription',
       DATABASE_URL: 'must-not-leak',
@@ -88,9 +95,61 @@ test('pinned execution maps a Claude family assignment to the account canonical 
     })]),
     { jiraKey: 'PILOT-20', run: 1 },
     'planner',
-    {},
+    trustedPolicyEnv,
   );
   assert.equal(execution.model, 'claude-opus-4-6');
+});
+
+test('pinned execution rejects untrusted adapter commands, arguments, and credential directories', async () => {
+  const { resolvePinnedAgentExecution, AgentExecutionError } = await import('../dist/agent-execution.js');
+
+  await assert.rejects(
+    () => resolvePinnedAgentExecution(
+      poolReturning([executablePinRow({
+        connection_config: {
+          command: '/var/tmp/claude-agent-acp',
+          args: [],
+          configHome: '/srv/erwin/claude-home',
+        },
+      })]),
+      { jiraKey: 'PILOT-20', run: 1 },
+      'planner',
+      trustedPolicyEnv,
+    ),
+    (error) => error instanceof AgentExecutionError && error.code === 'provider-command-rejected',
+  );
+
+  await assert.rejects(
+    () => resolvePinnedAgentExecution(
+      poolReturning([executablePinRow({
+        connection_config: {
+          command: '/opt/claude-agent-acp',
+          args: ['--unapproved-flag'],
+          configHome: '/srv/erwin/claude-home',
+        },
+      })]),
+      { jiraKey: 'PILOT-20', run: 1 },
+      'planner',
+      trustedPolicyEnv,
+    ),
+    (error) => error instanceof AgentExecutionError && error.code === 'adapter-args-rejected',
+  );
+
+  await assert.rejects(
+    () => resolvePinnedAgentExecution(
+      poolReturning([executablePinRow({
+        connection_config: {
+          command: '/opt/claude-agent-acp',
+          args: [],
+          configHome: '/etc/claude-home',
+        },
+      })]),
+      { jiraKey: 'PILOT-20', run: 1 },
+      'planner',
+      trustedPolicyEnv,
+    ),
+    (error) => error instanceof AgentExecutionError && error.code === 'adapter-config-home-rejected',
+  );
 });
 
 test('pinned execution fails closed when the pin or executable decision-table evidence is absent', async () => {

@@ -7,6 +7,13 @@ import {
   type AgentConnectionInput,
 } from './acp-validation.js';
 import {
+  AdapterLaunchPolicyError,
+  adapterLaunchPolicyFromEnv,
+  resolveAdapterLaunch,
+  validateAdapterLaunchInput,
+  type AdapterLaunchPolicy,
+} from './adapter-launch-policy.js';
+import {
   authenticateProviderConnection,
   signOutProviderConnection,
 } from './subscription-auth.js';
@@ -23,6 +30,7 @@ type ValidateConnection = (input: AgentConnectionInput) => Promise<ValidationCon
 export interface SubscriptionAccountRoutesOptions {
   pool: Pool;
   validateConnection?: ValidateConnection;
+  launchPolicy?: AdapterLaunchPolicy;
 }
 
 const credentialPattern = [
@@ -54,18 +62,6 @@ function userControlledStrings(value: unknown): string[] {
   return [];
 }
 
-function assertProviderAdapterCommand(input: SubscriptionConnectionInput): void {
-  const expected = providerProfiles[input.provider].defaultCommand;
-  const command = input.command ?? expected;
-  if (command !== expected && !command.endsWith(`/${expected}`)) {
-    throw new SubscriptionAccountError(
-      `Connection command must be the provider adapter ${expected}; use an operator-controlled adapter installation instead of an arbitrary executable.`,
-      400,
-      'provider-command-rejected',
-    );
-  }
-}
-
 function assertCredentialFree(input: SubscriptionConnectionInput): void {
   if (userControlledStrings(input).some(containsCredentialMaterial) || (input.args ?? []).some(isSensitiveOption)) {
     throw new SubscriptionAccountError(
@@ -93,7 +89,7 @@ function assertSupplementalTextCredentialFree(...values: Array<string | undefine
   }
 }
 
-function parseConnectInput(body: unknown): SubscriptionConnectionInput {
+function parseConnectInput(body: unknown, policy: AdapterLaunchPolicy): SubscriptionConnectionInput {
   const candidate = isObject(body) ? { ...body, id: 'operator-connection' } : body;
   if (isObject(candidate)) delete candidate.actor;
   const parsed = parseAgentConnectionValidationConfig({ connections: [candidate] }).connections[0];
@@ -107,19 +103,29 @@ function parseConnectInput(body: unknown): SubscriptionConnectionInput {
     billing: parsed.billing,
   };
   assertCredentialFree(input);
-  assertProviderAdapterCommand(input);
-  return input;
+  const validated = validateAdapterLaunchInput(input, policy);
+  return {
+    ...input,
+    ...(parsed.command !== undefined || policy.providerCommands[parsed.provider] !== undefined
+      ? { command: validated.command }
+      : {}),
+    ...(parsed.args !== undefined ? { args: validated.args } : {}),
+    ...(validated.workspace !== undefined ? { workspace: validated.workspace } : {}),
+    ...(validated.configHome !== undefined ? { configHome: validated.configHome } : {}),
+  };
 }
 
-async function defaultValidate(input: AgentConnectionInput): Promise<ValidationConnection> {
-  const report = await validateAgentConnections({ connections: [input] });
-  const [result] = report.connections;
-  if (!result) throw new Error('Provider validation returned no connection result');
-  return result;
+function defaultValidateFor(policy: AdapterLaunchPolicy): ValidateConnection {
+  return async (input: AgentConnectionInput): Promise<ValidationConnection> => {
+    const report = await validateAgentConnections({ connections: [input] }, { launchPolicy: policy });
+    const [result] = report.connections;
+    if (!result) throw new Error('Provider validation returned no connection result');
+    return result;
+  };
 }
 
 function errorReply(error: unknown, reply: { code: (status: number) => { send: (body: unknown) => unknown } }) {
-  if (error instanceof SubscriptionAccountError) {
+  if (error instanceof SubscriptionAccountError || error instanceof AdapterLaunchPolicyError) {
     return reply.code(error.statusCode).send({ message: error.message, code: error.code });
   }
   if (error instanceof Error) {
@@ -143,7 +149,8 @@ export async function registerSubscriptionAccounts(
   options: SubscriptionAccountRoutesOptions,
 ): Promise<void> {
   const store = pgSubscriptionStore(options.pool);
-  const validate = options.validateConnection ?? defaultValidate;
+  const policy = options.launchPolicy ?? adapterLaunchPolicyFromEnv(process.env);
+  const validate = options.validateConnection ?? defaultValidateFor(policy);
 
   app.get<{ Querystring: { includeDisconnected?: string } }>('/subscription-accounts', {
     schema: {
@@ -199,8 +206,13 @@ export async function registerSubscriptionAccounts(
     let input: SubscriptionConnectionInput;
     let actor: string;
     try {
-      input = parseConnectInput(request.body);
+      input = parseConnectInput(request.body, policy);
       actor = requiredActor(request.body);
+      if (!options.validateConnection) {
+        const isBareCanonical = input.command === undefined
+          || input.command === providerProfiles[input.provider].defaultCommand;
+        await resolveAdapterLaunch(input, policy, { verifyBinaryOnDisk: !isBareCanonical });
+      }
     } catch (error) {
       return errorReply(error, reply);
     }
@@ -224,6 +236,15 @@ export async function registerSubscriptionAccounts(
     if (!input) return reply.code(404).send({ message: 'Subscription account not found' });
     if (await store.connectionState(request.params.accountId) === 'disconnected') {
       return reply.code(409).send({ message: 'Disconnected accounts must be reconnected before testing' });
+    }
+    try {
+      if (options.validateConnection) {
+        validateAdapterLaunchInput(input, policy);
+      } else {
+        await resolveAdapterLaunch(input, policy);
+      }
+    } catch (error) {
+      return errorReply(error, reply);
     }
     const result = await validate(input);
     return store.recordValidation(request.params.accountId, result, input);
@@ -258,11 +279,13 @@ export async function registerSubscriptionAccounts(
       try {
         actor = requiredActor(request.body);
         assertSupplementalTextCredentialFree(actor, request.body.methodId);
+        await resolveAdapterLaunch(input, policy);
       } catch (error) {
         return errorReply(error, reply);
       }
       const providerAuthentication = await authenticateProviderConnection(input, {
         ...(request.body.methodId && { methodId: request.body.methodId }),
+        launchPolicy: policy,
       });
       if (providerAuthentication.status !== 'completed') {
         return reply.code(409).send({ providerAuthentication });
@@ -307,7 +330,7 @@ export async function registerSubscriptionAccounts(
         request.body.reason?.trim(),
         'subscription-sign-out',
       );
-      const providerSignOut = await signOutProviderConnection(input);
+      const providerSignOut = await signOutProviderConnection(input, { launchPolicy: policy });
       if (!account) return reply.code(404).send({ message: 'Subscription account not found' });
       return { providerSignOut, account };
     },

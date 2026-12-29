@@ -830,6 +830,10 @@ const nativeConnection = await NativeConnection.connect({ address });
 const connection = await Connection.connect({ address });
 const temporal = new Client({ connection });
 
+process.env.PC_ERWIN_ALLOWED_ADAPTER_DIRS = root;
+process.env.PC_ERWIN_ALLOWED_WORKSPACES = root;
+process.env.PC_ERWIN_ALLOWED_CONFIG_HOMES = root;
+
 const apiProc = spawn(process.execPath, ['dist/api.js'], {
   env: {
     ...process.env,

@@ -1,9 +1,13 @@
 import type { Pool } from 'pg';
 import {
   providerChildEnvironment,
-  providerProfiles,
   type AgentProvider,
 } from './acp-validation.js';
+import {
+  AdapterLaunchPolicyError,
+  adapterLaunchPolicyFromEnv,
+  validateAdapterLaunchInput,
+} from './adapter-launch-policy.js';
 import {
   accountHasExecutableEvidence,
   accountModelSelectionValue,
@@ -132,8 +136,25 @@ export async function resolvePinnedAgentExecution(
   if (!row.decision_key || !row.tier || row.execution?.protocol !== 'acp' || typeof modelConfigId !== 'string' || !modelConfigId.trim()) {
     fail('assignment-not-in-decision-table', `The pinned ${role} assignment is not executable from the assignment decision table.`);
   }
-  const command = row.connection_config.command ?? providerProfiles[row.agent].defaultCommand;
-  const args = Array.isArray(row.connection_config.args) ? [...row.connection_config.args] : [];
+  const launchPolicy = adapterLaunchPolicyFromEnv(env);
+  let validatedLaunch;
+  try {
+    validatedLaunch = validateAdapterLaunchInput(
+      {
+        provider: row.agent,
+        command: row.connection_config.command,
+        args: Array.isArray(row.connection_config.args) ? row.connection_config.args : [],
+        configHome: row.connection_config.configHome,
+      },
+      launchPolicy,
+      { requireWorkspace: false },
+    );
+  } catch (error) {
+    if (error instanceof AdapterLaunchPolicyError) {
+      fail(error.code, error.message);
+    }
+    throw error;
+  }
   return {
     role,
     agent: row.agent,
@@ -142,8 +163,8 @@ export async function resolvePinnedAgentExecution(
     modelProvider: row.model_provider,
     tier: row.tier,
     modelConfigId: modelConfigId.trim(),
-    command,
-    args,
-    env: providerChildEnvironment(row.agent, row.billing, env, row.connection_config.configHome),
+    command: validatedLaunch.command,
+    args: validatedLaunch.args,
+    env: providerChildEnvironment(row.agent, row.billing, env, validatedLaunch.configHome),
   };
 }

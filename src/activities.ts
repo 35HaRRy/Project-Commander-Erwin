@@ -647,6 +647,16 @@ export function createActivities(
       if (task?.status === 'running' && task.executionId === run.executionId && task.leaseToken === leaseToken) return;
       throw ApplicationFailure.nonRetryable('Scheduled Task lease is stale or missing', 'SchedulerLeaseStale');
     },
+    async claimScheduledPlanFiles(run: RunIdentity, leaseToken: string, plannedFiles: string[], planRevision: string) {
+      try {
+        return await pgTaskSchedulerStore(pool).claimPlanFiles(run, leaseToken, { plannedFiles, planRevision });
+      } catch (error) {
+        if (error instanceof Error && /lease is stale or missing/i.test(error.message)) {
+          throw ApplicationFailure.nonRetryable(error.message, 'SchedulerLeaseStale');
+        }
+        throw error;
+      }
+    },
     async finishScheduledRun(run: RunIdentity, leaseToken: string, outcome: SchedulerTerminalOutcome, reason?: string) {
       await pgTaskSchedulerStore(pool).finishLease(run, leaseToken, outcome, reason);
     },

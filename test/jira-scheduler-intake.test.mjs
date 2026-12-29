@@ -66,12 +66,12 @@ test('webhook and reconciliation race deduplicates into one durable queue entry 
   const started = [];
   const temporal = {
     workflow: {
-      async signalWithStart(name, options) {
-        started.push({ name, options });
-        return { signaledRunId: `exec-${started.length}`, async cancel() {} };
+      async signalWithStart() {
+        throw new Error('reconciliation and scheduler dispatch must not call signalWithStart directly');
       },
-      async start() {
-        throw new Error('jira dispatch must use signalWithStart on jiraLead');
+      async start(name, options) {
+        started.push({ name, options });
+        return { firstExecutionRunId: `exec-${started.length}`, async cancel() {} };
       },
       getHandle() {
         return {
@@ -602,4 +602,69 @@ test('pre-planned Jira runs sharing a file serialize at lease time even when mod
   await store.finishLease(leased[0], leased[0].leaseToken, 'completed');
   const next = await store.leaseEligible({ now: new Date('2026-12-20T10:02:00.000Z') });
   assert.deepEqual(next.map((t) => t.jiraKey), ['ALPHA-2']);
+});
+
+test('scheduler retries dispatch instead of binding a new lease to a still-closing Jira Lead execution', async () => {
+  const { WorkflowExecutionAlreadyStartedError } = await import('@temporalio/client');
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { evaluateSchedulerTasks } = await import('../dist/task-scheduler-api.js');
+  const { createTaskSchedulerDispatcher } = await import('../dist/task-scheduler-dispatch.js');
+  const { enqueueJiraRun } = await import('../dist/jira-scheduler-intake.js');
+
+  const now = new Date('2026-12-20T10:00:00.000Z');
+  const store = inMemoryTaskSchedulerStore({ clock: () => now });
+  await enqueueJiraRun(store, {
+    jiraKey: 'ALPHA-55',
+    run: 1,
+    projectKey: 'ALPHA',
+    priority: 'high',
+    readyAt: '2026-12-20T09:50:00.000Z',
+  });
+
+  let previousClosing = true;
+  const startedRuns = [];
+  const temporal = {
+    workflow: {
+      async start(name, options) {
+        if (previousClosing) {
+          throw new WorkflowExecutionAlreadyStartedError('already running', options.workflowId, name);
+        }
+        startedRuns.push(options);
+        return { firstExecutionRunId: 'exec-fresh-2', async cancel() {} };
+      },
+      getHandle() {
+        return {
+          async describe() {
+            return {
+              runId: 'exec-closing-1',
+              status: { name: 'RUNNING' },
+              memo: { schedulerLeaseToken: 'stale-previous-lease' },
+            };
+          },
+          async cancel() {},
+        };
+      },
+    },
+  };
+  const cancellationStore = {
+    async readCancellation() { return null; },
+    async unrecoveredKillSwitchForTask() { return false; },
+    async registerLeadDispatch() {},
+    async attachCancellationExecution() {},
+    async deleteLeadDispatch() {},
+  };
+  const dispatcher = createTaskSchedulerDispatcher({ temporal, cancellationStore });
+
+  // First evaluation sees the previous execution still closing -> aborts lease back to queued.
+  const first = await evaluateSchedulerTasks(store, dispatcher, { now });
+  assert.equal(first.started.length, 0);
+  assert.equal(first.dispatchErrors.length, 1);
+  assert.equal((await store.readTask({ jiraKey: 'ALPHA-55', run: 1 })).status, 'queued');
+
+  // Once the previous execution finishes closing, the next evaluation starts the fresh execution.
+  previousClosing = false;
+  const second = await evaluateSchedulerTasks(store, dispatcher, { now });
+  assert.equal(second.started.length, 1);
+  assert.equal(second.started[0].executionId, 'exec-fresh-2');
+  assert.equal(startedRuns.length, 1);
 });

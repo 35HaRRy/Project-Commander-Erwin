@@ -1,7 +1,7 @@
 import {
   Client, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
 } from '@temporalio/client';
-import { jiraDeliverySignal, taskQueue, workflowIdFor, type RunKey, type Simulation } from './contracts';
+import { taskQueue, workflowIdFor, type RunKey, type Simulation } from './contracts';
 import type { pgCancellationStore } from './cancellation-store';
 import type { SchedulerDispatcher, SchedulerExecutionProbe } from './task-scheduler-api';
 import { isJiraDispatchPayload, SchedulerPermanentDispatchError, type SchedulerTask } from './task-scheduler';
@@ -110,17 +110,16 @@ export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOp
       let executionId: string;
       let handle;
       try {
-        handle = await options.temporal.workflow.signalWithStart<typeof jiraLead>('jiraLead', {
+        handle = await options.temporal.workflow.start<typeof jiraLead>('jiraLead', {
           args: options.supervisor || options.decisionEvidenceBaseUrl
             ? [jiraInput, options.supervisor, options.decisionEvidenceBaseUrl]
             : [jiraInput],
           taskQueue,
           workflowId,
           workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
-          signal: jiraDeliverySignal,
           memo: { schedulerLeaseToken: task.leaseToken ?? '' },
         });
-        executionId = handle.signaledRunId;
+        executionId = handle.firstExecutionRunId;
       } catch (error) {
         if (!(error instanceof WorkflowExecutionAlreadyStartedError)) {
           await options.cancellationStore.deleteLeadDispatch(jiraInput);
@@ -128,7 +127,13 @@ export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOp
         }
         handle = options.temporal.workflow.getHandle(workflowId);
         const description = await handle.describe();
-        if (description.memo?.schedulerLeaseToken !== task.leaseToken) {
+        const existingLeaseToken = typeof description.memo?.schedulerLeaseToken === 'string'
+          ? description.memo.schedulerLeaseToken
+          : '';
+        if (existingLeaseToken !== task.leaseToken) {
+          if (existingLeaseToken) {
+            throw new Error('Previous scheduled Jira Lead execution is still closing');
+          }
           throw new SchedulerPermanentDispatchError('A Jira Lead already exists for this Run without the current scheduler lease');
         }
         if (description.status.name !== 'RUNNING' && description.status.name !== 'PAUSED') {

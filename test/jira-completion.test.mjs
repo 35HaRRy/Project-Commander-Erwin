@@ -327,6 +327,8 @@ test('formatting, whitespace and line-ending edits keep the description meaning'
   different.push(
     ['Split on `a  b`', 'Split on `a b`'],
     ['Match `*x*`', 'Match `x`'],
+    ['````\nif a:\n  b\n````', '````\nif a:\nb\n````'],
+    ['````\n```\n  b\n````', '````\n```\nb\n````'],
     ['Split on {{a  b}}', 'Split on {{a b}}'],
   );
   const inlineCode = (text) => descriptionToText({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text, marks: [{ type: 'code' }] }] }] });

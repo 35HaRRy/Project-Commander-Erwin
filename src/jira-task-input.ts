@@ -95,13 +95,16 @@ function plainInlineText(line: string): string {
 /** Reduces Markdown, Jira wiki markup and rendered ADF to text whose changes alter meaning. Code keeps its indentation. */
 export function normalizedDescription(value: string): string {
   const prose: string[] = [];
-  let inCode = false;
+  let openFence = '';
   for (const line of value.normalize('NFC').replace(/\r\n?|[\u2028\u2029]/g, '\n').replace(/\u00a0/g, ' ').split('\n')) {
-    if (/^\s*(?:```[^`]*$|~~~|\{(?:code|noformat)(?::[^}]*)?\}\s*$)/.test(line)) {
-      inCode = !inCode;
+    const fence = /^\s*(?:(`{3,})[^`]*|(~{3,}).*|(\{(?:code|noformat))(?::[^}]*)?\}\s*)$/.exec(line);
+    const marker = fence?.[1] ?? fence?.[2] ?? fence?.[3];
+    // A block closes only with its own kind of fence, at least as long as the one that opened it.
+    if (marker && (!openFence || marker.startsWith(openFence))) {
+      openFence = openFence ? '' : marker;
       continue;
     }
-    if (inCode) {
+    if (openFence) {
       prose.push(`\n${line.trimEnd()}\n`);
       continue;
     }

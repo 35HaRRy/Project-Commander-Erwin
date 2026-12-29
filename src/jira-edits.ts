@@ -135,7 +135,9 @@ export function classifyJiraEditEvent(event: JiraWebhookPayload, runField: strin
     if (field === 'description' && fromString !== toString) {
       const description = typeof fields?.description === 'string'
         ? fields.description
-        : (descriptionToText(fields?.description) ?? toString);
+        : (fields?.description && typeof fields.description === 'object'
+          ? descriptionToText(fields.description)
+          : toString);
       const hash = descriptionSha256(description);
       const change = {
         eventId: chgId ?? `desc:${jiraKey}:${run ?? 0}:${hash.slice(0, 16)}`,

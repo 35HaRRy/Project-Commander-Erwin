@@ -658,15 +658,15 @@ export function pgRunRecoveryStore(pool: Pool) {
       const { rows } = await pool.query<{ run: number; workflow_id: string; execution_id: string | null }>(
         `SELECT starts.run, starts.workflow_id, starts.execution_id
          FROM (
-           SELECT run, workflow_id, execution_id, 0 AS priority
+           SELECT run, workflow_id, execution_id::text AS execution_id, 0 AS priority
            FROM run_recovery_checkpoints
            WHERE jira_key = $1 AND status = 'waiting'
            UNION ALL
-           SELECT run, ('jira-lead/' || jira_key || '/' || run) AS workflow_id, execution_id, 1 AS priority
+           SELECT run, ('jira-lead/' || jira_key || '/' || run) AS workflow_id, execution_id::text AS execution_id, 1 AS priority
            FROM jira_runs
            WHERE jira_key = $1
            UNION ALL
-           SELECT run, workflow_id, execution_id, 2 AS priority
+           SELECT run, workflow_id, execution_id::text AS execution_id, 2 AS priority
            FROM lead_events_with_archive
            WHERE jira_key = $1 AND step_number = 1
            UNION ALL

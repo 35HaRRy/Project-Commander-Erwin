@@ -1,4 +1,5 @@
 import { steps, type RunIdentity, type RunKey, type Step } from './contracts';
+import { descriptionToText, normalizedDescription } from './jira-task-input';
 
 export const recoveryCommands = ['continue', 'restart-from-plan', 'cancel'] as const;
 export type RecoveryCommand = (typeof recoveryCommands)[number];
@@ -57,6 +58,7 @@ export interface RecoveryNotification {
   run: RunIdentity;
   checkpoint: RunCheckpointSummary;
   supervisor: string;
+  reminder?: number;
 }
 
 export interface RecoveryCommandInput extends RunKey {
@@ -171,7 +173,7 @@ function plain(text: string) {
   return { type: 'plain_text', text };
 }
 
-export function buildRecoverySlackMessage({ run, checkpoint, supervisor }: RecoveryNotification) {
+export function buildRecoverySlackMessage({ run, checkpoint, supervisor, reminder = 0 }: RecoveryNotification) {
   const binding: RecoveryBinding = {
     jiraKey: run.jiraKey,
     run: run.run,
@@ -182,7 +184,8 @@ export function buildRecoverySlackMessage({ run, checkpoint, supervisor }: Recov
   const budgetNote = checkpoint.kind === 'budget-block' && checkpoint.requiredBudgetIncreaseMicros !== null
     ? ` Continuing explicitly approves an extra budget of ${checkpoint.requiredBudgetIncreaseMicros} micro-USD.`
     : '';
-  const text = `${run.jiraKey} Run ${run.run} is waiting at ${checkpoint.step} (${checkpoint.kind}): ${checkpoint.detail}.${budgetNote}`;
+  const prefix = reminder > 0 ? `Reminder #${reminder}: ` : '';
+  const text = `${prefix}${run.jiraKey} Run ${run.run} is waiting at ${checkpoint.step} (${checkpoint.kind}): ${checkpoint.detail}.${budgetNote}`;
   return {
     recipient: supervisor,
     message: {
@@ -204,4 +207,36 @@ export function buildRecoverySlackMessage({ run, checkpoint, supervisor }: Recov
       ],
     },
   };
+}
+
+export function normalizeDescriptionForScopeComparison(value: unknown): string {
+  const raw = typeof value === 'string' ? value : descriptionToText(value);
+  return normalizedDescription(raw);
+}
+
+export function isMeaningfulDescriptionChange(fromValue: unknown, toValue: unknown): boolean {
+  return normalizeDescriptionForScopeComparison(fromValue) !== normalizeDescriptionForScopeComparison(toValue);
+}
+
+export const defaultRecoveryFirstReminderMs = 24 * 60 * 60 * 1000;
+export const defaultRecoveryRepeatReminderMs = 7 * 24 * 60 * 60 * 1000;
+
+export async function waitForRecoveryResolution(options: {
+  isResolved: () => boolean;
+  wait: (ms: number) => Promise<boolean>;
+  onReminder: (reminderNumber: number) => Promise<void>;
+  firstReminderMs?: number;
+  repeatReminderMs?: number;
+}): Promise<void> {
+  const firstReminderMs = options.firstReminderMs ?? defaultRecoveryFirstReminderMs;
+  const repeatReminderMs = options.repeatReminderMs ?? defaultRecoveryRepeatReminderMs;
+  let reminderNumber = 0;
+
+  while (!options.isResolved()) {
+    const delayMs = reminderNumber === 0 ? firstReminderMs : repeatReminderMs;
+    const resolved = await options.wait(delayMs);
+    if (resolved || options.isResolved()) return;
+    reminderNumber += 1;
+    await options.onReminder(reminderNumber);
+  }
 }

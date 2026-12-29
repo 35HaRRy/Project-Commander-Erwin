@@ -2,6 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { basename, posix, resolve } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
+import {
+  AdapterLaunchPolicyError,
+  resolveAdapterLaunch,
+  type AdapterLaunchPolicy,
+} from './adapter-launch-policy.js';
 
 export const agentProviders = ['claude-code', 'codex'] as const;
 export type AgentProvider = (typeof agentProviders)[number];
@@ -49,6 +54,7 @@ export interface AgentValidationOptions {
   heartbeatIntervalMs?: number;
   now?: () => Date;
   onHeartbeat?: (heartbeat: ValidationHeartbeat) => void;
+  launchPolicy?: AdapterLaunchPolicy;
 }
 
 interface Reason {
@@ -406,7 +412,7 @@ function errorDetails(error: unknown, secrets: readonly string[]): { code?: numb
 
 async function validateOne(
   connection: AgentConnectionInput,
-  options: Required<Pick<AgentValidationOptions, 'env' | 'heartbeatIntervalMs' | 'now'>> & Pick<AgentValidationOptions, 'onHeartbeat'>,
+  options: Required<Pick<AgentValidationOptions, 'env' | 'heartbeatIntervalMs' | 'now'>> & Pick<AgentValidationOptions, 'onHeartbeat' | 'launchPolicy'>,
 ) {
   const profile = providerProfiles[connection.provider];
   const validationId = randomUUID();
@@ -516,12 +522,33 @@ async function validateOne(
     }
   }
 
-  const workspace = resolve(connection.workspace ?? process.cwd());
-  try {
-    const workspaceInfo = await stat(workspace);
-    if (!workspaceInfo.isDirectory()) reason('workspace-unavailable', 'The validation workspace is not a directory.');
-  } catch {
-    reason('workspace-unavailable', 'The validation workspace does not exist or cannot be read.');
+  let workspace = resolve(connection.workspace ?? options.launchPolicy?.allowedWorkspaces[0] ?? process.cwd());
+  let launchCommand = connection.command ?? profile.defaultCommand;
+  let launchArgs = connection.args ?? [];
+  let launchEnv = childEnv;
+  if (options.launchPolicy) {
+    try {
+      const resolved = await resolveAdapterLaunch(connection, options.launchPolicy, {
+        verifyBinaryOnDisk: reasons.length === 0,
+      });
+      launchCommand = resolved.command;
+      launchArgs = resolved.args;
+      if (resolved.workspace !== undefined) workspace = resolved.workspace;
+      launchEnv = providerChildEnvironment(connection.provider, billing, options.env, resolved.configHome);
+    } catch (error) {
+      if (error instanceof AdapterLaunchPolicyError) {
+        reason(error.code, error.message);
+      } else {
+        throw error;
+      }
+    }
+  } else {
+    try {
+      const workspaceInfo = await stat(workspace);
+      if (!workspaceInfo.isDirectory()) reason('workspace-unavailable', 'The validation workspace is not a directory.');
+    } catch {
+      reason('workspace-unavailable', 'The validation workspace does not exist or cannot be read.');
+    }
   }
 
   let client: AcpClient | undefined;
@@ -564,10 +591,10 @@ async function validateOne(
     let stage = 'spawn';
     try {
       client = AcpClient.start({
-        command: connection.command ?? profile.defaultCommand,
-        args: connection.args ?? [],
+        command: launchCommand,
+        args: launchArgs,
         cwd: workspace,
-        env: childEnv,
+        env: launchEnv,
         onNotification: (method, params) => {
           if (method !== 'session/update' || !isObject(params)) return;
           const update = isObject(params.update) ? params.update : undefined;
@@ -907,6 +934,7 @@ export async function validateAgentConnections(
     heartbeatIntervalMs,
     now: options.now ?? (() => new Date()),
     onHeartbeat: options.onHeartbeat,
+    launchPolicy: options.launchPolicy,
   };
   const connections = [];
   for (const connection of config.connections) {

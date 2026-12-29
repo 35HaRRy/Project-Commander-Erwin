@@ -337,6 +337,7 @@ export async function runVerificationLoop(input: {
   now?: () => Date;
   resume?: VerificationLoopRecord | null;
   preservedRounds?: readonly VerificationRoundRecord[];
+  allowExtraRound?: boolean;
 }): Promise<VerificationLoopRecord> {
   const completedRounds = [
     ...(input.preservedRounds ?? []).map((round) => ({ ...structuredClone(round), superseded: true })),
@@ -345,6 +346,7 @@ export async function runVerificationLoop(input: {
       .map((round) => structuredClone(round)),
   ];
   const firstRound = (completedRounds.at(-1)?.round ?? 0) + 1;
+  const effectiveMaxRounds = input.allowExtraRound ? Math.max(3, firstRound) : 3;
   const record: VerificationLoopRecord = {
     status: 'in-progress',
     currentRound: firstRound,
@@ -358,9 +360,9 @@ export async function runVerificationLoop(input: {
   const persist = async () => { await input.persist?.(structuredClone(record)); };
   await persist();
 
-  if (firstRound > 3) {
+  if (firstRound > effectiveMaxRounds) {
     record.status = 'blocked';
-    record.currentRound = 3;
+    record.currentRound = effectiveMaxRounds;
     record.detail = `PR #${input.target.number} reached Blocked after the three-round verification limit`;
     const assessment = completedRounds.at(-1)?.assessment;
     const escalation: VerificationEscalation = {
@@ -377,7 +379,7 @@ export async function runVerificationLoop(input: {
     return structuredClone(record);
   }
 
-  for (let round = firstRound; round <= 3; round += 1) {
+  for (let round = firstRound; round <= effectiveMaxRounds; round += 1) {
     record.currentRound = round;
     const assessment = await collectCiAssessment({
       provider: input.provider,
@@ -403,7 +405,7 @@ export async function runVerificationLoop(input: {
       return structuredClone(record);
     }
 
-    const finalRound = round === 3;
+    const finalRound = round === effectiveMaxRounds;
     const handoff = createVerificationHandoff({ target: input.target, round, assessment, finalRound });
     roundRecord.handoff = handoff;
     record.detail = `CI verification round ${round} failed for PR #${input.target.number}`;

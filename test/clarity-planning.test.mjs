@@ -196,10 +196,20 @@ test('planner standards enforcement accepts heading whitespace and rejects plura
 test('Claude planning is refused when the project excludes anthropic', async () => {
   const { createActivities } = await import('../dist/activities.js');
   const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const { chmod, mkdtemp, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
   const standards = resolvePlanningStandards();
+  const binDir = await mkdtemp(join(tmpdir(), 'erwin-planner-excluded-'));
+  const adapterBin = join(binDir, 'claude-agent-acp');
+  await writeFile(adapterBin, '#!/bin/sh\nexit 0\n');
+  await chmod(adapterBin, 0o755);
   const queries = [];
-  const pool = pinnedPlannerPool(queries);
-  const activities = createActivities(pool, undefined, { command: '/definitely/not/a/planner' });
+  const pool = pinnedPlannerPool(queries, { command: adapterBin, args: [] });
+  const activities = createActivities(pool, undefined, {
+    command: adapterBin,
+    env: { PC_ERWIN_ALLOWED_ADAPTER_DIRS: binDir },
+  });
   const task = { ...completeTask, project: { permittedProviders: ['openai'] } };
   const run = { jiraKey, run: 2, workflowId: `lead/${jiraKey}/2`, executionId: 'exec-provider' };
   const clarity = { assessment: { status: 'complete', missing: [], standards, summary: 'complete' } };
@@ -251,28 +261,39 @@ test('artifact publication failure happens before the plan is stored', async () 
   const { createTaskPlan } = await import('../dist/planner.js');
   const { resolvePlanningStandards } = await import('../dist/readiness.js');
   const { fileURLToPath } = await import('node:url');
-  const { mkdtemp, mkdir, symlink, writeFile } = await import('node:fs/promises');
+  const { mkdtemp, mkdir, symlink, writeFile, chmod } = await import('node:fs/promises');
   const { join } = await import('node:path');
   const { tmpdir } = await import('node:os');
   const standards = resolvePlanningStandards();
   const plan = createTaskPlan({ jiraKey, task: completeTask, standards });
   const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
   const cwd = await mkdtemp(join(tmpdir(), 'erwin-planner-blocked-'));
+  const adapterBin = join(cwd, 'claude-agent-acp');
+  await writeFile(
+    adapterBin,
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fixture)} planner /dev/null unused-file fake-planner "$FAKE_ACP_PLAN_JSON"\n`,
+  );
+  await chmod(adapterBin, 0o755);
   await writeFile(join(cwd, 'package.json'), '{"name":"planner-workspace"}\n');
   await mkdir(join(cwd, 'src'));
   await mkdir(join(cwd, 'specs'));
   await symlink('../src', join(cwd, `specs/${jiraKey}`), 'dir');
   const queries = [];
   const pool = pinnedPlannerPool(queries, {
-    command: process.execPath,
-    args: [fixture, 'planner', '/dev/null', 'unused-file', 'fake-planner', JSON.stringify(plan)],
+    command: adapterBin,
+    args: [],
     configHome: `/tmp/erwin-planner-unit-${jiraKey}`,
   });
   const activities = createActivities(pool, undefined, {
-    command: process.execPath,
-    args: [fixture, 'planner'],
+    command: adapterBin,
+    args: [],
     cwd,
-    env: { ...process.env, FAKE_ACP_PLAN_JSON: JSON.stringify(plan) },
+    env: {
+      ...process.env,
+      PC_ERWIN_ALLOWED_ADAPTER_DIRS: cwd,
+      PC_ERWIN_ALLOWED_CONFIG_HOMES: '/tmp',
+      FAKE_ACP_PLAN_JSON: JSON.stringify(plan),
+    },
   });
   const run = { jiraKey, run: 4, workflowId: `lead/${jiraKey}/4`, executionId: 'exec-blocked-artifact' };
   const clarity = { assessment: { status: 'complete', missing: [], standards, summary: 'complete' } };

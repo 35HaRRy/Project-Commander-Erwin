@@ -267,6 +267,7 @@ export function createActivities(
       clarity: { assessment: ReadinessAssessment; decision?: DecisionOutcome },
       requiredFiles?: string[],
       forceReplan = false,
+      planRejectionReasons?: string[],
     ) {
       await recordStart(pool, run, index, 'plan');
       const activity = currentActivityContext();
@@ -282,7 +283,7 @@ export function createActivities(
       let plannerAgent: AgentProvider = 'claude-code';
       if (plannerConfig.command) {
         try {
-          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner');
+          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner', { ...process.env, ...plannerConfig.env });
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           await recordOutcome(pool, run, index, 'failed', detail);
@@ -315,7 +316,15 @@ export function createActivities(
         const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: stored.plan.subtasks });
         return { record: stored, reassessment } satisfies ProducedTaskPlan;
       }
-      const input = { jiraKey: run.jiraKey, task, standards, clarity: resolution, planFixture, requiredFiles };
+      const input = {
+        jiraKey: run.jiraKey,
+        task,
+        standards,
+        clarity: resolution,
+        planFixture,
+        requiredFiles,
+        ...(planRejectionReasons?.length ? { planRejectionReasons } : {}),
+      };
       let plan;
       let plannerMode: 'acp' | 'simulated' = 'simulated';
       try {
@@ -413,7 +422,7 @@ export function createActivities(
       if (!repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
       let pinnedImplementer: PinnedAgentExecution;
       try {
-        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer');
+        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env });
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         await recordStart(pool, run, index, 'implement', false);

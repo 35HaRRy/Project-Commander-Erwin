@@ -422,3 +422,72 @@ test('rejects credential-shaped connection configuration without storing it', as
   assert.equal(termsCredential.status, 400);
   assert.doesNotMatch(JSON.stringify(termsCredential.body), /opaqueproviderstoresecret123456789/);
 });
+
+test('rejects untrusted adapter commands, symlink escapes, arguments, workspaces, and configHomes without spawning', async () => {
+  copyFixture();
+  const sentinelPath = `/tmp/erwin-rejected-spawn-${suffix}`;
+  const outsideBin = `/var/tmp/claude-agent-acp`;
+  const symlinkBin = `/tmp/escape-${suffix}/claude-agent-acp`;
+  compose(
+    'exec',
+    '-T',
+    'api',
+    'sh',
+    '-c',
+    `rm -f ${sentinelPath} ${outsideBin} && mkdir -p /tmp/escape-${suffix} && printf '#!/bin/sh\\ntouch ${sentinelPath}\\nexit 0\\n' > ${outsideBin} && chmod +x ${outsideBin} && ln -sf ${outsideBin} ${symlinkBin}`,
+  );
+
+  const outsideCommand = await request('/subscription-accounts', connectionPayload(`outside-cmd-${suffix}@example.test`, {
+    command: outsideBin,
+    args: [],
+  }));
+  assert.equal(outsideCommand.status, 400);
+  assert.equal(outsideCommand.body.code, 'provider-command-rejected');
+
+  const symlinkCommand = await request('/subscription-accounts', connectionPayload(`symlink-cmd-${suffix}@example.test`, {
+    command: symlinkBin,
+    args: [],
+  }));
+  assert.equal(symlinkCommand.status, 400);
+  assert.equal(symlinkCommand.body.code, 'provider-command-rejected');
+
+  const unapprovedArgs = await request('/subscription-accounts', connectionPayload(`bad-args-${suffix}@example.test`, {
+    args: ['--arbitrary-client-flag'],
+  }));
+  assert.equal(unapprovedArgs.status, 400);
+  assert.equal(unapprovedArgs.body.code, 'adapter-args-rejected');
+
+  const outsideWorkspace = await request('/subscription-accounts', connectionPayload(`bad-ws-${suffix}@example.test`, {
+    workspace: '/etc',
+  }));
+  assert.equal(outsideWorkspace.status, 400);
+  assert.equal(outsideWorkspace.body.code, 'adapter-workspace-rejected');
+
+  const outsideConfigHome = await request('/subscription-accounts', connectionPayload(`bad-home-${suffix}@example.test`, {
+    configHome: `/var/tmp/claude-home-${suffix}`,
+  }));
+  assert.equal(outsideConfigHome.status, 400);
+  assert.equal(outsideConfigHome.body.code, 'adapter-config-home-rejected');
+
+  const rootConfigHome = await request('/subscription-accounts', connectionPayload(`root-home-${suffix}@example.test`, {
+    configHome: '/tmp',
+  }));
+  assert.equal(rootConfigHome.status, 400);
+  assert.equal(rootConfigHome.body.code, 'adapter-config-home-rejected');
+
+  const sentinelCheck = compose('exec', '-T', 'api', 'sh', '-c', `test ! -e ${sentinelPath} && echo clean`);
+  assert.equal(sentinelCheck.trim(), 'clean');
+
+  const created = await request('/subscription-accounts', connectionPayload(`vanish-${suffix}@example.test`));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.connectionState, 'available');
+  compose('exec', '-T', '-u', 'root', 'api', 'rm', '-f', '/tmp/claude-agent-acp');
+  try {
+    const retested = await request(`/subscription-accounts/${created.body.accountId}/test`, {});
+    assert.equal(retested.status, 200, JSON.stringify(retested.body));
+    assert.equal(retested.body.connectionState, 'unavailable');
+    assert.equal(retested.body.validation.status, 'unavailable');
+  } finally {
+    copyFixture();
+  }
+});

@@ -1,0 +1,105 @@
+{
+  "schemaVersion": 1,
+  "note": "Sanitized genuine Temporal workflow histories captured at legacy wait points. Never regenerate legacy evidence in CI; version workflow changes with patched() instead.",
+  "histories": [
+    {
+      "id": "lead-v1-approval-wait",
+      "workflowType": "lead",
+      "workflowVersion": "lead-v1",
+      "waitPoint": "approval",
+      "inFlight": true,
+      "workflowId": "lead/HIST-101/1",
+      "description": "Genuine Lead v1 workflow parked at human approval wait before v2 upgrade patch.",
+      "file": "lead-v1-approval-wait.json",
+      "eventCount": 201
+    },
+    {
+      "id": "lead-v1-retry-wait",
+      "workflowType": "lead",
+      "workflowVersion": "lead-v1",
+      "waitPoint": "retry",
+      "inFlight": false,
+      "workflowId": "lead/HIST-102/1",
+      "description": "Genuine Lead v1 workflow with committed activity retry (attempt 1 -> 2) before v2 upgrade patch.",
+      "file": "lead-v1-retry-wait.json",
+      "eventCount": 245
+    },
+    {
+      "id": "lead-v1-recovery-wait",
+      "workflowType": "lead",
+      "workflowVersion": "lead-v1",
+      "waitPoint": "recovery",
+      "inFlight": true,
+      "workflowId": "lead/HIST-103/1",
+      "description": "Genuine Lead v1 workflow parked at supervisor blocked-step recovery checkpoint.",
+      "file": "lead-v1-recovery-wait.json",
+      "eventCount": 96
+    },
+    {
+      "id": "lead-v2-approval-wait",
+      "workflowType": "lead",
+      "workflowVersion": "lead-v2",
+      "waitPoint": "approval",
+      "inFlight": true,
+      "workflowId": "lead/HIST-201/1",
+      "description": "Genuine Lead v2 workflow parked at human approval wait with v2 upgrade patch.",
+      "file": "lead-v2-approval-wait.json",
+      "eventCount": 209
+    },
+    {
+      "id": "lead-v2-retry-wait",
+      "workflowType": "lead",
+      "workflowVersion": "lead-v2",
+      "waitPoint": "retry",
+      "inFlight": false,
+      "workflowId": "lead/HIST-202/1",
+      "description": "Genuine Lead v2 workflow with committed activity retry (attempt 1 -> 2).",
+      "file": "lead-v2-retry-wait.json",
+      "eventCount": 253
+    },
+    {
+      "id": "lead-v2-recovery-wait",
+      "workflowType": "lead",
+      "workflowVersion": "lead-v2",
+      "waitPoint": "recovery",
+      "inFlight": true,
+      "workflowId": "lead/HIST-203/1",
+      "description": "Genuine Lead v2 workflow parked at budget-block supervisor recovery checkpoint.",
+      "file": "lead-v2-recovery-wait.json",
+      "eventCount": 54
+    },
+    {
+      "id": "jira-lead-approval-wait",
+      "workflowType": "jiraLead",
+      "workflowVersion": "lead-v2",
+      "waitPoint": "approval",
+      "inFlight": true,
+      "workflowId": "jira-lead/HIST-301/1",
+      "description": "Genuine Jira Lead workflow parked at clarity-gate human approval wait.",
+      "file": "jira-lead-approval-wait.json",
+      "eventCount": 91
+    },
+    {
+      "id": "jira-lead-retry-wait",
+      "workflowType": "jiraLead",
+      "workflowVersion": "lead-v2",
+      "waitPoint": "retry",
+      "inFlight": false,
+      "workflowId": "jira-lead/HIST-302/1",
+      "description": "Genuine Jira Lead workflow with Jira intake activity retry (attempt 1 -> 2).",
+      "file": "jira-lead-retry-wait.json",
+      "eventCount": 41
+    },
+    {
+      "id": "jira-lead-recovery-wait",
+      "workflowType": "jiraLead",
+      "workflowVersion": "lead-v2",
+      "waitPoint": "recovery",
+      "inFlight": true,
+      "workflowId": "jira-lead/HIST-303/1",
+      "description": "Genuine Jira Lead workflow receiving Jira edit signal during wait and executing replan recovery.",
+      "file": "jira-lead-recovery-wait.json",
+      "eventCount": 103
+    }
+  ]
+}

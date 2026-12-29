@@ -4,7 +4,7 @@ import {
   Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
 } from '@temporalio/client';
 import Fastify from 'fastify';
-import { Pool } from 'pg';
+import { createApiPool } from './api-pool';
 import { hasProjectPermission, parseEnvServiceTokenEntries, type UserPrincipal } from './auth';
 import { registerAuthApi } from './auth-api';
 import { registerAuthGuard } from './auth-middleware';
@@ -223,9 +223,8 @@ const planSchema = {
 async function main() {
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
-  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
-  pool.on('error', (err: Error) => app.log.error({ err }, 'Idle PostgreSQL connection lost'));
+  const pool = createApiPool(process.env.DATABASE_URL, (err) => app.log.error({ err }, 'Idle PostgreSQL connection lost'));
 
   const authStore = pgAuthStore(pool);
   await bootstrapPreauthorizedUsers(authStore, process.env.ERWIN_PREAUTHORIZED_USERS);

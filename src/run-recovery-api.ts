@@ -15,10 +15,27 @@ import {
 } from './run-recovery';
 import { pgRunRecoveryStore } from './run-recovery-store';
 
+export interface UndeliverableSignal {
+  kind: 'description-changed' | 'cancelled' | 'recovery-command';
+  reason: string;
+  detail: string;
+}
+
+export interface JiraEditDeliveryReport {
+  jiraKey: string;
+  targetRun: number | null;
+  workflowId: string | null;
+  executionId: string | null;
+  delivered: boolean;
+  undeliverableSignals: UndeliverableSignal[];
+  ignoredFormattingOnly: boolean;
+}
+
 export interface RunRecoveryControllerDeps {
   pool: Pool;
   client: Client;
   cancellationStore: ReturnType<typeof pgCancellationStore>;
+  store?: ReturnType<typeof pgRunRecoveryStore>;
   jiraSupervisors?: string[];
   requireJiraSupervisor?: boolean;
 }
@@ -41,10 +58,11 @@ export function createRunRecoveryController({
   pool,
   client,
   cancellationStore,
+  store: storeOverride,
   jiraSupervisors = [],
   requireJiraSupervisor = false,
 }: RunRecoveryControllerDeps) {
-  const store = pgRunRecoveryStore(pool);
+  const store = storeOverride ?? pgRunRecoveryStore(pool);
   const allowedJiraSupervisors = new Set(
     jiraSupervisors.map((entry) => entry.trim().toLowerCase()).filter(Boolean),
   );
@@ -56,55 +74,167 @@ export function createRunRecoveryController({
     return allowedJiraSupervisors.has(actor.trim().toLowerCase());
   }
 
-  async function cancelRunWorkflow(run: RunKey, actor: string, reason: string) {
-    let workflowId = workflowIdFor(run);
-    let handle = client.workflow.getHandle(workflowId);
-    let executionId: string | null = null;
-    try {
-      const description = await handle.describe();
-      if (description.status.name === 'RUNNING') {
-        executionId = description.runId;
-      }
-    } catch (error) {
-      if (!isWorkflowClosedError(error)) throw error;
+  async function resolveActiveExecution(
+    run: RunKey,
+    options?: { requestedExecutionId?: string; checkpointId?: string },
+  ): Promise<
+    | {
+      status: 'active';
+      workflowId: string;
+      executionId: string;
+      handle: ReturnType<Client['workflow']['getHandle']>;
     }
-    if (!executionId) {
-      const jiraWorkflowId = `jira-lead/${run.jiraKey}/${run.run}`;
-      const jiraHandle = client.workflow.getHandle(jiraWorkflowId);
+    | {
+      status: 'stale' | 'not-found';
+      detail: string;
+      workflowId: string | null;
+      executionId: string | null;
+    }
+  > {
+    const requestedExecutionId = options?.requestedExecutionId;
+    const checkpoint = options?.checkpointId
+      ? await store.readCheckpoint(run, options.checkpointId)
+      : null;
+    const stored = checkpoint
+      ? { workflowId: checkpoint.workflowId, executionId: checkpoint.executionId }
+      : await store.findStoredRunExecution(run);
+
+    if (requestedExecutionId && stored?.executionId && stored.executionId !== requestedExecutionId) {
+      return {
+        status: 'stale',
+        detail: 'Execution ID does not match the active stored Run execution',
+        workflowId: stored.workflowId,
+        executionId: stored.executionId,
+      };
+    }
+
+    const candidates = [
+      ...(stored?.workflowId ? [stored.workflowId] : []),
+      `jira-lead/${run.jiraKey}/${run.run}`,
+      workflowIdFor(run),
+    ].filter((value, index, array) => Boolean(value) && array.indexOf(value) === index);
+
+    let sawClosed = false;
+    let lastWorkflowId = stored?.workflowId ?? null;
+    let lastExecutionId = stored?.executionId ?? null;
+
+    for (const workflowId of candidates) {
+      const handle = client.workflow.getHandle(workflowId);
       try {
-        const description = await jiraHandle.describe();
+        const description = await handle.describe();
+        lastWorkflowId = workflowId;
+        lastExecutionId = description.runId;
         if (description.status.name === 'RUNNING') {
-          workflowId = jiraWorkflowId;
-          handle = jiraHandle;
-          executionId = description.runId;
+          if (requestedExecutionId && description.runId !== requestedExecutionId) {
+            return {
+              status: 'stale',
+              detail: 'Execution ID does not match the running Temporal execution',
+              workflowId,
+              executionId: description.runId,
+            };
+          }
+          return {
+            status: 'active',
+            workflowId,
+            executionId: description.runId,
+            handle: client.workflow.getHandle(workflowId, description.runId),
+          };
         }
+        sawClosed = true;
       } catch (error) {
         if (!isWorkflowClosedError(error)) throw error;
       }
     }
-    if (executionId) {
-      await cancellationStore.requestCancellation({
+
+    return {
+      status: sawClosed || stored ? 'stale' : 'not-found',
+      detail: 'Run workflow is already finished or no longer running',
+      workflowId: lastWorkflowId,
+      executionId: lastExecutionId,
+    };
+  }
+
+  async function cancelRunWorkflow(
+    run: RunKey,
+    actor: string,
+    reason: string,
+  ): Promise<{ delivered: boolean; workflowId: string | null; executionId: string | null; detail: string }> {
+    const resolved = await resolveActiveExecution(run);
+    if (resolved.status !== 'active') {
+      await store.recordEvent({
         jiraKey: run.jiraKey,
         run: run.run,
-        workflowId,
-        executionId,
+        eventType: 'signal-delivery-failed',
         actor,
-        reason,
-        scope: 'run',
+        channel: 'jira',
+        detail: {
+          signalKind: 'cancelled',
+          reason: resolved.status,
+          detail: resolved.detail,
+          workflowId: resolved.workflowId,
+          executionId: resolved.executionId,
+        },
       });
+      return {
+        delivered: false,
+        workflowId: resolved.workflowId,
+        executionId: resolved.executionId,
+        detail: resolved.detail,
+      };
     }
+
+    await cancellationStore.requestCancellation({
+      jiraKey: run.jiraKey,
+      run: run.run,
+      workflowId: resolved.workflowId,
+      executionId: resolved.executionId,
+      actor,
+      reason,
+      scope: 'run',
+    });
     await store.recordEvent({
       jiraKey: run.jiraKey,
       run: run.run,
       eventType: 'jira-cancel-received',
       actor,
       channel: 'jira',
-      detail: { reason, ...(executionId ? { executionId } : {}) },
+      detail: {
+        reason,
+        workflowId: resolved.workflowId,
+        executionId: resolved.executionId,
+      },
     });
     try {
-      await handle.cancel();
+      await resolved.handle.cancel();
+      return {
+        delivered: true,
+        workflowId: resolved.workflowId,
+        executionId: resolved.executionId,
+        detail: 'Cancellation delivered to active Run execution',
+      };
     } catch (error) {
       if (!isWorkflowClosedError(error)) throw error;
+      const detail = 'Run workflow closed before cancellation was delivered';
+      await store.recordEvent({
+        jiraKey: run.jiraKey,
+        run: run.run,
+        eventType: 'signal-delivery-failed',
+        actor,
+        channel: 'jira',
+        detail: {
+          signalKind: 'cancelled',
+          reason: 'workflow-closed',
+          detail,
+          workflowId: resolved.workflowId,
+          executionId: resolved.executionId,
+        },
+      });
+      return {
+        delivered: false,
+        workflowId: resolved.workflowId,
+        executionId: resolved.executionId,
+        detail,
+      };
     }
   }
 
@@ -123,9 +253,35 @@ export function createRunRecoveryController({
       };
     }
 
-    const handle = client.workflow.getHandle(workflowIdFor({ jiraKey: input.jiraKey, run: input.run }));
+    const resolved = await resolveActiveExecution(
+      { jiraKey: input.jiraKey, run: input.run },
+      { requestedExecutionId: input.executionId, checkpointId: input.checkpointId },
+    );
+    if (resolved.status !== 'active') {
+      const checkpoint = input.checkpointId
+        ? await store.readCheckpoint({ jiraKey: input.jiraKey, run: input.run }, input.checkpointId)
+        : await store.readLatestCheckpoint({ jiraKey: input.jiraKey, run: input.run });
+      await store.recordCommand({
+        commandId: input.commandId,
+        jiraKey: input.jiraKey,
+        run: input.run,
+        checkpointId: input.checkpointId ?? checkpoint?.checkpointId ?? null,
+        command: input.command,
+        actor: input.actor,
+        channel: input.channel,
+        outcome: 'stale',
+        detail: resolved.detail,
+      });
+      return {
+        status: 'stale',
+        command: input.command,
+        checkpoint,
+        detail: resolved.detail,
+      };
+    }
+
     try {
-      return await handle.executeUpdate<RecoveryCommandResult, [RecoveryCommandInput]>(recoveryUpdateName, {
+      return await resolved.handle.executeUpdate<RecoveryCommandResult, [RecoveryCommandInput]>(recoveryUpdateName, {
         args: [input],
       });
     } catch (error) {
@@ -156,12 +312,19 @@ export function createRunRecoveryController({
     }
   }
 
-  async function handleJiraEdit(edit: ClassifiedJiraEdit): Promise<void> {
+  async function handleJiraEdit(edit: ClassifiedJiraEdit): Promise<JiraEditDeliveryReport> {
     const resolveTargetRun = async (): Promise<number | null> => {
       if (edit.run !== null) return edit.run;
       const active = await store.findLatestActiveRun(edit.jiraKey);
       return active?.run ?? null;
     };
+
+    const undeliverableSignals: UndeliverableSignal[] = [];
+    let targetRun: number | null = null;
+    let workflowId: string | null = null;
+    let executionId: string | null = null;
+    let delivered = false;
+    let ignoredFormattingOnly = false;
 
     const reconcilerCorrection = edit.reopened !== null && edit.reopened.previousRun !== null
       && await store.consumeReconcilerCorrection({
@@ -180,62 +343,169 @@ export function createRunRecoveryController({
         toStatus: edit.reopened.toStatus,
         actor: edit.reopened.actor,
       });
+      delivered = true;
     }
 
     if (edit.cancelled) {
-      const targetRun = await resolveTargetRun();
-      if (targetRun !== null) {
-        await cancelRunWorkflow(
+      targetRun = await resolveTargetRun();
+      if (targetRun === null) {
+        undeliverableSignals.push({
+          kind: 'cancelled',
+          reason: 'no-active-run',
+          detail: `No active Run found for ${edit.jiraKey}`,
+        });
+      } else {
+        const cancelResult = await cancelRunWorkflow(
           { jiraKey: edit.jiraKey, run: targetRun },
           edit.cancelled.actor,
           edit.cancelled.reason,
         );
+        workflowId = cancelResult.workflowId;
+        executionId = cancelResult.executionId;
+        if (cancelResult.delivered) {
+          delivered = true;
+        } else {
+          undeliverableSignals.push({
+            kind: 'cancelled',
+            reason: 'workflow-not-running',
+            detail: cancelResult.detail,
+          });
+        }
       }
     }
 
     if (edit.descriptionChanged) {
-      const targetRun = await resolveTargetRun();
-      if (targetRun !== null) {
-        const { eventId, description, descriptionSha256, actor } = edit.descriptionChanged;
-        for (const workflowId of [workflowIdFor({ jiraKey: edit.jiraKey, run: targetRun }), `jira-lead/${edit.jiraKey}/${targetRun}`]) {
-          try {
-            await client.workflow.getHandle(workflowId).signal(jiraEditSignalName, {
-              kind: 'description-changed', eventId, description, descriptionSha256, actor, occurredAt: edit.occurredAt,
-            });
-          } catch (error) {
-            if (!isWorkflowClosedError(error)) throw error;
-            continue;
-          }
+      targetRun = targetRun ?? await resolveTargetRun();
+      if (targetRun === null) {
+        undeliverableSignals.push({
+          kind: 'description-changed',
+          reason: 'no-active-run',
+          detail: `No active Run found for ${edit.jiraKey}`,
+        });
+      } else {
+        const resolved = await resolveActiveExecution({ jiraKey: edit.jiraKey, run: targetRun });
+        workflowId = resolved.workflowId;
+        executionId = resolved.executionId;
+        if (resolved.status !== 'active') {
           await store.recordEvent({
             jiraKey: edit.jiraKey,
             run: targetRun,
-            eventType: 'replan-queued',
-            actor,
+            eventType: 'signal-delivery-failed',
+            actor: edit.descriptionChanged.actor,
             channel: 'jira',
-            detail: { eventId, descriptionSha256 },
+            detail: {
+              signalKind: 'description-changed',
+              eventId: edit.descriptionChanged.eventId,
+              reason: resolved.status,
+              detail: resolved.detail,
+              workflowId: resolved.workflowId,
+              executionId: resolved.executionId,
+            },
           });
-          break;
+          undeliverableSignals.push({
+            kind: 'description-changed',
+            reason: resolved.status,
+            detail: resolved.detail,
+          });
+        } else {
+          try {
+            await resolved.handle.signal(jiraEditSignalName, {
+              kind: 'description-changed',
+              eventId: edit.descriptionChanged.eventId,
+              description: edit.descriptionChanged.description,
+              descriptionSha256: edit.descriptionChanged.descriptionSha256,
+              actor: edit.descriptionChanged.actor,
+              occurredAt: edit.occurredAt,
+            });
+            await store.recordEvent({
+              jiraKey: edit.jiraKey,
+              run: targetRun,
+              eventType: 'replan-queued',
+              actor: edit.descriptionChanged.actor,
+              channel: 'jira',
+              detail: {
+                eventId: edit.descriptionChanged.eventId,
+                descriptionSha256: edit.descriptionChanged.descriptionSha256,
+                workflowId: resolved.workflowId,
+                executionId: resolved.executionId,
+              },
+            });
+            delivered = true;
+          } catch (error) {
+            if (!isWorkflowClosedError(error)) throw error;
+            const detail = 'Run workflow closed before Jira edit signal was delivered';
+            await store.recordEvent({
+              jiraKey: edit.jiraKey,
+              run: targetRun,
+              eventType: 'signal-delivery-failed',
+              actor: edit.descriptionChanged.actor,
+              channel: 'jira',
+              detail: {
+                signalKind: 'description-changed',
+                eventId: edit.descriptionChanged.eventId,
+                reason: 'workflow-closed',
+                detail,
+                workflowId: resolved.workflowId,
+                executionId: resolved.executionId,
+              },
+            });
+            undeliverableSignals.push({
+              kind: 'description-changed',
+              reason: 'workflow-closed',
+              detail,
+            });
+          }
         }
+      }
+    } else if (edit.formattingOnlyDescriptionChange) {
+      ignoredFormattingOnly = true;
+      targetRun = targetRun ?? await resolveTargetRun();
+      if (targetRun !== null) {
+        const stored = await store.findStoredRunExecution({ jiraKey: edit.jiraKey, run: targetRun });
+        workflowId = stored?.workflowId ?? null;
+        executionId = stored?.executionId ?? null;
+        await store.recordEvent({
+          jiraKey: edit.jiraKey,
+          run: targetRun,
+          eventType: 'replan-ignored-formatting',
+          actor: edit.formattingOnlyDescriptionChange.actor,
+          channel: 'jira',
+          detail: {
+            eventId: edit.formattingOnlyDescriptionChange.eventId,
+            descriptionSha256: edit.formattingOnlyDescriptionChange.descriptionSha256,
+            ...(workflowId ? { workflowId } : {}),
+            ...(executionId ? { executionId } : {}),
+          },
+        });
       }
     }
 
     if (edit.recoveryCommand) {
-      const targetRun = await resolveTargetRun();
-      if (targetRun !== null) {
-        if (!isAuthorizedJiraSupervisor(edit.recoveryCommand.actor)) {
-          await store.recordEvent({
-            jiraKey: edit.jiraKey,
-            run: targetRun,
-            eventType: 'jira-recovery-unauthorized',
-            actor: edit.recoveryCommand.actor,
-            channel: 'jira',
-            detail: {
-              command: edit.recoveryCommand.command,
-              commandId: edit.recoveryCommand.commandId,
-            },
-          });
-          return;
-        }
+      targetRun = targetRun ?? await resolveTargetRun();
+      if (targetRun === null) {
+        undeliverableSignals.push({
+          kind: 'recovery-command',
+          reason: 'no-active-run',
+          detail: `No active Run found for ${edit.jiraKey}`,
+        });
+      } else if (!isAuthorizedJiraSupervisor(edit.recoveryCommand.actor)) {
+        await store.recordEvent({
+          jiraKey: edit.jiraKey,
+          run: targetRun,
+          eventType: 'jira-recovery-unauthorized',
+          actor: edit.recoveryCommand.actor,
+          channel: 'jira',
+          detail: {
+            command: edit.recoveryCommand.command,
+            commandId: edit.recoveryCommand.commandId,
+          },
+        });
+        undeliverableSignals.push({
+          kind: 'recovery-command',
+          reason: 'unauthorized',
+          detail: `Actor ${edit.recoveryCommand.actor} is not an authorized Jira supervisor`,
+        });
+      } else {
         const result = await submitRecoveryCommand({
           jiraKey: edit.jiraKey,
           run: targetRun,
@@ -244,15 +514,58 @@ export function createRunRecoveryController({
           channel: 'jira',
           commandId: edit.recoveryCommand.commandId,
         });
-        if (edit.recoveryCommand.command === 'cancel' && result.status === 'stale') {
-          await cancelRunWorkflow(
+        if (result.status === 'accepted' || result.status === 'duplicate') {
+          delivered = true;
+        } else if (edit.recoveryCommand.command === 'cancel' && result.status === 'stale') {
+          const cancelResult = await cancelRunWorkflow(
             { jiraKey: edit.jiraKey, run: targetRun },
             edit.recoveryCommand.actor,
             'Cancelled via Jira recovery label erwin:cancel',
           );
+          workflowId = cancelResult.workflowId;
+          executionId = cancelResult.executionId;
+          if (cancelResult.delivered) {
+            delivered = true;
+          } else {
+            undeliverableSignals.push({
+              kind: 'recovery-command',
+              reason: 'stale',
+              detail: cancelResult.detail,
+            });
+          }
+        } else {
+          await store.recordEvent({
+            jiraKey: edit.jiraKey,
+            run: targetRun,
+            eventType: 'signal-delivery-failed',
+            actor: edit.recoveryCommand.actor,
+            channel: 'jira',
+            detail: {
+              signalKind: 'recovery-command',
+              command: edit.recoveryCommand.command,
+              commandId: edit.recoveryCommand.commandId,
+              reason: result.status,
+              detail: result.detail,
+            },
+          });
+          undeliverableSignals.push({
+            kind: 'recovery-command',
+            reason: result.status,
+            detail: result.detail,
+          });
         }
       }
     }
+
+    return {
+      jiraKey: edit.jiraKey,
+      targetRun,
+      workflowId,
+      executionId,
+      delivered,
+      undeliverableSignals,
+      ignoredFormattingOnly,
+    };
   }
 
   return {
@@ -397,18 +710,30 @@ export const registerRunRecoveryRoutes: FastifyPluginAsync<{
       },
     };
     const edit = classifyJiraEditEvent(payload, runField);
-    const hasEdit = Boolean(edit.descriptionChanged || edit.cancelled || edit.reopened || edit.recoveryCommand);
+    const hasEdit = Boolean(
+      edit.descriptionChanged
+      || edit.formattingOnlyDescriptionChange
+      || edit.cancelled
+      || edit.reopened
+      || edit.recoveryCommand,
+    );
     if (!hasEdit) {
       return reply.code(204).send();
     }
-    await controller.handleJiraEdit(edit);
-    return reply.code(202).send({
+    const delivery = await controller.handleJiraEdit(edit);
+    const statusCode = delivery.undeliverableSignals.length > 0 && !edit.reopened ? 409 : 202;
+    return reply.code(statusCode).send({
       jiraKey: edit.jiraKey,
-      run: edit.run,
+      run: delivery.targetRun ?? edit.run,
+      workflowId: delivery.workflowId,
+      executionId: delivery.executionId,
+      delivered: delivery.delivered,
       descriptionChanged: Boolean(edit.descriptionChanged),
+      ignoredFormattingOnly: delivery.ignoredFormattingOnly,
       cancelled: Boolean(edit.cancelled),
       reopened: Boolean(edit.reopened),
       recoveryCommand: edit.recoveryCommand?.command ?? null,
+      undeliverableSignals: delivery.undeliverableSignals,
     });
   });
 };

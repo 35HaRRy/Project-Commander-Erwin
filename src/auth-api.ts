@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   DEFAULT_FRESH_AUTH_WINDOW_MS,
+  OAUTH_STATE_TTL_MS,
   SESSION_COOKIE_NAME,
   SESSION_IDLE_TIMEOUT_MS,
   SESSION_MAX_LIFETIME_MS,
@@ -52,6 +53,32 @@ function isSecureRequest(request: FastifyRequest, oauth: OAuthConfig, explicitSe
   const forwarded = request.headers['x-forwarded-proto'];
   if (typeof forwarded === 'string' && forwarded.split(',')[0].trim().toLowerCase() === 'https') return true;
   return false;
+}
+
+const OAUTH_STATE_COOKIE_NAME = 'erwin_oauth_state';
+
+function formatOAuthStateCookie(state: string, secure: boolean): string {
+  const parts = [
+    `${OAUTH_STATE_COOKIE_NAME}=${encodeURIComponent(state)}`,
+    'Path=/api/auth',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${Math.floor(OAUTH_STATE_TTL_MS / 1000)}`,
+  ];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function formatClearOAuthStateCookie(secure: boolean): string {
+  const parts = [
+    `${OAUTH_STATE_COOKIE_NAME}=`,
+    'Path=/api/auth',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
 }
 
 function sanitizeRedirect(raw: unknown): string {
@@ -176,6 +203,8 @@ export async function registerAuthApi(app: FastifyInstance, options: AuthApiOpti
         config: options.oauth,
         reauth,
       });
+      const secure = isSecureRequest(request, options.oauth, options.secureCookies);
+      reply.header('set-cookie', formatOAuthStateCookie(state, secure));
       return reply.redirect(authorizeUrl);
     },
   );
@@ -187,14 +216,25 @@ export async function registerAuthApi(app: FastifyInstance, options: AuthApiOpti
       if (!authProviders.includes(provider)) {
         return reply.code(404).send({ message: 'Unknown sign-in provider' });
       }
+      const secure = isSecureRequest(request, options.oauth, options.secureCookies);
+      const clearOAuthCookie = formatClearOAuthStateCookie(secure);
       if (request.query.error) {
+        reply.header('set-cookie', clearOAuthCookie);
         return reply.code(403).send({ message: `Sign-in denied by ${provider}: ${request.query.error}` });
       }
       if (!request.query.code || !request.query.state) {
+        reply.header('set-cookie', clearOAuthCookie);
         return reply.code(400).send({ message: 'Missing OAuth code or state parameter' });
+      }
+      const cookies = parseCookies(request.headers.cookie);
+      const stateCookie = cookies[OAUTH_STATE_COOKIE_NAME];
+      if (!stateCookie || !constantTimeEqual(stateCookie, request.query.state)) {
+        reply.header('set-cookie', clearOAuthCookie);
+        return reply.code(400).send({ message: 'OAuth state cookie is missing or does not match this browser session' });
       }
       const stateRecord = await options.store.consumeOAuthState(provider, request.query.state);
       if (!stateRecord) {
+        reply.header('set-cookie', clearOAuthCookie);
         return reply.code(400).send({ message: 'OAuth state is invalid, expired, or already used' });
       }
       let identity;
@@ -226,7 +266,6 @@ export async function registerAuthApi(app: FastifyInstance, options: AuthApiOpti
       }
 
       await options.store.linkProviderIdentity(preauthorized.userId, provider, identity.providerUserId, identity.login);
-      const secure = isSecureRequest(request, options.oauth, options.secureCookies);
 
       if (stateRecord.reauthSessionId) {
         const refreshed = await options.store.refreshSessionAuth(stateRecord.reauthSessionId);
@@ -238,6 +277,7 @@ export async function registerAuthApi(app: FastifyInstance, options: AuthApiOpti
             targetId: refreshed.sessionId,
             detail: { provider },
           });
+          reply.header('set-cookie', clearOAuthCookie);
           return reply.redirect(stateRecord.redirectTo);
         }
       }
@@ -255,13 +295,13 @@ export async function registerAuthApi(app: FastifyInstance, options: AuthApiOpti
         targetId: created.session.sessionId,
         detail: { provider },
       });
-      reply.header(
-        'set-cookie',
+      reply.header('set-cookie', [
+        clearOAuthCookie,
         formatSessionCookie(created.rawToken, {
           secure,
           maxAgeSeconds: Math.floor(SESSION_MAX_LIFETIME_MS / 1000),
         }),
-      );
+      ]);
       return reply.redirect(stateRecord.redirectTo);
     },
   );

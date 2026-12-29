@@ -194,17 +194,33 @@ test('OAuth sign-in allows only preauthorized users, rejects unregistered users,
   await registerAuthApi(replicaA, { store: sharedStore, oauth: providerConfig, exchangeOAuthCode: fakeExchange, now: () => new Date(currentNow) });
   await registerAuthApi(replicaB, { store: sharedStore, oauth: providerConfig, exchangeOAuthCode: fakeExchange, now: () => new Date(currentNow) });
 
-  // 1. Login starts on replica A
+  // 1. Login starts on replica A (sets browser-bound erwin_oauth_state cookie)
   const loginStart = await replicaA.inject({ method: 'GET', url: '/api/auth/login/github' });
   assert.equal(loginStart.statusCode, 302);
   const redirectUrl = new URL(loginStart.headers.location);
   const state = redirectUrl.searchParams.get('state');
   assert.ok(state);
+  const oauthStateCookie = String(loginStart.headers['set-cookie']).split(';')[0];
+  assert.match(oauthStateCookie, /^erwin_oauth_state=/);
 
-  // 2. Callback completes on replica B (cross-replica OAuth state)
-  const callback = await replicaB.inject({ method: 'GET', url: `/api/auth/callback/github?code=abc&state=${encodeURIComponent(state)}` });
+  // 1b. Callback from a different browser without the bound OAuth state cookie is rejected
+  const crossBrowserCallback = await replicaB.inject({
+    method: 'GET',
+    url: `/api/auth/callback/github?code=abc&state=${encodeURIComponent(state)}`,
+  });
+  assert.equal(crossBrowserCallback.statusCode, 400);
+
+  // 2. Callback completes on replica B (cross-replica OAuth state + browser binding)
+  const callback = await replicaB.inject({
+    method: 'GET',
+    url: `/api/auth/callback/github?code=abc&state=${encodeURIComponent(state)}`,
+    headers: { cookie: oauthStateCookie },
+  });
   assert.equal(callback.statusCode, 302);
-  const setCookie = callback.headers['set-cookie'];
+  const setCookies = Array.isArray(callback.headers['set-cookie'])
+    ? callback.headers['set-cookie']
+    : [String(callback.headers['set-cookie'] ?? '')];
+  const setCookie = setCookies.find((c) => c.includes('erwin_session='));
   assert.ok(typeof setCookie === 'string' && setCookie.includes('erwin_session='));
   assert.match(setCookie, /HttpOnly/);
   assert.match(setCookie, /Secure/);
@@ -212,7 +228,11 @@ test('OAuth sign-in allows only preauthorized users, rejects unregistered users,
   const cookiePair = setCookie.split(';')[0];
 
   // 3. Replay of same OAuth state is rejected
-  const replay = await replicaA.inject({ method: 'GET', url: `/api/auth/callback/github?code=abc&state=${encodeURIComponent(state)}` });
+  const replay = await replicaA.inject({
+    method: 'GET',
+    url: `/api/auth/callback/github?code=abc&state=${encodeURIComponent(state)}`,
+    headers: { cookie: oauthStateCookie },
+  });
   assert.equal(replay.statusCode, 400);
 
   // 4. Session created on replica B works on replica A
@@ -228,14 +248,24 @@ test('OAuth sign-in allows only preauthorized users, rejects unregistered users,
   nextOAuthIdentity = { providerUserId: 'gh-999', email: 'stranger@example.com', login: 'stranger' };
   const login2 = await replicaA.inject({ method: 'GET', url: '/api/auth/login/github' });
   const state2 = new URL(login2.headers.location).searchParams.get('state');
-  const rejected = await replicaA.inject({ method: 'GET', url: `/api/auth/callback/github?code=xyz&state=${encodeURIComponent(state2)}` });
+  const oauthStateCookie2 = String(login2.headers['set-cookie']).split(';')[0];
+  const rejected = await replicaA.inject({
+    method: 'GET',
+    url: `/api/auth/callback/github?code=xyz&state=${encodeURIComponent(state2)}`,
+    headers: { cookie: oauthStateCookie2 },
+  });
   assert.equal(rejected.statusCode, 403);
 
   // 6. Disabled user cannot sign in
   nextOAuthIdentity = { providerUserId: 'gh-888', email: 'disabled@example.com', login: 'disabled' };
   const login3 = await replicaA.inject({ method: 'GET', url: '/api/auth/login/google' });
   const state3 = new URL(login3.headers.location).searchParams.get('state');
-  const disabledResp = await replicaA.inject({ method: 'GET', url: `/api/auth/callback/google?code=xyz&state=${encodeURIComponent(state3)}` });
+  const oauthStateCookie3 = String(login3.headers['set-cookie']).split(';')[0];
+  const disabledResp = await replicaA.inject({
+    method: 'GET',
+    url: `/api/auth/callback/google?code=xyz&state=${encodeURIComponent(state3)}`,
+    headers: { cookie: oauthStateCookie3 },
+  });
   assert.equal(disabledResp.statusCode, 403);
 
   // 7. Active session inspection & revocation requires CSRF token

@@ -6,7 +6,7 @@ import {
 import {
   AdapterLaunchPolicyError,
   adapterLaunchPolicyFromEnv,
-  validateAdapterLaunchInput,
+  resolveAdapterLaunch,
 } from './adapter-launch-policy.js';
 import {
   accountHasExecutableEvidence,
@@ -139,7 +139,7 @@ export async function resolvePinnedAgentExecution(
   const launchPolicy = adapterLaunchPolicyFromEnv(env);
   let validatedLaunch;
   try {
-    validatedLaunch = validateAdapterLaunchInput(
+    validatedLaunch = await resolveAdapterLaunch(
       {
         provider: row.agent,
         command: row.connection_config.command,

@@ -456,8 +456,12 @@ export async function resolveAdapterLaunch(
     if (isBareCanonical) {
       let found: string | null = null;
       for (const dir of policy.allowedAdapterDirs) {
-        const candidate = posix.join(dir, command);
         try {
+          const dirStat = await stat(dir);
+          if (!dirStat.isDirectory() || (dirStat.mode & 0o002) !== 0) {
+            continue;
+          }
+          const candidate = posix.join(dir, command);
           found = await verifyExecutableBinary(candidate, input.provider, policy);
           break;
         } catch {

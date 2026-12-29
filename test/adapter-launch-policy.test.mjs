@@ -87,6 +87,19 @@ test('resolves binaries and workspaces from trusted server configuration and rej
     (error) => error instanceof AdapterLaunchPolicyError && error.code === 'provider-command-rejected',
   );
 
+  const worldWritableDir = join(box.root, 'world-writable-bin');
+  mkdirSync(worldWritableDir, { recursive: true });
+  chmodSync(worldWritableDir, 0o777);
+  writeFakeAdapterWrapper(join(worldWritableDir, 'claude-agent-acp'));
+  const worldWritablePolicy = adapterLaunchPolicyFromEnv({
+    PC_ERWIN_ALLOWED_ADAPTER_DIRS: worldWritableDir,
+    PC_ERWIN_ALLOWED_WORKSPACES: box.workspaceRoot,
+  });
+  await assert.rejects(
+    () => resolveAdapterLaunch({ provider: 'claude-code', workspace: box.workspaceRoot }, worldWritablePolicy),
+    (error) => error instanceof AdapterLaunchPolicyError && error.code === 'provider-command-rejected',
+  );
+
   const nestedDir = join(box.binDir, 'nested');
   mkdirSync(nestedDir, { recursive: true });
   const nestedBin = join(nestedDir, 'claude-agent-acp');

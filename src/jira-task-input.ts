@@ -126,27 +126,17 @@ export function extractAcceptanceCriteria(description: string): string[] {
   const lines = description.split(/\r?\n/);
   const criteria: string[] = [];
   let inCriteriaSection = false;
-  let openFence = '';
 
   for (const rawLine of lines) {
-    const fence = /^\s*(?:(`{3,})[^`]*|(~{3,}).*|(\{(?:code|noformat))(?::[^}]*)?\}\s*)$/.exec(rawLine);
-    const marker = fence?.[1] ?? fence?.[2] ?? fence?.[3];
-    if (marker && (!openFence || marker.startsWith(openFence))) {
-      openFence = openFence ? '' : marker;
-      continue;
-    }
-    if (openFence) continue;
     const line = rawLine.trim();
     if (!line) continue;
-    const headingMatch = line.match(/^(?:#{1,6}|h[1-6]\.)\s*(.+)$/i);
-    const isBullet = /^(?:[-*+]|\d+\.)\s+/.test(line);
-    const isLabelHeading = !isBullet && /^(?:\*\*[^*]+\*\*:?|__[^_]+__:?|[^:]+:)$/.test(line);
-    const plainHeading = plainInlineText(headingMatch ? headingMatch[1] : line).replace(/:$/, '').trim();
-    if (!isBullet && /^acceptance\s+criteria$/i.test(plainHeading)) {
+    const headingMatch = line.match(/^#{1,6}\s*(.+)$/);
+    const plainHeading = headingMatch ? headingMatch[1].trim() : line.replace(/:$/, '').trim();
+    if (/^acceptance\s+criteria$/i.test(plainHeading)) {
       inCriteriaSection = true;
       continue;
     }
-    if ((headingMatch || isLabelHeading) && inCriteriaSection) {
+    if (headingMatch && inCriteriaSection) {
       break;
     }
     if (!inCriteriaSection) continue;

@@ -1,6 +1,8 @@
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 
@@ -398,4 +400,20 @@ test('Jira description change replans after the current step finishes, cancellat
   assert.equal(reopensRes.body.reopens.length, 1);
   assert.equal(reopensRes.body.reopens[0].previousRun, 1);
   assert.equal(reopensRes.body.reopens[0].allocatedRun, 2);
+});
+
+test('real jiraLead workflow routes recovery and edits to active stored execution, supports reasoned plan rejection, checkpoint recovery, formatting-only edits, pre-merge scope recheck, restarts, and undeliverable signal reporting', async () => {
+  const fixture = await readFile(new URL('./fixtures/jira-recovery-compose-runner.mjs', import.meta.url));
+  const output = execFileSync(
+    'docker',
+    [
+      'compose', 'exec', '-T',
+      '-e', 'DATABASE_URL=postgresql://erwin:local-postgres@postgres:5432/erwin',
+      '-e', 'TEMPORAL_ADDRESS=temporal:7233',
+      '-e', 'API_URL=http://api:3000',
+      'worker', 'node', '--input-type=module', '-',
+    ],
+    { input: fixture, encoding: 'utf8', timeout: 180_000 },
+  );
+  assert.match(output, /JIRA_RECOVERY_COMPOSE_OK/);
 });

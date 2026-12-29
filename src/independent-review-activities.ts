@@ -289,6 +289,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       produced: IndependentReviewProducedTaskPlan,
       implementationTier: Tier,
       securitySensitive: boolean,
+      forceRefresh = false,
     ): Promise<IndependentReviewLoopRecord | { status: 'unavailable'; detail?: string }> {
       const command = implementationConfig.command;
       const reviewerCommand = implementationConfig.reviewerCommand;
@@ -562,7 +563,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       };
 
       try {
-        if (previous?.mode === 'native' && (previous.status === 'approved' || previous.status === 'blocked') && previousMatchesVerifiedHead) {
+        if (previous?.mode === 'native' && (previous.status === 'approved' || (previous.status === 'blocked' && !forceRefresh)) && previousMatchesVerifiedHead) {
           await recordOutcome(pool, run, index, previous.status === 'approved' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
         }
@@ -696,9 +697,10 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           resume: resumeRecord,
           preservedRounds: previous?.mode === 'native'
             && (previous.status === 'approved' || previous.status === 'blocked')
-            && !previousMatchesVerifiedHead
+            && (!previousMatchesVerifiedHead || forceRefresh)
             ? previous.rounds
             : [],
+          allowExtraRound: forceRefresh,
         });
         await persist(result);
         await recordOutcome(pool, run, index, result.status === 'approved' ? 'succeeded' : 'failed', result.detail, false);

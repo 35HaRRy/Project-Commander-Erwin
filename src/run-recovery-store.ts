@@ -15,7 +15,17 @@ export type RecoveryEventType =
   | 'replan-executed'
   | 'jira-cancel-received'
   | 'jira-reopen-allocated'
-  | 'jira-recovery-unauthorized';
+  | 'jira-recovery-unauthorized'
+  | 'signal-delivery-failed'
+  | 'replan-ignored-formatting'
+  | 'plan-rejection-replan'
+  | 'scope-recheck-replan'
+  | 'recovery-reminder-sent';
+
+export interface StoredRunExecution {
+  workflowId: string;
+  executionId: string | null;
+}
 
 export interface RecoveryCommandRecord {
   commandId: string;
@@ -582,13 +592,87 @@ export function pgRunRecoveryStore(pool: Pool) {
       return rows.map(mapReopen);
     },
 
-    async findLatestActiveRun(jiraKey: string): Promise<{ run: number; workflowId: string } | null> {
-      const { rows } = await pool.query<{ run: number; workflow_id: string }>(
-        `SELECT starts.run, starts.workflow_id
+    async findStoredRunExecution(run: RunKey): Promise<StoredRunExecution | null> {
+      const checkpoint = await pool.query<{ workflow_id: string; execution_id: string }>(
+        `SELECT workflow_id, execution_id
+         FROM run_recovery_checkpoints
+         WHERE jira_key = $1 AND run = $2
+         ORDER BY CASE WHEN status = 'waiting' THEN 0 ELSE 1 END, created_at DESC
+         LIMIT 1`,
+        [run.jiraKey, run.run],
+      );
+      if (checkpoint.rows[0]) {
+        return {
+          workflowId: checkpoint.rows[0].workflow_id,
+          executionId: checkpoint.rows[0].execution_id,
+        };
+      }
+
+      const event = await pool.query<{ workflow_id: string; execution_id: string }>(
+        `SELECT workflow_id, execution_id
+         FROM lead_events_with_archive
+         WHERE jira_key = $1 AND run = $2
+         ORDER BY occurred_at DESC
+         LIMIT 1`,
+        [run.jiraKey, run.run],
+      );
+      if (event.rows[0]) {
+        return {
+          workflowId: event.rows[0].workflow_id,
+          executionId: event.rows[0].execution_id,
+        };
+      }
+
+      const jiraRun = await pool.query<{ execution_id: string }>(
+        `SELECT execution_id
+         FROM jira_runs
+         WHERE jira_key = $1 AND run = $2
+         LIMIT 1`,
+        [run.jiraKey, run.run],
+      );
+      if (jiraRun.rows[0]) {
+        return {
+          workflowId: `jira-lead/${run.jiraKey}/${run.run}`,
+          executionId: jiraRun.rows[0].execution_id,
+        };
+      }
+
+      const dispatch = await pool.query<{ workflow_id: string }>(
+        `SELECT workflow_id
+         FROM lead_dispatches
+         WHERE jira_key = $1 AND run = $2
+         LIMIT 1`,
+        [run.jiraKey, run.run],
+      );
+      if (dispatch.rows[0]) {
+        return {
+          workflowId: dispatch.rows[0].workflow_id,
+          executionId: null,
+        };
+      }
+
+      return null;
+    },
+
+    async findLatestActiveRun(jiraKey: string): Promise<{ run: number; workflowId: string; executionId: string | null } | null> {
+      const { rows } = await pool.query<{ run: number; workflow_id: string; execution_id: string | null }>(
+        `SELECT starts.run, starts.workflow_id, starts.execution_id
          FROM (
-           SELECT run, workflow_id FROM lead_dispatches WHERE jira_key = $1
-           UNION
-           SELECT run, workflow_id FROM lead_events_with_archive WHERE jira_key = $1 AND step_number = 1
+           SELECT run, workflow_id, execution_id::text AS execution_id, 0 AS priority
+           FROM run_recovery_checkpoints
+           WHERE jira_key = $1 AND status = 'waiting'
+           UNION ALL
+           SELECT run, ('jira-lead/' || jira_key || '/' || run) AS workflow_id, execution_id::text AS execution_id, 1 AS priority
+           FROM jira_runs
+           WHERE jira_key = $1
+           UNION ALL
+           SELECT run, workflow_id, execution_id::text AS execution_id, 2 AS priority
+           FROM lead_events_with_archive
+           WHERE jira_key = $1 AND step_number = 1
+           UNION ALL
+           SELECT run, workflow_id, NULL::text AS execution_id, 3 AS priority
+           FROM lead_dispatches
+           WHERE jira_key = $1
          ) starts
          WHERE EXISTS (
            SELECT 1 FROM run_recovery_checkpoints waiting
@@ -599,11 +683,13 @@ export function pgRunRecoveryStore(pool: Pool) {
              AND (terminal.outcome IN ('failed', 'cancelled', 'rejected')
                OR (terminal.step = 'close' AND terminal.outcome = 'succeeded'))
          )
-         ORDER BY starts.run DESC
+         ORDER BY starts.run DESC, starts.priority ASC
          LIMIT 1`,
         [jiraKey],
       );
-      return rows[0] ? { run: rows[0].run, workflowId: rows[0].workflow_id } : null;
+      return rows[0]
+        ? { run: rows[0].run, workflowId: rows[0].workflow_id, executionId: rows[0].execution_id }
+        : null;
     },
   };
 }

@@ -1,13 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test } from 'node:test';
-
-const verificationAdapterDir = mkdtempSync(join(tmpdir(), 'erwin-verify-adapter-'));
-writeFileSync(join(verificationAdapterDir, 'claude-agent-acp'), '#!/bin/sh\nexit 0\n');
-chmodSync(join(verificationAdapterDir, 'claude-agent-acp'), 0o755);
-const verificationAdapterEnv = { PC_ERWIN_ALLOWED_ADAPTER_DIRS: verificationAdapterDir };
 
 const requiredChecks = [
   { name: 'test', kind: 'tests' },
@@ -538,7 +530,6 @@ test('a transient native CI error is retried without first writing a terminal ti
   try {
     const activities = createVerificationActivities(pool, {
       command: 'claude-agent-acp',
-      env: verificationAdapterEnv,
       repositoryPath: '/repo',
       workspaceRoot: '/workspace',
       github: { repository: 'example/project', baseBranch: 'main', token: 'token', apiUrl: 'https://github.example.test/api' },
@@ -650,7 +641,6 @@ test('terminal native verification is reused only while the PR head is unchanged
     try {
       const activities = createVerificationActivities(pool, {
         command: 'claude-agent-acp',
-        env: verificationAdapterEnv,
         repositoryPath: '/repo',
         workspaceRoot: '/workspace',
         github: { repository: 'example/project', baseBranch: 'main', token: 'token', apiUrl: 'https://github.example.test/api' },
@@ -768,7 +758,6 @@ test('an in-progress native verification retry preserves completed correction ro
   try {
     const activities = createVerificationActivities(pool, {
       command: 'claude-agent-acp',
-      env: verificationAdapterEnv,
       repositoryPath: '/repo',
       workspaceRoot: '/workspace',
       github: { repository: 'example/project', baseBranch: 'main', token: 'token', apiUrl: 'https://github.example.test/api' },

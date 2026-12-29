@@ -138,14 +138,14 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
           supervisorEscalation: record.supervisorEscalation,
         });
       };
-      let pinnedImplementer: PinnedAgentExecution;
-      try {
-        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env });
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        await recordOutcome(pool, run, index, 'failed', detail, false);
-        throw ApplicationFailure.nonRetryable(detail, 'ImplementerAssignmentInvalid');
-      }
+      const resolveCorrectionImplementer = async (): Promise<PinnedAgentExecution> => {
+        try {
+          return await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw ApplicationFailure.nonRetryable(detail, 'ImplementerAssignmentInvalid');
+        }
+      };
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('CI verification loop'), 1_000);
       heartbeats.unref();
@@ -172,6 +172,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
           provider,
           preservedRounds,
           corrector: async (request) => {
+            const pinnedImplementer = await resolveCorrectionImplementer();
             const latest = await implementationStore.read(run);
             if (!latest?.pullRequest || !latest.branch) {
               return { status: 'not-corrected', headSha: null, summary: 'native implementation state is missing its branch or PR' };

@@ -563,7 +563,10 @@ async function main() {
   registerHealthRoutes(app, {
     checks: createHealthChecks({
       pool,
-      checkTemporal: () => connection.workflowService.getSystemInfo({}),
+      checkTemporal: (timeoutMs) => connection.withDeadline(
+        Date.now() + timeoutMs,
+        () => connection.workflowService.getSystemInfo({}),
+      ),
       requiredTables: requiredHealthTables,
     }),
   });

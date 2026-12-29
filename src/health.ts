@@ -3,7 +3,7 @@ import type { Pool } from 'pg';
 
 export interface HealthCheckOptions {
   pool: Pick<Pool, 'query'>;
-  checkTemporal: () => Promise<unknown>;
+  checkTemporal: (timeoutMs: number) => Promise<unknown>;
   requiredTables?: readonly string[];
   timeoutMs?: number;
 }
@@ -94,7 +94,7 @@ export function createHealthChecks(options: HealthCheckOptions): HealthChecks {
 
   async function checkTemporal(): Promise<boolean> {
     try {
-      await withTimeout(() => options.checkTemporal(), timeoutMs, 'Temporal readiness probe');
+      await withTimeout(() => options.checkTemporal(timeoutMs), timeoutMs, 'Temporal readiness probe');
       return true;
     } catch {
       return false;

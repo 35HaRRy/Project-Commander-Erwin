@@ -104,7 +104,10 @@ async function main(): Promise<void> {
     prefix: '/maintenance',
     checks: createHealthChecks({
       pool,
-      checkTemporal: () => connection.workflowService.getSystemInfo({}),
+      checkTemporal: (timeoutMs) => connection.withDeadline(
+        Date.now() + timeoutMs,
+        () => connection.workflowService.getSystemInfo({}),
+      ),
       requiredTables: [
         'maintenance_backup_runs',
         'maintenance_restore_rehearsals',

@@ -14,12 +14,13 @@ import {
   type OffboardingMode,
   type ProjectLifecycleSettings,
 } from './project-lifecycle.js';
-import { pgProjectLifecycleStore } from './project-store.js';
+import { pgProjectLifecycleStore, reconcileProjectBudget } from './project-store.js';
 
 function usage(): never {
   throw new Error([
     'Usage:',
     '  node dist/project-lifecycle-command.js migrate',
+    '  node dist/project-lifecycle-command.js budgets [project-key [keep|registered revision]]',
     '  node dist/project-lifecycle-command.js onboard <settings.json>',
     '  node dist/project-lifecycle-command.js offboard <project-key> <drain|cancel> <actor>',
   ].join('\n'));
@@ -103,7 +104,8 @@ async function onboard(settingsPath: string, env: NodeJS.ProcessEnv): Promise<nu
       }),
       inspect: (input) => inspectPilot(input, { ...env, ...(githubApiUrl && { GITHUB_API_URL: githubApiUrl }) }),
     });
-    console.log(JSON.stringify({ action: 'onboard', result }));
+    const budget = await reconcileProjectBudget(pool, project.jira.projectKey);
+    console.log(JSON.stringify({ action: 'onboard', result, budget }));
     return result.status === 'ready' ? 0 : 1;
   } finally {
     await pool.end();
@@ -198,6 +200,24 @@ async function offboard(projectKey: string, mode: OffboardingMode, actor: string
 
 async function main(): Promise<number> {
   const [command, ...args] = process.argv.slice(2);
+  if (command === 'budgets') {
+    const [key, choice, revision] = args;
+    if (args.length > 1 && (args.length !== 3 || !revision || (choice !== 'keep' && choice !== 'registered'))) usage();
+    const pool = new Pool({ connectionString: databaseUrl(process.env), max: 1 });
+    try {
+      const keys: string[] = key ? [key] : (await pool.query(
+        'SELECT project_key FROM project_lifecycle ORDER BY project_key',
+      )).rows.map(row => row.project_key);
+      for (const projectKey of keys) {
+        const report = await reconcileProjectBudget(pool, projectKey,
+          choice === 'keep' || choice === 'registered' ? { choice, revision } : undefined);
+        console.log(JSON.stringify(report));
+      }
+      return 0;
+    } finally {
+      await pool.end();
+    }
+  }
   if (command === 'migrate' && args.length === 0) {
     await migrate(process.env);
     return 0;

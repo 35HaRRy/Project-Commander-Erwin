@@ -22,6 +22,7 @@ interface AccountRow {
   account_id: string;
   scope: Scope;
   parent_account_id: string | null;
+  task_default_micros: string | number | null;
   initial_ceiling_micros: string | number;
   ceiling_micros: string | number;
   buffer_percent: number;
@@ -319,7 +320,13 @@ async function ensureHierarchy(client: PoolClient, input: SimulationBudget | und
   const rows = hierarchy(input, jiraKey);
   for (const [index, row] of rows.entries()) {
     // Child inserts take a key-share lock on their parent; lock parents root-to-leaf first so concurrent upgrades cannot deadlock.
-    if (index > 0 && row.parentAccountId) await lockAccount(client, row.parentAccountId);
+    if (index > 0 && row.parentAccountId) {
+      const parent = await lockAccount(client, row.parentAccountId);
+      if (row.scope === 'task' && parent.task_default_micros != null) {
+        const limit = numberValue(parent.task_default_micros);
+        row.ceilingMicros = row.ceilingConfigured ? Math.min(limit, row.ceilingMicros) : limit;
+      }
+    }
     await client.query(
       `INSERT INTO budget_accounts
          (account_id, scope, parent_account_id, initial_ceiling_micros, ceiling_micros, buffer_percent, step_ceiling_micros)
@@ -336,7 +343,7 @@ const accountSelectColumns = `account_id, scope, parent_account_id, initial_ceil
 
 async function lockAccount(client: PoolClient, accountIdValue: string): Promise<AccountRow> {
   const { rows } = await client.query<AccountRow>(
-    `SELECT ${accountSelectColumns}
+    `SELECT ${accountSelectColumns}, task_default_micros
      FROM budget_accounts WHERE account_id = $1 FOR UPDATE`,
     [accountIdValue],
   );

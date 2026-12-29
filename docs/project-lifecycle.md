@@ -29,14 +29,44 @@ Save the project settings outside version control:
 
 ## Migrate
 
-Apply the lifecycle table migration once with a database identity allowed to create tables and grants:
+Run the full schema migrations as the database owner (Compose runs the `migrate` service).
+Outside Compose, use `MIGRATION_DATABASE_URL` with `node dist/migrate.js`. The older
+`project-lifecycle-command.js migrate` only installs the lifecycle table, not the budget schema.
+
+### Review existing budgets
+
+Migration 045 adds storage for the per-Task default without changing any limit. Before
+resuming intake, set `PROJECT_LIFECYCLE_DATABASE_URL` to the control writer connection
+and run the report. No GitHub or Jira credentials are needed.
 
 ```sh
-PROJECT_LIFECYCLE_DATABASE_URL=postgresql://erwin:...@host:5432/erwin \
-  node dist/project-lifecycle-command.js migrate
+node dist/project-lifecycle-command.js budgets
+node dist/project-lifecycle-command.js budgets SECOND
 ```
 
-Docker Compose applies `db/013-project-lifecycle.sql` through its `migrate` service. Installations outside Compose use the `migrate` command or their normal migration process.
+Each JSON line compares the registered monthly and per-Task limits with the current
+account, lists differing Task base ceilings and includes a revision. All amounts are
+integer micro-USD. A null current account means the Project has no account yet.
+Legacy accounts have no stored Task default; the report shows the fallback for new Tasks.
+For each `review-required` Project, choose **one** action using that Project's revision:
+
+```sh
+# Preserve live limits, including manual adjustments (existing accounts only).
+node dist/project-lifecycle-command.js budgets SECOND keep "$revision"
+# Or create/update the Project, replace listed Task base ceilings and set the future default.
+node dist/project-lifecycle-command.js budgets SECOND registered "$revision"
+```
+
+A stale decision cannot overwrite intervening edits. Rerun the report after a conflict
+or to check for `kept` or `synchronized`. Decisions are recorded in budget events.
+Reductions may leave commitments above the new limit: active reservations still settle;
+future steps use the new ceilings plus any separately approved Task increases.
+Spend, initial ceilings, buffers, step limits and global limits are not reset.
+
+New registrations provision accounts under the Jira workflow's global account.
+Re-onboarding updates limits only when live values still match the previous managed
+settings. Otherwise the onboard output includes the budget report for operator review.
+Use positive USD amounts with at most six decimal places.
 
 ## Onboard
 

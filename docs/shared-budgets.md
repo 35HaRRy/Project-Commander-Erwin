@@ -2,6 +2,8 @@
 
 PC Erwin enforces hierarchical API-equivalent budgets (`global -> project -> task -> step`) across concurrent reservations from multiple projects (ADR-0009, brief §6.2).
 
+See [Review existing budgets](project-lifecycle.md#review-existing-budgets) before applying registered limits to existing accounts.
+
 ## Unit and Billing Modes
 
 - All usage is charged in integer micro-USD at API list price (`tokens * list price`), regardless of whether the work ran via `subscription` or `api` access.

@@ -220,3 +220,140 @@ test('misnamed files and explicit transaction control are rejected before anythi
     assert.equal((await query(url, "SELECT to_regclass('public.schema_migrations') AS present"))[0].present, null);
   }
 });
+
+test('registered Project ceilings govern Task creation and survive reconciliation races', async (t) => {
+  const url = await startPostgres(t);
+  assertSucceeded(migrate(url));
+  const pool = new pg.Pool({ connectionString: url, options: '-c role=control_writer' });
+  t.after(() => pool.end());
+  const { pgProjectLifecycleStore } = await import('../dist/project-store.js');
+  const { pgSharedBudgetStore } = await import('../dist/shared-budget-store.js');
+  const projects = pgProjectLifecycleStore(pool);
+  const budgets = pgSharedBudgetStore(pool);
+  const settings = {
+    repository: 'example/budget',
+    jira: { baseUrl: 'https://example.atlassian.net', projectKey: 'LIMIT' },
+    confidential: true, permittedProviders: ['anthropic'],
+    budget: { monthlyUsd: 31.25, perTaskUsd: 2 },
+    deploy: { enabled: false, target: null },
+    operations: { workspaceRoot: '/tmp/limit', credentialNamespace: 'limit' },
+  };
+  const globalAccountId = 'global:simulation';
+  const projectAccountId = 'project:LIMIT';
+  const reserve = (n, estimatedCostMicros) => budgets.reserveStep({
+    jiraKey: 'LIMIT-' + n, run: 1, stepNumber: 1, step: 'intake',
+    globalAccountId, projectAccountId, estimatedCostMicros,
+  });
+  const accounts = () => query(url, 'SELECT * FROM budget_accounts ORDER BY account_id');
+  await budgets.configureAccount({ accountId: globalAccountId, scope: 'global', ceilingMicros: 140_000_000 });
+  await projects.beginOnboarding(settings);
+  assert.equal((await accounts())[1]?.ceiling_micros, '31250000');
+  assert.equal((await reserve(1, 2_000_001)).status, 'approval-required');
+
+  const spent = await reserve(2, 500_000);
+  await budgets.settleReservation({ reservationId: spent.reservation.reservationId, actualCostMicros: 400_000 });
+  const active = await reserve(3, 1_500_000);
+  await projects.beginOnboarding({ ...settings, budget: { monthlyUsd: 20, perTaskUsd: 1 } });
+  assert.equal((await accounts())[1].ceiling_micros, '20000000');
+  assert.equal((await accounts())[4].ceiling_micros, '1000000');
+
+  // Recreate an unreviewed installation with a manual monthly limit and Task override.
+  await query(url, "UPDATE budget_accounts SET task_default_micros = NULL, ceiling_micros = 8000000 WHERE scope = 'project'");
+  await query(url, "UPDATE budget_accounts SET ceiling_micros = 700000 WHERE account_id = 'task:LIMIT-2'");
+  const before = await accounts();
+  assertSucceeded(migrate(url));
+  await projects.beginOnboarding({ ...settings, budget: { monthlyUsd: 20, perTaskUsd: 1 } });
+  const { reconcileProjectBudget } = await import('../dist/project-store.js');
+  const review = (decision) => reconcileProjectBudget(pool, 'LIMIT', decision);
+  const report = await review();
+  assert.equal(report.current.monthlyMicros, 8_000_000);
+  assert.equal(report.current.perTaskMicros, 10_000_000);
+  assert.deepEqual(report.differingTasks, [{ accountId: 'task:LIMIT-2', ceilingMicros: 700_000 }]);
+  const keep = { choice: 'keep', revision: report.revision };
+  await review(keep);
+  await review(keep);
+  assert.deepEqual(await accounts(), before);
+  const kept = await review();
+  assert.equal(kept.status, 'kept');
+  assert.notEqual(kept.revision, report.revision);
+
+  const manual = await pool.connect();
+  try {
+    await manual.query('BEGIN');
+    await manual.query("UPDATE budget_accounts SET ceiling_micros = 9000000 WHERE scope = 'project'");
+    const pending = review({ choice: 'registered', revision: kept.revision });
+    await manual.query('COMMIT');
+    await assert.rejects(pending, /stale/i);
+  } finally {
+    manual.release();
+  }
+  const decision = { choice: 'registered', revision: (await review()).revision };
+  await Promise.all([review(decision), review(decision)]);
+  const after = await accounts();
+  assert.deepEqual(after[0], before[0]);
+  for (const [i, row] of after.entries()) {
+    if (!i) continue;
+    assert.deepEqual(row, {
+      ...before[i],
+      ceiling_micros: i === 1 ? '20000000' : '1000000',
+      task_default_micros: i === 1 ? '1000000' : null,
+    });
+  }
+  assert.equal((await reserve(4, 1_000_001)).status, 'approval-required');
+  await budgets.settleReservation({ reservationId: active.reservation.reservationId, actualCostMicros: 1_200_000 });
+  assert.equal((await accounts())[1].spent_micros, '1600000');
+  assert.equal((await accounts())[1].reserved_micros, '0');
+
+  const [, concurrent] = await Promise.all([
+    projects.beginOnboarding({ ...settings, budget: { monthlyUsd: 25, perTaskUsd: 0.5 } }),
+    reserve(5, 200_000),
+  ]);
+  assert.equal(concurrent.status, 'reserved');
+  const latest = await accounts();
+  assert.equal(latest.find(row => row.account_id === 'task:LIMIT-5').ceiling_micros, '500000');
+  assert.equal(latest[1].reserved_micros, '200000');
+  assert.equal((await reserve(6, 500_001)).status, 'approval-required');
+});
+
+test('budget CLI reviews legacy Projects individually before installing registered limits', async (t) => {
+  const url = await startPostgres(t);
+  const directory = await migrationCopy(t);
+  await rm(join(directory, '045-project-budget-limits.sql'));
+  assertSucceeded(migrate(url, directory));
+  for (const key of ['ONE', 'TWO']) {
+    const settings = {
+      repository: 'example/' + key,
+      jira: { baseUrl: 'https://example.atlassian.net', projectKey: key },
+      confidential: true, permittedProviders: ['anthropic'],
+      budget: { monthlyUsd: 40, perTaskUsd: 3 },
+      deploy: { enabled: false, target: null },
+      operations: { workspaceRoot: '/tmp/' + key, credentialNamespace: key.toLowerCase() },
+    };
+    await query(url, `INSERT INTO project_lifecycle
+      (project_key, repository, lifecycle_status, intake_enabled, settings, workspace_root, credential_namespace)
+      VALUES ($1, $2, 'ready', true, $3, $4, $5)`,
+    [key, settings.repository, settings, settings.operations.workspaceRoot, settings.operations.credentialNamespace]);
+  }
+  await query(url, `INSERT INTO budget_accounts
+    (account_id, scope, parent_account_id, initial_ceiling_micros, ceiling_micros)
+    VALUES ('global:simulation', 'global', NULL, 90000000, 90000000),
+           ('project:ONE', 'project', 'global:simulation', 80000000, 5000000)`);
+  assertSucceeded(migrate(url));
+  assertSucceeded(migrate(url));
+  function cli(...args) {
+    return spawnSync(process.execPath, ['dist/project-lifecycle-command.js', 'budgets', ...args], {
+      encoding: 'utf8', timeout: 20_000,
+      env: { ...process.env, PROJECT_LIFECYCLE_DATABASE_URL: url, PGOPTIONS: '-c role=control_writer' },
+    });
+  }
+  const report = cli();
+  assert.equal(report.status, 0, report.stderr);
+  const [one, two] = report.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(one.current.monthlyMicros, 5_000_000);
+  assert.equal(two.current, null);
+  assert.equal(cli('ONE', 'registered').status, 2);
+  assert.equal(cli('ONE', 'registered', two.revision).status, 2);
+  assert.equal(cli('TWO', 'registered', two.revision).status, 0);
+  assert.equal(JSON.parse(cli('TWO').stdout).status, 'synchronized');
+  assert.equal(JSON.parse(cli('ONE').stdout).current.monthlyMicros, 5_000_000);
+});

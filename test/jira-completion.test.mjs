@@ -376,7 +376,8 @@ test('the pre-merge recheck reports only substantive live description changes', 
     { runField: RUN_FIELD, stepField: STEP_FIELD, temporalUi: 'http://x', authorization: 'x' }, {}, async () => null,
     async () => (live ? Response.json(live) : new Response(null, { status: 404 })), async () => pilot,
   );
-  assert.equal((await recheckTaskDescription(run, 'Add check')).status, 'unchanged');
+  live.fields.labels = ['deploy'];
+  assert.deepEqual(await recheckTaskDescription(run, 'Add check'), { status: 'unchanged', labels: ['deploy'] });
   live.fields.description = 'Add two checks';
   const changed = await recheckTaskDescription(run, 'Add check');
   assert.equal(changed.status, 'changed');

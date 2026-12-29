@@ -706,6 +706,8 @@ interface PlanningState {
   approvedPlanSha256?: string;
   lastPlanApproval?: DecisionOutcome;
   descriptionRecheck?: boolean;
+  /** Labels read from Jira just before merge; a `deploy` label added after intake still applies. */
+  liveLabels?: string[];
   previousPlanSha256?: string;
   forceReplan?: boolean;
   forceReimplement?: boolean;
@@ -745,7 +747,7 @@ async function assertDescriptionCurrent(
   identity: RunIdentity,
   description: string | undefined,
   recoveryController: RecoveryController | undefined,
-): Promise<void> {
+): Promise<string[] | undefined> {
   const live = await recheckTaskDescription(identity, description);
   const pending = recoveryController?.consumePendingReplan() ?? null;
   if (live.status === 'changed') {
@@ -765,7 +767,13 @@ async function assertDescriptionCurrent(
         'The Task description could not be confirmed in Jira before merge', 'TaskDescriptionRecheckUnavailable',
       );
     }
+    return undefined;
   }
+  return live.labels;
+}
+
+function withLiveLabels(task: SimulatedTaskInput | undefined, planning: PlanningState): SimulatedTaskInput | undefined {
+  return task && planning.liveLabels ? { ...task, labels: planning.liveLabels } : task;
 }
 
 function requireReplan(planning: PlanningState): void {
@@ -1233,7 +1241,9 @@ async function runBudgetedStep(
 
     if (prApprovalEnabled && step === 'merge-and-deploy' && planning.implementation?.pullRequest) {
       const assertCurrent = async () => {
-        if (planning.descriptionRecheck) await assertDescriptionCurrent(identity, input.task?.description, recoveryController);
+        if (planning.descriptionRecheck) {
+          planning.liveLabels = await assertDescriptionCurrent(identity, input.task?.description, recoveryController);
+        }
       };
       await assertCurrent();
       const readiness = await resolvePrApprovalMergeReadiness({
@@ -1344,7 +1354,7 @@ async function runBudgetedStep(
             let activeTarget = 'configured deployment target';
             let activeEvidenceUrl = `${decisionEvidenceBase(evidenceBaseUrl)}/runs/${encodeURIComponent(identity.jiraKey)}/${identity.run}/deployment`;
             try {
-              const deployed = await deployConfirmedMerge(identity, index, input.task, mergeResult.mergeCommitSha ?? null);
+              const deployed = await deployConfirmedMerge(identity, index, withLiveLabels(input.task, planning), mergeResult.mergeCommitSha ?? null);
               if ('record' in deployed && deployed.record.target) activeTarget = deployed.record.target;
               if (deployed.status === 'rollback-proposed' && deployed.record.rollbackProposal) {
                 const proposal = deployed.record.rollbackProposal;
@@ -1450,7 +1460,7 @@ async function runBudgetedStep(
     if (postMergeCloseEnabled && step === 'post-merge' && planning.implementation?.pullRequest) {
       const projectedPostCloseSpendMicros = costForStep(input.budget, 'post-merge', 'actual', scenario, 'succeeded')
         + costForStep(input.budget, 'close', 'actual', scenario, 'succeeded');
-      const postMerge = await completePostMerge(identity, index, input.task, { projectedPostCloseSpendMicros });
+      const postMerge = await completePostMerge(identity, index, withLiveLabels(input.task, planning), { projectedPostCloseSpendMicros });
       if (postMerge.status === 'summarized') {
         if (retroMemoryProposalsEnabled) {
           try {

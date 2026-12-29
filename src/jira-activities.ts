@@ -41,8 +41,9 @@ interface CommentPage {
 const commentProperty = 'pc-erwin-run';
 
 export type DescriptionRecheckResult =
-  | { status: 'unchanged' | 'unavailable' }
-  | { status: 'changed'; description: string; descriptionSha256: string };
+  | { status: 'unavailable' }
+  | { status: 'unchanged'; labels: string[] }
+  | { status: 'changed'; labels: string[]; description: string; descriptionSha256: string };
 
 function readyPilot(value: unknown): JiraPilot | null {
   const record = value as { readiness?: { canAcceptWork?: boolean } } | null;
@@ -194,9 +195,12 @@ export function createJiraActivities(
         const issue = await readIssue(issueApi(pilot, run.jiraKey));
         if (issue?.key !== run.jiraKey || issue.fields?.[config.runField] !== run.run) return { status: 'unavailable' };
         const live = descriptionToText(issue.fields.description);
+        const labels = Array.isArray(issue.fields.labels)
+          ? issue.fields.labels.filter((label): label is string => typeof label === 'string')
+          : [];
         return sameDescriptionMeaning(live, description ?? '')
-          ? { status: 'unchanged' }
-          : { status: 'changed', description: live, descriptionSha256: descriptionSha256(live) };
+          ? { status: 'unchanged', labels }
+          : { status: 'changed', labels, description: live, descriptionSha256: descriptionSha256(live) };
       } catch (error) {
         return jiraFailure(error);
       }

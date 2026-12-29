@@ -12,6 +12,7 @@ import {
   type ServicePrincipal,
 } from './auth';
 import { pgAuthStore } from './auth-store';
+import { assertProductionRuntimeConfig } from './deployment-security';
 import { maintenanceDatabaseConfig, maintenanceTaskQueue } from './maintenance';
 
 type JobRow = {
@@ -46,6 +47,7 @@ function job(row: JobRow) {
 }
 
 async function main(): Promise<void> {
+  assertProductionRuntimeConfig('maintenance-api', process.env);
   const pool = new Pool(maintenanceDatabaseConfig(process.env, 'MAINTENANCE_WRITER', 'maintenance_writer'));
   pool.on('error', (error: Error) => console.error('Idle maintenance API PostgreSQL connection lost', error));
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });

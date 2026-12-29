@@ -1,10 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from 'pg';
+import { resolveClientConfig } from './db-pool';
 import { loadMigrations, runMigrations } from './schema-migrations';
 
 async function connect(connectionString: string): Promise<Client> {
   for (let attempt = 0; ; attempt++) {
-    const client = new Client({ connectionString });
+    const client = new Client(resolveClientConfig('migration', { connectionString }));
     try {
       await client.connect();
       return client;

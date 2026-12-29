@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyPluginAsync } from 'fastify';
 import type { Pool } from 'pg';
+import { mapWithConcurrency } from './db-pool';
 import { projectKeyFromJiraKey } from './auth';
 import { allowedProjectsForRequest } from './auth-middleware';
 import { steps, workflowIdFor } from './contracts';
@@ -71,7 +72,7 @@ export const registerTaskPrReportApi: FastifyPluginAsync<TaskPrReportApiOptions>
     if (keys.length === 0) {
       return reply.code(404).send({ message: 'No event history found for this Task' });
     }
-    const evidences = await Promise.all(keys.map((key) => store.readRunEvidence(key)));
+    const evidences = await mapWithConcurrency(keys, 3, (key) => store.readRunEvidence(key));
     const reports = evidences.filter((e): e is NonNullable<typeof e> => e !== null).map(buildRunReport);
     if (reports.length === 0) {
       return reply.code(404).send({ message: 'No event history found for this Task' });
@@ -100,7 +101,7 @@ export const registerTaskPrReportApi: FastifyPluginAsync<TaskPrReportApiOptions>
     const keys = allowed && allowed !== 'all'
       ? rawKeys.filter((key) => allowed.has(projectKeyFromJiraKey(key.jiraKey)))
       : rawKeys;
-    const evidences = await Promise.all(keys.map((key) => store.readRunEvidence(key)));
+    const evidences = await mapWithConcurrency(keys, 3, (key) => store.readRunEvidence(key));
     const reports = evidences.filter((e): e is NonNullable<typeof e> => e !== null).map(buildRunReport);
     return buildCrossProjectReport(reports, {
       project: request.query.project ?? null,

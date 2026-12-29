@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { Client, Connection, ScheduleClient } from '@temporalio/client';
 import Fastify from 'fastify';
-import { Pool } from 'pg';
+import { createBoundedPool } from './db-pool';
+import { createHealthChecks, registerHealthRoutes } from './health';
 import {
   constantTimeEqual,
   extractBearerToken,
@@ -46,8 +47,11 @@ function job(row: JobRow) {
 }
 
 async function main(): Promise<void> {
-  const pool = new Pool(maintenanceDatabaseConfig(process.env, 'MAINTENANCE_WRITER', 'maintenance_writer'));
-  pool.on('error', (error: Error) => console.error('Idle maintenance API PostgreSQL connection lost', error));
+  const pool = createBoundedPool(
+    'maintenance-api',
+    maintenanceDatabaseConfig(process.env, 'MAINTENANCE_WRITER', 'maintenance_writer'),
+    (error: Error) => console.error('Idle maintenance API PostgreSQL connection lost', error),
+  );
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
   const schedules = new ScheduleClient({ connection });
@@ -96,14 +100,17 @@ async function main(): Promise<void> {
     }
   });
 
-  app.get('/maintenance/health', async () => {
-    await Promise.all([
-      pool.query('SELECT 1 FROM maintenance_backup_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM maintenance_restore_rehearsals LIMIT 0'),
-      pool.query('SELECT 1 FROM maintenance_cleanup_runs LIMIT 0'),
-      connection.workflowService.getSystemInfo({}),
-    ]);
-    return { status: 'ok' };
+  registerHealthRoutes(app, {
+    prefix: '/maintenance',
+    checks: createHealthChecks({
+      pool,
+      checkTemporal: () => connection.workflowService.getSystemInfo({}),
+      requiredTables: [
+        'maintenance_backup_runs',
+        'maintenance_restore_rehearsals',
+        'maintenance_cleanup_runs',
+      ],
+    }),
   });
 
   app.get('/maintenance/schedules', async () => {

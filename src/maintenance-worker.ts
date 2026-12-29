@@ -4,7 +4,8 @@ import {
   Client, Connection, ScheduleAlreadyRunning, ScheduleClient, ScheduleOverlapPolicy, type ScheduleOptions,
 } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
-import { Pool } from 'pg';
+import type { Pool } from 'pg';
+import { createBoundedPool } from './db-pool';
 import {
   createMaintenanceActivities, maintenanceDatabaseConfig, maintenanceRolePassword, maintenanceTaskQueue,
   type MemoryRepositorySource,
@@ -47,7 +48,12 @@ async function applyMigration(env: NodeJS.ProcessEnv): Promise<void> {
   if (!databaseUrl) return;
   const migrationPath = env.MAINTENANCE_MIGRATION_PATH ?? 'db/010-maintenance-backup-retention.sql';
   const sql = await readFile(migrationPath, 'utf8');
-  const pool = new Pool({ connectionString: databaseUrl, max: 1 });
+  const pool = createBoundedPool(
+    'migration',
+    { connectionString: databaseUrl },
+    (error: Error) => console.error('Idle maintenance migration connection lost', error),
+    env,
+  );
   try {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -178,10 +184,16 @@ async function ensureSchedules(client: ScheduleClient): Promise<void> {
 async function main(): Promise<void> {
   await applyMigration(process.env);
   const temporalAddress = process.env.TEMPORAL_ADDRESS;
-  const writerPool = new Pool(maintenanceDatabaseConfig(process.env, 'MAINTENANCE_WRITER', 'maintenance_writer'));
-  const readerPool = new Pool(maintenanceDatabaseConfig(process.env, 'MAINTENANCE_READER', 'maintenance_reader'));
-  writerPool.on('error', (error: Error) => console.error('Idle maintenance writer connection lost', error));
-  readerPool.on('error', (error: Error) => console.error('Idle maintenance reader connection lost', error));
+  const writerPool = createBoundedPool(
+    'maintenance-writer',
+    maintenanceDatabaseConfig(process.env, 'MAINTENANCE_WRITER', 'maintenance_writer'),
+    (error: Error) => console.error('Idle maintenance writer connection lost', error),
+  );
+  const readerPool = createBoundedPool(
+    'maintenance-export',
+    maintenanceDatabaseConfig(process.env, 'MAINTENANCE_READER', 'maintenance_reader'),
+    (error: Error) => console.error('Idle maintenance reader connection lost', error),
+  );
   const nativeConnection = await NativeConnection.connect({ address: temporalAddress });
   const connection = await Connection.connect({ address: temporalAddress });
   const temporal = new Client({ connection });

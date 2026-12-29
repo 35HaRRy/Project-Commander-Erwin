@@ -4,6 +4,7 @@ import path from 'node:path';
 import { activityInfo } from '@temporalio/activity';
 import type { Client } from '@temporalio/client';
 import type { Pool, PoolClient } from 'pg';
+import { resolveExportLimits } from './db-pool';
 
 export const maintenancePolicyVersion = '2026-12-15';
 export const maintenanceTaskQueue = 'maintenance';
@@ -249,10 +250,13 @@ async function exportTable(client: PoolClient, table: string, directory: string)
 }
 
 async function exportPostgres(pool: Pool, directory: string): Promise<Record<string, TableBackupMetadata>> {
+  const limits = resolveExportLimits();
   const client = await pool.connect();
   try {
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     try {
+      await client.query(`SET LOCAL statement_timeout = ${limits.statementTimeoutMs}`);
+      await client.query(`SET LOCAL idle_in_transaction_session_timeout = ${limits.idleInTransactionSessionTimeoutMs}`);
       const tables = await client.query<{ table_name: string }>(
         `SELECT table_name FROM information_schema.tables
          WHERE table_schema = 'public' AND table_type = 'BASE TABLE'

@@ -59,6 +59,7 @@ export interface DashboardQueueResponse {
 
 interface DashboardApiOptions {
   pool: Pool;
+  reportPool?: Pool;
   submitDecision: (reply: DecisionReply) => Promise<DecisionResult>;
   supervisor?: string;
   decisionToken?: string;
@@ -590,7 +591,8 @@ function verificationIsWaiting(verification: {
 
 export async function registerDashboardApi(app: FastifyInstance, options: DashboardApiOptions): Promise<void> {
   const now = options.now ?? (() => new Date());
-  const reportStore = options.reportStore ?? pgTaskPrReportStore(options.pool);
+  const reportPool = options.reportPool ?? options.pool;
+  const reportStore = options.reportStore ?? pgTaskPrReportStore(reportPool);
   const stuckWorkStore = options.stuckWorkStore ?? pgStuckWorkStore(options.pool);
   const runParamsSchema = {
     type: 'object',
@@ -654,7 +656,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
     },
   }, async (request) => {
     return readDashboardReports({
-      pool: options.pool,
+      pool: reportPool,
       reportStore,
       now: now(),
       project: request.query.project,

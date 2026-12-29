@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { NativeConnection, Worker } from '@temporalio/worker';
-import { Pool } from 'pg';
+import type { Pool } from 'pg';
+import { createBoundedPool } from './db-pool';
 import { createActivities, type ImplementationActivityConfig, type PlannerActivityConfig } from './activities';
 import { taskQueue } from './contracts';
 import { decisionStore } from './decision-store';
@@ -237,10 +238,16 @@ function projectRepositoriesFromEnv(env: NodeJS.ProcessEnv): Record<string, Proj
 
 async function main() {
   const connection = await NativeConnection.connect({ address: process.env.TEMPORAL_ADDRESS });
-  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-  pool.on('error', (error: Error) => console.error('Idle PostgreSQL connection lost', error));
-  const postMergeFencePool = new Pool({ connectionString: process.env.DATABASE_URL, max: 2 });
-  postMergeFencePool.on('error', (error: Error) => console.error('Idle PostgreSQL post-merge fence connection lost', error));
+  const pool = createBoundedPool(
+    'worker',
+    { connectionString: process.env.DATABASE_URL },
+    (error: Error) => console.error('Idle PostgreSQL connection lost', error),
+  );
+  const postMergeFencePool = createBoundedPool(
+    'worker-fence',
+    { connectionString: process.env.DATABASE_URL, max: 2 },
+    (error: Error) => console.error('Idle PostgreSQL post-merge fence connection lost', error),
+  );
   try {
     const { recordHumanDecision } = decisionStore(pool);
     const readLegacyPilot = legacyPilotReader(process.env);

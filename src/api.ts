@@ -5,6 +5,7 @@ import {
 } from '@temporalio/client';
 import Fastify from 'fastify';
 import { createApiPool } from './api-pool';
+import { createHealthChecks, registerHealthRoutes } from './health';
 import { hasProjectPermission, parseEnvServiceTokenEntries, type UserPrincipal } from './auth';
 import { registerAuthApi } from './auth-api';
 import { registerAuthGuard } from './auth-middleware';
@@ -225,7 +226,12 @@ async function main() {
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
   const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
-  const pool = createApiPool(process.env.DATABASE_URL, (err) => app.log.error({ err }, 'Idle PostgreSQL connection lost'));
+  const pool = createApiPool(process.env.DATABASE_URL, (err) => app.log.error({ err }, 'Idle PostgreSQL connection lost'), 'api');
+  const reportPool = createApiPool(
+    process.env.DATABASE_URL,
+    (err) => app.log.error({ err }, 'Idle PostgreSQL report connection lost'),
+    'api-report',
+  );
 
   const authStore = pgAuthStore(pool);
   await bootstrapPreauthorizedUsers(authStore, process.env.ERWIN_PREAUTHORIZED_USERS);
@@ -305,8 +311,8 @@ async function main() {
       .finally(() => { stuckWorkPollRunning = false; });
   }, stuckWorkConfig.checkIntervalMs);
   app.addHook('onClose', async () => clearInterval(stuckWorkTimer));
-  await app.register(registerTaskPrReportApi, { pool });
-  await app.register(registerRoleScorecardApi, { pool });
+  await app.register(registerTaskPrReportApi, { pool: reportPool });
+  await app.register(registerRoleScorecardApi, { pool, evidencePool: reportPool });
   await app.register(registerJiraReconciliationRoutes, {
     store: pgJiraReconciliationStore(pool),
     temporal,
@@ -426,6 +432,7 @@ async function main() {
   };
   await registerDashboardApi(app, {
     pool,
+    reportPool,
     submitDecision: (reply) => submitLeadDecision({ ...reply, verifiedByServer: true }),
     ...(SLACK_SUPERVISOR_ID ? { supervisor: SLACK_SUPERVISOR_ID } : {}),
   });
@@ -469,64 +476,67 @@ async function main() {
     });
   }
 
-  app.get('/health', async () => {
-    await Promise.all([
-      pool.query('SELECT 1 FROM lead_events LIMIT 0'),
-      pool.query('SELECT 1 FROM auth_users LIMIT 0'),
-      pool.query('SELECT 1 FROM auth_sessions LIMIT 0'),
-      pool.query('SELECT 1 FROM auth_service_tokens LIMIT 0'),
-      pool.query('SELECT 1 FROM run_pinned_versions LIMIT 0'),
-      pool.query('SELECT 1 FROM triage_decisions LIMIT 0'),
-      pool.query('SELECT 1 FROM task_plans LIMIT 0'),
-      pool.query('SELECT 1 FROM budget_accounts LIMIT 0'),
-      pool.query('SELECT 1 FROM budget_monthly_resets LIMIT 0'),
-      pool.query('SELECT 1 FROM budget_period_usage_snapshots LIMIT 0'),
-      pool.query('SELECT 1 FROM provider_capacity_policies LIMIT 0'),
-      pool.query('SELECT 1 FROM provider_capacity_steps LIMIT 0'),
-      pool.query('SELECT 1 FROM provider_capacity_notifications LIMIT 0'),
-      pool.query('SELECT 1 FROM provider_pace_resets LIMIT 0'),
-      pool.query('SELECT 1 FROM run_cancellations LIMIT 0'),
-      pool.query('SELECT 1 FROM run_artifacts LIMIT 0'),
-      pool.query('SELECT 1 FROM lead_dispatches LIMIT 0'),
-      pool.query('SELECT 1 FROM control_actions LIMIT 0'),
-      pool.query('SELECT 1 FROM pr_approval_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM merge_queue_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM serialized_merge_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM post_merge_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM deployment_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM retro_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_proposal_events LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_consolidation_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_entries LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_entry_revisions LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_consolidation_pr_batches LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_consolidation_conflicts LIMIT 0'),
-      pool.query('SELECT 1 FROM run_memory_context_pins LIMIT 0'),
-      pool.query('SELECT 1 FROM incident_triage_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM skill_invocation_events LIMIT 0'),
-      pool.query('SELECT 1 FROM human_decision_requests LIMIT 0'),
-      pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
-      pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),
-      pool.query('SELECT 1 FROM independent_review_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM verification_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM acceptance_test_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM subagent_execution_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM agent_task_proposals LIMIT 0'),
-      pool.query('SELECT 1 FROM subagent_child_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM task_scheduler_tasks LIMIT 0'),
-      pool.query('SELECT 1 FROM task_scheduler_config LIMIT 0'),
-      pool.query('SELECT 1 FROM task_scheduler_jira_blockers LIMIT 0'),
-      pool.query('SELECT 1 FROM task_scheduler_events LIMIT 0'),
-      pool.query('SELECT 1 FROM agent_assignment_versions LIMIT 0'),
-      pool.query('SELECT 1 FROM agent_assignment_decision_options LIMIT 0'),
-      pool.query('SELECT 1 FROM run_agent_assignment_pins LIMIT 0'),
-      pool.query('SELECT 1 FROM stuck_work_incidents LIMIT 0'),
-      connection.workflowService.getSystemInfo({}),
-      ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
-      ...(SLACK_SIGNING_SECRET ? [pool.query('SELECT 1 FROM human_decisions LIMIT 0')] : []),
-    ]);
-    return { status: 'ok' };
+  const requiredHealthTables = [
+    'lead_events',
+    'auth_users',
+    'auth_sessions',
+    'auth_service_tokens',
+    'run_pinned_versions',
+    'triage_decisions',
+    'task_plans',
+    'budget_accounts',
+    'budget_monthly_resets',
+    'budget_period_usage_snapshots',
+    'provider_capacity_policies',
+    'provider_capacity_steps',
+    'provider_capacity_notifications',
+    'provider_pace_resets',
+    'run_cancellations',
+    'run_artifacts',
+    'lead_dispatches',
+    'control_actions',
+    'pr_approval_runs',
+    'merge_queue_runs',
+    'serialized_merge_runs',
+    'post_merge_runs',
+    'deployment_runs',
+    'retro_runs',
+    'memory_proposal_events',
+    'memory_consolidation_runs',
+    'memory_entries',
+    'memory_entry_revisions',
+    'memory_consolidation_pr_batches',
+    'memory_consolidation_conflicts',
+    'run_memory_context_pins',
+    'incident_triage_runs',
+    'skill_invocation_events',
+    'human_decision_requests',
+    'step_budget_reservations',
+    'implementation_runs',
+    'subscription_accounts',
+    'independent_review_runs',
+    'verification_runs',
+    'acceptance_test_runs',
+    'subagent_execution_runs',
+    'agent_task_proposals',
+    'subagent_child_runs',
+    'task_scheduler_tasks',
+    'task_scheduler_config',
+    'task_scheduler_jira_blockers',
+    'task_scheduler_events',
+    'agent_assignment_versions',
+    'agent_assignment_decision_options',
+    'run_agent_assignment_pins',
+    'stuck_work_incidents',
+    ...(JIRA_WEBHOOK_SECRET ? ['jira_runs'] : []),
+    ...(SLACK_SIGNING_SECRET ? ['human_decisions'] : []),
+  ];
+  registerHealthRoutes(app, {
+    checks: createHealthChecks({
+      pool,
+      checkTemporal: () => connection.workflowService.getSystemInfo({}),
+      requiredTables: requiredHealthTables,
+    }),
   });
 
   const runParamsSchema = {
@@ -941,7 +951,7 @@ async function main() {
     return record;
   });
 
-  app.addHook('onClose', async () => { await Promise.all([pool.end(), connection.close()]); });
+  app.addHook('onClose', async () => { await Promise.all([pool.end(), reportPool.end(), connection.close()]); });
   await app.listen({ host: '0.0.0.0', port: 3000 });
   process.once('SIGTERM', () => { void app.close(); });
 }

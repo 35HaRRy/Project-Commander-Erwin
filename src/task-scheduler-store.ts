@@ -276,6 +276,11 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
       const limits = resolveSchedulerLimits([...config.values()]);
       const result = checkPostPlanConflicts(key, update.plannedFiles, [...tasks.values()], limits);
       if (!result.acquired) {
+        if (task.plannedFiles.length > 0 || task.modules.length > 0) {
+          task.plannedFiles = [];
+          task.modules = [];
+          task.planRevision = null;
+        }
         append(task, 'plan-conflict-waiting', {
           planRevision: update.planRevision.trim(),
           conflictingTasks: result.conflictingTasks,
@@ -740,6 +745,14 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
         const limits = resolveSchedulerLimits(configRows.map(rowToConfig));
         const result = checkPostPlanConflicts(key, update.plannedFiles, allTasks, limits);
         if (!result.acquired) {
+          if (current.plannedFiles.length > 0 || current.modules.length > 0) {
+            await client.query(
+              `UPDATE task_scheduler_tasks
+               SET planned_files = '[]'::jsonb, modules = '[]'::jsonb, plan_revision = NULL
+               WHERE jira_key = $1 AND run = $2`,
+              [key.jiraKey, key.run],
+            );
+          }
           await insertSchedulerEvent(client, key, 'plan-conflict-waiting', {
             planRevision: rev,
             conflictingTasks: result.conflictingTasks,

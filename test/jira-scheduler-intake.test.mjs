@@ -674,3 +674,57 @@ test('scheduler retries dispatch instead of binding a new lease to a still-closi
   assert.equal(second.started[0].executionId, 'exec-fresh-2');
   assert.equal(startedRuns.length, 1);
 });
+
+test('claimPlanFiles releases stale pre-plan reservation on conflict to prevent A-B/B-A planning deadlocks', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+
+  const store = inMemoryTaskSchedulerStore({ clock: () => new Date('2026-12-20T10:00:00.000Z') });
+  await store.configureLimit({ scope: 'global', limit: 2, actor: 'ops' });
+  await store.configureLimit({ scope: 'project', limit: 2, actor: 'ops' });
+
+  await store.enqueue({
+    jiraKey: 'ALPHA-1',
+    run: 1,
+    projectKey: 'ALPHA',
+    priority: 'high',
+    readyAt: '2026-12-20T09:40:00.000Z',
+    plannedFiles: ['src/alpha/a.ts'],
+    payload: { dispatch: { type: 'jira', input: { jiraKey: 'ALPHA-1', run: 1 } } },
+  });
+  await store.enqueue({
+    jiraKey: 'BETA-1',
+    run: 1,
+    projectKey: 'BETA',
+    priority: 'high',
+    readyAt: '2026-12-20T09:45:00.000Z',
+    plannedFiles: ['src/beta/b.ts'],
+    payload: { dispatch: { type: 'jira', input: { jiraKey: 'BETA-1', run: 1 } } },
+  });
+
+  const leased = await store.leaseEligible({ now: new Date('2026-12-20T10:01:00.000Z') });
+  assert.equal(leased.length, 2);
+  const [alpha, beta] = leased;
+
+  // ALPHA-1 now plans to touch both src/alpha/a.ts and src/beta/b.ts -> blocked by BETA-1, releases stale src/alpha/a.ts.
+  const alphaAttempt = await store.claimPlanFiles(alpha, alpha.leaseToken, {
+    plannedFiles: ['src/alpha/a.ts', 'src/beta/b.ts'],
+    planRevision: 'plan-alpha-2',
+  });
+  assert.equal(alphaAttempt.acquired, false);
+  assert.deepEqual((await store.readTask(alpha)).plannedFiles, []);
+
+  // BETA-1 plans to touch both src/beta/b.ts and src/alpha/a.ts -> succeeds immediately without deadlock!
+  const betaClaim = await store.claimPlanFiles(beta, beta.leaseToken, {
+    plannedFiles: ['src/beta/b.ts', 'src/alpha/a.ts'],
+    planRevision: 'plan-beta-2',
+  });
+  assert.equal(betaClaim.acquired, true);
+
+  // After BETA-1 finishes, ALPHA-1 acquires its full plan.
+  await store.finishLease(beta, beta.leaseToken, 'completed');
+  const alphaAcquired = await store.claimPlanFiles(alpha, alpha.leaseToken, {
+    plannedFiles: ['src/alpha/a.ts', 'src/beta/b.ts'],
+    planRevision: 'plan-alpha-2',
+  });
+  assert.equal(alphaAcquired.acquired, true);
+});

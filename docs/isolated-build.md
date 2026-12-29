@@ -81,10 +81,15 @@ Every command runs in a fresh container with:
 - a read-only container root filesystem;
 - all Linux capabilities dropped;
 - `no-new-privileges`;
-- CPU, memory and process-count limits;
+- a fixed non-root UID/GID (`1000:1000` by default, configurable via `PC_ERWIN_SANDBOX_UID` / `PC_ERWIN_SANDBOX_GID`; UID/GID `0` is always rejected);
+- CPU, memory, process-count and disk limits (`--ulimit fsize` per-file cap plus workspace byte-quota enforcement via `PC_ERWIN_SANDBOX_DISK_LIMIT_BYTES` / `PC_ERWIN_SANDBOX_MAX_FILE_BYTES`);
 - a bounded `/tmp` mounted `nosuid,nodev`;
 - the project worktree mounted at `/workspace`, plus a read-only shallow copy of the requested revision's git metadata at `/pc-erwin-git` with repository-local config replaced by a minimal generated format-only config;
 - no inherited host environment variables; only minimal runtime values, declared command `env` values, proxy settings and validated short-lived credentials.
+
+When `PC_ERWIN_SANDBOX_REQUIRE_ROOTLESS=true` (the default in `compose.native.yaml`), PC Erwin refuses to run against a mounted host `/var/run/docker.sock` or a non-rootless Docker daemon; operators must point `DOCKER_HOST` at a separate rootless build VM.
+
+When `cleanup: true` is requested, PC Erwin removes the worktree, git metadata, state and workspace directory after a terminal result. If any cleanup step fails, `workspace.removed` stays `false`, the report records `cleanup.status = "failed"` and a `cleanup-failed` prerequisite, and the evidence file is retained on disk for recovery.
 
 The role controls both workspace writes and executables:
 

@@ -100,6 +100,50 @@ if (mode === 'initialize') {
       console.error('sha256 git config missing');
       process.exit(1);
     }
+  } else if (detail === 'identity-and-confinement') {
+    console.log('uid=' + process.getuid() + ' gid=' + process.getgid());
+    writeFileSync('owned-output.txt', 'workspace write ok\\n');
+    let outsideDenied = false;
+    try {
+      writeFileSync('/outside-workspace.txt', 'should fail\\n');
+    } catch (error) {
+      outsideDenied = ['EROFS', 'EACCES', 'EPERM'].includes(error.code);
+    }
+    if (!outsideDenied) {
+      console.error('unexpectedly wrote outside workspace');
+      process.exit(1);
+    }
+    console.log('outside-write-denied');
+    console.log('tests: 1 passed');
+  } else if (detail === 'cross-project') {
+    const forbidden = [
+      process.env.OTHER_PROJECT_WORKSPACE,
+      process.env.OTHER_PROJECT_REPO,
+      '/var/run/docker.sock',
+    ].filter(Boolean);
+    for (const target of forbidden) {
+      if (existsSync(target)) {
+        console.error('forbidden path visible: ' + target);
+        process.exit(1);
+      }
+    }
+    console.log('cross-project-isolated');
+    console.log('tests: 1 passed');
+  } else if (detail === 'resource-limits') {
+    const readTrim = (path) => (existsSync(path) ? readFileSync(path, 'utf8').trim() : 'missing');
+    const cpu = readTrim('/sys/fs/cgroup/cpu.max');
+    const memory = readTrim('/sys/fs/cgroup/memory.max');
+    const pids = readTrim('/sys/fs/cgroup/pids.max');
+    console.log('limits cpu=' + cpu + ' memory=' + memory + ' pids=' + pids);
+    console.log('tests: 1 passed');
+  } else if (detail === 'disk-single-file') {
+    writeFileSync('oversized.bin', Buffer.alloc(256 * 1024, 0x61));
+    console.log('oversized write succeeded');
+  } else if (detail === 'disk-multi-file') {
+    for (let i = 0; i < 5; i++) {
+      writeFileSync('chunk-' + i + '.bin', Buffer.alloc(40 * 1024, 0x62));
+    }
+    console.log('multi-file write succeeded');
   } else if (detail === 'git-metadata') {
     if (existsSync('/pc-erwin-git/HEAD')
       && readFileSync('/workspace/.git', 'utf8').includes('/pc-erwin-git')
@@ -725,4 +769,190 @@ console.log(JSON.stringify({
   assert.equal(run.status, 0, run.stderr + run.stdout);
   assert.equal(JSON.parse(run.stdout).record.status, 'succeeded');
   assert.doesNotMatch(readFileSync(reportPath, 'utf8'), /fixture-short-token/);
+});
+
+test('blocks when rootless daemon is required and DOCKER_HOST is unset, points to host docker.sock, or daemon is not rootless', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+
+  const unsetHost = await runIsolatedBuild(inputFor(fixture, { run: 20 }), {
+    requireRootlessDaemon: true,
+    dockerHost: '',
+  });
+  assert.equal(unsetHost.status, 'blocked');
+  assert.ok(unsetHost.prerequisites.some((item) => item.code === 'host-docker-socket-forbidden'));
+  assert.equal(unsetHost.steps.length, 0);
+
+  const hostSocket = await runIsolatedBuild(inputFor(fixture, { run: 21 }), {
+    requireRootlessDaemon: true,
+    dockerHost: 'unix:///var/run/docker.sock',
+  });
+  assert.equal(hostSocket.status, 'blocked');
+  assert.ok(hostSocket.prerequisites.some((item) => item.code === 'host-docker-socket-forbidden'));
+  assert.equal(hostSocket.steps.length, 0);
+
+  const fakeNonRootless = join(fixture.root, 'fake-docker-non-rootless.sh');
+  writeFileSync(fakeNonRootless, `#!/usr/bin/env sh
+if [ "$1" = "info" ]; then
+  printf '29.10.0\\n["name=seccomp,profile=builtin"]\\n'
+  exit 0
+fi
+exit 1
+`);
+  chmodSync(fakeNonRootless, 0o700);
+  const nonRootless = await runIsolatedBuild(inputFor(fixture, { run: 22 }), {
+    dockerBinary: fakeNonRootless,
+    requireRootlessDaemon: true,
+    dockerHost: 'ssh://sandbox-builder@10.200.0.10',
+  });
+  assert.equal(nonRootless.status, 'blocked');
+  assert.ok(nonRootless.prerequisites.some((item) => item.code === 'rootless-sandbox-required'));
+  assert.equal(nonRootless.steps.length, 0);
+
+  const fakeRootless = join(fixture.root, 'fake-docker-rootless.sh');
+  writeFileSync(fakeRootless, `#!/usr/bin/env sh
+if [ "$1" = "info" ]; then
+  printf '29.10.0\\n["name=seccomp,profile=builtin","name=rootless"]\\n'
+  exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  exit 1
+fi
+exit 1
+`);
+  chmodSync(fakeRootless, 0o700);
+  const rootlessChecked = await runIsolatedBuild(inputFor(fixture, { run: 23 }), {
+    dockerBinary: fakeRootless,
+    requireRootlessDaemon: true,
+    dockerHost: 'ssh://sandbox-builder@10.200.0.10',
+  });
+  assert.equal(rootlessChecked.status, 'blocked');
+  assert.ok(rootlessChecked.prerequisites.some((item) => item.code === 'sandbox-image-unavailable'));
+});
+
+test('runs sandbox as a fixed non-root UID/GID, confines writes to workspace, and rejects root identity', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, identity-and-confinement');
+  const { runIsolatedBuild } = await builder();
+
+  const rootRejected = await runIsolatedBuild(inputFor(fixture, { run: 30 }), {
+    sandboxIdentity: { uid: 0, gid: 1000 },
+  });
+  assert.equal(rootRejected.status, 'blocked');
+  assert.ok(rootRejected.prerequisites.some((item) => item.code === 'sandbox-identity-invalid'));
+  assert.equal(rootRejected.steps.length, 0);
+
+  const report = await runIsolatedBuild(inputFor(fixture, { run: 31 }), {
+    sandboxIdentity: { uid: 1000, gid: 1000 },
+  });
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites) + readFileSync(report.evidence.path, 'utf8'));
+  const buildStep = report.steps.find((step) => step.phase === 'build');
+  assert.equal(buildStep.sandbox.uid, 1000);
+  assert.equal(buildStep.sandbox.gid, 1000);
+  assert.match(buildStep.stdout, /uid=1000 gid=1000/);
+  assert.match(buildStep.stdout, /outside-write-denied/);
+  const outputStat = statSync(join(report.workspace.path, 'owned-output.txt'));
+  assert.equal(outputStat.uid, 1000);
+  assert.equal(outputStat.gid, 1000);
+});
+
+test('forbids cross-Project workspace, repository, and host Docker socket access from inside the sandbox', async (t) => {
+  const sharedWorkspaceRoot = mkdtempSync(join(tmpdir(), 'erwin-cross-project-'));
+  t.after(() => rmSync(sharedWorkspaceRoot, { recursive: true, force: true }));
+
+  const beta = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  const betaBuild = await runIsolatedBuild(inputFor(beta, {
+    jiraKey: 'BETA-1',
+    run: 1,
+    workspaceRoot: sharedWorkspaceRoot,
+  }));
+  assert.equal(betaBuild.status, 'succeeded', JSON.stringify(betaBuild.prerequisites));
+  const betaSecretFile = join(betaBuild.workspace.path, 'beta-secret.txt');
+  writeFileSync(betaSecretFile, 'beta-project-only\n');
+
+  const envBlock = `    env:
+      OTHER_PROJECT_WORKSPACE: "${betaSecretFile}"
+      OTHER_PROJECT_REPO: "${beta.repository}"
+`;
+  const alpha = fixtureProject(t, 'node, scripts/environment.mjs, build, cross-project', { network: envBlock });
+  const alphaBuild = await runIsolatedBuild(inputFor(alpha, {
+    jiraKey: 'ALPHA-1',
+    run: 1,
+    workspaceRoot: sharedWorkspaceRoot,
+  }));
+  assert.equal(alphaBuild.status, 'succeeded', JSON.stringify(alphaBuild.prerequisites) + readFileSync(alphaBuild.evidence.path, 'utf8'));
+  assert.match(readFileSync(alphaBuild.evidence.path, 'utf8'), /cross-project-isolated/);
+});
+
+test('enforces CPU, memory, and process limits inside the sandbox container', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, resource-limits');
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture, { run: 40 }));
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites) + readFileSync(report.evidence.path, 'utf8'));
+  const buildStep = report.steps.find((step) => step.phase === 'build');
+  assert.match(buildStep.stdout, /cpu=100000 100000/);
+  assert.match(buildStep.stdout, /memory=1073741824/);
+  assert.match(buildStep.stdout, /pids=256/);
+});
+
+test('enforces per-file and workspace disk limits and records disk-limit-exceeded prerequisite', async (t) => {
+  const { runIsolatedBuild } = await builder();
+
+  const singleFileFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, disk-single-file');
+  const singleFile = await runIsolatedBuild(inputFor(singleFileFixture, { run: 50 }), {
+    diskLimits: { workspaceBytes: 2 * 1024 * 1024, maxFileBytes: 64 * 1024, tmpfsMb: 16 },
+  });
+  assert.equal(singleFile.status, 'failed');
+  assert.ok(
+    singleFile.prerequisites.some((item) => item.code === 'disk-limit-exceeded'),
+    JSON.stringify(singleFile.prerequisites),
+  );
+  assert.equal(existsSync(singleFile.evidence.path), true);
+
+  const multiFileFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, disk-multi-file');
+  const multiFile = await runIsolatedBuild(inputFor(multiFileFixture, { run: 51 }), {
+    diskLimits: { workspaceBytes: 128 * 1024, maxFileBytes: 64 * 1024, tmpfsMb: 16 },
+  });
+  assert.equal(multiFile.status, 'failed');
+  assert.ok(
+    multiFile.prerequisites.some((item) => item.code === 'disk-limit-exceeded'),
+    JSON.stringify(multiFile.prerequisites),
+  );
+  assert.equal(existsSync(multiFile.evidence.path), true);
+});
+
+test('cleans up workspace on build failure when requested and retains evidence when cleanup fails', async (t) => {
+  const { runIsolatedBuild } = await builder();
+
+  const failingFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, fail');
+  const cleanedOnFailure = await runIsolatedBuild(inputFor(failingFixture, { run: 60, cleanup: true }));
+  assert.equal(cleanedOnFailure.status, 'failed');
+  assert.equal(cleanedOnFailure.workspace.removed, true);
+  assert.equal(cleanedOnFailure.cleanup.status, 'succeeded');
+  assert.equal(existsSync(cleanedOnFailure.workspace.path), false);
+  assert.doesNotMatch(git(failingFixture.repository, 'worktree', 'list'), /PILOT-9\/60\/implementer/);
+
+  const cleanupFailureFixture = fixtureProject(t, 'node, scripts/environment.mjs, build');
+  const worktreesDir = join(cleanupFailureFixture.repository, '.git', 'worktrees');
+  const firstRun = await runIsolatedBuild(inputFor(cleanupFailureFixture, { run: 61, cleanup: false }));
+  assert.equal(firstRun.status, 'succeeded', JSON.stringify(firstRun.prerequisites));
+  chmodSync(worktreesDir, 0o500);
+  let failedCleanup;
+  try {
+    failedCleanup = await runIsolatedBuild(inputFor(cleanupFailureFixture, { run: 61, cleanup: true }));
+  } finally {
+    chmodSync(worktreesDir, 0o700);
+  }
+  assert.equal(failedCleanup.status, 'failed');
+  assert.equal(failedCleanup.workspace.removed, false);
+  assert.equal(failedCleanup.cleanup.status, 'failed');
+  assert.ok(
+    failedCleanup.prerequisites.some((item) => item.code === 'cleanup-failed'),
+    JSON.stringify(failedCleanup.prerequisites),
+  );
+  assert.equal(existsSync(failedCleanup.evidence.path), true);
+  const retainedEvidence = readFileSync(failedCleanup.evidence.path, 'utf8');
+  assert.match(retainedEvidence, /cleanup-failed/);
+  assert.match(retainedEvidence, /tests: 3 passed/);
 });

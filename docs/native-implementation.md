@@ -59,9 +59,10 @@ PC_ERWIN_CREDENTIAL_BROKER_COMMAND=/usr/local/bin/pc-erwin-credential-broker
 
 `IMPLEMENTATION_PROTECTED_BRANCHES` is a JSON string array and defaults to the GitHub base branch. The implementer command setting enables the native ACP implementation path, while the executable adapter, arguments, credential-store home and model now come from the Run's pinned assignment and its connected subscription account. Legacy `CLAUDE_CODE_IMPLEMENTER_ACP_ARGS` and `CLAUDE_CODE_IMPLEMENTER_ACP_ENV` values are parsed for compatibility but are not ambient execution credentials; pinned execution deliberately fails closed instead of falling back to them when assignment state is missing or inconsistent.
 
-When the worker runs in Compose, use the opt-in native override. It supplies Docker daemon access and mounts the repository/workspace at identical host and container paths so nested sandbox containers can bind them; the socket is host-Docker control, so it is not mounted by the default simulation stack:
+When the worker runs in Compose, use the opt-in native override. The worker runs as a fixed non-root UID/GID (`1000:1000` by default) with no host `/var/run/docker.sock` mount and connects via `DOCKER_HOST` to a separate rootless build VM (`PC_ERWIN_SANDBOX_REQUIRE_ROOTLESS=true`):
 
 ```sh
+export PC_ERWIN_SANDBOX_DOCKER_HOST=ssh://sandbox-builder@10.200.0.10
 export IMPLEMENTATION_REPOSITORY_HOST_PATH=/absolute/host/checkout
 export IMPLEMENTATION_REPOSITORY_PATH="$IMPLEMENTATION_REPOSITORY_HOST_PATH"
 export IMPLEMENTATION_WORKSPACE_HOST_PATH=/absolute/host/native-workspaces

@@ -15,6 +15,7 @@ import { decisionStore } from './decision-store';
 import { findRecordedExecution, readTimeline } from './events';
 import { decisionActions, decisionUpdateName, type DecisionReply, type DecisionResult } from './human-decision';
 import { findJiraExecution } from './jira-runs';
+import { enqueueJiraRun } from './jira-scheduler-intake';
 import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
 import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, slackUserId } from './slack-decision';
 import { pgBudgetStore } from './budget-store';
@@ -59,7 +60,7 @@ import { registerRoleScorecardApi } from './role-scorecard-api';
 import { registerTaskPrReportApi } from './task-pr-report-api';
 import { pgJiraReconciliationStore } from './jira-reconciliation-store';
 import { registerJiraReconciliationRoutes } from './jira-reconciliation-api';
-import type { jiraLead, lead } from './workflows';
+import type { lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
 const run = { type: 'integer', minimum: 1, maximum: 2_147_483_647 };
@@ -259,6 +260,7 @@ async function main() {
     pool,
     client: temporal,
     cancellationStore,
+    taskSchedulerStore,
     jiraSupervisors,
     requireJiraSupervisor: Boolean(JIRA_WEBHOOK_SECRET || jiraSupervisors.length > 0),
   });
@@ -338,7 +340,7 @@ async function main() {
       async handleEdit(edit) {
         await recoveryController.handleJiraEdit(edit);
       },
-      async routeRun(input) {
+      async routeRun(input, metadata) {
         if (await findJiraExecution(pool, input)) return;
         if (await cancellationStore.readCancellation(input)) return;
         if (await cancellationStore.unrecoveredKillSwitchForTask(input.jiraKey)) return;
@@ -347,26 +349,35 @@ async function main() {
           await emergencyControlsStore.enqueueHeldTask({
             jiraKey: input.jiraKey,
             run: input.run,
+            ...(metadata?.priority ? { priority: metadata.priority } : {}),
+            ...(metadata?.blockedBy ? { blockedBy: metadata.blockedBy } : {}),
             source: 'jira-webhook',
             holdReason: effective.visibleReason ?? 'Intake is paused by an active control hold',
-            payload: { input },
+            payload: { input, ...(metadata ? { metadata } : {}) },
           });
           return;
         }
-        const workflowId = `jira-lead/${input.jiraKey}/${input.run}`;
-        await cancellationStore.registerLeadDispatch({ jiraKey: input.jiraKey, run: input.run, workflowId });
-        try {
-          await temporal.workflow.signalWithStart<typeof jiraLead>('jiraLead', {
-            args: SLACK_SUPERVISOR_ID || decisionEvidenceBaseUrl
-              ? [input, SLACK_SUPERVISOR_ID, decisionEvidenceBaseUrl]
-              : [input],
-            taskQueue,
-            workflowId,
-            workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
-            signal: jiraDeliverySignal,
-          });
-        } catch (error) {
-          if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+        const { task, created } = await enqueueJiraRun(taskSchedulerStore, {
+          ...input,
+          ...(metadata ? {
+            projectKey: metadata.projectKey,
+            priority: metadata.priority,
+            readyAt: metadata.readyAt,
+            blockedBy: metadata.blockedBy,
+            blockerStatuses: metadata.blockerStatuses,
+          } : {}),
+          actor: 'jira-webhook',
+        });
+        if (!created && (task.status === 'leased' || task.status === 'running')) {
+          try {
+            await temporal.workflow.getHandle(`jira-lead/${input.jiraKey}/${input.run}`).signal(jiraDeliverySignal);
+          } catch (error) {
+            if (!(error instanceof WorkflowNotFoundError)) throw error;
+          }
+          return;
+        }
+        if (task.status === 'queued') {
+          triggerSchedulerEvaluation();
         }
       },
     });
@@ -388,15 +399,26 @@ async function main() {
     throw new Error('SCHEDULER_POLL_MS must be an integer between 1000 and 60000.');
   }
   let schedulerEvaluationRunning = false;
-  const schedulerTimer = setInterval(() => {
-    if (schedulerEvaluationRunning) return;
+  let schedulerEvaluationPending = false;
+  const triggerSchedulerEvaluation = () => {
+    if (schedulerEvaluationRunning) {
+      schedulerEvaluationPending = true;
+      return;
+    }
     schedulerEvaluationRunning = true;
     void evaluateSchedulerTasks(taskSchedulerStore, taskSchedulerDispatch)
       .catch((error: unknown) => {
         app.log.error({ err: error }, 'Scheduled Task evaluation failed');
       })
-      .finally(() => { schedulerEvaluationRunning = false; });
-  }, schedulerPollMs);
+      .finally(() => {
+        schedulerEvaluationRunning = false;
+        if (schedulerEvaluationPending) {
+          schedulerEvaluationPending = false;
+          triggerSchedulerEvaluation();
+        }
+      });
+  };
+  const schedulerTimer = setInterval(triggerSchedulerEvaluation, schedulerPollMs);
   app.addHook('onClose', async () => clearInterval(schedulerTimer));
   const { readHumanDecision } = decisionStore(pool);
   const submitLeadDecision = async (input: DecisionReply): Promise<DecisionResult> => {

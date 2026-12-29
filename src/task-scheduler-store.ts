@@ -850,24 +850,28 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
         const { rows: blockerRows } = await client.query<{ jiraKey: string; status: JiraTaskStatus }>(
           'SELECT jira_key AS "jiraKey", status FROM task_scheduler_jira_blockers',
         );
-        const holdRows = await client.query<{ scope: string; scope_key: string }>(
-          `SELECT scope, scope_key FROM control_holds WHERE status IN ('active', 'pausing', 'paused')`,
-        ).catch((error) => {
-          if ((error as { code?: string }).code === '42P01') return { rows: [] as Array<{ scope: string; scope_key: string }> };
-          throw error;
-        });
-        if (holdRows.rows.some((row) => row.scope === 'global')) {
-          return [];
-        }
-        const heldProjects = new Set(
-          holdRows.rows.filter((row) => row.scope === 'project').map((row) => row.scope_key),
-        );
-        const tasks = taskRows.map(rowToTask).filter((task) => !(task.status === 'queued' && heldProjects.has(task.projectKey)));
+        const tasks = taskRows.map(rowToTask);
         const blockerStates = Object.fromEntries(blockerRows.map(({ jiraKey, status }) => [jiraKey, status])) as Record<string, JiraTaskStatus>;
         for (const task of tasks) {
           if (!(task.jiraKey in blockerStates) && task.status === 'completed') blockerStates[task.jiraKey] = 'done';
         }
         const heldProjects = new Set<string>();
+        await client.query('SAVEPOINT scheduler_control_holds');
+        try {
+          const { rows: holdRows } = await client.query<{ scope: string; scope_key: string }>(
+            `SELECT scope, scope_key FROM control_holds WHERE status IN ('active', 'pausing', 'paused')`,
+          );
+          await client.query('RELEASE SAVEPOINT scheduler_control_holds');
+          if (holdRows.some((row) => row.scope === 'global')) {
+            return [];
+          }
+          for (const row of holdRows) {
+            if (row.scope === 'project') heldProjects.add(row.scope_key);
+          }
+        } catch {
+          await client.query('ROLLBACK TO SAVEPOINT scheduler_control_holds');
+          await client.query('RELEASE SAVEPOINT scheduler_control_holds');
+        }
         await client.query('SAVEPOINT scheduler_project_holds');
         try {
           const { rows: lifecycleRows } = await client.query<{ projectKey: string }>(

@@ -237,14 +237,12 @@ export async function registerSubscriptionAccounts(
     if (await store.connectionState(request.params.accountId) === 'disconnected') {
       return reply.code(409).send({ message: 'Disconnected accounts must be reconnected before testing' });
     }
-    try {
-      if (options.validateConnection) {
+    if (options.validateConnection) {
+      try {
         validateAdapterLaunchInput(input, policy);
-      } else {
-        await resolveAdapterLaunch(input, policy);
+      } catch (error) {
+        return errorReply(error, reply);
       }
-    } catch (error) {
-      return errorReply(error, reply);
     }
     const result = await validate(input);
     return store.recordValidation(request.params.accountId, result, input);

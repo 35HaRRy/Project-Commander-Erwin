@@ -476,4 +476,17 @@ test('rejects untrusted adapter commands, symlink escapes, arguments, workspaces
 
   const sentinelCheck = compose('exec', '-T', 'api', 'sh', '-c', `test ! -e ${sentinelPath} && echo clean`);
   assert.equal(sentinelCheck.trim(), 'clean');
+
+  const created = await request('/subscription-accounts', connectionPayload(`vanish-${suffix}@example.test`));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.connectionState, 'available');
+  compose('exec', '-T', 'api', 'rm', '-f', '/tmp/claude-agent-acp');
+  try {
+    const retested = await request(`/subscription-accounts/${created.body.accountId}/test`, {});
+    assert.equal(retested.status, 200, JSON.stringify(retested.body));
+    assert.equal(retested.body.connectionState, 'unavailable');
+    assert.equal(retested.body.validation.status, 'unavailable');
+  } finally {
+    copyFixture();
+  }
 });

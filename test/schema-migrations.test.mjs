@@ -313,6 +313,15 @@ test('registered Project ceilings govern Task creation and survive reconciliatio
   assert.equal(latest.find(row => row.account_id === 'task:LIMIT-5').ceiling_micros, '500000');
   assert.equal(latest[1].reserved_micros, '200000');
   assert.equal((await reserve(6, 500_001)).status, 'approval-required');
+  const step = (stepNumber, estimatedCostMicros) => budgets.reserveStep({
+    jiraKey: 'LIMIT-7', run: 1, stepNumber, step: 'intake', taskCeilingMicros: 500_000,
+    globalAccountId, projectAccountId, estimatedCostMicros,
+  });
+  assert.equal((await step(1, 100_000)).status, 'reserved');
+  await projects.beginOnboarding(settings);
+  assert.equal((await step(1, 100_000)).duplicate, true);
+  assert.equal((await step(2, 100_000)).status, 'reserved');
+  assert.equal((await step(3, 300_001)).status, 'approval-required');
 });
 
 test('budget CLI reviews legacy Projects individually before installing registered limits', async (t) => {

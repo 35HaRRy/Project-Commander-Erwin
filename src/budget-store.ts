@@ -425,9 +425,15 @@ async function lockChain(client: PoolClient, rows: ReturnType<typeof hierarchy>)
   const locked: AccountRow[] = [];
   for (const row of rows) {
     const current = await lockAccount(client, row.accountId);
+    const managed = row.scope === 'project' ? current.task_default_micros != null
+      : row.scope === 'task' && locked[1].task_default_micros != null;
     if (current.scope !== row.scope || current.parent_account_id !== row.parentAccountId
-      || (row.ceilingConfigured && numberValue(current.ceiling_micros) !== row.ceilingMicros)) {
+      || (!managed && row.ceilingConfigured && numberValue(current.ceiling_micros) !== row.ceilingMicros)) {
       throw new BudgetInputError(`Budget account ${row.accountId} already exists with different scope, parent, or ceiling`);
+    }
+    // A Run may still supply its original limit after the operator changes the account.
+    if (managed && row.ceilingConfigured) {
+      current.ceiling_micros = Math.min(numberValue(current.ceiling_micros), row.ceilingMicros);
     }
     locked.push(current);
   }

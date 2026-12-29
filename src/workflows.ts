@@ -2072,6 +2072,36 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
             planning.lastPlanApproval = undefined;
           }
         };
+        const applyPendingJiraEditBeforeRestart = async (stepNumber: number, step: Step) => {
+          if (!jiraRecoveryAndScopeV1 || !recoveryController.hasPendingReplan()) return;
+          const pendingEdit = recoveryController.consumePendingReplan();
+          if (!pendingEdit) return;
+          if (!isMeaningfulDescriptionChange(simulation.task?.description, pendingEdit.description)) {
+            await recordRecoveryEvent({
+              run: identity,
+              eventType: 'replan-ignored-formatting',
+              stepNumber,
+              step,
+              actor: pendingEdit.actor,
+              channel: 'jira',
+              detail: {
+                eventId: pendingEdit.eventId,
+                descriptionSha256: pendingEdit.descriptionSha256,
+                afterStep: step,
+              },
+            });
+            return;
+          }
+          simulation = {
+            ...simulation,
+            task: {
+              ...simulation.task,
+              description: pendingEdit.description,
+              acceptanceCriteria: extractAcceptanceCriteria(pendingEdit.description),
+            },
+          };
+          await invalidatePrApprovalForEdit(identity, pendingEdit);
+        };
         const cancelJiraRunByRecovery = async () => {
           await CancellationScope.nonCancellable(async () => {
             await cleanupCancelledRun(identity, currentStepNumber, currentStep, simulation.budget, 'success');
@@ -2260,6 +2290,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
                 continue;
               }
               if (command.command === 'restart-from-plan') {
+                await applyPendingJiraEditBeforeRestart(stepNumber, step);
                 markJiraReplanRequired();
                 await recordRecoveryEvent({
                   run: identity,
@@ -2279,6 +2310,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           }
 
           if (execution.status === 'restart-from-plan' && !execution.descriptionEdit) {
+            await applyPendingJiraEditBeforeRestart(stepNumber, step);
             markJiraReplanRequired();
             await recordRecoveryEvent({
               run: identity,
@@ -2365,6 +2397,7 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
                 continue;
               }
               if (command.command === 'restart-from-plan') {
+                await applyPendingJiraEditBeforeRestart(stepNumber, step);
                 markJiraReplanRequired();
                 await recordRecoveryEvent({
                   run: identity,

@@ -1,6 +1,6 @@
 import {
   allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineQuery, defineSignal, defineUpdate, executeChild, isCancellation, log, patched, sleep,
-  proxyActivities, setHandler, workflowInfo,
+  proxyActivities, setHandler, startChild, workflowInfo, type ChildWorkflowHandle,
 } from '@temporalio/workflow';
 import type { createActivities, ProducedTaskPlan } from './activities';
 import { jiraDeliverySignal, steps, type RunIdentity, type RunKey, type SimulatedTaskInput, type Simulation, type Step } from './contracts';
@@ -42,8 +42,29 @@ import {
   type WorkflowVersionInfo,
 } from './workflow-versioning';
 import { extractAcceptanceCriteria } from './jira-task-input';
+import type { createEmergencyControlActivities } from './emergency-controls-activities';
+import {
+  EMERGENCY_PAUSE_PATCH_ID,
+  emergencyPauseQueryName,
+  emergencyPauseSignalName,
+  emergencyResumeSignalName,
+  type EmergencyPauseSignal,
+  type EmergencyPauseWorkflowState,
+  type EmergencyResumeSignal,
+} from './emergency-controls';
 
 const workflowVersionQuery = defineQuery<WorkflowVersionInfo>(workflowVersionQueryName);
+const emergencyPauseSignal = defineSignal<[EmergencyPauseSignal]>(emergencyPauseSignalName);
+const emergencyResumeSignal = defineSignal<[EmergencyResumeSignal]>(emergencyResumeSignalName);
+const emergencyPauseStateQuery = defineQuery<EmergencyPauseWorkflowState>(emergencyPauseQueryName);
+
+const {
+  recordChildSafeCheckpoint,
+  recordRunSafeCheckpointPaused,
+} = proxyActivities<ReturnType<typeof createEmergencyControlActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 5 },
+});
 
 const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, recordJiraIntakeStep, recordRunWorkflowVersion, recheckTaskDescription, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '60 seconds',
@@ -99,7 +120,7 @@ const { runSimulatedVerification, verifyNativeChange } = proxyActivities<ReturnT
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
-const { finishScheduledRun, startScheduledRun } = proxyActivities<ReturnType<typeof createActivities>>({
+const { claimScheduledPlanFiles, finishScheduledRun, startScheduledRun } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumInterval: '1 minute' },
 });
@@ -665,6 +686,45 @@ export async function subagentImplementation(input: SubagentImplementationInput)
   reviewStatus: 'not-required' | 'approved' | 'rejected';
 }> {
   const { workflowId, runId } = workflowInfo();
+  let pauseRequested: EmergencyPauseSignal | null = null;
+  let resumeDirective: EmergencyResumeSignal | null = null;
+
+  setHandler(emergencyPauseSignal, (signal) => {
+    pauseRequested = signal;
+    resumeDirective = null;
+  });
+  setHandler(emergencyResumeSignal, (signal) => {
+    resumeDirective = signal;
+    pauseRequested = null;
+  });
+
+  const pauseIfNeeded = async (stage: string): Promise<boolean> => {
+    if (!pauseRequested) return false;
+    await recordChildSafeCheckpoint({
+      parentJiraKey: input.parent.jiraKey,
+      parentRun: input.parent.run,
+      childWorkflowId: workflowId,
+      subtaskId: input.item.id,
+      status: 'paused',
+      checkpointDetail: `Subagent child '${input.item.id}' paused safely before ${stage}`,
+    });
+    await condition(() => resumeDirective !== null);
+    const directive = resumeDirective;
+    resumeDirective = null;
+    await recordChildSafeCheckpoint({
+      parentJiraKey: input.parent.jiraKey,
+      parentRun: input.parent.run,
+      childWorkflowId: workflowId,
+      subtaskId: input.item.id,
+      status: 'resumed',
+      checkpointDetail: `Subagent child '${input.item.id}' resumed before ${stage}`,
+    });
+    return directive?.choice === 'restart-from-plan' || directive?.choice === 'restart-from-beginning';
+  };
+
+  if (await pauseIfNeeded('implementation')) {
+    return { subtaskId: input.item.id, implementationStatus: 'implemented', reviewStatus: 'not-required' };
+  }
   const implementation = await executeSubagentChild(
     input.parent,
     input.item,
@@ -673,10 +733,123 @@ export async function subagentImplementation(input: SubagentImplementationInput)
   );
   let reviewStatus: 'not-required' | 'approved' | 'rejected' = 'not-required';
   if (input.item.requiresReview) {
+    if (await pauseIfNeeded('subtask-review')) {
+      return { subtaskId: input.item.id, implementationStatus: implementation.status, reviewStatus: 'not-required' };
+    }
     const review = await reviewSubagentChild(input.parent, input.item);
     reviewStatus = review.status;
   }
   return { subtaskId: input.item.id, implementationStatus: implementation.status, reviewStatus };
+}
+
+interface EmergencyPauseController {
+  isPauseRequested: () => boolean;
+  isRestartRequested: () => boolean;
+  registerChild: (childId: string, handle: ChildWorkflowHandle<typeof subagentImplementation>) => void;
+  unregisterChild: (childId: string) => void;
+  waitIfPaused: (stepNumber: number, step: Step) => Promise<EmergencyResumeSignal | null>;
+}
+
+function installEmergencyPauseController(identity: RunIdentity): EmergencyPauseController {
+  let pauseRequested: EmergencyPauseSignal | null = null;
+  let paused = false;
+  let checkpointStep: string | null = null;
+  let checkpointStepNumber: number | null = null;
+  let resumeDirective: EmergencyResumeSignal | null = null;
+  const activeChildren = new Map<string, ChildWorkflowHandle<typeof subagentImplementation>>();
+
+  setHandler(emergencyPauseStateQuery, () => ({
+    paused,
+    pausing: Boolean(pauseRequested) && !paused,
+    checkpointStep,
+    checkpointStepNumber,
+    reason: pauseRequested?.reason ?? null,
+  }));
+
+  setHandler(emergencyPauseSignal, async (signal) => {
+    pauseRequested = signal;
+    resumeDirective = null;
+    for (const handle of activeChildren.values()) {
+      try {
+        await handle.signal(emergencyPauseSignal, signal);
+      } catch {
+        // Child may have already completed.
+      }
+    }
+    if (activeChildren.size > 0 && !paused) {
+      paused = true;
+      checkpointStep = 'implement';
+      checkpointStepNumber = steps.indexOf('implement') + 1;
+      await recordRunSafeCheckpointPaused({
+        run: identity,
+        checkpointStep,
+        checkpointStepNumber,
+        checkpointDetail: 'Parent Run paused while awaiting subagent children at safe checkpoints',
+        holdScope: signal.scope,
+        holdScopeKey: signal.scopeKey,
+        actor: signal.actor,
+        reason: signal.reason ?? null,
+      });
+    }
+  });
+
+  setHandler(emergencyResumeSignal, async (signal) => {
+    resumeDirective = signal;
+    pauseRequested = null;
+    paused = false;
+    for (const handle of activeChildren.values()) {
+      try {
+        await handle.signal(emergencyResumeSignal, signal);
+      } catch {
+        // Child may have already completed.
+      }
+    }
+  });
+
+  return {
+    isPauseRequested: () => Boolean(pauseRequested),
+    isRestartRequested: () => resumeDirective?.choice === 'restart-from-plan' || resumeDirective?.choice === 'restart-from-beginning',
+    registerChild(childId, handle) {
+      activeChildren.set(childId, handle);
+      if (pauseRequested) {
+        void handle.signal(emergencyPauseSignal, pauseRequested).catch(() => undefined);
+      }
+    },
+    unregisterChild(childId) {
+      activeChildren.delete(childId);
+    },
+    async waitIfPaused(stepNumber: number, step: Step): Promise<EmergencyResumeSignal | null> {
+      if (resumeDirective !== null) {
+        const directive = resumeDirective;
+        resumeDirective = null;
+        pauseRequested = null;
+        paused = false;
+        return directive;
+      }
+      if (!pauseRequested) return null;
+      const activeSignal = pauseRequested;
+      paused = true;
+      checkpointStep = step;
+      checkpointStepNumber = stepNumber;
+      resumeDirective = null;
+      await recordRunSafeCheckpointPaused({
+        run: identity,
+        checkpointStep: step,
+        checkpointStepNumber: stepNumber,
+        checkpointDetail: `Paused safely before step ${stepNumber} (${step}); no further model calls, merges, or deployments will start while paused`,
+        holdScope: activeSignal.scope,
+        holdScopeKey: activeSignal.scopeKey,
+        actor: activeSignal.actor,
+        reason: activeSignal.reason ?? null,
+      });
+      await condition(() => resumeDirective !== null);
+      const directive = resumeDirective!;
+      resumeDirective = null;
+      pauseRequested = null;
+      paused = false;
+      return directive;
+    },
+  };
 }
 
 async function runOneSubagentChild(
@@ -684,18 +857,39 @@ async function runOneSubagentChild(
   identity: RunIdentity,
   item: SubagentScheduleItem,
   replanGeneration?: number,
+  emergencyPause?: EmergencyPauseController,
+  emergencyControlsEnabled = false,
 ): Promise<{ status: 'succeeded' | 'failed'; detail: string }> {
+  const childWorkflowId = replanGeneration && replanGeneration > 0
+    ? subagentWorkflowId(identity.workflowId, item, replanGeneration)
+    : subagentWorkflowId(identity.workflowId, item);
   try {
-    const result = await executeChild(subagentImplementation, {
-      workflowId: replanGeneration && replanGeneration > 0
-        ? subagentWorkflowId(identity.workflowId, item, replanGeneration)
-        : subagentWorkflowId(identity.workflowId, item),
-      args: [{
-        parent: identity,
-        item,
-        transientFailureOnce: input.subagent?.transientFailureSubtaskId === item.id,
-      }],
-    });
+    let result: { subtaskId: string; implementationStatus: 'implemented'; reviewStatus: 'not-required' | 'approved' | 'rejected' };
+    if (emergencyControlsEnabled && emergencyPause) {
+      const handle = await startChild(subagentImplementation, {
+        workflowId: childWorkflowId,
+        args: [{
+          parent: identity,
+          item,
+          transientFailureOnce: input.subagent?.transientFailureSubtaskId === item.id,
+        }],
+      });
+      emergencyPause.registerChild(childWorkflowId, handle);
+      try {
+        result = await handle.result();
+      } finally {
+        emergencyPause.unregisterChild(childWorkflowId);
+      }
+    } else {
+      result = await executeChild(subagentImplementation, {
+        workflowId: childWorkflowId,
+        args: [{
+          parent: identity,
+          item,
+          transientFailureOnce: input.subagent?.transientFailureSubtaskId === item.id,
+        }],
+      });
+    }
     if (result.reviewStatus === 'rejected') {
       return { status: 'failed', detail: `Subagent child '${item.id}' was rejected by its subtask review` };
     }
@@ -718,12 +912,17 @@ async function runSubagentExecution(
   parentBudgetMicros: number,
   overwrite = false,
   replanGeneration?: number,
+  emergencyPause?: EmergencyPauseController,
+  emergencyControlsEnabled = false,
 ) {
   const prepared = overwrite || (replanGeneration !== undefined && replanGeneration > 0)
     ? await prepareSubagentExecution(identity, index, produced, parentBudgetMicros, requiresReview, overwrite, replanGeneration)
     : await prepareSubagentExecution(identity, index, produced, parentBudgetMicros, requiresReview);
   for (const group of groupSubtasks(prepared.schedule)) {
-    const outcomes = await Promise.all(group.map((item) => runOneSubagentChild(input, identity, item, replanGeneration)));
+    if (emergencyPause?.isRestartRequested()) break;
+    const outcomes = await Promise.all(
+      group.map((item) => runOneSubagentChild(input, identity, item, replanGeneration, emergencyPause, emergencyControlsEnabled)),
+    );
     const failure = outcomes.find((outcome) => outcome.status === 'failed');
     if (failure) return finishSubagentExecution(identity, index, failure.detail);
   }
@@ -1030,6 +1229,8 @@ async function runBudgetedStep(
   runRecoveryEnabled = false,
   stepAttempt = 1,
   enableRecoveryReminders = false,
+  emergencyPause?: EmergencyPauseController,
+  emergencyControlsEnabled = false,
 ): Promise<StepExecution> {
   const scenario = input.scenario ?? 'success';
   const budgetAttempt = runRecoveryEnabled && stepAttempt > 1 ? stepAttempt : undefined;
@@ -1185,6 +1386,8 @@ async function runBudgetedStep(
         budgetReservation.reservedCostMicros,
         forceReimplement,
         planning.replanGeneration,
+        emergencyPause,
+        emergencyControlsEnabled,
       );
       const childActualCostMicros = execution.children.reduce((sum, child) => sum + (child.actualCostMicros ?? 0), 0);
       await settleCurrentStep(execution.status === 'succeeded' ? 'succeeded' : 'failed', childActualCostMicros);
@@ -1626,6 +1829,8 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const runRecoveryEnabled = patched('run-recovery-and-jira-edits');
   const workflowUpgradeV2 = patched(WORKFLOW_UPGRADE_PATCH_ID);
   const jiraRecoveryAndScopeV1 = patched('jira-run-recovery-and-scope-recheck');
+  const emergencyControlsEnabled = patched(EMERGENCY_PAUSE_PATCH_ID);
+  const emergencyPause = installEmergencyPauseController(identity);
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -1648,6 +1853,18 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
       const stepNumber = stepIdx + 1;
       currentStepNumber = stepNumber;
       currentStep = step;
+
+      if (emergencyControlsEnabled) {
+        const resumeDirective = await emergencyPause.waitIfPaused(stepNumber, step);
+        if (resumeDirective?.choice === 'restart-from-plan') {
+          markReplanRequired();
+          stepIdx = restartTargetIndex(stepIdx, planningEnabled, Boolean(planning.clarity));
+          continue;
+        }
+        if (resumeDirective?.choice === 'restart-from-beginning') {
+          return;
+        }
+      }
 
       if (jiraRecoveryAndScopeV1 && step === 'merge-and-deploy' && recoveryController.hasPendingReplan()) {
         const edit = recoveryController.consumePendingReplan();
@@ -1772,6 +1989,8 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
               runRecoveryEnabled,
               stepAttempt,
               jiraRecoveryAndScopeV1,
+              emergencyPause,
+              emergencyControlsEnabled,
             )
           : { status: await runUnbudgetedStep(effectiveInput, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       } catch (error) {
@@ -2041,9 +2260,13 @@ const { admitJiraRun, projectJiraIntake, recheckJiraTaskScope, releaseJiraRun } 
   retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes' },
 });
 
-export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseUrl?: string): Promise<void> {
+export interface JiraLeadInput extends RunKey {
+  schedulerCapacity?: { leaseToken: string; plannedFiles?: string[] };
+}
+
+export async function jiraLead(input: JiraLeadInput, supervisor?: string, evidenceBaseUrl?: string): Promise<void> {
   const { workflowId, runId, namespace } = workflowInfo();
-  const identity = { ...input, workflowId, executionId: runId };
+  const identity = { jiraKey: input.jiraKey, run: input.run, workflowId, executionId: runId };
   const registry = installDecisionHandler(identity);
   const recoveryController = installRecoveryAndEditHandlers(identity);
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
@@ -2053,12 +2276,19 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
   const deployEnabled = patched('labelled-deploy-and-rollback');
   const workflowUpgradeV2 = patched(WORKFLOW_UPGRADE_PATCH_ID);
   const jiraRecoveryAndScopeV1 = patched('jira-run-recovery-and-scope-recheck');
+  const emergencyControlsEnabled = patched(EMERGENCY_PAUSE_PATCH_ID);
+  const emergencyPause = installEmergencyPauseController(identity);
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let deliveries = 0;
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
+  let schedulerOutcome: SchedulerTerminalOutcome = 'completed';
+  let schedulerTerminalReason: string | null = null;
   setHandler(defineSignal(jiraDeliverySignal), () => { deliveries++; });
   try {
+    if (input.schedulerCapacity) {
+      await startScheduledRun(identity, input.schedulerCapacity.leaseToken);
+    }
     for (;;) {
       const checkedThrough = deliveries;
       const pilot = await admitJiraRun(identity);
@@ -2140,6 +2370,18 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
           const stepNumber = stepIdx + 1;
           currentStepNumber = stepNumber;
           currentStep = step;
+
+          if (emergencyControlsEnabled) {
+            const resumeDirective = await emergencyPause.waitIfPaused(stepNumber, step);
+            if (resumeDirective?.choice === 'restart-from-plan') {
+              markJiraReplanRequired();
+              stepIdx = restartTargetIndex(stepIdx, true, Boolean(planning.clarity));
+              continue;
+            }
+            if (resumeDirective?.choice === 'restart-from-beginning') {
+              return;
+            }
+          }
 
           if (jiraRecoveryAndScopeV1 && step === 'merge-and-deploy') {
             if (recoveryController.hasPendingReplan()) {
@@ -2313,6 +2555,8 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
               workflowUpgradeV2,
               stepAttempt,
               jiraRecoveryAndScopeV1,
+              emergencyPause,
+              emergencyControlsEnabled,
             );
           } catch (error) {
             if (!isCancellation(error) && jiraRecoveryAndScopeV1) {
@@ -2477,8 +2721,29 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
               }
               await cancelJiraRunByRecovery();
             }
+            schedulerOutcome = 'failed';
             if (jiraRecoveryAndScopeV1) await condition(allHandlersFinished);
             return;
+          }
+          if (step === 'plan' && input.schedulerCapacity && planning.plan) {
+            const plannedFiles = [
+              ...new Set([
+                ...planning.plan.record.plan.intendedFiles,
+                ...planning.plan.record.plan.subtasks.flatMap((subtask) => subtask.files ?? []),
+              ]),
+            ];
+            if (plannedFiles.length > 0) {
+              for (;;) {
+                const claim = await claimScheduledPlanFiles(
+                  identity,
+                  input.schedulerCapacity.leaseToken,
+                  plannedFiles,
+                  planning.plan.record.planSha256,
+                );
+                if (claim.acquired) break;
+                await sleep('2 seconds');
+              }
+            }
           }
           const restarting = execution.status === 'restart-from-plan';
           if (restarting || (workflowUpgradeV2 && recoveryController.hasPendingReplan() && stepIdx < steps.indexOf('merge-and-deploy'))) {
@@ -2541,10 +2806,13 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
         return;
       }
       if (deliveries === checkedThrough) {
+        schedulerTerminalReason = 'JiraIntakeNotAdmitted';
         throw ApplicationFailure.nonRetryable('Task is not eligible for Jira intake', 'JiraIntakeNotAdmitted');
       }
     }
   } catch (error) {
+    const cancelledByRecovery = error instanceof ApplicationFailure && error.type === 'RunCancelledByRecovery';
+    schedulerOutcome = isCancellation(error) || cancelledByRecovery ? 'cancelled' : 'failed';
     if (isCancellation(error)) {
       await CancellationScope.nonCancellable(async () => {
         await cleanupCancelledRun(identity, currentStepNumber, currentStep, undefined, 'success');
@@ -2555,5 +2823,16 @@ export async function jiraLead(input: RunKey, supervisor?: string, evidenceBaseU
       });
     }
     throw error;
+  } finally {
+    if (input.schedulerCapacity) {
+      await CancellationScope.nonCancellable(async () => {
+        await finishScheduledRun(
+          identity,
+          input.schedulerCapacity!.leaseToken,
+          schedulerOutcome,
+          schedulerTerminalReason ?? `Jira Lead workflow finished as ${schedulerOutcome}`,
+        );
+      });
+    }
   }
 }

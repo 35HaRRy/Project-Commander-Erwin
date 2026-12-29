@@ -16,6 +16,7 @@ import { assertProductionRuntimeConfig, resolveDatabaseConnectionString } from '
 import { findRecordedExecution, readTimeline } from './events';
 import { decisionActions, decisionUpdateName, type DecisionReply, type DecisionResult } from './human-decision';
 import { findJiraExecution } from './jira-runs';
+import { enqueueJiraRun } from './jira-scheduler-intake';
 import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
 import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, slackUserId } from './slack-decision';
 import { pgBudgetStore } from './budget-store';
@@ -27,6 +28,9 @@ import { pgMergeQueueStore } from './merge-queue-store';
 import { pgTriageStore } from './triage-store';
 import { pgTaskPlanStore } from './planner-store';
 import { pgCancellationStore, type RunCancellation } from './cancellation-store';
+import { pgEmergencyControlsStore } from './emergency-controls-store';
+import { registerEmergencyControlsApi } from './emergency-controls-api';
+import { projectKeyFromJiraKey } from './auth';
 import { createRunRecoveryController, registerRunRecoveryRoutes } from './run-recovery-api';
 import { pgImplementationStore } from './implementation-store';
 import { registerSubscriptionAccounts } from './subscription-accounts';
@@ -57,7 +61,7 @@ import { registerRoleScorecardApi } from './role-scorecard-api';
 import { registerTaskPrReportApi } from './task-pr-report-api';
 import { pgJiraReconciliationStore } from './jira-reconciliation-store';
 import { registerJiraReconciliationRoutes } from './jira-reconciliation-api';
-import type { jiraLead, lead } from './workflows';
+import type { lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
 const run = { type: 'integer', minimum: 1, maximum: 2_147_483_647 };
@@ -261,6 +265,7 @@ async function main() {
     pool,
     client: temporal,
     cancellationStore,
+    taskSchedulerStore,
     jiraSupervisors,
     requireJiraSupervisor: Boolean(JIRA_WEBHOOK_SECRET || jiraSupervisors.length > 0),
   });
@@ -317,6 +322,15 @@ async function main() {
 
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
+  const emergencyControlsStore = pgEmergencyControlsStore(pool);
+  await app.register(registerEmergencyControlsApi, {
+    pool,
+    temporal,
+    cancellationStore,
+    emergencyControlsStore,
+    supervisor: SLACK_SUPERVISOR_ID,
+    decisionEvidenceBaseUrl,
+  });
 
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
     if (!JIRA_WEBHOOK_SECRET || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
@@ -331,24 +345,44 @@ async function main() {
       async handleEdit(edit) {
         await recoveryController.handleJiraEdit(edit);
       },
-      async routeRun(input) {
+      async routeRun(input, metadata) {
         if (await findJiraExecution(pool, input)) return;
         if (await cancellationStore.readCancellation(input)) return;
         if (await cancellationStore.unrecoveredKillSwitchForTask(input.jiraKey)) return;
-        const workflowId = `jira-lead/${input.jiraKey}/${input.run}`;
-        await cancellationStore.registerLeadDispatch({ jiraKey: input.jiraKey, run: input.run, workflowId });
-        try {
-          await temporal.workflow.signalWithStart<typeof jiraLead>('jiraLead', {
-            args: SLACK_SUPERVISOR_ID || decisionEvidenceBaseUrl
-              ? [input, SLACK_SUPERVISOR_ID, decisionEvidenceBaseUrl]
-              : [input],
-            taskQueue,
-            workflowId,
-            workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
-            signal: jiraDeliverySignal,
+        const effective = await emergencyControlsStore.effectiveControlForTask(input.jiraKey);
+        if (!effective.intakeOpen) {
+          await emergencyControlsStore.enqueueHeldTask({
+            jiraKey: input.jiraKey,
+            run: input.run,
+            ...(metadata?.priority ? { priority: metadata.priority } : {}),
+            ...(metadata?.blockedBy ? { blockedBy: metadata.blockedBy } : {}),
+            source: 'jira-webhook',
+            holdReason: effective.visibleReason ?? 'Intake is paused by an active control hold',
+            payload: { input, ...(metadata ? { metadata } : {}) },
           });
-        } catch (error) {
-          if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+          return;
+        }
+        const { task, created } = await enqueueJiraRun(taskSchedulerStore, {
+          ...input,
+          ...(metadata ? {
+            projectKey: metadata.projectKey,
+            priority: metadata.priority,
+            readyAt: metadata.readyAt,
+            blockedBy: metadata.blockedBy,
+            blockerStatuses: metadata.blockerStatuses,
+          } : {}),
+          actor: 'jira-webhook',
+        });
+        if (!created && (task.status === 'leased' || task.status === 'running')) {
+          try {
+            await temporal.workflow.getHandle(`jira-lead/${input.jiraKey}/${input.run}`).signal(jiraDeliverySignal);
+          } catch (error) {
+            if (!(error instanceof WorkflowNotFoundError)) throw error;
+          }
+          return;
+        }
+        if (task.status === 'queued') {
+          triggerSchedulerEvaluation();
         }
       },
     });
@@ -356,6 +390,7 @@ async function main() {
   const taskSchedulerDispatch = createTaskSchedulerDispatcher({
     temporal,
     cancellationStore,
+    emergencyControlsStore,
     supervisor: SLACK_SUPERVISOR_ID,
     decisionEvidenceBaseUrl,
   });
@@ -369,15 +404,26 @@ async function main() {
     throw new Error('SCHEDULER_POLL_MS must be an integer between 1000 and 60000.');
   }
   let schedulerEvaluationRunning = false;
-  const schedulerTimer = setInterval(() => {
-    if (schedulerEvaluationRunning) return;
+  let schedulerEvaluationPending = false;
+  const triggerSchedulerEvaluation = () => {
+    if (schedulerEvaluationRunning) {
+      schedulerEvaluationPending = true;
+      return;
+    }
     schedulerEvaluationRunning = true;
     void evaluateSchedulerTasks(taskSchedulerStore, taskSchedulerDispatch)
       .catch((error: unknown) => {
         app.log.error({ err: error }, 'Scheduled Task evaluation failed');
       })
-      .finally(() => { schedulerEvaluationRunning = false; });
-  }, schedulerPollMs);
+      .finally(() => {
+        schedulerEvaluationRunning = false;
+        if (schedulerEvaluationPending) {
+          schedulerEvaluationPending = false;
+          triggerSchedulerEvaluation();
+        }
+      });
+  };
+  const schedulerTimer = setInterval(triggerSchedulerEvaluation, schedulerPollMs);
   app.addHook('onClose', async () => clearInterval(schedulerTimer));
   const { readHumanDecision } = decisionStore(pool);
   const submitLeadDecision = async (input: DecisionReply): Promise<DecisionResult> => {
@@ -507,6 +553,9 @@ async function main() {
       pool.query('SELECT 1 FROM agent_assignment_decision_options LIMIT 0'),
       pool.query('SELECT 1 FROM run_agent_assignment_pins LIMIT 0'),
       pool.query('SELECT 1 FROM stuck_work_incidents LIMIT 0'),
+      pool.query('SELECT 1 FROM control_holds LIMIT 0'),
+      pool.query('SELECT 1 FROM paused_runs LIMIT 0'),
+      pool.query('SELECT 1 FROM intake_hold_queue LIMIT 0'),
       connection.workflowService.getSystemInfo({}),
       ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
       ...(SLACK_SIGNING_SECRET ? [pool.query('SELECT 1 FROM human_decisions LIMIT 0')] : []),
@@ -755,6 +804,27 @@ async function main() {
     if (unrecoveredKillSwitch) {
       return reply.code(409).send({
         message: 'Task has a kill-switch cancellation; deliberate per-Task recovery is required before dispatching a new Run',
+      });
+    }
+    const effectiveControl = await emergencyControlsStore.effectiveControlForProject(projectKeyFromJiraKey(input.jiraKey));
+    if (!effectiveControl.intakeOpen) {
+      const queued = await emergencyControlsStore.enqueueHeldTask({
+        jiraKey: input.jiraKey,
+        run: input.run,
+        source: 'simulated-run',
+        priority: 'P2',
+        holdReason: effectiveControl.visibleReason ?? 'Intake is paused by an active control hold',
+        payload: input as unknown as Record<string, unknown>,
+      });
+      return reply.code(202).send({
+        status: 'queued-due-to-hold',
+        queued: true,
+        jiraKey: input.jiraKey,
+        run: input.run,
+        holdType: effectiveControl.activeHold?.holdType ?? null,
+        holdScope: effectiveControl.activeHold?.scope ?? null,
+        reason: effectiveControl.visibleReason ?? 'Intake is paused by an active control hold',
+        enqueuedAt: queued.task.enqueuedAt,
       });
     }
     if (input.decision && !supervisor) return reply.code(503).send({ message: 'Slack decisions are disabled' });

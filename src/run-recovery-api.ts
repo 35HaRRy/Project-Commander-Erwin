@@ -14,6 +14,7 @@ import {
   type RecoveryCommandResult,
 } from './run-recovery';
 import { pgRunRecoveryStore } from './run-recovery-store';
+import type { TaskSchedulerStore } from './task-scheduler-store';
 
 export interface UndeliverableSignal {
   kind: 'description-changed' | 'cancelled' | 'recovery-command';
@@ -35,6 +36,7 @@ export interface RunRecoveryControllerDeps {
   pool: Pool;
   client: Client;
   cancellationStore: ReturnType<typeof pgCancellationStore>;
+  taskSchedulerStore?: TaskSchedulerStore;
   store?: ReturnType<typeof pgRunRecoveryStore>;
   jiraSupervisors?: string[];
   requireJiraSupervisor?: boolean;
@@ -58,6 +60,7 @@ export function createRunRecoveryController({
   pool,
   client,
   cancellationStore,
+  taskSchedulerStore,
   store: storeOverride,
   jiraSupervisors = [],
   requireJiraSupervisor = false,
@@ -161,6 +164,31 @@ export function createRunRecoveryController({
   ): Promise<{ delivered: boolean; workflowId: string | null; executionId: string | null; detail: string }> {
     const resolved = await resolveActiveExecution(run);
     if (resolved.status !== 'active') {
+      if (taskSchedulerStore) {
+        const scheduled = await taskSchedulerStore.readTask(run);
+        if (scheduled && (scheduled.status === 'queued' || scheduled.status === 'leased')) {
+          await taskSchedulerStore.finish(run, 'cancelled', reason);
+          await store.recordEvent({
+            jiraKey: run.jiraKey,
+            run: run.run,
+            eventType: 'jira-cancel-received',
+            actor,
+            channel: 'jira',
+            detail: {
+              reason,
+              workflowId: null,
+              executionId: null,
+              schedulerStatus: scheduled.status,
+            },
+          });
+          return {
+            delivered: true,
+            workflowId: null,
+            executionId: null,
+            detail: 'Cancelled queued scheduled Run before dispatch',
+          };
+        }
+      }
       await store.recordEvent({
         jiraKey: run.jiraKey,
         run: run.run,
@@ -181,6 +209,13 @@ export function createRunRecoveryController({
         executionId: resolved.executionId,
         detail: resolved.detail,
       };
+    }
+
+    if (taskSchedulerStore) {
+      const scheduled = await taskSchedulerStore.readTask(run);
+      if (scheduled && scheduled.status === 'queued') {
+        await taskSchedulerStore.finish(run, 'cancelled', reason);
+      }
     }
 
     await cancellationStore.requestCancellation({
@@ -316,7 +351,14 @@ export function createRunRecoveryController({
     const resolveTargetRun = async (): Promise<number | null> => {
       if (edit.run !== null) return edit.run;
       const active = await store.findLatestActiveRun(edit.jiraKey);
-      return active?.run ?? null;
+      if (active) return active.run;
+      if (taskSchedulerStore) {
+        const queued = (await taskSchedulerStore.listTasks())
+          .filter((task) => task.jiraKey === edit.jiraKey && (task.status === 'queued' || task.status === 'leased'))
+          .sort((left, right) => right.run - left.run)[0];
+        if (queued) return queued.run;
+      }
+      return null;
     };
 
     const undeliverableSignals: UndeliverableSignal[] = [];

@@ -1,0 +1,607 @@
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import {
+  controlConfirmationPhrase,
+  resumeChoices,
+  type ControlAction,
+  type ControlScope,
+  type EffectiveDisplayState,
+  type ResumeChoice,
+} from '../../src/emergency-controls';
+import {
+  readEmergencyControlsStatus,
+  submitAdmitQueuedBatch,
+  submitEmergencyControlAction,
+  submitEmergencyResume,
+  type EmergencyControlsStatusPayload,
+} from './emergency-controls-api';
+import { Badge, formatDisplayTime, StateView } from './components';
+
+const RESUME_CHOICE_LABELS: Record<ResumeChoice, string> = {
+  'resume-from-checkpoint': 'Resume from checkpoint',
+  'restart-from-plan': 'Restart from plan',
+  'restart-from-beginning': 'Restart from beginning',
+  'keep-paused': 'Keep paused',
+};
+
+const DISPLAY_STATE_LABELS: Record<EffectiveDisplayState, string> = {
+  normal: 'Normal',
+  'intake-paused': 'Intake Paused',
+  pausing: 'Pausing',
+  paused: 'Paused',
+  'emergency-stop': 'Emergency Stop',
+};
+
+const ACTION_LABELS: Record<ControlAction, string> = {
+  'pause-intake': 'Pause Intake',
+  'emergency-pause': 'Emergency Pause',
+  'emergency-stop': 'Emergency Stop',
+  resume: 'Resume',
+};
+
+const FIXTURE_STATUS: EmergencyControlsStatusPayload = {
+  globalHold: {
+    scope: 'global',
+    scopeKey: 'global',
+    holdType: 'emergency-pause',
+    status: 'pausing',
+    actor: 'supervisor@example.com',
+    reason: 'Investigating upstream provider latency spike',
+    activatedAt: '2026-12-29T10:00:00.000Z',
+    pausedAt: null,
+    liftedAt: null,
+    liftedBy: null,
+    liftReason: null,
+    updatedAt: '2026-12-29T10:01:00.000Z',
+  },
+  projectHolds: [
+    {
+      scope: 'project',
+      scopeKey: 'ALPHA',
+      holdType: 'pause-intake',
+      status: 'active',
+      actor: 'lead@example.com',
+      reason: 'Release window freeze',
+      activatedAt: '2026-12-29T09:30:00.000Z',
+      pausedAt: null,
+      liftedAt: null,
+      liftedBy: null,
+      liftReason: null,
+      updatedAt: '2026-12-29T09:30:00.000Z',
+    },
+  ],
+  effectiveProjects: [
+    {
+      projectKey: 'ALPHA',
+      displayState: 'pausing',
+      intakeOpen: false,
+      overriddenByGlobal: true,
+      activeHold: null,
+      globalHold: null,
+      projectHold: null,
+      visibleReason: 'Global Emergency Pause active: Investigating upstream provider latency spike',
+    },
+  ],
+  pausedRuns: [
+    {
+      jiraKey: 'ALPHA-42',
+      run: 1,
+      projectKey: 'ALPHA',
+      workflowId: 'lead/ALPHA-42/1',
+      executionId: 'exec-1',
+      holdScope: 'global',
+      holdScopeKey: 'global',
+      status: 'paused',
+      checkpointStep: 'implement',
+      checkpointStepNumber: 5,
+      checkpointDetail: 'Paused safely before step 5 (implement)',
+      pausedBy: 'supervisor@example.com',
+      pauseReason: 'Investigating upstream provider latency spike',
+      requestedAt: '2026-12-29T10:00:00.000Z',
+      pausedAt: '2026-12-29T10:00:30.000Z',
+      resumedAt: null,
+      resumedBy: null,
+      resumeChoice: null,
+      restartedRun: null,
+      updatedAt: '2026-12-29T10:00:30.000Z',
+      children: [],
+    },
+  ],
+  queuedTasks: [
+    {
+      jiraKey: 'ALPHA-43',
+      run: 1,
+      projectKey: 'ALPHA',
+      source: 'jira-webhook',
+      priority: 'P1',
+      priorityRank: 1,
+      blockedBy: [],
+      payload: {},
+      status: 'queued',
+      holdReason: 'Global Emergency Pause active: Investigating upstream provider latency spike',
+      lastEligibilityReason: null,
+      enqueuedAt: '2026-12-29T10:00:45.000Z',
+      admittedAt: null,
+      admittedWorkflowId: null,
+      admittedExecutionId: null,
+      updatedAt: '2026-12-29T10:00:45.000Z',
+    },
+  ],
+  recentEvents: [],
+};
+
+interface PendingConfirmation {
+  action: ControlAction;
+  scope: ControlScope;
+  scopeKey: string;
+}
+
+export function EmergencyControlsPage({
+  query,
+  actorEmail,
+}: {
+  query: URLSearchParams;
+  actorEmail?: string;
+}) {
+  const fixture = query.get('fixture');
+  const projectFilter = query.get('project') ?? '';
+
+  const [status, setStatus] = useState<EmergencyControlsStatusPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ kind: 'success' | 'error'; title: string; body: string } | null>(null);
+
+  const [pending, setPending] = useState<PendingConfirmation | null>(null);
+  const [actor, setActor] = useState(actorEmail ?? 'operator@local');
+  const [confirmationInput, setConfirmationInput] = useState('');
+  const [reasonInput, setReasonInput] = useState('');
+  const [defaultChoice, setDefaultChoice] = useState<ResumeChoice>('resume-from-checkpoint');
+  const [taskChoices, setTaskChoices] = useState<Record<string, ResumeChoice>>({});
+  const [maxAdmitBatch, setMaxAdmitBatch] = useState(3);
+  const [submitting, setSubmitting] = useState(false);
+
+  const load = useCallback(async () => {
+    if (fixture) {
+      setStatus(FIXTURE_STATUS);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await readEmergencyControlsStatus(projectFilter || undefined);
+      setStatus(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [fixture, projectFilter]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const openConfirmation = (action: ControlAction, scope: ControlScope, scopeKey: string) => {
+    setPending({ action, scope, scopeKey });
+    setConfirmationInput('');
+    setReasonInput('');
+    setNotice(null);
+  };
+
+  const handleConfirmSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!pending) return;
+    const expected = controlConfirmationPhrase(pending.action, pending.scope, pending.scopeKey);
+    if (confirmationInput.trim() !== expected) {
+      setNotice({
+        kind: 'error',
+        title: 'Confirmation mismatch',
+        body: `Type exact confirmation phrase: ${expected}`,
+      });
+      return;
+    }
+    if (fixture) {
+      setNotice({
+        kind: 'success',
+        title: `${ACTION_LABELS[pending.action]} simulated`,
+        body: `Confirmed ${expected} in fixture mode.`,
+      });
+      setPending(null);
+      return;
+    }
+
+    setSubmitting(true);
+    setNotice(null);
+    try {
+      const basePayload = {
+        scope: pending.scope,
+        ...(pending.scope === 'project' ? { projectKey: pending.scopeKey } : {}),
+        actor: actor.trim() || 'operator@local',
+        confirmation: confirmationInput.trim(),
+        ...(reasonInput.trim() ? { reason: reasonInput.trim() } : {}),
+      };
+
+      if (pending.action === 'resume') {
+        await submitEmergencyResume({
+          ...basePayload,
+          defaultChoice,
+          taskChoices,
+          maxAdmitBatch,
+        });
+      } else {
+        await submitEmergencyControlAction(pending.action, basePayload);
+      }
+
+      setNotice({
+        kind: 'success',
+        title: `${ACTION_LABELS[pending.action]} applied`,
+        body: `Scope ${pending.scope === 'global' ? 'Global' : pending.scopeKey} updated cleanly.`,
+      });
+      setPending(null);
+      await load();
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        title: `${ACTION_LABELS[pending.action]} failed`,
+        body: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAdmitBatch = async (scope: ControlScope, projectKey?: string) => {
+    if (fixture) return;
+    setSubmitting(true);
+    try {
+      const result = await submitAdmitQueuedBatch({ scope, projectKey, maxAdmitBatch });
+      const admitted = Array.isArray(result.admittedTasks) ? result.admittedTasks.length : 0;
+      setNotice({
+        kind: 'success',
+        title: 'Queued intake evaluated',
+        body: `Admitted ${admitted} eligible queued Task(s).`,
+      });
+      await load();
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        title: 'Admission evaluation failed',
+        body: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (loading && !status) {
+    return (
+      <main className="page">
+        <StateView kind="loading" title="Loading emergency controls" body="Fetching active holds, paused Runs, and queued intake." />
+      </main>
+    );
+  }
+
+  if (error || !status) {
+    return (
+      <main className="page">
+        <StateView kind="error" title="Could not load emergency controls" body={error ?? 'Unknown error'} />
+      </main>
+    );
+  }
+
+  const globalDisplay: EffectiveDisplayState = !status.globalHold
+    ? 'normal'
+    : status.globalHold.holdType === 'emergency-stop'
+      ? 'emergency-stop'
+      : status.globalHold.holdType === 'pause-intake'
+        ? 'intake-paused'
+        : status.globalHold.status === 'pausing'
+          ? 'pausing'
+          : 'paused';
+
+  const expectedPhrase = pending
+    ? controlConfirmationPhrase(pending.action, pending.scope, pending.scopeKey)
+    : '';
+
+  return (
+    <main className="page">
+      <header className="page-header">
+        <div>
+          <h1>Intake &amp; Emergency Controls</h1>
+          <p className="muted">
+            Global holds override Project controls. Global Resume preserves independent Project holds. Cancelled Runs are never revived.
+          </p>
+        </div>
+        <button type="button" className="secondary-button" onClick={() => void load()} disabled={submitting}>
+          Refresh status
+        </button>
+      </header>
+
+      {notice && (
+        <section className="card" role="status" aria-live="polite">
+          <div className="badge-row">
+            <strong>{notice.title}</strong>
+            <Badge>{notice.kind === 'success' ? 'Applied' : 'Error'}</Badge>
+          </div>
+          <p className="muted">{notice.body}</p>
+        </section>
+      )}
+
+      <section className="card" aria-label="Global emergency controls">
+        <div className="badge-row">
+          <h2>Global Scope</h2>
+          <Badge>{DISPLAY_STATE_LABELS[globalDisplay]}</Badge>
+          {status.globalHold && <span className="muted">By {status.globalHold.actor}</span>}
+        </div>
+        <p className="muted">
+          {status.globalHold?.reason ?? 'All intake and active Runs are operating normally unless a Project hold is active.'}
+        </p>
+        <div className="card-actions">
+          <button type="button" className="secondary-button" onClick={() => openConfirmation('pause-intake', 'global', 'global')}>
+            Pause Intake (Global)
+          </button>
+          <button type="button" className="secondary-button" onClick={() => openConfirmation('emergency-pause', 'global', 'global')}>
+            Emergency Pause (Global)
+          </button>
+          <button type="button" className="danger-button" onClick={() => openConfirmation('emergency-stop', 'global', 'global')}>
+            Emergency Stop (Global)
+          </button>
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => openConfirmation('resume', 'global', 'global')}
+            disabled={!status.globalHold && status.pausedRuns.length === 0}
+          >
+            Resume (Global)
+          </button>
+        </div>
+      </section>
+
+      {pending && (
+        <section className="card" aria-label="Control confirmation dialog" role="dialog">
+          <h2>
+            Confirm {ACTION_LABELS[pending.action]} ({pending.scope === 'global' ? 'Global' : `Project ${pending.scopeKey}`})
+          </h2>
+          <p className="muted">
+            Type <strong className="mono">{expectedPhrase}</strong> to confirm this action.
+          </p>
+          <form onSubmit={handleConfirmSubmit} className="decision-form">
+            <label>
+              Actor
+              <input
+                type="text"
+                value={actor}
+                onChange={(e) => setActor(e.target.value)}
+                required
+              />
+            </label>
+            <label>
+              Confirmation phrase
+              <input
+                type="text"
+                value={confirmationInput}
+                onChange={(e) => setConfirmationInput(e.target.value)}
+                placeholder={expectedPhrase}
+                required
+              />
+            </label>
+            <label>
+              Reason
+              <input
+                type="text"
+                value={reasonInput}
+                onChange={(e) => setReasonInput(e.target.value)}
+                placeholder="Explain why this control action is being taken"
+              />
+            </label>
+
+            {pending.action === 'resume' && (
+              <>
+                <label>
+                  Default Resume choice for paused Runs
+                  <select
+                    value={defaultChoice}
+                    onChange={(e) => setDefaultChoice(e.target.value as ResumeChoice)}
+                  >
+                    {resumeChoices.map((choice) => (
+                      <option key={choice} value={choice}>{RESUME_CHOICE_LABELS[choice]}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Gradual intake admission batch size
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={maxAdmitBatch}
+                    onChange={(e) => setMaxAdmitBatch(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+                  />
+                </label>
+              </>
+            )}
+
+            <div className="card-actions">
+              <button type="submit" className="primary-button" disabled={submitting}>
+                {submitting ? 'Applying...' : `Confirm ${ACTION_LABELS[pending.action]}`}
+              </button>
+              <button type="button" className="secondary-button" onClick={() => setPending(null)} disabled={submitting}>
+                Cancel
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      <section className="card" aria-label="Project scoped controls">
+        <h2>Project Scope Status</h2>
+        {status.effectiveProjects.length === 0 ? (
+          <p className="muted">No Projects registered yet.</p>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+            <thead>
+              <tr>
+                <th>Project</th>
+                <th>Effective Status</th>
+                <th>Authority</th>
+                <th>Reason</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {status.effectiveProjects.map((project) => (
+                <tr key={project.projectKey}>
+                  <td className="mono">{project.projectKey}</td>
+                  <td><Badge>{DISPLAY_STATE_LABELS[project.displayState]}</Badge></td>
+                  <td>{project.overriddenByGlobal ? 'Global (authoritative)' : project.projectHold ? 'Project hold' : 'None'}</td>
+                  <td>{project.visibleReason ?? 'Normal'}</td>
+                  <td>
+                    <div className="card-actions">
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => openConfirmation('pause-intake', 'project', project.projectKey)}
+                      >
+                        Pause Intake
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => openConfirmation('emergency-pause', 'project', project.projectKey)}
+                      >
+                        Emergency Pause
+                      </button>
+                      <button
+                        type="button"
+                        className="danger-button"
+                        onClick={() => openConfirmation('emergency-stop', 'project', project.projectKey)}
+                      >
+                        Emergency Stop
+                      </button>
+                      <button
+                        type="button"
+                        className="primary-button"
+                        onClick={() => openConfirmation('resume', 'project', project.projectKey)}
+                        disabled={project.overriddenByGlobal}
+                        title={project.overriddenByGlobal ? 'Lift the active Global hold before resuming this Project' : undefined}
+                      >
+                        Resume
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="card" aria-label="Paused runs and checkpoints">
+        <h2>Paused Runs ({status.pausedRuns.length})</h2>
+        {status.pausedRuns.length === 0 ? (
+          <p className="muted">No Runs are currently pausing or paused.</p>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+            <thead>
+              <tr>
+                <th>Task / Run</th>
+                <th>Project</th>
+                <th>Status</th>
+                <th>Safe Checkpoint</th>
+                <th>Children</th>
+                <th>Per-Task Resume Override</th>
+              </tr>
+            </thead>
+            <tbody>
+              {status.pausedRuns.map((run) => {
+                const key = `${run.jiraKey}#${run.run}`;
+                return (
+                  <tr key={key}>
+                    <td className="mono">{key}</td>
+                    <td className="mono">{run.projectKey}</td>
+                    <td><Badge>{run.status === 'pausing' ? 'Pausing' : 'Paused'}</Badge></td>
+                    <td>{run.checkpointStep ? `Step ${run.checkpointStepNumber ?? '?'}: ${run.checkpointStep}` : 'Waiting for safe checkpoint'}</td>
+                    <td>{run.children?.length ?? 0}</td>
+                    <td>
+                      <select
+                        aria-label={`Resume override for ${key}`}
+                        value={taskChoices[key] ?? ''}
+                        onChange={(e) => {
+                          const value = e.target.value as ResumeChoice | '';
+                          setTaskChoices((prev) => {
+                            const next = { ...prev };
+                            if (!value) delete next[key];
+                            else next[key] = value;
+                            return next;
+                          });
+                        }}
+                      >
+                        <option value="">Use default ({RESUME_CHOICE_LABELS[defaultChoice]})</option>
+                        {resumeChoices.map((choice) => (
+                          <option key={choice} value={choice}>{RESUME_CHOICE_LABELS[choice]}</option>
+                        ))}
+                      </select>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="card" aria-label="Queued intake during holds">
+        <div className="badge-row">
+          <h2>Queued Intake ({status.queuedTasks.length})</h2>
+          {status.queuedTasks.length > 0 && !status.globalHold && (
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => void handleAdmitBatch('global')}
+              disabled={submitting}
+            >
+              Admit next batch ({maxAdmitBatch})
+            </button>
+          )}
+        </div>
+        {status.queuedTasks.length === 0 ? (
+          <p className="muted">No incoming Tasks are waiting in the hold queue.</p>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+            <thead>
+              <tr>
+                <th>Task / Run</th>
+                <th>Project</th>
+                <th>Priority</th>
+                <th>Source</th>
+                <th>Status</th>
+                <th>Reason</th>
+                <th>Queued At</th>
+              </tr>
+            </thead>
+            <tbody>
+              {status.queuedTasks.map((task) => (
+                <tr key={`${task.jiraKey}#${task.run}`}>
+                  <td className="mono">{task.jiraKey}#{task.run}</td>
+                  <td className="mono">{task.projectKey}</td>
+                  <td><Badge>{task.priority}</Badge></td>
+                  <td>{task.source}</td>
+                  <td>{task.status}</td>
+                  <td>{task.lastEligibilityReason ?? task.holdReason}</td>
+                  <td>{formatDisplayTime(task.enqueuedAt)}</td>
+                </tr>
+              ))}
+            </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </main>
+  );
+}

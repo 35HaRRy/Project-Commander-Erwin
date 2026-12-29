@@ -18,6 +18,7 @@ import { JIRA_RECONCILIATION_CRON, JIRA_RECONCILIATION_SCHEDULE_ID } from './jir
 import { createJiraReconciliationActivities, type JiraReconciliationConfig } from './jira-reconciliation-activities';
 import { pgJiraReconciliationStore } from './jira-reconciliation-store';
 import { jiraFieldPattern } from './jira-webhook';
+import { pgTaskSchedulerStore } from './task-scheduler-store';
 
 function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
   if (!env.MAINTENANCE_MEMORY_REPOSITORIES) return [];
@@ -172,6 +173,7 @@ async function main(): Promise<void> {
           config: jiraReconciliationConfig(process.env),
           store: pgJiraReconciliationStore(writerPool, legacyPilotReader(process.env)),
           temporal,
+          schedulerStore: pgTaskSchedulerStore(writerPool),
         }).reconcileJiraWithTemporal,
       },
     });

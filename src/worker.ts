@@ -16,6 +16,7 @@ import { postMergeActivityConfig } from './post-merge-config';
 import { deploymentActivityConfig } from './deployment-config';
 import { assertProductionRuntimeConfig, resolveDatabaseConnectionString } from './deployment-security';
 import { createProjectDeliveryResolver, type ProjectDeliveryRepositoryConfig } from './project-delivery';
+import { createEmergencyControlActivities } from './emergency-controls-activities';
 import { workerDeploymentOptionsFromEnv } from './workflow-versioning';
 
 function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stage1Bundle> {
@@ -282,6 +283,7 @@ async function main() {
       ...(workerDeploymentOptions ? { workerDeploymentOptions } : {}),
       activities: {
         ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMerge, deployment),
+        ...createEmergencyControlActivities(pool),
         ...jira, recordHumanDecision,
         ...slackActivities(process.env),
       },

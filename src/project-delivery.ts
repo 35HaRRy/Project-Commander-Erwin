@@ -367,53 +367,65 @@ export async function assertGitRemoteRepositoryMatch(input: {
   }
 
   const remote = input.remote?.trim() || 'origin';
-  let remoteUrl: string | null = null;
+  const remoteUrls: string[] = [];
   if (remote.includes('://') || /^[^@\s/]+@[^:\s/]+:/.test(remote) || remote.includes('/')) {
-    remoteUrl = remote;
+    remoteUrls.push(remote);
   } else {
-    const rawConfig = await runGit(repoDir, ['config', '--get', `remote.${remote}.url`]);
-    if (rawConfig.code === 0 && rawConfig.stdout.trim()) {
-      remoteUrl = rawConfig.stdout.trim();
-    } else {
-      const result = await runGit(repoDir, ['remote', 'get-url', remote]);
-      if (result.code === 0 && result.stdout.trim()) {
-        remoteUrl = result.stdout.trim();
+    const [rawFetch, rawPush, fetchUrls, pushUrls] = await Promise.all([
+      runGit(repoDir, ['config', '--get-all', `remote.${remote}.url`]),
+      runGit(repoDir, ['config', '--get-all', `remote.${remote}.pushurl`]),
+      runGit(repoDir, ['remote', 'get-url', '--all', remote]),
+      runGit(repoDir, ['remote', 'get-url', '--push', '--all', remote]),
+    ]);
+    const collect = (res: { code: number; stdout: string }) => {
+      if (res.code !== 0) return;
+      for (const line of res.stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed && !remoteUrls.includes(trimmed)) remoteUrls.push(trimmed);
+      }
+    };
+    collect(rawFetch);
+    collect(rawPush);
+    if (remoteUrls.length === 0) {
+      collect(fetchUrls);
+      collect(pushUrls);
+    }
+  }
+
+  if (remoteUrls.length === 0) return;
+
+  for (const remoteUrl of remoteUrls) {
+    if (remoteUrl.includes('://') || /^[^@\s/]+@[^:\s/]+:/.test(remoteUrl)) {
+      const parsed = parseGitHubRepositoryFromUrl(remoteUrl);
+      if (!parsed || normalizeRepo(parsed) !== expected) {
+        throw new ProjectIsolationError(
+          `Git remote "${remote}" for ${repoDir} points to ${parsed ?? 'an unrecognized repository'}, not ${input.expectedRepository}.`,
+          'ProjectGitRemoteMismatch',
+        );
+      }
+      continue;
+    }
+
+    const resolvedRemotePath = cleanPath(remoteUrl);
+    for (const otherPath of input.otherProjectPaths ?? []) {
+      if (cleanPath(otherPath) === resolvedRemotePath) {
+        throw new ProjectIsolationError(
+          `Git remote "${remote}" for ${repoDir} resolves to another Project's path (${resolvedRemotePath}).`,
+          'ProjectGitRemoteMismatch',
+        );
       }
     }
-  }
 
-  if (!remoteUrl) return;
-
-  if (remoteUrl.includes('://') || /^[^@\s/]+@[^:\s/]+:/.test(remoteUrl)) {
-    const parsed = parseGitHubRepositoryFromUrl(remoteUrl);
-    if (!parsed || normalizeRepo(parsed) !== expected) {
-      throw new ProjectIsolationError(
-        `Git remote "${remote}" for ${repoDir} points to ${parsed ?? 'an unrecognized repository'}, not ${input.expectedRepository}.`,
-        'ProjectGitRemoteMismatch',
-      );
-    }
-    return;
-  }
-
-  const resolvedRemotePath = cleanPath(remoteUrl);
-  for (const otherPath of input.otherProjectPaths ?? []) {
-    if (cleanPath(otherPath) === resolvedRemotePath) {
-      throw new ProjectIsolationError(
-        `Git remote "${remote}" for ${repoDir} resolves to another Project's path (${resolvedRemotePath}).`,
-        'ProjectGitRemoteMismatch',
-      );
-    }
-  }
-
-  const slug = trailingRepositorySlug(resolvedRemotePath);
-  if (slug) {
-    const normalizedSlug = normalizeRepo(slug);
-    const otherRepos = new Set((input.otherProjectRepositories ?? []).map(normalizeRepo));
-    if (otherRepos.has(normalizedSlug) && normalizedSlug !== expected) {
-      throw new ProjectIsolationError(
-        `Git remote "${remote}" for ${repoDir} targets ${slug}, which belongs to another Project (expected ${input.expectedRepository}).`,
-        'ProjectGitRemoteMismatch',
-      );
+    const slug = trailingRepositorySlug(resolvedRemotePath);
+    if (slug) {
+      const normalizedSlug = normalizeRepo(slug);
+      const otherRepos = new Set((input.otherProjectRepositories ?? []).map(normalizeRepo));
+      if (otherRepos.has(normalizedSlug) && normalizedSlug !== expected) {
+        throw new ProjectIsolationError(
+          `Git remote "${remote}" for ${repoDir} targets ${slug}, which belongs to another Project (expected ${input.expectedRepository}).`,
+          'ProjectGitRemoteMismatch',
+        );
+      }
     }
   }
 }

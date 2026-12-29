@@ -14,6 +14,7 @@ import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import type { RequiredVerificationCheck } from './verification';
 import { postMergeActivityConfig } from './post-merge-config';
 import { deploymentActivityConfig } from './deployment-config';
+import { createProjectDeliveryResolver, type ProjectDeliveryRepositoryConfig } from './project-delivery';
 import { workerDeploymentOptionsFromEnv } from './workflow-versioning';
 
 function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stage1Bundle> {
@@ -211,6 +212,16 @@ function plannerConfig(env: NodeJS.ProcessEnv): PlannerActivityConfig {
   };
 }
 
+function projectRepositoriesFromEnv(env: NodeJS.ProcessEnv): Record<string, ProjectDeliveryRepositoryConfig> | undefined {
+  const raw = nonempty(env.PC_ERWIN_PROJECT_REPOSITORIES);
+  if (!raw) return undefined;
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('PC_ERWIN_PROJECT_REPOSITORIES must be a JSON object keyed by Project key.');
+  }
+  return parsed as Record<string, ProjectDeliveryRepositoryConfig>;
+}
+
 async function main() {
   const connection = await NativeConnection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -219,11 +230,23 @@ async function main() {
   postMergeFencePool.on('error', (error: Error) => console.error('Idle PostgreSQL post-merge fence connection lost', error));
   try {
     const { recordHumanDecision } = decisionStore(pool);
-    const implementation = implementationConfig(process.env);
     const readLegacyPilot = legacyPilotReader(process.env);
+    const implementationBase = implementationConfig(process.env);
+    const projectDelivery = createProjectDeliveryResolver({
+      pool,
+      readLegacyPilot,
+      projectRepositories: projectRepositoriesFromEnv(process.env),
+      credentialBrokerCommand: implementationBase.credentialBrokerCommand ?? nonempty(process.env.PC_ERWIN_CREDENTIAL_BROKER_COMMAND),
+      env: process.env,
+    });
+    const implementation: ImplementationActivityConfig = {
+      ...implementationBase,
+      projectDelivery,
+    };
     const readProjectRouting = createProjectRoutingReader(pool, readLegacyPilot);
     const postMerge = {
       ...postMergeActivityConfig(process.env, implementation, { readPilot: readProjectRouting }),
+      projectDelivery,
       fencePool: postMergeFencePool,
     };
     const deployment = deploymentActivityConfig(process.env, {

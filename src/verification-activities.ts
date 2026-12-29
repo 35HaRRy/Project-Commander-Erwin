@@ -6,6 +6,7 @@ import type { Effort } from './triage-rules';
 import type { TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
 import { runNativeImplementation, type ImplementationGitHubConfig } from './implementation';
+import { assertPullRequestRepositoryMatch, type ProjectDeliveryResolver } from './project-delivery';
 import { ImplementerCancelledError } from './claude-implementer';
 import { pgImplementationStore } from './implementation-store';
 import { pgVerificationStore } from './verification-store';
@@ -31,6 +32,7 @@ export interface VerificationActivityConfig {
   github?: ImplementationGitHubConfig;
   evidenceBaseUrl?: string;
   credentialBrokerCommand?: string;
+  projectDelivery?: ProjectDeliveryResolver;
   requiredVerificationChecks?: RequiredVerificationCheck[];
 }
 
@@ -107,14 +109,38 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       baseEffort: Effort,
     ): Promise<VerificationLoopRecord | { status: 'unavailable' }> {
       const command = implementationConfig.command;
-      const repositoryPath = implementationConfig.repositoryPath;
-      const workspaceRoot = implementationConfig.workspaceRoot;
-      const github = implementationConfig.github;
-      if (!command || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
       const implementation = await implementationStore.read(run);
       if (!implementation?.pullRequest || !implementation.branch) {
         return { status: 'unavailable' };
       }
+      const resolvedDelivery = implementationConfig.projectDelivery
+        ? await implementationConfig.projectDelivery.resolveDelivery(run, {
+            operation: 'write',
+            expectedRepository: task?.project?.repository,
+            pullRequestUrl: implementation.pullRequest.url,
+            repositoryPath: implementationConfig.repositoryPath,
+            workspaceRoot: implementationConfig.workspaceRoot,
+            baseBranch: implementationConfig.github?.baseBranch,
+            apiUrl: implementationConfig.github?.apiUrl,
+            pushRemote: implementationConfig.github?.pushRemote,
+            environmentFile: implementationConfig.environmentFile,
+            protectedBranches: implementationConfig.protectedBranches,
+          })
+        : null;
+      const repositoryPath = resolvedDelivery?.repositoryPath ?? implementationConfig.repositoryPath;
+      const workspaceRoot = resolvedDelivery?.workspaceRoot ?? implementationConfig.workspaceRoot;
+      const github = resolvedDelivery?.github ?? implementationConfig.github;
+      const environmentFile = resolvedDelivery?.environmentFile ?? implementationConfig.environmentFile;
+      const protectedBranches = resolvedDelivery?.protectedBranches ?? implementationConfig.protectedBranches;
+      const credentialScope = resolvedDelivery
+        ? {
+            projectKey: resolvedDelivery.scope.projectKey,
+            credentialNamespace: resolvedDelivery.scope.credentialNamespace,
+            repository: resolvedDelivery.scope.repository,
+          }
+        : undefined;
+      if (!command || !repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
+      assertPullRequestRepositoryMatch(github.repository, implementation.pullRequest.url);
       await recordStart(pool, run, index, 'verify', false);
       const target = {
         number: implementation.pullRequest.number,
@@ -202,11 +228,13 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
               workspaceRoot,
               ref: implementationConfig.ref,
               correctionHeadSha: request.assessment.headSha,
-              environmentFile: implementationConfig.environmentFile,
-              protectedBranches: implementationConfig.protectedBranches,
+              environmentFile,
+              protectedBranches,
               github,
               evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
               credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+              credentialScope,
+              projectDelivery: implementationConfig.projectDelivery,
               dependencyApproval: approval ? {
                 gate: 'dependency-approval',
                 revision: approval.revision,

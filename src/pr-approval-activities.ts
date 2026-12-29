@@ -8,6 +8,7 @@ import type { TaskPlanRecord } from './planner-store';
 import { pgTaskPlanStore } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
 import { runNativeImplementation } from './implementation';
+import { assertPullRequestRepositoryMatch } from './project-delivery';
 import { ImplementerCancelledError } from './claude-implementer';
 import { pgImplementationStore } from './implementation-store';
 import { pgVerificationStore } from './verification-store';
@@ -84,6 +85,47 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
   const planStore = pgTaskPlanStore(pool);
   const approvalStore = pgPrApprovalStore(pool);
 
+  const resolveDeliveryForApproval = async (
+    run: RunIdentity,
+    pullRequestUrl: string | undefined,
+    operation: 'read' | 'write',
+    expectedRepository?: string,
+  ) => {
+    const resolved = implementationConfig.projectDelivery
+      ? await implementationConfig.projectDelivery.resolveDelivery(run, {
+          operation,
+          expectedRepository,
+          pullRequestUrl,
+          repositoryPath: implementationConfig.repositoryPath,
+          workspaceRoot: implementationConfig.workspaceRoot,
+          baseBranch: implementationConfig.github?.baseBranch,
+          apiUrl: implementationConfig.github?.apiUrl,
+          pushRemote: implementationConfig.github?.pushRemote,
+          environmentFile: implementationConfig.environmentFile,
+          protectedBranches: implementationConfig.protectedBranches,
+        })
+      : null;
+    const github = resolved?.github ?? implementationConfig.github;
+    if (github && pullRequestUrl) {
+      assertPullRequestRepositoryMatch(github.repository, pullRequestUrl);
+    }
+    return {
+      resolved,
+      github,
+      repositoryPath: resolved?.repositoryPath ?? implementationConfig.repositoryPath,
+      workspaceRoot: resolved?.workspaceRoot ?? implementationConfig.workspaceRoot,
+      environmentFile: resolved?.environmentFile ?? implementationConfig.environmentFile,
+      protectedBranches: resolved?.protectedBranches ?? implementationConfig.protectedBranches,
+      credentialScope: resolved
+        ? {
+            projectKey: resolved.scope.projectKey,
+            credentialNamespace: resolved.scope.credentialNamespace,
+            repository: resolved.scope.repository,
+          }
+        : undefined,
+    };
+  };
+
   const validateRevision = async (
     run: RunIdentity,
     revision: string,
@@ -92,7 +134,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
     if (!record) return { status: 'not-pending', detail: 'No PR approval record exists.' };
     const pending = record.rounds.find((round) => round.revision === revision && round.status === 'awaiting-decision');
     if (!pending) return { status: 'not-pending', detail: `No awaiting PR approval round exists for revision ${revision}` };
-    const github = implementationConfig.github;
+    const { github } = await resolveDeliveryForApproval(run, record.target.url, 'read');
     if (!github) return { status: 'not-pending', detail: 'GitHub CI verification is not configured.' };
     const currentHeadSha = await githubCiVerificationProvider(github).getCurrentHeadSha(record.target);
     if (currentHeadSha === revision) return { status: 'current', currentHeadSha };
@@ -127,8 +169,6 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
       index: number,
       evidenceBaseUrl: string,
     ): Promise<PreparePrApprovalResult> {
-      const github = implementationConfig.github;
-      if (!github) return { status: 'unavailable', detail: 'GitHub CI verification is not configured' };
       const [plan, implementation, verification, review, existing] = await Promise.all([
         planStore.readPlan(run),
         implementationStore.read(run),
@@ -136,6 +176,8 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
         reviewStore.read(run),
         approvalStore.read(run),
       ]);
+      const { github } = await resolveDeliveryForApproval(run, implementation?.pullRequest?.url, 'read');
+      if (!github) return { status: 'unavailable', detail: 'GitHub CI verification is not configured' };
       const missing: string[] = [];
       if (!plan) missing.push('the Task plan');
       if (!implementation?.pullRequest || !implementation.branch) missing.push('the implementation PR');
@@ -250,16 +292,23 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
       effort: Effort,
     ): Promise<CorrectRejectedPrResult> {
       const command = implementationConfig.command;
-      const repositoryPath = implementationConfig.repositoryPath;
-      const workspaceRoot = implementationConfig.workspaceRoot;
-      const github = implementationConfig.github;
-      if (!command || !repositoryPath || !workspaceRoot || !github) {
-        return { status: 'unavailable', headSha: null, detail: 'Native correction is not configured' };
-      }
       const [approvalRecord, implementation] = await Promise.all([approvalStore.read(run), implementationStore.read(run)]);
       if (!approvalRecord || !implementation?.pullRequest || !implementation.branch) {
         return { status: 'unavailable', headSha: null, detail: 'PR approval or implementation state is missing' };
       }
+      const delivery = await resolveDeliveryForApproval(
+        run,
+        implementation.pullRequest.url,
+        'write',
+        task?.project?.repository,
+      );
+      const repositoryPath = delivery.repositoryPath;
+      const workspaceRoot = delivery.workspaceRoot;
+      const github = delivery.github;
+      if (!command || !repositoryPath || !workspaceRoot || !github) {
+        return { status: 'unavailable', headSha: null, detail: 'Native correction is not configured' };
+      }
+      assertPullRequestRepositoryMatch(github.repository, approvalRecord.target.url);
       const round = rejectedPrApprovalRound(approvalRecord, outcome);
       const reason = round?.decision?.reason ?? outcome.reason;
       if (!round || !reason) {
@@ -315,11 +364,13 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
           workspaceRoot,
           ref: implementationConfig.ref,
           correctionHeadSha: correctionBaseSha,
-          environmentFile: implementationConfig.environmentFile,
-          protectedBranches: implementationConfig.protectedBranches,
+          environmentFile: delivery.environmentFile,
+          protectedBranches: delivery.protectedBranches,
           github,
           evidenceBaseUrl: implementationConfig.evidenceBaseUrl,
           credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
+          credentialScope: delivery.credentialScope,
+          projectDelivery: implementationConfig.projectDelivery,
           dependencyApproval: approval ? {
             gate: 'dependency-approval',
             revision: approval.revision,
@@ -404,7 +455,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
     async validateNativePrApproval(run: RunIdentity): Promise<ValidatePrApprovalResult> {
       const record = await approvalStore.read(run);
       if (!record) return { status: 'not-approved', detail: 'No PR approval record exists.' };
-      const github = implementationConfig.github;
+      const { github } = await resolveDeliveryForApproval(run, record.target.url, 'read');
       if (!github) return { status: 'not-approved', detail: 'GitHub CI verification is not configured.', record };
       const currentHeadSha = await githubCiVerificationProvider(github).getCurrentHeadSha(record.target);
       const readiness = assessPrApprovalMergeReadiness(record, currentHeadSha);

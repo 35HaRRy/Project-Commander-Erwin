@@ -6,7 +6,8 @@ import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { invokeCredentialBroker } from './credential-broker';
 import { anthropicProviderPermitted } from './provider-policy';
-import { runIsolatedBuild, type IsolatedBuildInput, type IsolatedRunArtifact } from './isolated-build';
+import { runIsolatedBuild, type CredentialScope, type IsolatedBuildInput, type IsolatedRunArtifact } from './isolated-build';
+import type { ProjectDeliveryResolver } from './project-delivery';
 import type { TaskPlanRecord } from './planner-store';
 import {
   acceptanceTestWriteScope,
@@ -47,6 +48,7 @@ export interface TestWriterActivityConfig {
   ref?: string;
   environmentFile?: string;
   credentialBrokerCommand?: string;
+  projectDelivery?: ProjectDeliveryResolver;
   artifactRegistrar?: (artifact: IsolatedRunArtifact) => Promise<void> | void;
   buildRunner?: AcceptanceTestBuildRunner;
 }
@@ -196,7 +198,26 @@ export function createTestWriterActivities(
       if (!anthropicProviderPermitted(task)) {
         throw ApplicationFailure.nonRetryable('The project does not permit anthropic for Claude Code acceptance test writing', 'TestWriterProviderNotPermitted');
       }
-      if (!config.repositoryPath || !config.workspaceRoot) {
+      const resolvedDelivery = config.projectDelivery
+        ? await config.projectDelivery.resolveDelivery(run, {
+            operation: 'read',
+            expectedRepository: task?.project?.repository,
+            repositoryPath: config.repositoryPath,
+            workspaceRoot: config.workspaceRoot,
+            environmentFile: config.environmentFile,
+          })
+        : null;
+      const repositoryPath = resolvedDelivery?.repositoryPath ?? config.repositoryPath;
+      const workspaceRoot = resolvedDelivery?.workspaceRoot ?? config.workspaceRoot;
+      const environmentFile = resolvedDelivery?.environmentFile ?? config.environmentFile;
+      const credentialScope: CredentialScope | undefined = resolvedDelivery
+        ? {
+            projectKey: resolvedDelivery.scope.projectKey,
+            credentialNamespace: resolvedDelivery.scope.credentialNamespace,
+            repository: resolvedDelivery.scope.repository,
+          }
+        : undefined;
+      if (!repositoryPath || !workspaceRoot) {
         throw ApplicationFailure.nonRetryable('ACP acceptance test writing requires repositoryPath and workspaceRoot.', 'AcceptanceTestWriterConfigInvalid');
       }
       const activity = currentActivityContext();
@@ -206,11 +227,11 @@ export function createTestWriterActivities(
       let written: ClaudeCodeTestWriterResult | undefined;
       let report: AcceptanceTestBuildReport | undefined;
       try {
-        const expectedWorktree = testWriterWorkspacePath(config.workspaceRoot, run.jiraKey, run.run);
+        const expectedWorktree = testWriterWorkspacePath(workspaceRoot, run.jiraKey, run.run);
         const reused = await pathExists(expectedWorktree);
         const worktree = await prepareTestWriterWorktree(
-          config.repositoryPath,
-          config.workspaceRoot,
+          repositoryPath,
+          workspaceRoot,
           run.jiraKey,
           run.run,
           config.ref,
@@ -240,14 +261,15 @@ export function createTestWriterActivities(
           nonRetryable(error);
         }
         report = await buildRunner({
-          repositoryPath: config.repositoryPath,
+          repositoryPath,
           ref: head,
           jiraKey: run.jiraKey,
           run: run.run,
           role: 'test-writer',
-          workspaceRoot: config.workspaceRoot,
-          environmentFile: config.environmentFile,
+          workspaceRoot,
+          environmentFile,
           cleanup: false,
+          credentialScope,
         });
         throwIfTestWriterCancelled(cancellationSignal);
       } finally {

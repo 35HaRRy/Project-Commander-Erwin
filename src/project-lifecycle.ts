@@ -4,6 +4,12 @@ import type { PilotProject } from './pilot-readiness.js';
 export interface ProjectOperationsSettings {
   workspaceRoot: string;
   credentialNamespace: string;
+  repositoryPath?: string;
+  baseBranch?: string;
+  pushRemote?: string;
+  apiUrl?: string;
+  environmentFile?: string;
+  protectedBranches?: string[];
 }
 
 export interface ProjectLifecycleSettings extends PilotProject {
@@ -162,6 +168,26 @@ export function parseProjectLifecycleSettings(input: unknown): ProjectLifecycleS
   if (!/^[a-z0-9][a-z0-9-]{1,98}[a-z0-9]$/.test(credentialNamespace)) {
     throw new Error('operations.credentialNamespace must use lowercase letters, numbers and internal hyphens.');
   }
+  let repositoryPath: string | undefined;
+  if (operations.repositoryPath !== undefined) {
+    repositoryPath = nonempty(operations.repositoryPath, 'operations.repositoryPath', 1000).replace(/\/+$/, '');
+    if (!repositoryPath.startsWith('/') || repositoryPath === '/' || repositoryPath.includes('//') || repositoryPath.includes('\0') || /(?:^|\/)\.\.?(?:\/|$)/.test(repositoryPath)) {
+      throw new Error('operations.repositoryPath must be a non-root absolute path without dot traversal.');
+    }
+  }
+  const baseBranch = operations.baseBranch !== undefined
+    ? nonempty(operations.baseBranch, 'operations.baseBranch', 200)
+    : undefined;
+  const pushRemote = operations.pushRemote !== undefined
+    ? nonempty(operations.pushRemote, 'operations.pushRemote', 500)
+    : undefined;
+  const apiUrl = operations.apiUrl !== undefined
+    ? nonempty(operations.apiUrl, 'operations.apiUrl', 500)
+    : undefined;
+  const environmentFile = operations.environmentFile !== undefined
+    ? nonempty(operations.environmentFile, 'operations.environmentFile', 500)
+    : undefined;
+  const protectedBranches = cleanOptionalList(operations.protectedBranches, 'operations.protectedBranches');
   const overridesInput = root.standardsOverrides === undefined ? undefined : object(root.standardsOverrides, 'standardsOverrides');
   for (const flag of ['requireAcceptanceCriteria', 'requireAffectedPaths'] as const) {
     if (overridesInput?.[flag] !== undefined && typeof overridesInput[flag] !== 'boolean') {
@@ -190,7 +216,16 @@ export function parseProjectLifecycleSettings(input: unknown): ProjectLifecycleS
     budget: { monthlyUsd, perTaskUsd },
     deploy: { enabled: deploy.enabled, target: deploy.target as string | null },
     ...(standardsOverrides && { standardsOverrides }),
-    operations: { workspaceRoot, credentialNamespace },
+    operations: {
+      workspaceRoot,
+      credentialNamespace,
+      ...(repositoryPath ? { repositoryPath } : {}),
+      ...(baseBranch ? { baseBranch } : {}),
+      ...(pushRemote ? { pushRemote } : {}),
+      ...(apiUrl ? { apiUrl } : {}),
+      ...(environmentFile ? { environmentFile } : {}),
+      ...(protectedBranches ? { protectedBranches } : {}),
+    },
   };
 }
 
@@ -207,6 +242,10 @@ export function assertProjectIsolation(
       conflictingFields.add('workspaceRoot');
     }
     if (record.credentialNamespace === project.operations.credentialNamespace) conflictingFields.add('credentialNamespace');
+    if (record.settings?.operations?.repositoryPath && project.operations.repositoryPath
+      && record.settings.operations.repositoryPath === project.operations.repositoryPath) {
+      conflictingFields.add('repositoryPath');
+    }
   }
   if (conflictingFields.size) {
     const error = new Error(`Project isolation conflict: ${[...conflictingFields].sort().join(', ')}`) as Error & {

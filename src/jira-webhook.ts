@@ -3,6 +3,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { RunKey } from './contracts';
 import type { JiraTaskStatus } from './task-scheduler';
 import { classifyJiraEditEvent, type ClassifiedJiraEdit } from './jira-edits';
+import { extractJiraIssueScheduling, type JiraIssueSchedulingMetadata } from './jira-scheduler-intake';
 
 export const jiraKeyPattern = /^[A-Z][A-Z0-9_]+-[1-9][0-9]*$/;
 export const jiraFieldPattern = /^customfield_[1-9][0-9]*$/;
@@ -13,7 +14,7 @@ export function isRunNumber(value: unknown): value is number {
 interface WebhookOptions {
   secret: string;
   runField: string;
-  routeRun: (run: RunKey) => Promise<void>;
+  routeRun: (run: RunKey, metadata?: JiraIssueSchedulingMetadata) => Promise<void>;
   recordStatus?: (jiraKey: string, status: JiraTaskStatus, occurredAt: Date | undefined, transitionedTo: JiraTaskStatus | null) => Promise<void>;
   handleEdit?: (edit: ClassifiedJiraEdit) => Promise<unknown>;
 }
@@ -100,7 +101,7 @@ export const registerJiraWebhook: FastifyPluginAsync<WebhookOptions> = async (ap
       return reply.code(202).send();
     }
 
-    await options.routeRun({ jiraKey, run });
+    await options.routeRun({ jiraKey, run }, extractJiraIssueScheduling(event.issue, { occurredAt }));
     return reply.code(202).send();
   });
 };

@@ -94,8 +94,92 @@ test('postgres scheduler store persists configuration, leases atomically and rel
         throw new Error('replacement dispatch payload was not persisted');
       }
       await store.finish(leased[1], 'cancelled', 'compose test cleanup');
+      await store.finish({ jiraKey: key('3'), run: 1 }, 'cancelled', 'compose test cleanup');
       console.log('ok');
     } finally {
+      await pool.end();
+    }
+  `;
+  assert.equal(workerNode(script), 'ok');
+});
+
+test('postgres Jira scheduler intake deduplicates races, respects scoped holds, and serializes post-plan module overlaps', () => {
+  const suffix = randomInt(100000, 1000000);
+  const script = `
+    import { createRequire } from 'node:module';
+    const require = createRequire(import.meta.url);
+    const { Pool } = require('pg');
+    const { pgTaskSchedulerStore } = require('./dist/task-scheduler-store.js');
+    const { enqueueJiraRun } = require('./dist/jira-scheduler-intake.js');
+    const pool = new Pool({ connectionString: 'postgresql://control_writer:local-control-writer@postgres:5432/erwin' });
+    const projA = 'JA${suffix}';
+    const projB = 'JB${suffix}';
+    const projC = 'JC${suffix}';
+    const keyA = projA + '-1';
+    const keyB = projB + '-1';
+    const keyC = projC + '-1';
+    const leasedTasks = [];
+    const store = pgTaskSchedulerStore(pool);
+    try {
+      await store.configureLimit({ scope: 'global', limit: 3, actor: 'compose-jira-test' });
+      // Race 6 concurrent enqueues (simulating webhook + reconciliation bursts) for the same Run.
+      const raced = await Promise.all(
+        Array.from({ length: 6 }, () => enqueueJiraRun(store, {
+          jiraKey: keyA, run: 1, projectKey: projA, priority: 'high', readyAt: '2026-12-15T10:00:00.000Z',
+        })),
+      );
+      if (raced.filter((r) => r.created).length !== 1) throw new Error('concurrent Jira enqueues did not deduplicate to 1');
+      await enqueueJiraRun(store, { jiraKey: keyB, run: 1, projectKey: projB, priority: 'high', readyAt: '2026-12-15T10:00:01.000Z' });
+      await enqueueJiraRun(store, { jiraKey: keyC, run: 1, projectKey: projC, priority: 'high', readyAt: '2026-12-15T10:00:02.000Z' });
+
+      // Scoped hold on projA (limit 0) lets projB and projC lease while projA waits.
+      await store.configureLimit({ scope: 'project', key: projA, limit: 0, actor: 'compose-jira-test' });
+      const firstLease = await store.leaseEligible({ batchSize: 3 });
+      leasedTasks.push(...firstLease);
+      const firstKeys = firstLease.map((t) => t.jiraKey).sort();
+      if (firstKeys.join(',') !== [keyB, keyC].sort().join(',')) {
+        throw new Error('scoped hold failed: leased ' + firstKeys.join(','));
+      }
+
+      // Release hold on projA and lease it alongside projB and projC.
+      await store.configureLimit({ scope: 'project', key: projA, limit: 1, actor: 'compose-jira-test' });
+      const secondLease = await store.leaseEligible({ batchSize: 3 });
+      leasedTasks.push(...secondLease);
+      if (secondLease.length !== 1 || secondLease[0].jiraKey !== keyA) {
+        throw new Error('projA did not lease after lifting hold');
+      }
+
+      const taskA = secondLease[0];
+      const taskB = firstLease.find((t) => t.jiraKey === keyB);
+      const taskC = firstLease.find((t) => t.jiraKey === keyC);
+      await store.markStarted(taskA, taskA.leaseToken, 'exec-' + keyA);
+      await store.markStarted(taskB, taskB.leaseToken, 'exec-' + keyB);
+      await store.markStarted(taskC, taskC.leaseToken, 'exec-' + keyC);
+
+      // Race overlapping post-plan file/module claims between taskA and taskB, while unrelated taskC claims its own module.
+      const [claimA, claimB, claimC] = await Promise.all([
+        store.claimPlanFiles(taskA, taskA.leaseToken, { plannedFiles: ['src/payments/ledger.ts'], planRevision: 'rev-a' }),
+        store.claimPlanFiles(taskB, taskB.leaseToken, { plannedFiles: ['src/payments/refund.ts'], planRevision: 'rev-b' }),
+        store.claimPlanFiles(taskC, taskC.leaseToken, { plannedFiles: ['src/reporting/summary.ts'], planRevision: 'rev-c' }),
+      ]);
+      if (!claimC.acquired) throw new Error('unrelated module did not progress');
+      if (Number(claimA.acquired) + Number(claimB.acquired) !== 1) {
+        throw new Error('overlapping post-plan claims did not serialize atomically');
+      }
+      const winner = claimA.acquired ? taskA : taskB;
+      const waiter = claimA.acquired ? taskB : taskA;
+      const waiterFiles = claimA.acquired ? ['src/payments/refund.ts'] : ['src/payments/ledger.ts'];
+
+      // Finish winner; waiter now acquires cleanly.
+      await store.finishLease(winner, winner.leaseToken, 'completed', 'done');
+      const retryClaim = await store.claimPlanFiles(waiter, waiter.leaseToken, { plannedFiles: waiterFiles, planRevision: 'rev-retry' });
+      if (!retryClaim.acquired) throw new Error('waiter did not acquire after winner finished');
+      console.log('ok');
+    } finally {
+      for (const task of leasedTasks) {
+        await store.finish(task, 'cancelled', 'compose jira test cleanup').catch(() => undefined);
+      }
+      await store.configureLimit({ scope: 'global', limit: 2, actor: 'compose-jira-test-cleanup' }).catch(() => undefined);
       await pool.end();
     }
   `;

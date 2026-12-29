@@ -116,7 +116,7 @@ function verificationChecks(value: string | undefined): RequiredVerificationChec
 function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityConfig {
   const keys = [
     'CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND', 'IMPLEMENTATION_REPOSITORY_PATH', 'IMPLEMENTATION_WORKSPACE_ROOT',
-    'IMPLEMENTATION_GITHUB_REPOSITORY', 'IMPLEMENTATION_GITHUB_BASE_BRANCH',
+    'IMPLEMENTATION_GITHUB_REPOSITORY', 'IMPLEMENTATION_GITHUB_BASE_BRANCH', 'PC_ERWIN_PROJECT_REPOSITORIES',
   ];
   if (!keys.some((key) => env[key])) return {};
   const command = nonempty(env.CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND) ?? nonempty(env.CLAUDE_CODE_ACP_COMMAND);
@@ -125,9 +125,20 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
   const repository = nonempty(env.IMPLEMENTATION_GITHUB_REPOSITORY);
   const baseBranch = nonempty(env.IMPLEMENTATION_GITHUB_BASE_BRANCH);
   const token = nonempty(env.GH_TOKEN) ?? nonempty(env.GITHUB_TOKEN);
-  if (!command || !repositoryPath || !workspaceRoot || !repository || !baseBranch || !token
-    || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
-    throw new Error('Native implementation requires CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND, IMPLEMENTATION_REPOSITORY_PATH, IMPLEMENTATION_WORKSPACE_ROOT, IMPLEMENTATION_GITHUB_REPOSITORY, IMPLEMENTATION_GITHUB_BASE_BRANCH and GH_TOKEN or GITHUB_TOKEN.');
+  const hasProjectScopedConfig = Boolean(
+    nonempty(env.PC_ERWIN_PROJECT_REPOSITORIES)
+    || nonempty(env.PC_ERWIN_CREDENTIAL_BROKER_COMMAND)
+    || Object.keys(env).some((key) => key.startsWith('PC_ERWIN_GITHUB_TOKEN_') && nonempty(env[key])),
+  );
+  const hasSharedConfig = Boolean(
+    repositoryPath && workspaceRoot && repository && baseBranch && token
+    && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository),
+  );
+  if (!command || (!hasSharedConfig && !hasProjectScopedConfig)) {
+    throw new Error('Native implementation requires CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND and either shared IMPLEMENTATION_* + GH_TOKEN/GITHUB_TOKEN or Project-scoped PC_ERWIN_PROJECT_REPOSITORIES / credential broker configuration.');
+  }
+  if (repository && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+    throw new Error(`Invalid IMPLEMENTATION_GITHUB_REPOSITORY: ${repository}.`);
   }
   const args = jsonStringArray(
     nonempty(env.CLAUDE_CODE_IMPLEMENTER_ACP_ARGS) ?? nonempty(env.CLAUDE_CODE_ACP_ARGS),
@@ -144,7 +155,7 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
   }
   const protectedBranches = env.IMPLEMENTATION_PROTECTED_BRANCHES
     ? jsonStringArray(env.IMPLEMENTATION_PROTECTED_BRANCHES, 'IMPLEMENTATION_PROTECTED_BRANCHES')
-    : [baseBranch];
+    : (baseBranch ? [baseBranch] : undefined);
   const reviewerArgs = ['--sandbox=read-only', ...jsonStringArray(
     nonempty(env.CODEX_REVIEWER_ACP_ARGS),
     'CODEX_REVIEWER_ACP_ARGS',
@@ -169,13 +180,15 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
     ref: nonempty(env.IMPLEMENTATION_REF),
     environmentFile: nonempty(env.IMPLEMENTATION_ENVIRONMENT_FILE),
     protectedBranches,
-    github: {
-      repository,
-      baseBranch,
-      token,
-      apiUrl: nonempty(env.IMPLEMENTATION_GITHUB_API_URL),
-      pushRemote: nonempty(env.IMPLEMENTATION_GITHUB_PUSH_REMOTE),
-    },
+    github: repository && baseBranch && token
+      ? {
+          repository,
+          baseBranch,
+          token,
+          apiUrl: nonempty(env.IMPLEMENTATION_GITHUB_API_URL),
+          pushRemote: nonempty(env.IMPLEMENTATION_GITHUB_PUSH_REMOTE),
+        }
+      : undefined,
     evidenceBaseUrl: nonempty(env.PC_ERWIN_PUBLIC_API_URL),
     credentialBrokerCommand: nonempty(env.PC_ERWIN_CREDENTIAL_BROKER_COMMAND),
     requiredVerificationChecks: verificationChecks(env.VERIFICATION_REQUIRED_CHECKS),

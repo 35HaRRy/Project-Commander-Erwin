@@ -223,9 +223,8 @@ const planSchema = {
 
 async function main() {
   assertProductionRuntimeConfig('api', process.env);
-  const temporalNamespace = process.env.TEMPORAL_NAMESPACE?.trim() || 'default';
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
-  const temporal = new Client({ connection, namespace: temporalNamespace });
+  const temporal = new Client({ connection });
   const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
   const pool = createApiPool(
     resolveDatabaseConnectionString(process.env.DATABASE_URL, process.env.DATABASE_PASSWORD),

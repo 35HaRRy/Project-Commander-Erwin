@@ -298,6 +298,29 @@ test('OAuth sign-in allows only preauthorized users, rejects unregistered users,
   assert.equal(stillStaleSession.json().authenticatedAt, initialAuthAt);
   assert.equal(stillStaleSession.json().isFresh, false);
 
+  // 6c. Verified secondary GitHub email matches a preauthorized user on first sign-in
+  await sharedStore.createUser({
+    email: 'work-alias@company.example',
+    displayName: 'Secondary Email User',
+    projectRoles: { ALPHA: 'viewer' },
+    status: 'active',
+  });
+  const secondaryLogin = await replicaA.inject({ method: 'GET', url: '/api/auth/login/github' });
+  const secondaryState = new URL(secondaryLogin.headers.location).searchParams.get('state');
+  const secondaryStateCookie = String(secondaryLogin.headers['set-cookie']).split(';')[0];
+  nextOAuthIdentity = {
+    providerUserId: 'gh-secondary',
+    email: 'personal@gmail.example',
+    verifiedEmails: ['personal@gmail.example', 'work-alias@company.example'],
+    login: 'workalias',
+  };
+  const secondaryCb = await replicaB.inject({
+    method: 'GET',
+    url: `/api/auth/callback/github?code=sec&state=${encodeURIComponent(secondaryState)}`,
+    headers: { cookie: secondaryStateCookie },
+  });
+  assert.equal(secondaryCb.statusCode, 302);
+
   // 7. Active session inspection & revocation requires CSRF token
   const listResp = await replicaB.inject({ method: 'GET', url: '/api/auth/sessions', headers: { cookie: cookiePair } });
   assert.equal(listResp.statusCode, 200);

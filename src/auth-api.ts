@@ -251,7 +251,12 @@ export async function registerAuthApi(app: FastifyInstance, options: AuthApiOpti
         return reply.code(502).send({ message: `Could not verify identity with ${provider}` });
       }
 
-      const preauthorized = await options.store.findUserByProvider(provider, identity.providerUserId, identity.email);
+      const preauthorized = await options.store.findUserByProvider(
+        provider,
+        identity.providerUserId,
+        identity.email,
+        identity.verifiedEmails,
+      );
       if (!preauthorized || preauthorized.status !== 'active') {
         await options.store.recordAuditEvent({
           actor: identity.email,

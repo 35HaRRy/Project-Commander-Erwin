@@ -27,6 +27,7 @@ export interface OAuthConfig {
 export interface VerifiedOAuthIdentity {
   providerUserId: string;
   email: string;
+  verifiedEmails?: string[];
   login?: string;
   displayName?: string;
 }
@@ -160,11 +161,20 @@ export const defaultExchangeOAuthCode: OAuthCodeExchanger = async ({
       },
     });
     let verifiedEmail: string | null = null;
+    const verifiedEmails: string[] = [];
     if (emailsResp.ok) {
       const emails = await emailsResp.json() as Array<{ email?: string; primary?: boolean; verified?: boolean }>;
-      const primaryVerified = emails.find((entry) => entry.primary && entry.verified && typeof entry.email === 'string');
-      const anyVerified = emails.find((entry) => entry.verified && typeof entry.email === 'string');
-      verifiedEmail = (primaryVerified ?? anyVerified)?.email?.trim().toLowerCase() ?? null;
+      const sorted = [
+        ...emails.filter((entry) => entry.primary && entry.verified && typeof entry.email === 'string'),
+        ...emails.filter((entry) => !entry.primary && entry.verified && typeof entry.email === 'string'),
+      ];
+      for (const entry of sorted) {
+        const normalized = entry.email?.trim().toLowerCase();
+        if (normalized && !verifiedEmails.includes(normalized)) {
+          verifiedEmails.push(normalized);
+        }
+      }
+      verifiedEmail = verifiedEmails[0] ?? null;
     }
     if (!verifiedEmail) {
       throw new Error('GitHub account does not have a verified email address');
@@ -172,6 +182,7 @@ export const defaultExchangeOAuthCode: OAuthCodeExchanger = async ({
     return {
       providerUserId: String(userJson.id),
       email: verifiedEmail,
+      verifiedEmails,
       login: typeof userJson.login === 'string' ? userJson.login : undefined,
       displayName: typeof userJson.name === 'string' && userJson.name.trim() ? userJson.name.trim() : userJson.login,
     };
@@ -211,9 +222,11 @@ export const defaultExchangeOAuthCode: OAuthCodeExchanger = async ({
   if (!userJson.sub || !userJson.email || userJson.email_verified !== true) {
     throw new Error('Google account must have a verified email address');
   }
+  const normalizedGoogleEmail = userJson.email.trim().toLowerCase();
   return {
     providerUserId: userJson.sub,
-    email: userJson.email.trim().toLowerCase(),
+    email: normalizedGoogleEmail,
+    verifiedEmails: [normalizedGoogleEmail],
     displayName: typeof userJson.name === 'string' && userJson.name.trim() ? userJson.name.trim() : userJson.email,
   };
 };

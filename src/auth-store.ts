@@ -64,7 +64,12 @@ export interface AuthStore {
   createUser(input: CreateUserInput): Promise<AuthUserRecord>;
   getUserById(userId: string): Promise<AuthUserRecord | null>;
   getUserByEmail(email: string): Promise<AuthUserRecord | null>;
-  findUserByProvider(provider: AuthProvider, providerUserId: string, email: string): Promise<AuthUserRecord | null>;
+  findUserByProvider(
+    provider: AuthProvider,
+    providerUserId: string,
+    email: string,
+    verifiedEmails?: readonly string[],
+  ): Promise<AuthUserRecord | null>;
   findUserBySlack(teamId: string, slackUserId: string): Promise<AuthUserRecord | null>;
   linkProviderIdentity(userId: string, provider: AuthProvider, providerUserId: string, login?: string): Promise<AuthUserRecord>;
   listUsers(): Promise<AuthUserRecord[]>;
@@ -307,12 +312,16 @@ export function pgAuthStore(pool: Pool, now: () => Date = () => new Date()): Aut
       return hydrateUser(rows[0]);
     },
 
-    async findUserByProvider(provider, providerUserId, email) {
+    async findUserByProvider(provider, providerUserId, email, verifiedEmails) {
       const column = provider === 'github' ? 'github_user_id' : 'google_sub';
       const byProvider = await pool.query<UserRow>(`SELECT * FROM auth_users WHERE ${column} = $1`, [providerUserId]);
       if (byProvider.rows[0]) return hydrateUser(byProvider.rows[0]);
-      const byEmail = await pool.query<UserRow>('SELECT * FROM auth_users WHERE email = $1', [normalizeEmail(email)]);
-      return hydrateUser(byEmail.rows[0]);
+      const candidates = [...new Set([email, ...(verifiedEmails ?? [])].map(normalizeEmail).filter(Boolean))];
+      for (const candidate of candidates) {
+        const byEmail = await pool.query<UserRow>('SELECT * FROM auth_users WHERE email = $1', [candidate]);
+        if (byEmail.rows[0]) return hydrateUser(byEmail.rows[0]);
+      }
+      return null;
     },
 
     async findUserBySlack(teamId, slackUserId) {
@@ -651,12 +660,17 @@ export function createInMemoryAuthStore(now: () => Date = () => new Date()): Aut
       return null;
     },
 
-    async findUserByProvider(provider, providerUserId, email) {
+    async findUserByProvider(provider, providerUserId, email, verifiedEmails) {
       for (const user of users.values()) {
         if (provider === 'github' && user.githubUserId === providerUserId) return cloneUser(user);
         if (provider === 'google' && user.googleSub === providerUserId) return cloneUser(user);
       }
-      return this.getUserByEmail(email);
+      const candidates = [...new Set([email, ...(verifiedEmails ?? [])].map(normalizeEmail).filter(Boolean))];
+      for (const candidate of candidates) {
+        const found = await this.getUserByEmail(candidate);
+        if (found) return found;
+      }
+      return null;
     },
 
     async findUserBySlack(teamId, slackUserId) {

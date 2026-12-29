@@ -180,11 +180,11 @@ function implementationConfig(env: NodeJS.ProcessEnv): ImplementationActivityCon
     ref: nonempty(env.IMPLEMENTATION_REF),
     environmentFile: nonempty(env.IMPLEMENTATION_ENVIRONMENT_FILE),
     protectedBranches,
-    github: repository && baseBranch && token
+    github: (repository || baseBranch || nonempty(env.IMPLEMENTATION_GITHUB_API_URL) || nonempty(env.IMPLEMENTATION_GITHUB_PUSH_REMOTE))
       ? {
-          repository,
-          baseBranch,
-          token,
+          repository: repository ?? '',
+          baseBranch: baseBranch ?? 'main',
+          token: token ?? '',
           apiUrl: nonempty(env.IMPLEMENTATION_GITHUB_API_URL),
           pushRemote: nonempty(env.IMPLEMENTATION_GITHUB_PUSH_REMOTE),
         }

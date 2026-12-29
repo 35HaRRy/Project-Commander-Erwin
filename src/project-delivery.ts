@@ -468,21 +468,21 @@ export async function resolveScopedGitHubToken(input: {
         'ProjectCredentialScopeMismatch',
       );
     }
-    if (material.credentialNamespace && material.credentialNamespace !== input.scope.credentialNamespace) {
+    if (material.credentialNamespace !== input.scope.credentialNamespace) {
       throw new ProjectIsolationError(
-        `Credential broker returned namespace ${material.credentialNamespace} for Project ${input.scope.projectKey} (expected ${input.scope.credentialNamespace}).`,
+        `Credential broker returned namespace ${material.credentialNamespace ?? '(missing)'} for Project ${input.scope.projectKey} (expected ${input.scope.credentialNamespace}).`,
         'ProjectCredentialScopeMismatch',
       );
     }
-    if (material.projectKey && material.projectKey !== input.scope.projectKey) {
+    if (material.projectKey !== input.scope.projectKey) {
       throw new ProjectIsolationError(
-        `Credential broker returned project ${material.projectKey} for Project ${input.scope.projectKey}.`,
+        `Credential broker returned project ${material.projectKey ?? '(missing)'} for Project ${input.scope.projectKey}.`,
         'ProjectCredentialScopeMismatch',
       );
     }
-    if (material.repository && normalizeRepo(material.repository) !== normalizeRepo(input.scope.repository)) {
+    if (!material.repository || normalizeRepo(material.repository) !== normalizeRepo(input.scope.repository)) {
       throw new ProjectIsolationError(
-        `Credential broker returned repository ${material.repository} for Project ${input.scope.projectKey} (expected ${input.scope.repository}).`,
+        `Credential broker returned repository ${material.repository ?? '(missing)'} for Project ${input.scope.projectKey} (expected ${input.scope.repository}).`,
         'ProjectCredentialScopeMismatch',
       );
     }

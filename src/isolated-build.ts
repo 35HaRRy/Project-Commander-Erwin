@@ -1100,9 +1100,10 @@ async function refreshCredentials(
       };
     }
     if (credentialScope && (
-      (material.credentialNamespace && material.credentialNamespace !== credentialScope.credentialNamespace)
-      || (material.projectKey && material.projectKey !== credentialScope.projectKey)
-      || (material.repository && material.repository.trim().toLowerCase() !== credentialScope.repository.trim().toLowerCase())
+      material.credentialNamespace !== credentialScope.credentialNamespace
+      || material.projectKey !== credentialScope.projectKey
+      || !material.repository
+      || material.repository.trim().toLowerCase() !== credentialScope.repository.trim().toLowerCase()
     )) {
       return {
         credentials, secrets,

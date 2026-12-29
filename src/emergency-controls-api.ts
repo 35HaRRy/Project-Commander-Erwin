@@ -194,11 +194,11 @@ async function loadAdmissionContextFromDb(
   }
 
   if (projectKeys.length > 0) {
-    // Default projects not registered in `projects` table (e.g., simulated runs) as ready;
+    // Default projects not registered in `project_lifecycle` table (e.g., simulated runs) as ready;
     // registered projects must be lifecycle_status='ready' and intake_enabled=true.
     for (const pKey of projectKeys) readyProjects.add(pKey);
     const projectRows = await pool.query<{ project_key: string; lifecycle_status: string; intake_enabled: boolean }>(
-      `SELECT project_key, lifecycle_status, intake_enabled FROM projects WHERE project_key = ANY($1::text[])`,
+      `SELECT project_key, lifecycle_status, intake_enabled FROM project_lifecycle WHERE project_key = ANY($1::text[])`,
       [projectKeys],
     ).catch((error) => {
       if ((error as { code?: string }).code === '42P01') return { rows: [] as Array<{ project_key: string; lifecycle_status: string; intake_enabled: boolean }> };
@@ -457,7 +457,7 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
     if (request.query.projectKey) projectSet.add(request.query.projectKey.trim().toUpperCase());
     for (const hold of projectHolds) projectSet.add(hold.scopeKey);
 
-    const projectRows = await pool.query<{ project_key: string }>('SELECT project_key FROM projects ORDER BY project_key ASC');
+    const projectRows = await pool.query<{ project_key: string }>('SELECT project_key FROM project_lifecycle ORDER BY project_key ASC');
     for (const row of projectRows.rows) projectSet.add(row.project_key);
 
     const pausedRuns = await emergencyControlsStore.listPausedRuns({

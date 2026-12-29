@@ -166,19 +166,36 @@ async function loadAdmissionContextFromDb(
 
   const blockerKeys = [...new Set(candidates.flatMap((item) => item.blockedBy))];
   if (blockerKeys.length > 0) {
-    const blockers = await pool.query<{ jira_key: string; jira_status: string }>(
-      `SELECT jira_key, jira_status FROM task_scheduler_jira_blockers WHERE jira_key = ANY($1::text[])`,
+    const blockers = await pool.query<{ jira_key: string; status: string }>(
+      `SELECT jira_key, status FROM task_scheduler_jira_blockers WHERE jira_key = ANY($1::text[])`,
       [blockerKeys],
     );
     for (const row of blockers.rows) {
-      blockerStatuses[row.jira_key] = row.jira_status as JiraTaskStatus;
+      blockerStatuses[row.jira_key] = row.status as JiraTaskStatus;
     }
   }
 
-  const configRow = await pool.query<{ global_wip_limit: number }>(
-    `SELECT global_wip_limit FROM task_scheduler_config WHERE singleton_id = 1`,
+  const configRows = await pool.query<{ scope: string; scope_key: string; concurrency_limit: number }>(
+    `SELECT scope, scope_key, concurrency_limit
+       FROM task_scheduler_config
+      WHERE scope IN ('global', 'project')`,
   );
-  const globalWipLimit = configRow.rows[0]?.global_wip_limit ?? 10;
+  let globalWipLimit = 10;
+  let defaultProjectWipLimit = 4;
+  for (const row of configRows.rows) {
+    if (row.scope === 'global' && row.scope_key === '') {
+      globalWipLimit = row.concurrency_limit;
+    } else if (row.scope === 'project' && row.scope_key === '') {
+      defaultProjectWipLimit = row.concurrency_limit;
+    } else if (row.scope === 'project' && row.scope_key) {
+      projectWipLimits[row.scope_key] = row.concurrency_limit;
+    }
+  }
+  for (const pKey of projectKeys) {
+    if (!(pKey in projectWipLimits)) {
+      projectWipLimits[pKey] = defaultProjectWipLimit;
+    }
+  }
 
   const activeRunsResult = await pool.query<{ jira_key: string }>(
     `SELECT ld.jira_key

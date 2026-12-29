@@ -317,6 +317,18 @@ export function invalidatePendingPrApprovalRound(
   return next;
 }
 
+/** Withdraws pending and approved rounds; the PR cannot merge until a new round is approved. */
+export function invalidatePrApproval(record: PrApprovalLoopRecord, reason: string, now: Date): PrApprovalLoopRecord {
+  const next = structuredClone(record);
+  for (const round of next.rounds) {
+    if (round.status !== 'awaiting-decision' && round.status !== 'approved') continue;
+    round.status = 'invalidated';
+    round.invalidatedAt = now.toISOString();
+    round.invalidationReason = reason;
+  }
+  return { ...next, status: 'stale', approvedRevision: null, approvedBy: null, detail: reason };
+}
+
 export async function resolvePrApprovalMergeReadiness(input: {
   validate: () => Promise<PrApprovalMergeReadiness>;
   renewApproval: () => Promise<{ status: 'approved' | 'rejected'; detail: string }>;

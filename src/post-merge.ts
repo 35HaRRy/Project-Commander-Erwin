@@ -21,6 +21,19 @@ export interface PostMergeDeployment {
   status: 'skipped' | 'pending' | 'succeeded' | 'failed';
   detail: string;
   url: string | null;
+  target?: string | null;
+  smokeCheck?: { status: 'passed' | 'failed'; detail: string; url: string | null } | null;
+  resolution?: 'rollback-pending' | 'rolled-back' | 'intervention-required';
+}
+
+export type DeliveryJiraStatus = 'Done' | 'Blocked' | 'Awaiting Human' | 'Failed';
+
+export function deliveryJiraStatus(deployment: PostMergeDeployment): DeliveryJiraStatus {
+  if (!deployment.required) return 'Done';
+  if (deployment.status === 'succeeded' && deployment.smokeCheck?.status === 'passed') return 'Done';
+  if (deployment.resolution === 'rollback-pending') return 'Awaiting Human';
+  if (deployment.resolution === 'rolled-back') return 'Failed';
+  return 'Blocked';
 }
 
 export interface PostMergeMetrics {
@@ -266,9 +279,22 @@ export function retroProposalLinks(input: {
   return proposals;
 }
 
+function renderDeploymentEvidence(deployment: PostMergeDeployment): string {
+  if (!deployment.required) return `- Not required: ${deployment.detail}`;
+  const smoke = deployment.smokeCheck;
+  return [
+    `- Status: ${deployment.resolution ?? deployment.status}`,
+    `- Target: ${deployment.target ?? 'not recorded'}`,
+    `- Deployment: ${deployment.url ?? 'no link recorded'}`,
+    `- Smoke test: ${smoke ? `${smoke.status} (${smoke.detail})${smoke.url ? ` ${smoke.url}` : ''}` : 'no evidence recorded'}`,
+    `- Detail: ${deployment.detail}`,
+  ].join('\n');
+}
+
 export function renderRunSummary(input: {
   run: RunKey;
   mergeEvent: ConfirmedMergeEvent;
+  deployment: PostMergeDeployment;
   metrics: PostMergeMetrics;
   documentationChanges: DocumentationChangeLink[];
   retroProposals: RetroProposalLink[];
@@ -292,7 +318,12 @@ export function renderRunSummary(input: {
     `- CI rounds: ${input.metrics.ciRounds} (${input.metrics.ciFailures} failed)`,
     `- Review rounds: ${input.metrics.reviewRounds}`,
     `- Spend: ${input.metrics.spendMicros} micro-USD`,
-    `- Changed files: ${changed}`,
+    '',
+    '## Deployment evidence',
+    renderDeploymentEvidence(input.deployment),
+    '',
+    '## Changed files',
+    changed,
     '',
     '## Documentation changes',
     documentation,

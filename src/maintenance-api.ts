@@ -2,6 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { Client, Connection, ScheduleClient } from '@temporalio/client';
 import Fastify from 'fastify';
 import { Pool } from 'pg';
+import {
+  constantTimeEqual,
+  extractBearerToken,
+  hasGlobalPermission,
+  hasScope,
+  matchEnvServiceToken,
+  parseEnvServiceTokenEntries,
+  type ServicePrincipal,
+} from './auth';
+import { pgAuthStore } from './auth-store';
 import { maintenanceDatabaseConfig, maintenanceTaskQueue } from './maintenance';
 
 type JobRow = {
@@ -35,11 +45,6 @@ function job(row: JobRow) {
   };
 }
 
-function required(value: string | undefined, name: string): string {
-  if (!value) throw new Error(`${name} is required for the maintenance API.`);
-  return value;
-}
-
 async function main(): Promise<void> {
   const pool = new Pool(maintenanceDatabaseConfig(process.env, 'MAINTENANCE_WRITER', 'maintenance_writer'));
   pool.on('error', (error: Error) => console.error('Idle maintenance API PostgreSQL connection lost', error));
@@ -47,11 +52,47 @@ async function main(): Promise<void> {
   const temporal = new Client({ connection });
   const schedules = new ScheduleClient({ connection });
   const app = Fastify({ logger: true });
-  const token = required(process.env.MAINTENANCE_API_TOKEN, 'MAINTENANCE_API_TOKEN');
+  const authStore = pgAuthStore(pool);
+  const envServiceTokens = parseEnvServiceTokenEntries(process.env.ERWIN_SERVICE_TOKENS);
+  const legacyToken = process.env.MAINTENANCE_API_TOKEN?.trim() || null;
+
+  async function authenticateMaintenanceToken(authorization: string | undefined): Promise<ServicePrincipal | null> {
+    const bearer = extractBearerToken(authorization);
+    if (!bearer) return null;
+    const matched = matchEnvServiceToken(bearer, envServiceTokens, Date.now());
+    if (matched) return matched;
+    if (legacyToken && constantTimeEqual(bearer, legacyToken)) {
+      return {
+        kind: 'service',
+        tokenId: 'env-maintenance-legacy',
+        name: 'maintenance-service',
+        actor: 'service:maintenance-service',
+        role: 'admin',
+        scopes: ['maintenance:read', 'maintenance:write'],
+        projectKeys: null,
+        expiresAt: null,
+      };
+    }
+    return authStore.authenticateServiceToken(bearer);
+  }
 
   app.addHook('onRequest', async (request, reply) => {
-    if (request.headers.authorization !== `Bearer ${token}`) {
-      await reply.code(401).send({ message: 'Maintenance API bearer token is missing or invalid' });
+    const principal = await authenticateMaintenanceToken(request.headers.authorization);
+    if (!principal) {
+      return reply.code(401).send({ message: 'Maintenance API bearer token is missing or invalid' });
+    }
+    const isRead = request.method === 'GET' || request.method === 'HEAD';
+    const requiredScope = isRead ? 'maintenance:read' : 'maintenance:write';
+    if (!hasScope(principal, requiredScope)) {
+      return reply.code(403).send({ message: `Service credential lacks required scope: ${requiredScope}` });
+    }
+    const requiredRole = isRead ? 'viewer' : 'admin';
+    if (!hasGlobalPermission(principal, requiredRole)) {
+      return reply.code(403).send({
+        message: isRead
+          ? 'Global service credential is required for maintenance reads'
+          : 'Global Admin role is required for maintenance mutations',
+      });
     }
   });
 

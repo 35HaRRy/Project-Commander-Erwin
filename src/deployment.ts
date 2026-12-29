@@ -220,12 +220,19 @@ export function toPostMergeDeployment(record: DeploymentRunRecord): PostMergeDep
       url: null,
     };
   }
+  const evidence = {
+    target: record.target,
+    smokeCheck: record.smokeCheck
+      ? { status: record.smokeCheck.status, detail: record.smokeCheck.detail.slice(0, 1_000), url: record.smokeCheck.url }
+      : null,
+  };
   if (record.status === 'succeeded') {
     return {
       required: true,
       status: 'succeeded',
       detail: record.detail.slice(0, 1_000),
       url: record.deployment?.url ?? record.smokeCheck?.url ?? null,
+      ...evidence,
     };
   }
   if (record.status === 'deploying' || record.status === 'deployed' || record.status === 'rolling-back') {
@@ -234,6 +241,7 @@ export function toPostMergeDeployment(record: DeploymentRunRecord): PostMergeDep
       status: 'pending',
       detail: record.detail.slice(0, 1_000),
       url: record.deployment?.url ?? null,
+      ...evidence,
     };
   }
   return {
@@ -241,6 +249,9 @@ export function toPostMergeDeployment(record: DeploymentRunRecord): PostMergeDep
     status: 'failed',
     detail: (record.interventionDetail ?? record.detail).slice(0, 1_000),
     url: record.rollbackExecution?.url ?? record.deployment?.url ?? record.smokeCheck?.url ?? null,
+    ...evidence,
+    resolution: record.status === 'rollback-proposed' ? 'rollback-pending'
+      : record.status === 'rolled-back' ? 'rolled-back' : 'intervention-required',
   };
 }
 

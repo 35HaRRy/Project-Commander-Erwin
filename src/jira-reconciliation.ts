@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
 import { agentTaskIntakeEligible } from './agent-task-proposals';
 import type { Step } from './contracts';
+import { descriptionSha256, matchesDescriptionSha256 } from './description-hash';
 import { isRunNumber } from './jira-webhook';
 import type { CheckpointKind } from './run-recovery';
 
@@ -30,6 +30,23 @@ export type TemporalWorkflowStatusName =
   | 'TIMED_OUT'
   | 'UNSPECIFIED';
 
+export interface DeliveryEvidence {
+  deployRequired: boolean;
+  deployment: 'none' | 'succeeded' | 'pending' | 'rollback-pending' | 'rolled-back' | 'intervention';
+  attemptsExhausted: boolean;
+}
+
+const noDelivery: DeliveryEvidence = { deployRequired: false, deployment: 'none', attemptsExhausted: false };
+
+export interface EndedRunEvidence {
+  cancelledInDb?: boolean;
+  rejectedInDb?: boolean;
+  /** The merge was confirmed and the close step finished for this Run. */
+  closedMerged: boolean;
+  intakeOnly?: boolean;
+  delivery?: DeliveryEvidence;
+}
+
 export interface TemporalRunState {
   exists: boolean;
   workflowId: string;
@@ -43,6 +60,7 @@ export interface TemporalRunState {
   awaitingHuman: boolean;
   closedMerged: boolean;
   intakeOnly: boolean;
+  delivery?: DeliveryEvidence;
 }
 
 export interface ReconciliationIssueSnapshot {
@@ -63,12 +81,26 @@ export interface IssueReconciliationInput {
   killSwitchActive: boolean;
   admittedExecutionId: string | null;
   lastKnownDescriptionSha256: string | null;
+  /** Durable evidence used when Temporal no longer retains the workflow. */
+  endedRun?: EndedRunEvidence;
+  approvedRepair?: { repairId: string; toStatus: string } | null;
 }
 
 export type PlannedReconciliationAction =
   | { action: 'intake-started'; jiraKey: string; run: number }
   | {
     action: 'status-corrected';
+    jiraKey: string;
+    run: number;
+    workflowId: string | null;
+    executionId: string | null;
+    fromStatus: string;
+    toStatus: CanonicalJiraStatus;
+    targetStep: Step | null;
+    repairId?: string;
+  }
+  | {
+    action: 'historical-done-discrepancy';
     jiraKey: string;
     run: number;
     workflowId: string | null;
@@ -93,9 +125,7 @@ export type PlannedReconciliationAction =
   | { action: 'skipped-ineligible'; reason: string }
   | { action: 'already-in-sync' };
 
-export function descriptionSha256(description: string): string {
-  return createHash('sha256').update(description, 'utf8').digest('hex');
-}
+export { descriptionSha256 };
 
 function normalizeStatusName(value: string): string {
   return value.trim().toLowerCase();
@@ -105,31 +135,59 @@ function isJiraCancelledStatus(statusName: string): boolean {
   return /cancel/i.test(statusName);
 }
 
+/** Status of a Run whose workflow has ended, from durable evidence only. */
+function deriveEndedRunStatus(run: EndedRunEvidence): CanonicalJiraStatus {
+  const { deployRequired, deployment, attemptsExhausted } = run.delivery ?? noDelivery;
+  if (run.cancelledInDb) return 'Cancelled';
+  if (run.closedMerged && (!deployRequired || deployment === 'succeeded')) return 'Done';
+  if (deployment === 'rollback-pending') return 'Awaiting Human';
+  if (deployment === 'rolled-back') return 'Failed';
+  if (deployment === 'intervention' || run.closedMerged || attemptsExhausted) return 'Blocked';
+  if (!run.rejectedInDb && run.intakeOnly) return 'In Progress';
+  return 'Failed';
+}
+
 export function deriveAuthoritativeJiraStatus(state: TemporalRunState | null): CanonicalJiraStatus | null {
   if (!state || !state.exists) return null;
-  if (state.workflowStatus === 'CANCELLED' || state.workflowStatus === 'TERMINATED') {
-    return 'Cancelled';
+  switch (state.workflowStatus) {
+    case 'CANCELLED':
+      return 'Cancelled';
+    case 'COMPLETED':
+      return deriveEndedRunStatus(state);
+    case 'FAILED':
+    case 'TIMED_OUT':
+    case 'TERMINATED':
+      return deriveEndedRunStatus({ ...state, intakeOnly: false });
+    case 'RUNNING':
+    case 'CONTINUED_AS_NEW':
+      if (state.openRecoveryCheckpointKind) return 'Blocked';
+      if (state.awaitingHuman) return 'Awaiting Human';
+      return state.closedMerged ? deriveEndedRunStatus(state) : 'In Progress';
+    default:
+      return null;
   }
-  if (state.workflowStatus === 'FAILED' || state.workflowStatus === 'TIMED_OUT') {
-    return state.cancelledInDb ? 'Cancelled' : 'Failed';
-  }
-  if (state.workflowStatus === 'COMPLETED') {
-    if (state.cancelledInDb) return 'Cancelled';
-    if (state.rejectedInDb) return 'Failed';
-    if (state.closedMerged) return 'Done';
-    if (state.intakeOnly) return 'In Progress';
-    return 'Done';
-  }
-  if (state.workflowStatus === 'RUNNING' || state.workflowStatus === 'CONTINUED_AS_NEW') {
-    if (state.openRecoveryCheckpointKind) return 'Blocked';
-    if (state.awaitingHuman) return 'Awaiting Human';
-    return 'In Progress';
-  }
-  return null;
+}
+
+function withLabelledDeployment<T extends { delivery?: DeliveryEvidence }>(evidence: T, labels: string[]): T {
+  const delivery = evidence.delivery ?? noDelivery;
+  const labelled = labels.some((label) => label.trim().toLowerCase() === 'deploy');
+  return { ...evidence, delivery: { ...delivery, deployRequired: delivery.deployRequired || labelled } };
 }
 
 export function planIssueReconciliation(input: IssueReconciliationInput): PlannedReconciliationAction {
-  const { issue, temporalState } = input;
+  const { issue } = input;
+  const temporalState = input.temporalState && withLabelledDeployment(input.temporalState, issue.labels);
+  const jiraDone = normalizeStatusName(issue.statusName) === 'done';
+  const correctDone = (
+    toStatus: CanonicalJiraStatus,
+    run: number,
+    workflow: { workflowId: string | null; executionId: string | null; targetStep: Step | null },
+  ): PlannedReconciliationAction => {
+    const correction = { jiraKey: issue.jiraKey, run, ...workflow, fromStatus: issue.statusName, toStatus };
+    return input.approvedRepair?.toStatus === toStatus
+      ? { action: 'status-corrected', ...correction, repairId: input.approvedRepair.repairId }
+      : { action: 'historical-done-discrepancy', ...correction };
+  };
   if (issue.labels.includes('disengaged')) {
     return { action: 'skipped-disengaged', reason: 'Task carries the disengaged label' };
   }
@@ -177,6 +235,12 @@ export function planIssueReconciliation(input: IssueReconciliationInput): Planne
       && issue.step !== null
       && issue.step !== temporalState.currentStep;
 
+    if (authoritative && jiraDone && statusDrifted && !isRunning) {
+      return correctDone(authoritative, run, {
+        workflowId: temporalState.workflowId, executionId: temporalState.executionId, targetStep: temporalState.currentStep,
+      });
+    }
+
     if (authoritative && (statusDrifted || (stepDrifted && isRunning))) {
       return {
         action: 'status-corrected',
@@ -191,8 +255,8 @@ export function planIssueReconciliation(input: IssueReconciliationInput): Planne
     }
 
     if (isRunning && typeof issue.description === 'string' && input.lastKnownDescriptionSha256) {
-      const currentSha = descriptionSha256(issue.description);
-      if (currentSha !== input.lastKnownDescriptionSha256) {
+      if (!matchesDescriptionSha256(issue.description, input.lastKnownDescriptionSha256)) {
+        const currentSha = descriptionSha256(issue.description);
         return {
           action: 'description-edit-synced',
           jiraKey: issue.jiraKey,
@@ -209,6 +273,15 @@ export function planIssueReconciliation(input: IssueReconciliationInput): Planne
   }
 
   // No Temporal workflow exists for (jiraKey, run).
+  if (jiraDone && (input.cancelledInDb || input.admittedExecutionId)) {
+    const toStatus = deriveEndedRunStatus(withLabelledDeployment(
+      { closedMerged: false, ...input.endedRun, cancelledInDb: input.cancelledInDb }, issue.labels,
+    ));
+    return toStatus === 'Done'
+      ? { action: 'already-in-sync' }
+      : correctDone(toStatus, run, { workflowId: null, executionId: null, targetStep: null });
+  }
+
   if (input.cancelledInDb) {
     if (!isJiraCancelledStatus(issue.statusName)) {
       return {

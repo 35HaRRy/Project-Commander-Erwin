@@ -62,6 +62,14 @@ const api = spawn(process.execPath, ['/app/dist/api.js'], {
     DATABASE_URL: 'postgresql://control_writer:local-control-writer@postgres:5432/erwin',
     JIRA_WEBHOOK_SECRET: secret,
     JIRA_RUN_FIELD: runField,
+    ERWIN_SERVICE_TOKENS: JSON.stringify([{
+      id: 'race-test',
+      name: 'race-test',
+      token: 'race-test-token',
+      role: 'owner',
+      scopes: ['api:read', 'api:write', 'control:kill-switch'],
+      projectKeys: null,
+    }]),
   },
   stdio: ['ignore', 'inherit', 'inherit'],
 });
@@ -123,7 +131,9 @@ try {
       delay(5_000, null, { ref: false }).then(() => assert.fail('Waiting intake admission did not start')),
     ]);
     const cancel = await fetch(`${url}/runs/${waiting.jiraKey}/1/cancel`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ actor: 'operator@example.com' }),
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer race-test-token' },
+      body: JSON.stringify({ actor: 'operator@example.com' }),
       signal: AbortSignal.timeout(5_000),
     });
     assert.equal(cancel.status, 202, await cancel.text());
@@ -131,7 +141,10 @@ try {
     await delivery;
     let cancellation;
     for (let attempt = 0; attempt < 100; attempt += 1) {
-      const response = await fetch(`${url}/runs/${waiting.jiraKey}/1/cancellation`, { signal: AbortSignal.timeout(1_000) });
+      const response = await fetch(`${url}/runs/${waiting.jiraKey}/1/cancellation`, {
+        headers: { authorization: 'Bearer race-test-token' },
+        signal: AbortSignal.timeout(1_000),
+      });
       if (response.ok) {
         cancellation = await response.json();
         if (cancellation.cleanupCompletedAt) break;
@@ -139,7 +152,7 @@ try {
       await delay(100);
     }
     assert.ok(cancellation?.cleanupCompletedAt, 'Jira intake cancellation cleanup did not complete');
-    assert.equal(cancellation.actor, 'operator@example.com');
+    assert.equal(cancellation.actor, 'service:race-test');
     console.log('Ready delivery triggered a second admission check and one projection; intake cancellation and kill-switch blocking held');
   });
 } finally {

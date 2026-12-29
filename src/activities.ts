@@ -1,6 +1,7 @@
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { AgentProvider } from './acp-validation';
 import type { Pool } from 'pg';
+import type { DescriptionRecheckResult } from './jira-activities';
 import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, SimulationBudget, Step } from './contracts';
 import { recordCancellationOutcome, recordOutcome, recordStart, recordUnstartedFailure } from './events';
 import type { DecisionOutcome, DecisionRequest } from './human-decision';
@@ -148,6 +149,10 @@ export function createActivities(
         throw error;
       }
     },
+    /** Replaced by the Jira activity when Jira is configured. */
+    recheckTaskDescription: (async () => ({ status: 'unavailable' })) as (
+      run: RunIdentity, description?: string,
+    ) => Promise<DescriptionRecheckResult>,
     async recordJiraIntakeStep(run: RunIdentity, detail: string) {
       await recordStart(pool, run, 1, 'intake', false);
       await recordOutcome(pool, run, 1, 'succeeded', detail, false);

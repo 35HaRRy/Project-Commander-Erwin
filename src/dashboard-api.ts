@@ -1,6 +1,6 @@
-import { timingSafeEqual } from 'node:crypto';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
+import { allowedProjectsForRequest, verifiedActor } from './auth-middleware';
 import type { TaskStatus } from './dashboard-baseline';
 import { readDashboardBudgets } from './dashboard-budgets-api';
 import { readDashboardReports } from './dashboard-reports-api';
@@ -161,7 +161,11 @@ function prQueueItem(row: PrQueueRow, now: Date): DashboardQueueItem | null {
   };
 }
 
-async function readDashboardQueue(pool: Pool, now: Date): Promise<DashboardQueueResponse> {
+async function readDashboardQueue(
+  pool: Pool,
+  now: Date,
+  allowedProjects: 'all' | Set<string> = 'all',
+): Promise<DashboardQueueResponse> {
   const [planRows, prRows] = await Promise.all([
     pool.query<PlanQueueRow>(
       `SELECT tp.jira_key, tp.run, tp.workflow_id, tp.execution_id, tp.plan_sha256, tp.created_at,
@@ -210,10 +214,11 @@ async function readDashboardQueue(pool: Pool, now: Date): Promise<DashboardQueue
        ORDER BY updated_at ASC`,
     ),
   ]);
+  const isAllowed = (key: string): boolean => allowedProjects === 'all' || allowedProjects.has(key);
   const items = [
     ...planRows.rows.map((row) => planQueueItem(row, now)),
     ...prRows.rows.map((row) => prQueueItem(row, now)),
-  ].filter((item): item is DashboardQueueItem => item !== null)
+  ].filter((item): item is DashboardQueueItem => item !== null && isAllowed(item.projectKey))
     .sort((left, right) => Date.parse(left.requestedAt) - Date.parse(right.requestedAt));
   return {
     generatedAt: now.toISOString(),
@@ -416,12 +421,15 @@ async function readDashboardHealth(
     stuckWorkStore: Pick<StuckWorkStore, 'listActive'>;
     now: Date;
     project?: string;
+    allowedProjects?: 'all' | Set<string>;
   },
 ): Promise<DashboardProjectHealth> {
+  const allowed = options.allowedProjects ?? 'all';
+  const isAllowed = (key: string): boolean => allowed === 'all' || allowed.has(key);
   const [projectMeta, queuedTasks, queue, activeIncidents, runKeys] = await Promise.all([
     readProjectMetadata(options.pool),
     readQueuedSchedulerTasks(options.pool),
-    readDashboardQueue(options.pool, options.now),
+    readDashboardQueue(options.pool, options.now, allowed),
     options.stuckWorkStore.listActive(200, 0),
     options.reportStore.listRunKeys({}),
   ]);
@@ -524,23 +532,27 @@ async function readDashboardHealth(
       return right.run - left.run;
     });
 
+  const authorizedDecisions = allDecisions.filter((item) => isAllowed(item.projectKey));
+  const authorizedStalled = allStalledRuns.filter((item) => isAllowed(item.projectKey));
+  const authorizedOutcomes = allDeliveryOutcomes.filter((row) => isAllowed(row.projectKey));
+
   const projects = [...new Set([
     ...projectMeta.keys(),
-    ...allDecisions.map((item) => item.projectKey),
-    ...allStalledRuns.map((item) => item.projectKey),
-    ...allDeliveryOutcomes.map((item) => item.projectKey),
-  ])].sort();
+    ...authorizedDecisions.map((item) => item.projectKey),
+    ...authorizedStalled.map((item) => item.projectKey),
+    ...authorizedOutcomes.map((item) => item.projectKey),
+  ])].filter(isAllowed).sort();
 
   const selectedProject = options.project ?? null;
   const filteredRows = selectedProject
-    ? allDeliveryOutcomes.filter((row) => row.projectKey === selectedProject)
-    : allDeliveryOutcomes;
+    ? authorizedOutcomes.filter((row) => row.projectKey === selectedProject)
+    : authorizedOutcomes;
   const filteredDecisions = selectedProject
-    ? allDecisions.filter((item) => item.projectKey === selectedProject)
-    : allDecisions;
+    ? authorizedDecisions.filter((item) => item.projectKey === selectedProject)
+    : authorizedDecisions;
   const filteredStalled = selectedProject
-    ? allStalledRuns.filter((item) => item.projectKey === selectedProject)
-    : allStalledRuns;
+    ? authorizedStalled.filter((item) => item.projectKey === selectedProject)
+    : authorizedStalled;
 
   return {
     generatedAt: options.now.toISOString(),
@@ -551,9 +563,9 @@ async function readDashboardHealth(
     projectSummaries: buildProjectSummaries({
       projects,
       projectMeta,
-      rows: allDeliveryOutcomes,
-      waitingDecisions: allDecisions,
-      stalledRuns: allStalledRuns,
+      rows: authorizedOutcomes,
+      waitingDecisions: authorizedDecisions,
+      stalledRuns: authorizedStalled,
     }),
     taskCounts: computeTaskCounts(filteredRows),
     waitingDecisions: filteredDecisions,
@@ -576,39 +588,6 @@ function verificationIsWaiting(verification: {
 }
 
 
-function tokenMatches(provided: string | string[] | undefined, expected: string): boolean {
-  if (typeof provided !== 'string') return false;
-  const left = Buffer.from(provided);
-  const right = Buffer.from(expected);
-  return left.length === right.length && timingSafeEqual(left, right);
-}
-
-function loopbackHostname(hostname: string): boolean {
-  return ['localhost', '127.0.0.1', '::1'].includes(hostname.replace(/^\[|\]$/g, '').toLowerCase());
-}
-
-function loopbackUrlHost(value: string | undefined): boolean {
-  if (!value) return false;
-  try {
-    return loopbackHostname(new URL(`http://${value}`).hostname);
-  } catch {
-    return false;
-  }
-}
-
-function loopbackOrigin(value: string | undefined): boolean {
-  if (!value) return true;
-  try {
-    return loopbackHostname(new URL(value).hostname);
-  } catch {
-    return false;
-  }
-}
-
-function validDashboardBrowserSource(request: FastifyRequest): boolean {
-  return loopbackUrlHost(request.headers.host) && loopbackOrigin(request.headers.origin);
-}
-
 export async function registerDashboardApi(app: FastifyInstance, options: DashboardApiOptions): Promise<void> {
   const now = options.now ?? (() => new Date());
   const reportStore = options.reportStore ?? pgTaskPrReportStore(options.pool);
@@ -621,11 +600,11 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
     },
   };
 
-  app.get('/api/dashboard/config', async (request, reply) => {
-    if (!validDashboardBrowserSource(request)) {
-      return reply.code(403).send({ message: 'Dashboard data must be read from the local dashboard origin' });
-    }
-    return { supervisor: options.supervisor ?? null, decisionToken: options.decisionToken ?? null };
+  app.get('/api/dashboard/config', async (request) => {
+    return {
+      supervisor: request.auth?.actor ?? options.supervisor ?? null,
+      decisionToken: null,
+    };
   });
 
   app.get<{ Querystring: { project?: string } }>('/api/dashboard/queue', {
@@ -636,11 +615,8 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
         properties: { project: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{0,19}$' } },
       },
     },
-  }, async (request, reply) => {
-    if (!validDashboardBrowserSource(request)) {
-      return reply.code(403).send({ message: 'Dashboard data must be read from the local dashboard origin' });
-    }
-    const queue = await readDashboardQueue(options.pool, now());
+  }, async (request) => {
+    const queue = await readDashboardQueue(options.pool, now(), allowedProjectsForRequest(request));
     const project = request.query.project;
     return project ? { ...queue, items: queue.items.filter((item) => item.projectKey === project) } : queue;
   });
@@ -653,16 +629,14 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
         properties: { project: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{0,39}$' } },
       },
     },
-  }, async (request, reply) => {
-    if (!validDashboardBrowserSource(request)) {
-      return reply.code(403).send({ message: 'Dashboard data must be read from the local dashboard origin' });
-    }
+  }, async (request) => {
     return readDashboardHealth({
       pool: options.pool,
       reportStore,
       stuckWorkStore,
       now: now(),
       project: request.query.project,
+      allowedProjects: allowedProjectsForRequest(request),
     });
   });
 
@@ -678,10 +652,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
         },
       },
     },
-  }, async (request, reply) => {
-    if (!validDashboardBrowserSource(request)) {
-      return reply.code(403).send({ message: 'Dashboard data must be read from the local dashboard origin' });
-    }
+  }, async (request) => {
     return readDashboardReports({
       pool: options.pool,
       reportStore,
@@ -689,6 +660,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       project: request.query.project,
       month: request.query.month,
       outcome: request.query.outcome,
+      allowedProjects: allowedProjectsForRequest(request),
     });
   });
 
@@ -700,27 +672,26 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
         properties: { project: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{0,39}$' } },
       },
     },
-  }, async (request, reply) => {
-    if (!validDashboardBrowserSource(request)) {
-      return reply.code(403).send({ message: 'Dashboard data must be read from the local dashboard origin' });
-    }
+  }, async (request) => {
     const currentNow = now();
-    const queue = await readDashboardQueue(options.pool, currentNow);
+    const allowedProjects = allowedProjectsForRequest(request);
+    const queue = await readDashboardQueue(options.pool, currentNow, allowedProjects);
     return readDashboardBudgets({
       pool: options.pool,
       now: currentNow,
       project: request.query.project,
       queueItems: queue.items,
+      allowedProjects,
     });
   });
 
   app.post<{
-    Body: { provider: string; decision: WeeklyPaceDecision; actor: string; reason?: string };
+    Body: { provider: string; decision: WeeklyPaceDecision; actor?: string; reason?: string };
   }>('/api/dashboard/budgets/pace-decision', {
     schema: {
       body: {
         type: 'object',
-        required: ['provider', 'decision', 'actor'],
+        required: ['provider', 'decision'],
         additionalProperties: false,
         properties: {
           provider: { type: 'string', minLength: 1, maxLength: 100, pattern: '^[a-z0-9][a-z0-9:_-]*$' },
@@ -731,12 +702,6 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       },
     },
   }, async (request, reply) => {
-    if (options.decisionToken && !tokenMatches(request.headers['x-dashboard-token'], options.decisionToken)) {
-      return reply.code(403).send({ message: 'The dashboard credential is missing or incorrect' });
-    }
-    if (!validDashboardBrowserSource(request)) {
-      return reply.code(403).send({ message: 'Dashboard decisions must come from the local dashboard origin' });
-    }
     try {
       const currentNow = now();
       const policyRows = await options.pool.query<{ pace_status: string; weekly_reset_at: Date | string }>(
@@ -755,7 +720,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       const result = await pgProviderCapacityStore(options.pool).recordPaceDecision({
         provider: request.body.provider,
         decision: request.body.decision,
-        actor: request.body.actor.trim(),
+        actor: verifiedActor(request, request.body.actor?.trim()),
         ...(request.body.reason?.trim() ? { reason: request.body.reason.trim() } : {}),
         now: currentNow.toISOString(),
       });
@@ -771,9 +736,6 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
   app.get<{ Params: { jiraKey: string; run: string } }>('/api/dashboard/tasks/:jiraKey/:run', {
     schema: { params: runParamsSchema },
   }, async (request, reply) => {
-    if (!validDashboardBrowserSource(request)) {
-      return reply.code(403).send({ message: 'Dashboard data must be read from the local dashboard origin' });
-    }
     const runNumber = Number(request.params.run);
     if (runNumber > 2_147_483_647) {
       return reply.code(400).send({ message: 'Run number exceeds the supported integer range' });
@@ -788,7 +750,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       pgVerificationStore(options.pool).read(key),
       pgIndependentReviewStore(options.pool).read(key),
       pgPrApprovalStore(options.pool).read(key),
-      readDashboardQueue(options.pool, currentNow),
+      readDashboardQueue(options.pool, currentNow, allowedProjectsForRequest(request)),
       readPendingTaskBudgetDecision(options.pool, key, currentNow),
     ]);
     if (!timeline.length && !plan && !prApproval && !pendingBudget) {
@@ -832,11 +794,11 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
     };
   });
 
-  app.post<{ Body: DecisionReply }>('/api/dashboard/decisions', {
+  app.post<{ Body: Omit<DecisionReply, 'actor'> & { actor?: string } }>('/api/dashboard/decisions', {
     schema: {
       body: {
         type: 'object',
-        required: ['jiraKey', 'run', 'executionId', 'gate', 'revision', 'actor', 'action'],
+        required: ['jiraKey', 'run', 'executionId', 'gate', 'revision', 'action'],
         additionalProperties: false,
         properties: {
           jiraKey: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' },
@@ -852,12 +814,6 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       },
     },
   }, async (request, reply) => {
-    if (options.decisionToken && !tokenMatches(request.headers['x-dashboard-token'], options.decisionToken)) {
-      return reply.code(403).send({ message: 'The dashboard credential is missing or incorrect' });
-    }
-    if (!validDashboardBrowserSource(request)) {
-      return reply.code(403).send({ message: 'Dashboard decisions must come from the local dashboard origin' });
-    }
     const reason = request.body.reason?.trim();
     if ((request.body.action === 'reject' || request.body.action === 'grill') && !reason) {
       return reply.code(400).send({ message: `${request.body.action} requires a reason` });
@@ -867,7 +823,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
     }
     const decisionReply: DecisionReply = {
       ...request.body,
-      actor: request.body.actor.trim(),
+      actor: verifiedActor(request, request.body.actor?.trim()),
       decisionRound: request.body.decisionRound ?? 1,
       ...(reason ? { reason } : {}),
     };

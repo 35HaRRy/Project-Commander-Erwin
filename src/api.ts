@@ -1,10 +1,15 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
 } from '@temporalio/client';
 import Fastify from 'fastify';
 import { createApiPool } from './api-pool';
+import { hasProjectPermission, parseEnvServiceTokenEntries, type UserPrincipal } from './auth';
+import { registerAuthApi } from './auth-api';
+import { registerAuthGuard } from './auth-middleware';
+import { oauthConfigFromEnv } from './auth-oauth';
+import { bootstrapPreauthorizedUsers, pgAuthStore } from './auth-store';
 import { jiraDeliverySignal, scenarios, steps as stepNames, taskQueue, verificationScenarios, workflowIdFor, type Simulation } from './contracts';
 import { decisionStore } from './decision-store';
 import { findRecordedExecution, readTimeline } from './events';
@@ -221,6 +226,13 @@ async function main() {
   const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
   const pool = createApiPool(process.env.DATABASE_URL, (err) => app.log.error({ err }, 'Idle PostgreSQL connection lost'));
 
+  const authStore = pgAuthStore(pool);
+  await bootstrapPreauthorizedUsers(authStore, process.env.ERWIN_PREAUTHORIZED_USERS);
+  const envServiceTokens = parseEnvServiceTokenEntries(process.env.ERWIN_SERVICE_TOKENS);
+  const oauthConfig = oauthConfigFromEnv(process.env);
+  await registerAuthGuard(app, { store: authStore, envServiceTokens });
+  await registerAuthApi(app, { store: authStore, oauth: oauthConfig, envServiceTokens });
+
   const triageStore = pgTriageStore(pool);
   const taskPlanStore = pgTaskPlanStore(pool);
   const budgetStore = pgBudgetStore(pool);
@@ -386,7 +398,7 @@ async function main() {
     } catch (error) {
       if (!(error instanceof WorkflowNotFoundError)) throw error;
       const current = await readHumanDecision(input);
-      if (current && current.actor !== input.actor) return { status: 'unauthorized' };
+      if (!input.verifiedByServer && current && current.actor !== input.actor) return { status: 'unauthorized' };
       const exact = current?.gate === input.gate && current.revision === input.revision
         && (current.decisionRound ?? 1) === (input.decisionRound ?? 1);
       return { status: exact ? 'duplicate' : 'stale', current };
@@ -394,8 +406,7 @@ async function main() {
   };
   await registerDashboardApi(app, {
     pool,
-    submitDecision: submitLeadDecision,
-    decisionToken: randomBytes(32).toString('base64url'),
+    submitDecision: (reply) => submitLeadDecision({ ...reply, verifiedByServer: true }),
     ...(SLACK_SUPERVISOR_ID ? { supervisor: SLACK_SUPERVISOR_ID } : {}),
   });
   await registerSharedBudgetApi(app, { pool });
@@ -411,6 +422,28 @@ async function main() {
       secret: SLACK_SIGNING_SECRET,
       team: SLACK_TEAM_ID,
       supervisor: SLACK_SUPERVISOR_ID,
+      async authorizeSlackUser({ teamId, slackUserId: incomingSlackUserId, projectKey }) {
+        const mapped = await authStore.findUserBySlack(teamId, incomingSlackUserId);
+        if (mapped) {
+          if (mapped.status !== 'active') return null;
+          const principal: UserPrincipal = {
+            kind: 'user',
+            userId: mapped.userId,
+            email: mapped.email,
+            displayName: mapped.displayName,
+            actor: mapped.email,
+            globalRole: mapped.globalRole,
+            projectRoles: mapped.projectRoles,
+            sessionId: 'slack-decision',
+            authenticatedAt: new Date().toISOString(),
+          };
+          return hasProjectPermission(principal, 'operator', projectKey) ? { actor: mapped.email } : null;
+        }
+        if (incomingSlackUserId === SLACK_SUPERVISOR_ID && teamId === SLACK_TEAM_ID) {
+          return { actor: incomingSlackUserId };
+        }
+        return null;
+      },
       submit: submitLeadDecision,
       submitRecovery: recoveryController.submitRecoveryCommand,
     });
@@ -419,6 +452,9 @@ async function main() {
   app.get('/health', async () => {
     await Promise.all([
       pool.query('SELECT 1 FROM lead_events LIMIT 0'),
+      pool.query('SELECT 1 FROM auth_users LIMIT 0'),
+      pool.query('SELECT 1 FROM auth_sessions LIMIT 0'),
+      pool.query('SELECT 1 FROM auth_service_tokens LIMIT 0'),
       pool.query('SELECT 1 FROM run_pinned_versions LIMIT 0'),
       pool.query('SELECT 1 FROM triage_decisions LIMIT 0'),
       pool.query('SELECT 1 FROM task_plans LIMIT 0'),

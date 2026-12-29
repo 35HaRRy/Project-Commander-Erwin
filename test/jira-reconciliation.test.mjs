@@ -458,6 +458,7 @@ async function reconciliationHarness() {
       state.commentReservations.add(run.workflowId);
       return true;
     },
+    async recordCorrection() {},
     async releaseComment(run) {
       state.commentReservations.delete(run.workflowId);
     },

@@ -94,6 +94,7 @@ test('post-merge metrics record timing, rounds, files, spend and outcome in the 
   const summary = renderRunSummary({
     run,
     mergeEvent: mergeEvent(),
+    deployment: { required: false, status: 'skipped', detail: 'No deploy label', url: null },
     metrics,
     documentationChanges: [
       { path: 'docs/feature.md', url: `${target.url}/files` },
@@ -529,7 +530,7 @@ test('a deploy-labelled Task waits on the configured deployment target', async (
   assert.match(result.record.deployment.detail, /Production deployment succeeded/);
 });
 
-test('a deploy-labelled Task waits for the terminal deployment result before the summary', async () => {
+test('a deploy-labelled Task waits for the terminal deployment result and is not merged-complete without smoke evidence', async () => {
   const fixture = await activityFixture({
     deploymentStates: [
       { state: 'pending', detail: 'Production deployment is running', url: 'https://deploy.example.test/1' },
@@ -539,7 +540,8 @@ test('a deploy-labelled Task waits for the terminal deployment result before the
   assert.equal(result.status, 'summarized');
   assert.equal(result.record.deployment.required, true);
   assert.equal(result.record.deployment.status, 'succeeded');
-  assert.equal(result.record.metrics.outcome, 'merged');
+  assert.equal(result.record.metrics.outcome, 'failed');
+  assert.match(result.record.summary, /Smoke test: no evidence recorded/);
   assert.equal(fixture.calls.deployments, 2);
   assert.deepEqual(fixture.sleeps, [25]);
 });
@@ -840,7 +842,7 @@ test('the workflow and activity registry expose the real post-merge and close pa
   assert.equal(typeof activities.completePostMerge, 'function');
   assert.equal(typeof activities.closeMergedRun, 'function');
   const workflowSource = await readFile(new URL('../src/workflows.ts', import.meta.url), 'utf8');
-  assert.match(workflowSource, /step === 'post-merge'[\s\S]{0,900}completePostMerge\(identity, index, input\.task, \{ projectedPostCloseSpendMicros \}\)/);
+  assert.match(workflowSource, /step === 'post-merge'[\s\S]{0,900}completePostMerge\(identity, index, withLiveLabels\(input\.task, planning\), \{ projectedPostCloseSpendMicros \}\)/);
   assert.match(workflowSource, /costForStep\(input\.budget, 'post-merge', 'actual', scenario, 'succeeded'\)[\s\S]{0,200}costForStep\(input\.budget, 'close', 'actual', scenario, 'succeeded'\)/);
   assert.match(workflowSource, /step === 'close'[\s\S]{0,800}closeMergedRun\(identity, index\)/);
   assert.match(workflowSource, /completePostMerge[\s\S]{0,200}heartbeatTimeout: '2 minutes'/);

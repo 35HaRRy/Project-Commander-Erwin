@@ -1,3 +1,4 @@
+import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
@@ -104,7 +105,7 @@ test('connect, test, disconnect, reconnect, referenced removal and same-provider
   assert.deepEqual(account.validation.unavailableReasons, []);
   assert.equal(psql(`SELECT count(*) FROM subscription_account_validations WHERE account_id = '${account.accountId}'`), '1');
   assert.equal(psql(`SELECT count(*) FROM subscription_account_validations WHERE account_id = '${account.accountId}' AND report ? 'log'`), '0');
-  assert.equal(psql(`SELECT count(*) FROM control_actions WHERE action = 'subscription-connect' AND actor = 'operator@example.test' AND detail->>'accountId' = '${account.accountId}'`), '1');
+  assert.equal(psql(`SELECT count(*) FROM control_actions WHERE action = 'subscription-connect' AND actor = 'service:local-dev-cli' AND detail->>'accountId' = '${account.accountId}'`), '1');
 
   const tested = await request(`/subscription-accounts/${account.accountId}/test`, {});
   assert.equal(tested.status, 200, JSON.stringify(tested.body));

@@ -1055,3 +1055,11 @@ test('cancellation releases a waiting serialized lane only after confirming GitH
   assert.equal(record.status, 'blocked');
   assert.equal(provider.calls.merge, 0);
 });
+
+test('a Task description edit during the required checks stops the serialized merge', async (t) => {
+  const fixture = providerFixture();
+  const { coordinator } = await coordinatorHarness(t, fixture);
+  const result = await coordinator.merge(run, 10, await mergeInput({ descriptionChanged: async () => true }));
+  assert.equal(result.status, 'stale');
+  assert.equal(fixture.calls.merge, 0);
+});

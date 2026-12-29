@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { descriptionSha256 } from './description-hash';
 import { descriptionToText } from './jira-task-input';
 import { jiraSchedulerStatus } from './jira-webhook';
 import {
@@ -72,10 +72,6 @@ export interface ClassifiedJiraEdit {
 const terminalStatuses = new Set(['done', 'cancelled', 'canceled', 'failed']);
 const nonTerminalReopenTargets = new Set(['ready', 'in progress', 'to do', 'reopened', 'open', 'waiting']);
 
-function sha256(value: string): string {
-  return createHash('sha256').update(value, 'utf8').digest('hex');
-}
-
 function actorFromEvent(event: JiraWebhookPayload): string {
   const user = event.user;
   if (user && typeof user === 'object') {
@@ -140,7 +136,7 @@ export function classifyJiraEditEvent(event: JiraWebhookPayload, runField: strin
       const description = typeof fields?.description === 'string'
         ? fields.description
         : (descriptionToText(fields?.description) ?? toString);
-      const hash = sha256(description);
+      const hash = descriptionSha256(description);
       const change = {
         eventId: chgId ?? `desc:${jiraKey}:${run ?? 0}:${hash.slice(0, 16)}`,
         description,

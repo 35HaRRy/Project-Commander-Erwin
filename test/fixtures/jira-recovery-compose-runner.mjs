@@ -249,6 +249,10 @@ const activities = {
       detail: 'Approved',
     };
   },
+  async invalidateNativePrApproval() {},
+  async recheckTaskDescription() {
+    return { status: 'unchanged', labels: [] };
+  },
   async mergeNativeApprovedPr() {
     mergedCount += 1;
     return {

@@ -21,6 +21,7 @@ import {
   independentReviewHeadSha,
   invalidateApprovedRevision,
   invalidatePendingPrApprovalRound,
+  invalidatePrApproval,
   latestVerificationHeadSha,
   recordInvalidatedPrApprovalDecision,
   recordPrApprovalDecision,
@@ -230,6 +231,11 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
       return recorded
         ? { status: 'recorded', record: stored }
         : { status: 'stale', detail: staleDetail, record: stored };
+    },
+
+    async invalidateNativePrApproval(run: RunIdentity, reason: string): Promise<void> {
+      if (!await approvalStore.read(run)) return;
+      await approvalStore.update(run, (record) => invalidatePrApproval(record, reason, new Date()));
     },
 
     async finishNativePrApproval(

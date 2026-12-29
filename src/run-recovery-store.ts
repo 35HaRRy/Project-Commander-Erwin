@@ -480,6 +480,24 @@ export function pgRunRecoveryStore(pool: Pool) {
       };
     },
 
+    /** True when the reconciler, not a person, requested this transition. Each request matches one webhook event. */
+    async consumeReconcilerCorrection({ jiraKey, run, fromStatus, toStatus, eventId }: {
+      jiraKey: string; run: number; fromStatus: string; toStatus: string; eventId: string;
+    }): Promise<boolean> {
+      const { rowCount } = await pool.query(
+        `UPDATE jira_status_corrections SET webhook_event_id = $5
+         WHERE correction_id = (
+           SELECT correction_id FROM jira_status_corrections
+           WHERE jira_key = $1 AND run = $2 AND lower(from_status) = lower($3) AND lower(to_status) = lower($4)
+             AND requested_at > clock_timestamp() - interval '1 day'
+             AND (webhook_event_id IS NULL OR webhook_event_id = $5)
+           ORDER BY (webhook_event_id = $5) DESC NULLS LAST, correction_id LIMIT 1
+         )`,
+        [jiraKey, run, fromStatus, toStatus, eventId],
+      );
+      return rowCount === 1;
+    },
+
     async allocateReopenRun(input: {
       reopenEventId: string;
       jiraKey: string;

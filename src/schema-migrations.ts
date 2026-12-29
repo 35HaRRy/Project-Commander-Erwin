@@ -123,10 +123,6 @@ export const legacyMigrationMarkers: Readonly<Record<string, string>> = {
     relation('jira_reconciliation_runs'), relation('jira_reconciliation_actions'), relation('run_workflow_versions'),
     maintenanceWriterGrant('jira_reconciliation_runs'),
   ),
-  '038-jira-run-recovery-edits.sql': all(
-    `EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'run_recovery_events_event_type_check' AND pg_get_constraintdef(oid) LIKE '%scope-recheck-replan%')`,
-    `to_regclass('public.jira_runs') IS NOT NULL AND has_table_privilege('control_writer', 'public.jira_runs', 'SELECT')`,
-  ),
 };
 
 export function migrationChecksum(contents: Buffer | string): string {

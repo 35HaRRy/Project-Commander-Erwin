@@ -326,7 +326,15 @@ export function createRunRecoveryController({
     let delivered = false;
     let ignoredFormattingOnly = false;
 
-    if (edit.reopened) {
+    const reconcilerCorrection = edit.reopened !== null && edit.reopened.previousRun !== null
+      && await store.consumeReconcilerCorrection({
+        jiraKey: edit.jiraKey,
+        run: edit.reopened.previousRun,
+        fromStatus: edit.reopened.fromStatus,
+        toStatus: edit.reopened.toStatus,
+        eventId: edit.reopened.eventId,
+      });
+    if (edit.reopened && !reconcilerCorrection) {
       await store.allocateReopenRun({
         reopenEventId: edit.reopened.eventId,
         jiraKey: edit.jiraKey,

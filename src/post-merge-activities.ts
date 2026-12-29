@@ -12,6 +12,7 @@ import { pgSerializedMergeStore, type SerializedMergeStore } from './serialized-
 import { pgAgentTaskProposalStore, type AgentTaskProposalStore } from './agent-task-proposals';
 import {
   buildPostMergeMetrics,
+  deliveryJiraStatus,
   documentationChangesForFiles,
   ingestConfirmedMerge,
   renderRunSummary,
@@ -415,10 +416,20 @@ export function createPostMergeActivities(
       const recordedDeployment = await deploymentStore?.read(run) ?? null;
       const deployRequired = includesDeployLabel(task);
       const deploymentTarget = !recordedDeployment && deployRequired ? await configuredDeploymentTarget(run) : undefined;
-      const deployment = recordedDeployment
-        ? toPostMergeDeployment(recordedDeployment)
+      const recorded = recordedDeployment ? toPostMergeDeployment(recordedDeployment) : null;
+      if (recorded?.status === 'pending') {
+        throw new Error('The recorded deployment has not reached a terminal result; retrying continues reconciliation');
+      }
+      const deployment: PostMergeDeployment = recorded
+        ? recorded.required || !deployRequired ? recorded : {
+            ...recorded,
+            required: true,
+            status: 'failed',
+            resolution: 'intervention-required',
+            detail: `The Task is labelled deploy but has no deployment evidence: ${recorded.detail}`.slice(0, 1_000),
+          }
         : await terminalDeployment(deployRequired, ingestion.mergeEvent.mergeCommitSha, deploymentTarget);
-      const outcome = deployment.status === 'failed' ? 'failed' : 'merged';
+      const outcome = deliveryJiraStatus(deployment) === 'Done' ? 'merged' : 'failed';
       const changedFiles = await provider.listChangedFiles(mergeRecord.target);
       const timelineRows = await timeline(run);
       const intakeStartedAt = timelineRows.find((event) => event.step === 'intake' && event.outcome === 'started')?.occurredAt;
@@ -462,6 +473,7 @@ export function createPostMergeActivities(
       const summary = renderRunSummary({
         run,
         mergeEvent: ingestion.mergeEvent,
+        deployment,
         metrics,
         documentationChanges,
         retroProposals,
@@ -536,6 +548,7 @@ export function createPostMergeActivities(
           const result = await closeJira.closeRun({
             run,
             outcome: closing.metrics.outcome,
+            targetStatus: deliveryJiraStatus(closing.deployment),
             summary: closing.summary,
             summaryUrl: closing.links.summaryUrl,
             reportSha256: closing.reportSha256,

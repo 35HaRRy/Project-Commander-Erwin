@@ -4,7 +4,7 @@ import {
   Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
 } from '@temporalio/client';
 import Fastify from 'fastify';
-import { Pool } from 'pg';
+import { createApiPool } from './api-pool';
 import { jiraDeliverySignal, scenarios, steps as stepNames, taskQueue, verificationScenarios, workflowIdFor, type Simulation } from './contracts';
 import { decisionStore } from './decision-store';
 import { findRecordedExecution, readTimeline } from './events';
@@ -218,9 +218,8 @@ const planSchema = {
 async function main() {
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
-  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
-  pool.on('error', (err: Error) => app.log.error({ err }, 'Idle PostgreSQL connection lost'));
+  const pool = createApiPool(process.env.DATABASE_URL, (err) => app.log.error({ err }, 'Idle PostgreSQL connection lost'));
 
   const triageStore = pgTriageStore(pool);
   const taskPlanStore = pgTaskPlanStore(pool);

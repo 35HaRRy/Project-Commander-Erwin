@@ -1,0 +1,519 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { test } from 'node:test';
+import Fastify from 'fastify';
+
+import {
+  SESSION_IDLE_TIMEOUT_MS,
+  SESSION_MAX_LIFETIME_MS,
+  DEFAULT_FRESH_AUTH_WINDOW_MS,
+  canGrantRole,
+  constantTimeEqual,
+  effectiveRole,
+  formatSessionCookie,
+  hasProjectPermission,
+  hasScope,
+  hashToken,
+  isSessionActive,
+  isSessionFresh,
+  parseCookies,
+  parseEnvServiceTokens,
+  parseEnvServiceTokenEntries,
+  authorizedProjectSet,
+} from '../dist/auth.js';
+import { createInMemoryAuthStore } from '../dist/auth-store.js';
+import { registerAuthApi } from '../dist/auth-api.js';
+import { registerAuthGuard, verifiedActor } from '../dist/auth-middleware.js';
+import { createDecisionGate } from '../dist/human-decision.js';
+import { registerSlackDecision } from '../dist/slack-decision.js';
+
+test('role matrix: per-Project roles, global Admin/Owner access, and Owner-only Owner grant', () => {
+  const multiProjectUser = {
+    kind: 'user',
+    userId: 'u-1',
+    email: 'alice@example.com',
+    displayName: 'Alice',
+    actor: 'alice@example.com',
+    globalRole: null,
+    projectRoles: { ALPHA: 'viewer', BETA: 'operator', GAMMA: 'admin' },
+    sessionId: '00000000-0000-4000-8000-000000000001',
+    authenticatedAt: '2026-12-29T05:00:00.000Z',
+  };
+
+  assert.equal(effectiveRole(multiProjectUser, 'ALPHA'), 'viewer');
+  assert.equal(effectiveRole(multiProjectUser, 'BETA'), 'operator');
+  assert.equal(effectiveRole(multiProjectUser, 'GAMMA'), 'admin');
+  assert.equal(effectiveRole(multiProjectUser, 'DELTA'), null);
+
+  assert.equal(hasProjectPermission(multiProjectUser, 'viewer', 'ALPHA'), true);
+  assert.equal(hasProjectPermission(multiProjectUser, 'operator', 'ALPHA'), false);
+  assert.equal(hasProjectPermission(multiProjectUser, 'operator', 'BETA'), true);
+  assert.equal(hasProjectPermission(multiProjectUser, 'admin', 'BETA'), false);
+  assert.equal(hasProjectPermission(multiProjectUser, 'admin', 'GAMMA'), true);
+  assert.equal(hasProjectPermission(multiProjectUser, 'owner', 'GAMMA'), false);
+  assert.equal(hasProjectPermission(multiProjectUser, 'viewer', 'DELTA'), false);
+
+  const allowed = authorizedProjectSet(multiProjectUser);
+  assert.notEqual(allowed, 'all');
+  assert.deepEqual([...allowed].sort(), ['ALPHA', 'BETA', 'GAMMA']);
+
+  // Project Admin can manage Viewer/Operator/Admin on GAMMA, never Owner, never BETA
+  assert.equal(canGrantRole(multiProjectUser, 'viewer', 'GAMMA'), true);
+  assert.equal(canGrantRole(multiProjectUser, 'operator', 'GAMMA'), true);
+  assert.equal(canGrantRole(multiProjectUser, 'admin', 'GAMMA'), true);
+  assert.equal(canGrantRole(multiProjectUser, 'owner', 'GAMMA'), false);
+  assert.equal(canGrantRole(multiProjectUser, 'viewer', 'BETA'), false);
+  assert.equal(canGrantRole(multiProjectUser, 'admin', null), false);
+
+  const globalAdmin = { ...multiProjectUser, globalRole: 'admin', projectRoles: {} };
+  assert.equal(effectiveRole(globalAdmin, 'ANY_PROJ'), 'admin');
+  assert.equal(authorizedProjectSet(globalAdmin), 'all');
+  assert.equal(canGrantRole(globalAdmin, 'admin', null), true);
+  assert.equal(canGrantRole(globalAdmin, 'owner', null), false);
+  assert.equal(canGrantRole(globalAdmin, 'owner', 'ALPHA'), false);
+
+  const globalOwner = { ...multiProjectUser, globalRole: 'owner', projectRoles: {} };
+  assert.equal(effectiveRole(globalOwner, 'ANY_PROJ'), 'owner');
+  assert.equal(canGrantRole(globalOwner, 'owner', null), true);
+  assert.equal(canGrantRole(globalOwner, 'owner', 'ALPHA'), true);
+});
+
+test('constant-time comparisons and session cookie formatting', () => {
+  assert.equal(constantTimeEqual('secret-token-123', 'secret-token-123'), true);
+  assert.equal(constantTimeEqual('secret-token-123', 'secret-token-124'), false);
+  assert.equal(constantTimeEqual('short', 'much-longer-token'), false);
+  assert.equal(constantTimeEqual('', ''), false);
+  assert.match(hashToken('sample'), /^[a-f0-9]{64}$/);
+
+  const secureCookie = formatSessionCookie('tok123', { secure: true, maxAgeSeconds: 43200 });
+  assert.match(secureCookie, /erwin_session=tok123/);
+  assert.match(secureCookie, /HttpOnly/);
+  assert.match(secureCookie, /SameSite=Lax/);
+  assert.match(secureCookie, /Secure/);
+  assert.match(secureCookie, /Path=\//);
+
+  const parsed = parseCookies('foo=bar; erwin_session=tok123; other=1');
+  assert.equal(parsed.erwin_session, 'tok123');
+});
+
+test('session expiry enforces 60m idle timeout, 12h absolute timeout, revocation, and fresh auth window', () => {
+  assert.equal(SESSION_IDLE_TIMEOUT_MS, 60 * 60 * 1000);
+  assert.equal(SESSION_MAX_LIFETIME_MS, 12 * 60 * 60 * 1000);
+
+  const created = Date.parse('2026-12-29T00:00:00.000Z');
+  const session = {
+    sessionId: '00000000-0000-4000-8000-000000000002',
+    userId: 'u-1',
+    provider: 'github',
+    csrfToken: 'a'.repeat(48),
+    createdAt: new Date(created).toISOString(),
+    authenticatedAt: new Date(created).toISOString(),
+    lastActiveAt: new Date(created).toISOString(),
+    expiresAt: new Date(created + SESSION_MAX_LIFETIME_MS).toISOString(),
+    revokedAt: null,
+  };
+
+  // Active at 30 minutes
+  assert.equal(isSessionActive(session, created + 30 * 60 * 1000), true);
+  // Expired after 60m + 1ms of inactivity
+  assert.equal(isSessionActive(session, created + SESSION_IDLE_TIMEOUT_MS + 1), false);
+
+  // Even if active at 11h59m, expires after 12h total
+  const nearMax = { ...session, lastActiveAt: new Date(created + 11 * 60 * 60 * 1000 + 50 * 60 * 1000).toISOString() };
+  assert.equal(isSessionActive(nearMax, created + SESSION_MAX_LIFETIME_MS - 1), true);
+  assert.equal(isSessionActive(nearMax, created + SESSION_MAX_LIFETIME_MS + 1), false);
+
+  // Revoked session is inactive
+  assert.equal(isSessionActive({ ...session, revokedAt: new Date(created + 1000).toISOString() }, created + 2000), false);
+
+  // Fresh authentication check
+  assert.equal(isSessionFresh(session.authenticatedAt, created + DEFAULT_FRESH_AUTH_WINDOW_MS - 1), true);
+  assert.equal(isSessionFresh(session.authenticatedAt, created + DEFAULT_FRESH_AUTH_WINDOW_MS + 1), false);
+});
+
+test('scoped service token parsing and scope/project enforcement', () => {
+  const tokens = parseEnvServiceTokens(JSON.stringify([
+    {
+      id: 'svc-n8n',
+      name: 'n8n-worker',
+      token: 'n8n-secret-value-123456',
+      role: 'operator',
+      scopes: ['api:read', 'api:write'],
+      projectKeys: ['ALPHA'],
+    },
+  ]));
+  assert.equal(tokens.length, 1);
+  assert.equal(hasScope(tokens[0], 'api:read'), true);
+  assert.equal(hasScope(tokens[0], 'control:kill-switch'), false);
+  assert.equal(hasProjectPermission(tokens[0], 'operator', 'ALPHA'), true);
+  assert.equal(hasProjectPermission(tokens[0], 'operator', 'BETA'), false);
+});
+
+test('OAuth sign-in allows only preauthorized users, rejects unregistered users, and manages sessions across replicas', async () => {
+  let currentNow = Date.parse('2026-12-29T05:00:00.000Z');
+  const sharedStore = createInMemoryAuthStore(() => new Date(currentNow));
+  await sharedStore.createUser({
+    userId: 'user-owner',
+    email: 'owner@example.com',
+    displayName: 'Owner',
+    globalRole: 'owner',
+  });
+  await sharedStore.createUser({
+    userId: 'user-disabled',
+    email: 'disabled@example.com',
+    displayName: 'Disabled',
+    globalRole: 'viewer',
+    status: 'disabled',
+  });
+
+  const providerConfig = {
+    publicOrigin: 'https://erwin.example.com',
+    github: {
+      clientId: 'gh-client',
+      clientSecret: 'gh-secret',
+      authorizeUrl: 'https://github.com/login/oauth/authorize',
+      tokenUrl: 'https://github.com/login/oauth/access_token',
+      userUrl: 'https://api.github.com/user',
+      emailsUrl: 'https://api.github.com/user/emails',
+    },
+    google: {
+      clientId: 'google-client',
+      clientSecret: 'google-secret',
+      authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+      tokenUrl: 'https://oauth2.googleapis.com/token',
+      userInfoUrl: 'https://openidconnect.googleapis.com/v1/userinfo',
+    },
+  };
+
+  let nextOAuthIdentity = { providerUserId: 'gh-100', email: 'owner@example.com', login: 'owner-gh' };
+  const fakeExchange = async () => nextOAuthIdentity;
+
+  // Two separate Fastify instances sharing the same store (simulating two replicas)
+  const replicaA = Fastify();
+  const replicaB = Fastify();
+  await registerAuthApi(replicaA, { store: sharedStore, oauth: providerConfig, exchangeOAuthCode: fakeExchange, now: () => new Date(currentNow) });
+  await registerAuthApi(replicaB, { store: sharedStore, oauth: providerConfig, exchangeOAuthCode: fakeExchange, now: () => new Date(currentNow) });
+
+  // 1. Login starts on replica A
+  const loginStart = await replicaA.inject({ method: 'GET', url: '/api/auth/login/github' });
+  assert.equal(loginStart.statusCode, 302);
+  const redirectUrl = new URL(loginStart.headers.location);
+  const state = redirectUrl.searchParams.get('state');
+  assert.ok(state);
+
+  // 2. Callback completes on replica B (cross-replica OAuth state)
+  const callback = await replicaB.inject({ method: 'GET', url: `/api/auth/callback/github?code=abc&state=${encodeURIComponent(state)}` });
+  assert.equal(callback.statusCode, 302);
+  const setCookie = callback.headers['set-cookie'];
+  assert.ok(typeof setCookie === 'string' && setCookie.includes('erwin_session='));
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /Secure/);
+  assert.match(setCookie, /SameSite=Lax/);
+  const cookiePair = setCookie.split(';')[0];
+
+  // 3. Replay of same OAuth state is rejected
+  const replay = await replicaA.inject({ method: 'GET', url: `/api/auth/callback/github?code=abc&state=${encodeURIComponent(state)}` });
+  assert.equal(replay.statusCode, 400);
+
+  // 4. Session created on replica B works on replica A
+  const sessionResp = await replicaA.inject({ method: 'GET', url: '/api/auth/session', headers: { cookie: cookiePair } });
+  assert.equal(sessionResp.statusCode, 200);
+  const sessionBody = sessionResp.json();
+  assert.equal(sessionBody.user.email, 'owner@example.com');
+  assert.equal(sessionBody.user.globalRole, 'owner');
+  assert.ok(sessionBody.csrfToken);
+  assert.ok(sessionBody.sessionId);
+
+  // 5. Unregistered user cannot sign in (public registration disabled)
+  nextOAuthIdentity = { providerUserId: 'gh-999', email: 'stranger@example.com', login: 'stranger' };
+  const login2 = await replicaA.inject({ method: 'GET', url: '/api/auth/login/github' });
+  const state2 = new URL(login2.headers.location).searchParams.get('state');
+  const rejected = await replicaA.inject({ method: 'GET', url: `/api/auth/callback/github?code=xyz&state=${encodeURIComponent(state2)}` });
+  assert.equal(rejected.statusCode, 403);
+
+  // 6. Disabled user cannot sign in
+  nextOAuthIdentity = { providerUserId: 'gh-888', email: 'disabled@example.com', login: 'disabled' };
+  const login3 = await replicaA.inject({ method: 'GET', url: '/api/auth/login/google' });
+  const state3 = new URL(login3.headers.location).searchParams.get('state');
+  const disabledResp = await replicaA.inject({ method: 'GET', url: `/api/auth/callback/google?code=xyz&state=${encodeURIComponent(state3)}` });
+  assert.equal(disabledResp.statusCode, 403);
+
+  // 7. Active session inspection & revocation requires CSRF token
+  const listResp = await replicaB.inject({ method: 'GET', url: '/api/auth/sessions', headers: { cookie: cookiePair } });
+  assert.equal(listResp.statusCode, 200);
+  assert.equal(listResp.json().sessions.length, 1);
+
+  const revokeNoCsrf = await replicaB.inject({
+    method: 'DELETE',
+    url: `/api/auth/sessions/${sessionBody.sessionId}`,
+    headers: { cookie: cookiePair },
+  });
+  assert.equal(revokeNoCsrf.statusCode, 403);
+
+  const revokeOk = await replicaB.inject({
+    method: 'DELETE',
+    url: `/api/auth/sessions/${sessionBody.sessionId}`,
+    headers: { cookie: cookiePair, 'x-csrf-token': sessionBody.csrfToken },
+  });
+  assert.equal(revokeOk.statusCode, 200);
+
+  // 8. Revoked session is immediately rejected on replica A
+  const afterRevoke = await replicaA.inject({ method: 'GET', url: '/api/auth/session', headers: { cookie: cookiePair } });
+  assert.equal(afterRevoke.statusCode, 401);
+
+  await Promise.all([replicaA.close(), replicaB.close()]);
+});
+
+test('auth middleware enforces RBAC, blocks cross-Project access, overwrites forged actors, and requires fresh auth on critical config', async () => {
+  let currentNow = Date.parse('2026-04-01T10:00:00.000Z');
+  const store = createInMemoryAuthStore(() => new Date(currentNow));
+  const envTokens = parseEnvServiceTokenEntries(JSON.stringify([
+    { id: 'svc-alpha', name: 'alpha-ci', token: 'svc-alpha-secret-token', role: 'operator', scopes: ['api:read', 'api:write'], projectKeys: ['ALPHA'] },
+    { id: 'svc-ro', name: 'readonly-bot', token: 'svc-readonly-secret-token', role: 'admin', scopes: ['api:read'], projectKeys: null },
+  ]));
+
+  const alphaOp = await store.createUser({
+    email: 'alpha-op@example.com',
+    displayName: 'Alpha Operator',
+    projectRoles: { ALPHA: 'operator', BETA: 'viewer' },
+  });
+  const globalAdmin = await store.createUser({
+    email: 'global-admin@example.com',
+    displayName: 'Global Admin',
+    globalRole: 'admin',
+  });
+
+  const alphaSession = await store.createSession({ userId: alphaOp.userId, provider: 'github' });
+  const adminSession = await store.createSession({ userId: globalAdmin.userId, provider: 'google' });
+
+  const app = Fastify();
+  await registerAuthGuard(app, { store, envServiceTokens: envTokens, now: () => new Date(currentNow) });
+
+  app.get('/runs/:jiraKey/:run/plan', async (request) => ({ jiraKey: request.params.jiraKey, actor: verifiedActor(request) }));
+  app.post('/runs/:jiraKey/:run/cancel', async (request) => ({
+    jiraKey: request.params.jiraKey,
+    recordedActor: request.body.actor,
+    verified: verifiedActor(request),
+  }));
+  app.post('/kill-switch', async (request) => ({ recordedActor: request.body.actor }));
+  app.put('/scheduler/config', async (request) => ({ recordedActor: request.body.actor }));
+
+  // Unauthenticated request -> 401
+  assert.equal((await app.inject({ method: 'GET', url: '/runs/ALPHA-1/1/plan' })).statusCode, 401);
+
+  // Authorized viewer on BETA -> 200
+  const betaRead = await app.inject({
+    method: 'GET',
+    url: '/runs/BETA-9/1/plan',
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}` },
+  });
+  assert.equal(betaRead.statusCode, 200);
+
+  // Cross-Project read on GAMMA -> 403
+  const gammaRead = await app.inject({
+    method: 'GET',
+    url: '/runs/GAMMA-1/1/plan',
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}` },
+  });
+  assert.equal(gammaRead.statusCode, 403);
+
+  // Viewer trying Operator action on BETA -> 403
+  const betaCancel = await app.inject({
+    method: 'POST',
+    url: '/runs/BETA-9/1/cancel',
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, 'x-csrf-token': alphaSession.session.csrfToken },
+    payload: { actor: 'forged-owner@example.com' },
+  });
+  assert.equal(betaCancel.statusCode, 403);
+
+  // Operator on ALPHA sending forged actor -> server overwrites with verified identity
+  const alphaCancel = await app.inject({
+    method: 'POST',
+    url: '/runs/ALPHA-1/1/cancel',
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, 'x-csrf-token': alphaSession.session.csrfToken },
+    payload: { actor: 'forged-owner@example.com' },
+  });
+  assert.equal(alphaCancel.statusCode, 200);
+  assert.equal(alphaCancel.json().recordedActor, 'alpha-op@example.com');
+  assert.equal(alphaCancel.json().verified, 'alpha-op@example.com');
+
+  // Non-global user cannot trigger global Emergency Stop -> 403
+  const nonGlobalKill = await app.inject({
+    method: 'POST',
+    url: '/kill-switch',
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, 'x-csrf-token': alphaSession.session.csrfToken },
+    payload: { actor: 'forged-admin@example.com' },
+  });
+  assert.equal(nonGlobalKill.statusCode, 403);
+
+  // Scoped service token: ALPHA operator allowed on ALPHA, denied on BETA, read-only denied on write
+  const svcAlpha = await app.inject({
+    method: 'POST',
+    url: '/runs/ALPHA-2/1/cancel',
+    headers: { authorization: 'Bearer svc-alpha-secret-token' },
+    payload: { actor: 'spoofed' },
+  });
+  assert.equal(svcAlpha.statusCode, 200);
+  assert.equal(svcAlpha.json().recordedActor, 'service:alpha-ci');
+
+  assert.equal((await app.inject({
+    method: 'POST',
+    url: '/runs/BETA-2/1/cancel',
+    headers: { authorization: 'Bearer svc-alpha-secret-token' },
+    payload: { actor: 'spoofed' },
+  })).statusCode, 403);
+
+  assert.equal((await app.inject({
+    method: 'POST',
+    url: '/runs/ALPHA-2/1/cancel',
+    headers: { authorization: 'Bearer svc-readonly-secret-token' },
+    payload: { actor: 'spoofed' },
+  })).statusCode, 403);
+
+  // Critical config change succeeds while session is fresh, fails after 15m fresh window
+  const freshCfg = await app.inject({
+    method: 'PUT',
+    url: '/scheduler/config',
+    headers: { cookie: `erwin_session=${adminSession.rawToken}`, 'x-csrf-token': adminSession.session.csrfToken },
+    payload: { scope: 'global', key: 'global', actor: 'ignored' },
+  });
+  assert.equal(freshCfg.statusCode, 200);
+  assert.equal(freshCfg.json().recordedActor, 'global-admin@example.com');
+
+  // Advance 20 minutes (still within 60m idle timeout, past 15m fresh auth window)
+  currentNow += 20 * 60 * 1000;
+  const staleCfg = await app.inject({
+    method: 'PUT',
+    url: '/scheduler/config',
+    headers: { cookie: `erwin_session=${adminSession.rawToken}`, 'x-csrf-token': adminSession.session.csrfToken },
+    payload: { scope: 'global', key: 'global', actor: 'ignored' },
+  });
+  assert.equal(staleCfg.statusCode, 403);
+  assert.equal(staleCfg.json().code, 'FRESH_AUTH_REQUIRED');
+
+  // After re-authentication refreshes authenticatedAt, critical config succeeds again
+  await store.refreshSessionAuth(adminSession.session.sessionId);
+  const refreshedCfg = await app.inject({
+    method: 'PUT',
+    url: '/scheduler/config',
+    headers: { cookie: `erwin_session=${adminSession.rawToken}`, 'x-csrf-token': adminSession.session.csrfToken },
+    payload: { scope: 'global', key: 'global', actor: 'ignored' },
+  });
+  assert.equal(refreshedCfg.statusCode, 200);
+
+  await app.close();
+});
+
+test('Slack identity mapping enforces current Project permissions and accepts first valid answer across Slack and dashboard', async () => {
+  const store = createInMemoryAuthStore();
+  await store.createUser({
+    email: 'slack-op@example.com',
+    displayName: 'Slack Operator',
+    projectRoles: { ALPHA: 'operator', BETA: 'viewer' },
+    slackTeamId: 'T111',
+    slackUserId: 'UOP1',
+  });
+  await store.createUser({
+    email: 'dash-op@example.com',
+    displayName: 'Dashboard Operator',
+    projectRoles: { ALPHA: 'operator' },
+  });
+
+  const executionId = '11111111-2222-4333-8444-555555555555';
+  const gate = createDecisionGate(
+    { jiraKey: 'ALPHA-10', run: 1, workflowId: 'lead/ALPHA-10/1', executionId },
+    { gate: 'plan-approval', revision: 'rev-1', reason: 'Approve plan', evidenceUrl: 'https://erwin.example.com/e', actions: ['approve', 'reject'] },
+    'ULEGACY',
+    () => Date.parse('2026-04-01T12:00:00.000Z'),
+  );
+
+  const secret = 'slack-test-secret';
+  const app = Fastify();
+  await app.register(registerSlackDecision, {
+    secret,
+    team: 'T111',
+    supervisor: 'ULEGACY',
+    now: () => Date.parse('2026-04-01T12:00:00.000Z'),
+    async authorizeSlackUser({ teamId, slackUserId, projectKey }) {
+      const user = await store.findUserBySlack(teamId, slackUserId);
+      if (!user || user.status !== 'active') return null;
+      const principal = {
+        kind: 'user',
+        userId: user.userId,
+        email: user.email,
+        displayName: user.displayName,
+        actor: user.email,
+        globalRole: user.globalRole,
+        projectRoles: user.projectRoles,
+        sessionId: 'slack',
+        authenticatedAt: '2026-04-01T12:00:00.000Z',
+      };
+      return hasProjectPermission(principal, 'operator', projectKey) ? { actor: user.email } : null;
+    },
+    async submit(reply) {
+      return gate.submit(reply);
+    },
+  });
+
+  function signedSlackPost(payloadObj) {
+    const raw = new URLSearchParams({ payload: JSON.stringify(payloadObj) }).toString();
+    const ts = String(Math.floor(Date.parse('2026-04-01T12:00:00.000Z') / 1000));
+    const sig = `v0=${createHmac('sha256', secret).update(`v0:${ts}:${raw}`).digest('hex')}`;
+    return app.inject({
+      method: 'POST',
+      url: '/webhooks/slack/decisions',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-slack-request-timestamp': ts,
+        'x-slack-signature': sig,
+      },
+      payload: raw,
+    });
+  }
+
+  // Slack user with only Viewer role on BETA cannot approve BETA task -> 403
+  const betaDenied = await signedSlackPost({
+    type: 'block_actions',
+    team: { id: 'T111' },
+    user: { id: 'UOP1' },
+    response_url: 'https://hooks.slack.com/actions/T111/1/abc',
+    actions: [{
+      action_id: 'decision:approve',
+      value: JSON.stringify({ jiraKey: 'BETA-5', run: 1, executionId, gate: 'plan-approval', revision: 'rev-1' }),
+    }],
+  });
+  assert.equal(betaDenied.statusCode, 403);
+
+  // Slack Operator on ALPHA answers first -> accepted with verified Erwin email actor
+  const alphaFirst = await signedSlackPost({
+    type: 'block_actions',
+    team: { id: 'T111' },
+    user: { id: 'UOP1' },
+    response_url: 'https://hooks.slack.com/actions/T111/1/abc',
+    actions: [{
+      action_id: 'decision:approve',
+      value: JSON.stringify({ jiraKey: 'ALPHA-10', run: 1, executionId, gate: 'plan-approval', revision: 'rev-1' }),
+    }],
+  });
+  assert.equal(alphaFirst.statusCode, 200);
+  assert.match(alphaFirst.json().response.text, /Decision recorded/);
+  assert.match(alphaFirst.json().response.text, /slack-op@example\.com/);
+
+  // Dashboard Operator answers second for the same revision -> duplicate, preserving Slack's first valid answer
+  const dashSecond = gate.submit({
+    jiraKey: 'ALPHA-10',
+    run: 1,
+    executionId,
+    gate: 'plan-approval',
+    revision: 'rev-1',
+    actor: 'dash-op@example.com',
+    action: 'reject',
+    reason: 'Too late',
+    verifiedByServer: true,
+  });
+  assert.equal(dashSecond.status, 'duplicate');
+  assert.equal(dashSecond.current.action, 'approve');
+  assert.equal(dashSecond.current.actor, 'slack-op@example.com');
+
+  await app.close();
+});

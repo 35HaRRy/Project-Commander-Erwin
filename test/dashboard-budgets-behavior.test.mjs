@@ -42,10 +42,7 @@ async function startBudgetsDashboard(t) {
     }
     return payload;
   });
-  app.post('/api/dashboard/budgets/pace-decision', async (request, reply) => {
-    if (request.headers['x-dashboard-token'] !== 'test-token') {
-      return reply.code(403).send({ message: 'Invalid token' });
-    }
+  app.post('/api/dashboard/budgets/pace-decision', async (request) => {
     state.paceDecisions.push(request.body);
     return {
       status: 'recorded',

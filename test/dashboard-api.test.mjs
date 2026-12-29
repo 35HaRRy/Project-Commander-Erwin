@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import Fastify from 'fastify';
 
 const { registerDashboardApi } = await import('../dist/dashboard-api.js');
+const { registerAuthGuard } = await import('../dist/auth-middleware.js');
+const { createInMemoryAuthStore } = await import('../dist/auth-store.js');
 
 const fixedNow = new Date('2026-12-16T12:00:00.000Z');
 const executionId = '4f341c33-ff90-4ece-9382-d3efb39d4f49';
@@ -318,55 +320,93 @@ test('queue ignores an awaiting round that is not the current PR approval round'
   assert.equal(response.json().items.length, 0);
 });
 
-test('dashboard reads reject non-loopback browser hosts before exposing data', async () => {
-  const app = await dashboardApp({ pool: poolWith({ plans: [planRow()] }), decisionToken: 'test-dashboard-token' });
+test('dashboard reads require authentication and exclude unauthorized Projects when auth guard is active', async () => {
+  const store = createInMemoryAuthStore();
+  const viewer = await store.createUser({
+    email: 'alpha-viewer@example.com',
+    displayName: 'Alpha Viewer',
+    projectRoles: { ALPHA: 'viewer' },
+  });
+  const session = await store.createSession({ userId: viewer.userId, provider: 'github' });
+  const app = Fastify();
+  await registerAuthGuard(app, { store });
+  await registerDashboardApi(app, {
+    pool: poolWith({ plans: [planRow()], approvals: [prRow()] }),
+    submitDecision: async () => ({ status: 'accepted', current: null }),
+    now: () => fixedNow,
+  });
+
+  // Unauthenticated reads rejected with 401
   for (const url of ['/api/dashboard/config', '/api/dashboard/queue', '/api/dashboard/tasks/ALPHA-101/1']) {
-    const response = await app.inject({ method: 'GET', url, headers: { host: 'evil.example' } });
-    assert.equal(response.statusCode, 403, url);
+    const response = await app.inject({ method: 'GET', url });
+    assert.equal(response.statusCode, 401, url);
   }
+
+  // Authenticated ALPHA viewer sees only ALPHA items (BETA excluded) and cannot access BETA directly
+  const queueResp = await app.inject({
+    method: 'GET',
+    url: '/api/dashboard/queue',
+    headers: { cookie: `erwin_session=${session.rawToken}` },
+  });
+  assert.equal(queueResp.statusCode, 200);
+  assert.deepEqual(queueResp.json().projects, ['ALPHA']);
+  assert.equal(queueResp.json().items.length, 1);
+  assert.equal(queueResp.json().items[0].jiraKey, 'ALPHA-101');
+
+  const crossProject = await app.inject({
+    method: 'GET',
+    url: '/api/dashboard/tasks/BETA-42/2',
+    headers: { cookie: `erwin_session=${session.rawToken}` },
+  });
+  assert.equal(crossProject.statusCode, 403);
+  await app.close();
 });
 
-test('configuration exposes supervisor identity and the per-process dashboard credential', async () => {
-  const configured = await dashboardApp({ pool: poolWith(), supervisor: 'U123456', decisionToken: 'test-dashboard-token' });
-  assert.deepEqual((await configured.inject({ method: 'GET', url: '/api/dashboard/config' })).json(), { supervisor: 'U123456', decisionToken: 'test-dashboard-token' });
+test('configuration exposes supervisor identity without leaking a per-process decisionToken', async () => {
+  const configured = await dashboardApp({ pool: poolWith(), supervisor: 'U123456' });
+  assert.deepEqual((await configured.inject({ method: 'GET', url: '/api/dashboard/config' })).json(), { supervisor: 'U123456', decisionToken: null });
   const local = await dashboardApp({ pool: poolWith() });
   assert.deepEqual((await local.inject({ method: 'GET', url: '/api/dashboard/config' })).json(), { supervisor: null, decisionToken: null });
 });
 
-test('decision posts require the dashboard credential and loopback browser source when configured', async () => {
-  let calls = 0;
-  const app = await dashboardApp({
+test('decision posts require authenticated Operator session with CSRF and overwrite forged actor', async () => {
+  const submitted = [];
+  const store = createInMemoryAuthStore();
+  const operator = await store.createUser({
+    email: 'alpha-op@example.com',
+    displayName: 'Alpha Operator',
+    projectRoles: { ALPHA: 'operator' },
+  });
+  const session = await store.createSession({ userId: operator.userId, provider: 'github' });
+  const app = Fastify();
+  await registerAuthGuard(app, { store });
+  await registerDashboardApi(app, {
     pool: poolWith(),
-    supervisor: 'U123456',
-    decisionToken: 'test-dashboard-token',
-    submitDecision: async () => {
-      calls += 1;
+    submitDecision: async (reply) => {
+      submitted.push(reply);
       return { status: 'accepted', current: null };
     },
+    now: () => fixedNow,
   });
   const payload = {
     jiraKey: 'ALPHA-101', run: 1, executionId, gate: 'plan-approval', revision: planSha,
-    actor: 'U123456', action: 'approve',
+    actor: 'forged-owner@example.com', action: 'approve',
   };
-  const missing = await app.inject({ method: 'POST', url: '/api/dashboard/decisions', payload });
-  assert.equal(missing.statusCode, 403);
-  const foreignOrigin = await app.inject({
+  assert.equal((await app.inject({ method: 'POST', url: '/api/dashboard/decisions', payload })).statusCode, 401);
+  assert.equal((await app.inject({
     method: 'POST', url: '/api/dashboard/decisions', payload,
-    headers: { 'x-dashboard-token': 'test-dashboard-token', origin: 'https://evil.example' },
-  });
-  assert.equal(foreignOrigin.statusCode, 403);
-  const foreignHost = await app.inject({
-    method: 'POST', url: '/api/dashboard/decisions', payload,
-    headers: { 'x-dashboard-token': 'test-dashboard-token', host: 'evil.example' },
-  });
-  assert.equal(foreignHost.statusCode, 403);
-  assert.equal(calls, 0);
+    headers: { cookie: `erwin_session=${session.rawToken}` },
+  })).statusCode, 403);
+  assert.equal(submitted.length, 0);
+
   const valid = await app.inject({
     method: 'POST', url: '/api/dashboard/decisions', payload,
-    headers: { 'x-dashboard-token': 'test-dashboard-token', origin: 'http://127.0.0.1:3000' },
+    headers: { cookie: `erwin_session=${session.rawToken}`, 'x-csrf-token': session.session.csrfToken },
   });
   assert.equal(valid.statusCode, 200);
-  assert.equal(calls, 1);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].actor, 'alpha-op@example.com');
+  await app.close();
 });
 
 test('decision replies are forwarded to the owning Lead without mutation', async () => {
@@ -642,13 +682,6 @@ test('health endpoint aggregates project-filtered Task counts, overdue decisions
   assert.equal(beta.deliveryRates.firstPassCi.numerator, 1);
   assert.equal(beta.deliveryRates.firstPassCi.denominator, 1);
   assert.equal(beta.taskCounts.totalTasks, 1);
-
-  const foreignOrigin = await app.inject({
-    method: 'GET',
-    url: '/api/dashboard/health',
-    headers: { origin: 'https://evil.example' },
-  });
-  assert.equal(foreignOrigin.statusCode, 403);
 
   const invalidProject = await app.inject({
     method: 'GET',
@@ -1082,14 +1115,6 @@ test('budgets endpoint aggregates daily/monthly spend, measured vs estimated pro
   assert.equal(beta.budgetAccounts.some((a) => a.accountId === 'project:BETA'), true);
   assert.equal(beta.blockedReservations.length, 1);
   assert.equal(beta.blockedReservations[0].jiraKey, 'BETA-42');
-
-  // Foreign origin rejected
-  const foreign = await app.inject({
-    method: 'GET',
-    url: '/api/dashboard/budgets',
-    headers: { origin: 'https://evil.example.test' },
-  });
-  assert.equal(foreign.statusCode, 403);
 });
 
 test('budgets endpoint returns empty projection when no budget or provider capacity records exist', async () => {
@@ -2014,12 +2039,4 @@ test('reports endpoint returns project-filtered run reports, usage, role scoreca
   assert.deepEqual(beta.projects, ['ALPHA', 'BETA']);
   assert.equal(beta.runs.length, 1);
   assert.equal(beta.runs[0].jiraKey, 'BETA-42');
-
-  // Foreign origin rejected
-  const forbidden = await app.inject({
-    method: 'GET',
-    url: '/api/dashboard/reports',
-    headers: { origin: 'https://evil.example' },
-  });
-  assert.equal(forbidden.statusCode, 403);
 });

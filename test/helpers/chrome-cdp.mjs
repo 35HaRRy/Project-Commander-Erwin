@@ -116,7 +116,12 @@ export async function launchChromePage() {
     await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 
-  return { navigate, evaluate, setViewport, close };
+  async function setCookie(cookie) {
+    await send('Network.enable');
+    await send('Network.setCookie', cookie);
+  }
+
+  return { navigate, evaluate, setViewport, setCookie, close };
 }
 
 export async function untilBrowser(page, expression, description, timeoutMs = 10_000) {

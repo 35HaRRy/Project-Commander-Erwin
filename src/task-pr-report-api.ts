@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyPluginAsync } from 'fastify';
 import type { Pool } from 'pg';
+import { projectKeyFromJiraKey } from './auth';
+import { allowedProjectsForRequest } from './auth-middleware';
 import { steps, workflowIdFor } from './contracts';
 import {
   buildCrossProjectReport,
@@ -90,10 +92,14 @@ export const registerTaskPrReportApi: FastifyPluginAsync<TaskPrReportApiOptions>
       },
     },
   }, async (request) => {
-    const keys = await store.listRunKeys({
+    const allowed = allowedProjectsForRequest(request);
+    const rawKeys = await store.listRunKeys({
       project: request.query.project,
       jiraKey: request.query.jiraKey,
     });
+    const keys = allowed && allowed !== 'all'
+      ? rawKeys.filter((key) => allowed.has(projectKeyFromJiraKey(key.jiraKey)))
+      : rawKeys;
     const evidences = await Promise.all(keys.map((key) => store.readRunEvidence(key)));
     const reports = evidences.filter((e): e is NonNullable<typeof e> => e !== null).map(buildRunReport);
     return buildCrossProjectReport(reports, {

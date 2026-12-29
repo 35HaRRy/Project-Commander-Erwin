@@ -10,6 +10,7 @@ import type {
   DashboardRoleSelection,
   DashboardSubscriptionAccount,
 } from '../../src/dashboard-agents-contract';
+import { getCsrfToken } from './auth-api';
 
 export class AgentsApiError extends Error {
   readonly status: number;
@@ -30,7 +31,13 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   if (init?.body !== undefined) {
     headers['content-type'] = 'application/json';
   }
+  const method = (init?.method ?? 'GET').toUpperCase();
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    const csrfToken = await getCsrfToken();
+    if (csrfToken) headers['x-csrf-token'] = csrfToken;
+  }
   const response = await fetch(url, {
+    credentials: 'same-origin',
     ...init,
     headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
   });

@@ -18,10 +18,12 @@ import {
   type DashboardTaskDetail,
 } from '../../src/dashboard-ui-contract';
 import { readConfig, readQueue, readTask, submitDecision, type DecisionOutcome } from './api';
+import { probeAuthSession, readAuthProviders, type DashboardAuthProvider, type DashboardAuthSession } from './auth-api';
 import { AgentsSettingsPage } from './AgentsSettingsPage';
 import { BudgetsQuotasPage } from './BudgetsQuotasPage';
 import { ProjectHealthPage } from './ProjectHealthPage';
 import { RunReportsPage } from './RunReportsPage';
+import { SessionsSettingsPage } from './SessionsSettingsPage';
 import {
   ApprovalDialog,
   Badge,
@@ -569,20 +571,101 @@ function BaselineShowcasePage() {
   );
 }
 
+function SignInView({ redirectTo }: { redirectTo: string }) {
+  const [providers, setProviders] = useState<DashboardAuthProvider[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    readAuthProviders()
+      .then((res) => setProviders(res.providers))
+      .catch((err: Error) => setError(err.message));
+  }, []);
+
+  const enabled = providers.filter((p) => p.enabled);
+  const encodedRedirect = encodeURIComponent(redirectTo.startsWith('/dashboard') ? redirectTo : '/dashboard/');
+
+  return (
+    <main className="page">
+      <header className="page-heading">
+        <h1>Sign in to Project Commander Erwin</h1>
+        <p>Sign in with a preauthorized GitHub or Google account. Public registration is disabled.</p>
+      </header>
+      {error && <div className="notice notice-error" role="alert">{error}</div>}
+      <EvidenceCard icon="shield" title="Preauthorized OAuth sign-in">
+        <div className="card-actions" style={{ justifyContent: 'flex-start', gap: '0.75rem' }}>
+          {(enabled.length > 0 ? enabled : [
+            { id: 'github', name: 'GitHub', enabled: true },
+            { id: 'google', name: 'Google', enabled: true },
+          ]).map((provider) => (
+            <a
+              key={provider.id}
+              className="primary-button"
+              href={`/api/auth/login/${provider.id}?redirect=${encodedRedirect}`}
+            >
+              Sign in with {provider.name}
+            </a>
+          ))}
+        </div>
+      </EvidenceCard>
+    </main>
+  );
+}
+
 export default function App() {
   const { path, query, navigate } = useLocation();
+  const fixture = query.get('fixture');
   const viewport = query.get('viewport') === 'mobile' ? 'viewport-mobile' : 'viewport-desktop';
   const match = path.match(/^\/dashboard\/tasks\/([A-Z][A-Z0-9_]{1,19}-\d+)\/(\d+)\/?$/);
-  const isBaseline = /^\/dashboard\/baseline\/?$/.test(path) && query.get('fixture') === 'baseline';
+  const isBaseline = /^\/dashboard\/baseline\/?$/.test(path) && fixture === 'baseline';
   const isHealth = /^\/dashboard\/health\/?$/.test(path);
   const isBudgets = /^\/dashboard\/budgets\/?$/.test(path);
   const isReports = /^\/dashboard\/reports\/?$/.test(path);
   const isAgentsSettings = /^\/dashboard\/settings\/agents\/?$/.test(path);
-  const queueHref = (isAgentsSettings || isHealth || isBudgets || isReports) ? '/dashboard/' : withFixture(query, '/dashboard/');
+  const isSessionsSettings = /^\/dashboard\/settings\/sessions\/?$/.test(path);
+
+  const [authChecked, setAuthChecked] = useState(Boolean(fixture));
+  const [authMounted, setAuthMounted] = useState(true);
+  const [authSession, setAuthSession] = useState<DashboardAuthSession | null>(null);
+
+  useEffect(() => {
+    if (fixture) {
+      setAuthChecked(true);
+      setAuthMounted(false);
+      return;
+    }
+    let cancelled = false;
+    probeAuthSession()
+      .then((probe) => {
+        if (!cancelled) {
+          if (probe.status === 'authenticated') {
+            setAuthSession(probe.session);
+            setAuthMounted(true);
+          } else if (probe.status === 'unmounted') {
+            setAuthSession(null);
+            setAuthMounted(false);
+          } else {
+            setAuthSession(null);
+            setAuthMounted(true);
+          }
+          setAuthChecked(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAuthSession(null);
+          setAuthMounted(true);
+          setAuthChecked(true);
+        }
+      });
+    return () => { cancelled = true; };
+  }, [fixture]);
+
+  const queueHref = (isAgentsSettings || isSessionsSettings || isHealth || isBudgets || isReports) ? '/dashboard/' : withFixture(query, '/dashboard/');
   const healthHref = '/dashboard/health';
   const budgetsHref = '/dashboard/budgets';
   const reportsHref = '/dashboard/reports';
   const settingsHref = '/dashboard/settings/agents';
+  const sessionsHref = '/dashboard/settings/sessions';
   const navItems: readonly NavItem[] = isBaseline
     ? [
         { id: 'queue', label: 'Human queue', href: '/dashboard/?fixture=queue', badge: fixtureQueueItems.length },
@@ -593,25 +676,34 @@ export default function App() {
         { id: 'baseline', label: 'Design baseline', href: '/dashboard/baseline?fixture=baseline', active: true },
       ]
     : [
-        { id: 'queue', label: 'Human queue', href: queueHref, active: !isAgentsSettings && !isHealth && !isBudgets && !isReports },
+        { id: 'queue', label: 'Human queue', href: queueHref, active: !isAgentsSettings && !isSessionsSettings && !isHealth && !isBudgets && !isReports },
         { id: 'health', label: 'Project health', href: healthHref, active: isHealth },
         { id: 'budgets', label: 'Budgets & Quotas', href: budgetsHref, active: isBudgets },
         { id: 'reports', label: 'Reports & Scorecards', href: reportsHref, active: isReports },
         { id: 'agents', label: 'Agents & Subscriptions', href: settingsHref, active: isAgentsSettings },
+        ...(!fixture || isSessionsSettings
+          ? [{ id: 'sessions', label: 'Sessions & Auth', href: sessionsHref, active: isSessionsSettings }]
+          : []),
       ];
-  const content = isBaseline
-    ? <BaselineShowcasePage />
-    : isHealth
-      ? <ProjectHealthPage query={query} navigate={navigate} />
-      : isBudgets
-        ? <BudgetsQuotasPage query={query} navigate={navigate} />
-        : isReports
-          ? <RunReportsPage query={query} navigate={navigate} />
-          : isAgentsSettings
-            ? <AgentsSettingsPage query={query} />
-            : match
-              ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
-              : <QueuePage query={query} navigate={navigate} />;
+  const content = !fixture && !authChecked
+    ? <main className="page"><StateView kind="loading" title="Checking session" body="Verifying your authentication session." /></main>
+    : !fixture && authMounted && !authSession
+      ? <SignInView redirectTo={`${path}${query.toString() ? `?${query.toString()}` : ''}`} />
+      : isBaseline
+        ? <BaselineShowcasePage />
+        : isHealth
+          ? <ProjectHealthPage query={query} navigate={navigate} />
+          : isBudgets
+            ? <BudgetsQuotasPage query={query} navigate={navigate} />
+            : isReports
+              ? <RunReportsPage query={query} navigate={navigate} />
+              : isAgentsSettings
+                ? <AgentsSettingsPage query={query} />
+                : isSessionsSettings
+                  ? <SessionsSettingsPage session={authSession} onSignedOut={() => setAuthSession(null)} />
+                  : match
+                    ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
+                    : <QueuePage query={query} navigate={navigate} />;
   return (
     <div className={viewport}>
       <Shell queueHref={queueHref} navItems={navItems}>{content}</Shell>

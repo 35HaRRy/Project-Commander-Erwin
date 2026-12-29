@@ -123,6 +123,10 @@ export const legacyMigrationMarkers: Readonly<Record<string, string>> = {
     relation('jira_reconciliation_runs'), relation('jira_reconciliation_actions'), relation('run_workflow_versions'),
     maintenanceWriterGrant('jira_reconciliation_runs'),
   ),
+  '038-auth-rbac.sql': all(
+    relation('auth_users'), relation('auth_project_roles'), relation('auth_sessions'),
+    relation('auth_oauth_states'), relation('auth_service_tokens'), relation('auth_audit_events'),
+  ),
 };
 
 export function migrationChecksum(contents: Buffer | string): string {

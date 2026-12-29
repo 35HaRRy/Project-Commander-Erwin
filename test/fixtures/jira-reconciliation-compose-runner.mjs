@@ -342,12 +342,13 @@ async function runReconciliationTest() {
     assert.equal(disengagedIssue.fields.status.name, 'Ready');
     assert.equal((mockJira.state.commentsByIssue.get(disengagedKey) ?? []).length, 0);
 
-    const runsRes = await fetch(`${api}/reconciliation/jira/runs?limit=10`);
+    const authHeaders = { authorization: `Bearer ${process.env.ERWIN_TEST_SERVICE_TOKEN || 'local-erwin-service-token'}` };
+    const runsRes = await fetch(`${api}/reconciliation/jira/runs?limit=10`, { headers: authHeaders });
     assert.equal(runsRes.status, 200);
     const runsBody = await runsRes.json();
     assert.ok(runsBody.runs.some((r) => r.reconciliationId === first.reconciliationId));
 
-    const detailRes = await fetch(`${api}/reconciliation/jira/runs/${first.reconciliationId}`);
+    const detailRes = await fetch(`${api}/reconciliation/jira/runs/${first.reconciliationId}`, { headers: authHeaders });
     assert.equal(detailRes.status, 200);
     const detailBody = await detailRes.json();
     assert.equal(detailBody.run.reconciliationId, first.reconciliationId);
@@ -523,13 +524,14 @@ async function runWorkflowUpgradeTest() {
     assert.equal(decisionResult.status, 'accepted');
     await v1Handle.result();
 
-    const v2ApiRes = await fetch(`${api}/runs/${v2Key}/1/workflow-version`);
+    const authHeaders = { authorization: `Bearer ${process.env.ERWIN_TEST_SERVICE_TOKEN || 'local-erwin-service-token'}` };
+    const v2ApiRes = await fetch(`${api}/runs/${v2Key}/1/workflow-version`, { headers: authHeaders });
     assert.equal(v2ApiRes.status, 200);
     const v2ApiBody = await v2ApiRes.json();
     assert.equal(v2ApiBody.recorded[0]?.workflowVersion, WORKFLOW_VERSION_V2);
     assert.equal(v2ApiBody.live?.version, WORKFLOW_VERSION_V2);
 
-    const v1ApiRes = await fetch(`${api}/runs/${v1Key}/1/workflow-version`);
+    const v1ApiRes = await fetch(`${api}/runs/${v1Key}/1/workflow-version`, { headers: authHeaders });
     assert.equal(v1ApiRes.status, 200);
     const v1ApiBody = await v1ApiRes.json();
     assert.equal(v1ApiBody.recorded.length, 0);

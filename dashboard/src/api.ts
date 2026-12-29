@@ -1,7 +1,9 @@
 import type { DashboardQueue, DashboardTaskDetail, DashboardAction } from '../../src/dashboard-ui-contract';
+import { getCsrfToken } from './auth-api';
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
+    credentials: 'same-origin',
     ...init,
     headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
   });
@@ -25,13 +27,6 @@ export function readConfig(): Promise<{ supervisor: string | null; decisionToken
   return fetchJson<{ supervisor: string | null; decisionToken: string | null }>('/api/dashboard/config');
 }
 
-let decisionTokenPromise: Promise<string | null> | null = null;
-
-function readDecisionToken(): Promise<string | null> {
-  decisionTokenPromise ??= readConfig().then((config) => config.decisionToken);
-  return decisionTokenPromise;
-}
-
 export interface DecisionSubmission {
   jiraKey: string;
   run: number;
@@ -50,10 +45,10 @@ export interface DecisionOutcome {
 }
 
 export async function submitDecision(input: DecisionSubmission): Promise<DecisionOutcome> {
-  const decisionToken = await readDecisionToken();
+  const csrfToken = await getCsrfToken();
   return fetchJson<DecisionOutcome>('/api/dashboard/decisions', {
     method: 'POST',
-    headers: decisionToken ? { 'x-dashboard-token': decisionToken } : {},
+    headers: csrfToken ? { 'x-csrf-token': csrfToken } : {},
     body: JSON.stringify(input),
   });
 }

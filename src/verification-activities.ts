@@ -183,7 +183,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
           const refreshed = await implementationConfig.projectDelivery.resolveDelivery(run, {
             operation: 'read',
             expectedRepository: task?.project?.repository,
-            pullRequestUrl: implementation.pullRequest.url,
+            pullRequestUrl: target.url,
             repositoryPath: implementationConfig.repositoryPath,
             workspaceRoot: implementationConfig.workspaceRoot,
             baseBranch: implementationConfig.github?.baseBranch,

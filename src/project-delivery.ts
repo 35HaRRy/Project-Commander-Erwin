@@ -380,7 +380,7 @@ export async function assertGitRemoteRepositoryMatch(input: {
       runGit(repoDir, ['remote', 'get-url', '--all', remote]),
       runGit(repoDir, ['remote', 'get-url', '--push', '--all', remote]),
     ]);
-    const collect = (res: { code: number; stdout: string }) => {
+    const collect = (res: { code: number | null; stdout: string }) => {
       if (res.code !== 0) return;
       for (const line of res.stdout.split(/\r?\n/)) {
         const trimmed = line.trim();

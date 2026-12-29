@@ -167,6 +167,7 @@ test('resolveScopedGitHubToken issues namespace-scoped tokens and fails closed o
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
         scopes: ['github:write'],
         credentialNamespace: 'ns-alpha',
+        projectKey: 'ALPHA',
         repository: 'acme/alpha',
       };
     },
@@ -176,6 +177,20 @@ test('resolveScopedGitHubToken issues namespace-scoped tokens and fails closed o
   assert.equal(seenRequests[0].credentialNamespace, 'ns-alpha');
   assert.equal(seenRequests[0].projectKey, 'ALPHA');
   assert.equal(seenRequests[0].repository, 'acme/alpha');
+
+  // Broker omitting project scope bindings fails closed
+  await assert.rejects(
+    () => resolveScopedGitHubToken({
+      scope,
+      operation: 'write',
+      credentialBroker: async () => ({
+        env: { GH_TOKEN: 'ghs_unbound_token' },
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        scopes: ['github:write'],
+      }),
+    }),
+    (error) => error instanceof ProjectIsolationError && error.code === 'ProjectCredentialScopeMismatch',
+  );
 
   // Broker returning token for wrong namespace fails closed
   await assert.rejects(

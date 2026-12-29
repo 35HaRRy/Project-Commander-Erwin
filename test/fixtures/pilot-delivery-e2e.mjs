@@ -831,6 +831,10 @@ const nativeConnection = await NativeConnection.connect({ address });
 const connection = await Connection.connect({ address });
 const temporal = new Client({ connection });
 
+process.env.PC_ERWIN_ALLOWED_ADAPTER_DIRS = root;
+process.env.PC_ERWIN_ALLOWED_WORKSPACES = root;
+process.env.PC_ERWIN_ALLOWED_CONFIG_HOMES = root;
+
 const pilotServiceToken = 'pilot-e2e-token';
 const _rawFetch = globalThis.fetch;
 globalThis.fetch = (input, init) => {
@@ -844,7 +848,6 @@ globalThis.fetch = (input, init) => {
   }
   return _rawFetch(input, init);
 };
-
 const apiProc = spawn(process.execPath, ['dist/api.js'], {
   env: {
     ...process.env,

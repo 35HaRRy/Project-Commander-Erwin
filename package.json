@@ -15,7 +15,7 @@
     "test:pilot": "npm run build && node --test test/register-pilot.test.mjs test/project-lifecycle.test.mjs test/project-delivery-isolation.test.mjs",
     "test:pilot-delivery": "npm run build && node --test test/pilot-delivery.test.mjs",
     "test:triage": "npm run build && node --test test/triage.test.mjs",
-    "test:acp-validation": "npm run build && node --test test/acp-validation.test.mjs",
+    "test:acp-validation": "npm run build && node --test test/acp-validation.test.mjs test/adapter-launch-policy.test.mjs",
     "test:subscriptions": "node --test test/subscription-accounts.test.mjs",
     "test:agent-assignments": "npm run build && node --test test/agent-assignments.test.mjs",
     "test:isolated-build": "npm run build && node --test test/isolated-build.test.mjs",

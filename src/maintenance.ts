@@ -252,6 +252,11 @@ async function exportTable(client: PoolClient, table: string, directory: string)
 async function exportPostgres(pool: Pool, directory: string): Promise<Record<string, TableBackupMetadata>> {
   const limits = resolveExportLimits();
   const client = await pool.connect();
+  let clientError: Error | null = null;
+  const onClientError = (error: Error) => {
+    clientError ??= error;
+  };
+  client.on('error', onClientError);
   try {
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     try {
@@ -264,16 +269,21 @@ async function exportPostgres(pool: Pool, directory: string): Promise<Record<str
       );
       const metadata: Record<string, TableBackupMetadata> = {};
       for (const { table_name: table } of tables.rows) {
+        if (clientError) throw clientError;
         metadata[table] = await exportTable(client, table, directory);
       }
+      if (clientError) throw clientError;
       await client.query('COMMIT');
       return metadata;
     } catch (error) {
-      try { await client.query('ROLLBACK'); } catch { /* preserve the export failure */ }
+      if (!clientError) {
+        try { await client.query('ROLLBACK'); } catch { /* preserve the export failure */ }
+      }
       throw error;
     }
   } finally {
-    client.release();
+    client.off('error', onClientError);
+    client.release(clientError ?? undefined);
   }
 }
 

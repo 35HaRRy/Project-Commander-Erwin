@@ -841,18 +841,20 @@ test('runs sandbox as a fixed non-root UID/GID, confines writes to workspace, an
   assert.ok(rootRejected.prerequisites.some((item) => item.code === 'sandbox-identity-invalid'));
   assert.equal(rootRejected.steps.length, 0);
 
+  const expectedUid = typeof process.getuid === 'function' && process.getuid() > 0 ? process.getuid() : 1000;
+  const expectedGid = typeof process.getgid === 'function' && process.getgid() > 0 ? process.getgid() : 1000;
   const report = await runIsolatedBuild(inputFor(fixture, { run: 31 }), {
-    sandboxIdentity: { uid: 1000, gid: 1000 },
+    sandboxIdentity: { uid: expectedUid, gid: expectedGid },
   });
   assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites) + readFileSync(report.evidence.path, 'utf8'));
   const buildStep = report.steps.find((step) => step.phase === 'build');
-  assert.equal(buildStep.sandbox.uid, 1000);
-  assert.equal(buildStep.sandbox.gid, 1000);
-  assert.match(buildStep.stdout, /uid=1000 gid=1000/);
+  assert.equal(buildStep.sandbox.uid, expectedUid);
+  assert.equal(buildStep.sandbox.gid, expectedGid);
+  assert.match(buildStep.stdout, new RegExp(`uid=${expectedUid} gid=${expectedGid}`));
   assert.match(buildStep.stdout, /outside-write-denied/);
   const outputStat = statSync(join(report.workspace.path, 'owned-output.txt'));
-  assert.equal(outputStat.uid, 1000);
-  assert.equal(outputStat.gid, 1000);
+  assert.equal(outputStat.uid, expectedUid);
+  assert.equal(outputStat.gid, expectedGid);
 });
 
 test('forbids cross-Project workspace, repository, and host Docker socket access from inside the sandbox', async (t) => {

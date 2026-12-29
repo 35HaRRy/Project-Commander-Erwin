@@ -794,8 +794,10 @@ interface NetworkContext {
   close: () => Promise<void>;
 }
 
-const defaultSandboxUid = 1000;
-const defaultSandboxGid = 1000;
+const processUid = typeof process.getuid === 'function' ? process.getuid() : 0;
+const processGid = typeof process.getgid === 'function' ? process.getgid() : 0;
+const defaultSandboxUid = processUid > 0 ? processUid : 1000;
+const defaultSandboxGid = processGid > 0 ? processGid : 1000;
 const defaultWorkspaceDiskLimitBytes = 512 * 1024 * 1024;
 const defaultMaxFileBytes = 128 * 1024 * 1024;
 const defaultTmpfsMb = 128;

@@ -131,7 +131,7 @@ export function extractAcceptanceCriteria(description: string): string[] {
     const line = rawLine.trim();
     if (!line) continue;
     const headingMatch = line.match(/^#{1,6}\s*(.+)$/);
-    const plainHeading = (headingMatch ? headingMatch[1] : line).replace(/:$/, '').trim();
+    const plainHeading = plainInlineText(headingMatch ? headingMatch[1] : line).replace(/:$/, '').trim();
     if (/^acceptance\s+criteria$/i.test(plainHeading)) {
       inCriteriaSection = true;
       continue;

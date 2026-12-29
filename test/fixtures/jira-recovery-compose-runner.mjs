@@ -17,12 +17,17 @@ const databaseUrl = process.env.DATABASE_URL ?? 'postgresql://erwin:local-postgr
 const temporalAddress = process.env.TEMPORAL_ADDRESS ?? 'temporal:7233';
 const suffix = randomInt(1, 1_000_000_000);
 
+const serviceToken = process.env.ERWIN_TEST_SERVICE_TOKEN || 'local-erwin-service-token';
+
 async function request(path, body) {
   const response = await fetch(baseUrl + path, {
     signal: AbortSignal.timeout(10_000),
+    headers: {
+      authorization: `Bearer ${serviceToken}`,
+      ...(body ? { 'content-type': 'application/json' } : {}),
+    },
     ...(body && {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     }),
   });

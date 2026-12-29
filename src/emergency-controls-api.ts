@@ -772,6 +772,7 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
     const resumedAt = new Date().toISOString();
     const resumedRuns: Array<{ jiraKey: string; run: number; choice: ResumeChoice }> = [];
     const restartedRuns: Array<{ jiraKey: string; previousRun: number; newRun: number; workflowId: string }> = [];
+    const skippedRestarts: Array<{ jiraKey: string; run: number; reason: string }> = [];
 
     for (const action of resumePlan.actions) {
       const pausedRow = pausedRunsInScope.find((row) => row.jiraKey === action.jiraKey && row.run === action.run);
@@ -785,28 +786,23 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
         const nextRun = action.run + 1;
         const parsed = parseActiveWorkflowIdentity(pausedRow.workflowId);
         const newKey: RunKey = { jiraKey: action.jiraKey, run: nextRun };
-        let newWorkflowId: string;
         if (parsed?.kind === 'jiraLead') {
-          newWorkflowId = `jira-lead/${newKey.jiraKey}/${newKey.run}`;
-          await cancellationStore.registerLeadDispatch({ jiraKey: newKey.jiraKey, run: newKey.run, workflowId: newWorkflowId });
-          await temporal.workflow.signalWithStart<typeof jiraLead>('jiraLead', {
-            args: supervisor || decisionEvidenceBaseUrl ? [newKey, supervisor, decisionEvidenceBaseUrl] : [newKey],
-            taskQueue,
-            workflowId: newWorkflowId,
-            workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
-            signal: jiraDeliverySignal,
+          skippedRestarts.push({
+            jiraKey: action.jiraKey,
+            run: action.run,
+            reason: `Jira-backed Run kept paused: update Jira Run field to ${nextRun} and return the issue to Ready before restarting from beginning, or choose restart-from-plan to restart in place`,
           });
-        } else {
-          newWorkflowId = workflowIdFor(newKey);
-          const newInput: Simulation = { jiraKey: newKey.jiraKey, run: newKey.run };
-          await cancellationStore.registerLeadDispatch({ jiraKey: newKey.jiraKey, run: newKey.run, workflowId: newWorkflowId });
-          await temporal.workflow.start<typeof lead>('lead', {
-            args: supervisor ? [newInput, supervisor, decisionEvidenceBaseUrl] : [newInput],
-            taskQueue,
-            workflowId: newWorkflowId,
-            workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
-          });
+          continue;
         }
+        const newWorkflowId = workflowIdFor(newKey);
+        const newInput: Simulation = { jiraKey: newKey.jiraKey, run: newKey.run };
+        await cancellationStore.registerLeadDispatch({ jiraKey: newKey.jiraKey, run: newKey.run, workflowId: newWorkflowId });
+        await temporal.workflow.start<typeof lead>('lead', {
+          args: supervisor ? [newInput, supervisor, decisionEvidenceBaseUrl] : [newInput],
+          taskQueue,
+          workflowId: newWorkflowId,
+          workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+        });
 
         await emergencyControlsStore.markPausedRunResumed({
           jiraKey: action.jiraKey,
@@ -874,6 +870,7 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
         defaultChoice,
         resumedRuns,
         restartedRuns,
+        skippedRestarts,
         preservedByProjectHold: resumePlan.preservedByProjectHold,
         rejectedCancelled: resumePlan.rejectedCancelled,
         admittedCount: admission.admittedTasks.length,
@@ -886,6 +883,7 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
       liftedHold,
       resumedRuns,
       restartedRuns,
+      skippedRestarts,
       preservedByProjectHold: resumePlan.preservedByProjectHold,
       rejectedCancelled: resumePlan.rejectedCancelled,
       admittedTasks: admission.admittedTasks,

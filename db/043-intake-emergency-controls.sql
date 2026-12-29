@@ -118,6 +118,14 @@ GRANT SELECT ON control_holds TO event_reader;
 GRANT SELECT, INSERT, UPDATE ON control_holds TO event_writer;
 GRANT SELECT, INSERT, UPDATE ON control_holds TO control_writer;
 
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'maintenance_writer') THEN
+        GRANT SELECT ON control_holds TO maintenance_writer;
+    END IF;
+END
+$$;
+
 GRANT SELECT ON control_hold_events TO event_reader;
 GRANT SELECT, INSERT ON control_hold_events TO event_writer;
 GRANT SELECT, INSERT ON control_hold_events TO control_writer;

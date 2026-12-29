@@ -706,7 +706,7 @@ interface PlanningState {
   approvedPlanSha256?: string;
   lastPlanApproval?: DecisionOutcome;
   descriptionRecheck?: boolean;
-  /** Labels read from Jira just before merge; a `deploy` label added after intake still applies. */
+  /** Labels last read from Jira around the merge; a `deploy` label added after intake still applies. */
   liveLabels?: string[];
   previousPlanSha256?: string;
   forceReplan?: boolean;
@@ -770,6 +770,17 @@ async function assertDescriptionCurrent(
     return undefined;
   }
   return live.labels;
+}
+
+/** Merge checks can take a while; the labels known before them stay in use when Jira cannot be read. */
+async function refreshLiveLabels(identity: RunIdentity, description: string | undefined, planning: PlanningState): Promise<void> {
+  try {
+    const live = await recheckTaskDescription(identity, description);
+    if (live.status !== 'unavailable') planning.liveLabels = live.labels;
+  } catch (error) {
+    if (isCancellation(error)) throw error;
+    log.warn('Could not refresh the Task labels after merge; using the labels read before merge');
+  }
 }
 
 function withLiveLabels(task: SimulatedTaskInput | undefined, planning: PlanningState): SimulatedTaskInput | undefined {
@@ -1353,6 +1364,7 @@ async function runBudgetedStep(
           mergeLoopConflictRound = mergeResult.conflictRounds ?? mergeLoopConflictRound;
         }
         if (mergeResult.status === 'merged') {
+          if (planning.descriptionRecheck) await refreshLiveLabels(identity, input.task?.description, planning);
           if (deployEnabled) {
             let activeTarget = 'configured deployment target';
             let activeEvidenceUrl = `${decisionEvidenceBase(evidenceBaseUrl)}/runs/${encodeURIComponent(identity.jiraKey)}/${identity.run}/deployment`;

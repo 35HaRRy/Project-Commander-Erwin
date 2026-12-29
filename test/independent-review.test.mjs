@@ -133,6 +133,14 @@ test('a stale terminal review round is preserved when a changed head is reviewed
 });
 
 
+test('a review interrupted after its own correction keeps its rounds, but an outside push does not', async () => {
+  const { correctionProducedHead } = await import('../dist/independent-review-activities.js');
+  const record = { rounds: [{ correction: { status: 'corrected', headSha: 'sha-corrected', tier: 'top', summary: 'corrected' } }] };
+  assert.equal(correctionProducedHead(record, 'sha-corrected'), true);
+  assert.equal(correctionProducedHead(record, 'sha-outside-push'), false);
+  assert.equal(correctionProducedHead({ rounds: [] }, null), false);
+});
+
 test('a resumed correction expects the corrected remote head while CI catches up', async () => {
   const { resumableCorrectionHeadSha } = await import('../dist/independent-review-activities.js');
   const correction = { status: 'corrected', headSha: 'sha-correction-pushed', tier: 'top', summary: 'corrected' };

@@ -200,6 +200,14 @@ export function resumableCorrectionHeadSha(
   return null;
 }
 
+/** The reviewed head is stale, but only because this review's own correction replaced it. */
+export function correctionProducedHead(
+  record: Pick<IndependentReviewLoopRecord, 'rounds'>,
+  verifiedHeadSha: string | null,
+): boolean {
+  return verifiedHeadSha !== null && record.rounds.at(-1)?.correction?.headSha === verifiedHeadSha;
+}
+
 export async function fetchVerifiedIndependentReviewHead(input: {
   repositoryPath: string;
   remote: string;
@@ -309,11 +317,12 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       const verifiedHeadSha = latestVerificationHead(verified);
       const previousHeadSha = previous?.mode === 'native' ? independentReviewRecordHeadSha(previous) : null;
       const previousMatchesVerifiedHead = Boolean(previousHeadSha && verifiedHeadSha && previousHeadSha === verifiedHeadSha);
-      const resumeRecord = previous?.mode === 'native' && previous.status === 'in-progress' && previousMatchesVerifiedHead
+      const resumeRecord = previous?.mode === 'native' && previous.status === 'in-progress'
+        && (previousMatchesVerifiedHead || correctionProducedHead(previous, verifiedHeadSha))
         ? previous
         : null;
       const resumedContext = resumeRecord?.context ?? null;
-      const initialHeadSha = resumedContext ? previousHeadSha : verifiedHeadSha;
+      const initialHeadSha = verifiedHeadSha;
       if (!implementation?.pullRequest || !implementation.branch || !implementation.baseRef || !verified || !initialHeadSha) {
         return { status: 'unavailable' };
       }

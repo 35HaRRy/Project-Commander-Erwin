@@ -459,6 +459,22 @@ test('isMeaningfulDescriptionChange ignores formatting-only edits and detects sc
     ),
     true,
   );
+  assert.equal(
+    isMeaningfulDescriptionChange(
+      '**Acceptance criteria**\n- Refresh before expiry',
+      'h2. Acceptance criteria\n- Refresh before expiry',
+    ),
+    false,
+  );
+  const { extractAcceptanceCriteria } = await import('../dist/jira-task-input.js');
+  assert.deepEqual(
+    extractAcceptanceCriteria('**Acceptance criteria:**\n- Keep me\n\n**Out of scope:**\n- Exclude me'),
+    ['Keep me'],
+  );
+  assert.deepEqual(
+    extractAcceptanceCriteria('```md\n**Acceptance criteria:**\n- Example only\n```'),
+    [],
+  );
   const changelogOnly = classifyJiraEditEvent({
     webhookEvent: 'jira:issue_updated',
     timestamp: 1766000014000,

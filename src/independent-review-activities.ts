@@ -368,17 +368,17 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       assertPullRequestRepositoryMatch(github.repository, implementation.pullRequest.url);
       const workspace = join(workspaceRoot, run.jiraKey, String(run.run), 'implementer', 'worktree');
       await recordStart(pool, run, index, 'independent-review', false);
-      let pinnedImplementer: PinnedAgentExecution;
+      let implementationAgent: PinnedAgentExecution['agent'];
       let pinnedReviewer: PinnedAgentExecution;
       let reviewAuthorization: ReviewAuthorization;
       try {
-        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task);
         const reviewer = await resolveReviewerExecution(pool, run, securitySensitive ? 'top' : 'mid', process.env, task);
         if (reviewer.status === 'held') {
           await recordReviewHold(pool, run, 'independent-review', reviewer.hold);
           return { status: 'held' };
         }
         await releaseReviewHold(pool, run);
+        implementationAgent = reviewer.implementationAgent;
         pinnedReviewer = reviewer.execution;
         reviewAuthorization = reviewer.authorization;
       } catch (error) {
@@ -484,6 +484,9 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           }
         }
         const approval = latest.dependency.approval;
+        // A completed implementation can be reviewed while its account is unavailable.
+        // Only an actual correction model call needs current Implementer execution authorization.
+        const pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task);
         const correction = await runNativeImplementation({
           run,
           task: {
@@ -603,7 +606,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           intendedFiles: produced.record.plan.intendedFiles,
         });
         const result = await runIndependentReviewLoop({
-          implementationProvider: pinnedImplementer.agent,
+          implementationProvider: implementationAgent,
           implementationTier,
           reviewerProvider: pinnedReviewer.agent,
           reviewerModel: pinnedReviewer.model,

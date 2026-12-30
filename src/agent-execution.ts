@@ -40,7 +40,7 @@ export interface PinnedAgentExecution {
 }
 
 export type ReviewerExecution =
-  | { status: 'ready'; execution: PinnedAgentExecution; authorization: ReviewAuthorization }
+  | { status: 'ready'; execution: PinnedAgentExecution; authorization: ReviewAuthorization; implementationAgent: AgentProvider }
   | { status: 'held'; hold: Extract<ReviewerSelection, { status: 'held' }> };
 
 export class AgentExecutionError extends Error {
@@ -200,6 +200,7 @@ export async function resolveReviewerExecution(
     status: 'ready',
     execution: { ...await resolve(), authorize: nonRetryableAuthorization(resolve) },
     authorization: selection.authorization,
+    implementationAgent: implementer.agent,
   };
 }
 

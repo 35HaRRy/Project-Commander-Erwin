@@ -947,3 +947,37 @@ test('reviewer reports only explicit account authentication interruption, withou
     (error) => error.name !== 'ReviewerAccountInterruptedError' && /ACP request failed/.test(error.message));
   assert.throws(() => readFileSync(capture, 'utf8'), /ENOENT/);
 });
+test('a consented Reviewer sharing an interrupted Implementer account enters the review hold', async () => {
+  const { createIndependentReviewActivities } = await import('../dist/independent-review-activities.js');
+  const run = { jiraKey: 'PILOT-165', run: 1, workflowId: 'review-test', executionId: crypto.randomUUID() };
+  const account = { account_id: crypto.randomUUID(), account_alias: 'shared@example.test',
+    agent: 'claude-code', model: 'Sonnet', model_provider: 'anthropic',
+    provider: 'claude-code', connection_state: 'unavailable', validation_status: 'available',
+    billing: { choice: 'subscription' }, connection_config: {},
+    tier: 'mid', default_rank: 2, capabilities: {}, validation_sample: {}, health: null };
+  const pins = [{ ...account, role: 'implementer' }, { ...account, role: 'reviewer' }];
+  const calls = [];
+  const pool = {
+    async query(sql, args) {
+      calls.push({ sql, args });
+      let rows = [];
+      if (sql.includes('FROM implementation_runs')) rows = [{ pull_request: { number: 5, url: 'https://github.com/example/test/pull/5', title: 'test' }, branch: 'test', base_ref: 'main' }];
+      else if (sql.includes('FROM verification_runs')) rows = [{ mode: 'native', status: 'verified', rounds: [{ assessment: { headSha: 'test-sha' } }] }];
+      else if (sql.includes('FROM run_agent_assignment_pins')) rows = sql.includes('pin.role') ? [pins[0]] : pins;
+      else if (sql.includes('FROM run_policy_pins')) rows = [{ confidential: true, policy_missing: false, permitted_providers: ['anthropic'] }];
+      else if (sql.includes('FROM project_lifecycle')) rows = [{ policy: { confidential: true, permittedProviders: ['anthropic'] } }];
+      else if (sql.includes('FROM agent_assignment_decision_options')) rows = [account];
+      else if (sql.includes('FROM project_review_consents')) rows = [{ consent_id: crypto.randomUUID(), kind: 'standing' }];
+      return { rows, rowCount: rows.length };
+    },
+    async connect() { return { query: this.query.bind(this), release() {} }; },
+  };
+  const activities = createIndependentReviewActivities(pool, {
+    command: 'unused', reviewerCommand: 'unused', repositoryPath: '/unused', workspaceRoot: '/unused',
+    github: { repository: 'example/test', token: 'unused' },
+  });
+  assert.deepEqual(await activities.reviewNativeChange(run, 8, undefined, {}, 'mid', false), { status: 'held' });
+  assert.ok(calls.some(({ sql }) => sql.includes('INSERT INTO run_review_holds')));
+  assert.equal(calls.some(({ sql }) => sql.includes('pin.role') && sql.includes('LEFT JOIN subscription_accounts')), false);
+  assert.equal(calls.some(({ sql }) => sql.includes("INSERT INTO lead_events") && sql.includes('duration_ms')), false);
+});

@@ -54,7 +54,7 @@ export function ingestClaudeLogs(body: unknown, scope: TelemetryScope, role?: Ev
         emitTelemetry(event, {
           role, provider: 'claude-code', adapterSessionId,
           sessionId: text(data.get('session.id')), promptId: text(data.get('prompt.id')), toolId: text(data.get('tool_use_id')),
-          durationMs: number(data.get('duration_ms')), usageTokens: number(data.get('input_tokens')),
+          sourceTimeUnixNano: record?.timeUnixNano, durationMs: number(data.get('duration_ms')), usageTokens: number(data.get('input_tokens')),
           outputTokenSample: number(data.get('output_tokens')), contextTokens: number(data.get('post_tokens')),
           outcome: event === 'claude.api_error' || success === false || success === 'false' ? 'failure'
             : decision === 'reject' || decision === 'deny' ? 'denied'

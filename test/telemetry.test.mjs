@@ -229,3 +229,45 @@ test('one launched Claude ACP process joins its native logs despite differing pr
   assert.equal(JSON.stringify(all).includes('secret ACP prompt'), false);
 });
 
+
+test('native batch spans use validated source nanoseconds and duration, with safe fallback for invalid timestamps', async () => {
+  const { ingestClaudeLogs } = await import('../dist/claude-telemetry.js');
+  const batches = [];
+  const exporter = new TelemetryExporter('http://localhost:4318/v1/traces', async (_url, options) => {
+    batches.push(JSON.parse(options.body)); return new Response('{}');
+  });
+  const now = BigInt(Date.now()) * 1_000_000n;
+  const first = now - 3_000_000_000n + 123n;
+  const second = now - 1_000_000_000n + 456n;
+  const invalid = [undefined, '0', '-1', '1e18', 'malicious-time-value', '9'.repeat(200), '18446744073709551616', String(now + 86_400_000_000_000n), Number(now), { value: String(now) }];
+  const log = (timeUnixNano, duration_ms) => ({
+    timeUnixNano, attributes: [
+      { key: 'event.name', value: { stringValue: 'api_request' } },
+      { key: 'duration_ms', value: { doubleValue: duration_ms } },
+    ],
+  });
+  const batch = { resourceLogs: [{ scopeLogs: [{ logRecords: [
+    log(String(first), 10.125),
+    log(String(second), 20),
+    ...invalid.map((value) => log(value, 0)),
+  ] }] }] };
+  const receiptBefore = BigInt(Date.now()) * 1_000_000n;
+  await withActivityTelemetry(exporter, { ...run, activity: 'produceTaskPlan' }, async () => {
+    assert.equal(ingestClaudeLogs(batch, currentTelemetry()), 2 + invalid.length);
+  });
+  const receiptAfter = BigInt(Date.now()) * 1_000_000n;
+  await exporter.flush();
+  const native = spans(batches).filter((span) => span.name === 'claude.api_request');
+  assert.equal(native.length, 2 + invalid.length);
+  assert.equal(native[0].endTimeUnixNano, String(first));
+  assert.equal(native[0].startTimeUnixNano, String(first - 10_125_000n));
+  assert.equal(native[1].endTimeUnixNano, String(second));
+  assert.equal(native[1].startTimeUnixNano, String(second - 20_000_000n));
+  assert.ok(BigInt(native[0].endTimeUnixNano) < BigInt(native[1].startTimeUnixNano));
+  for (const span of native.slice(2)) {
+    const end = BigInt(span.endTimeUnixNano);
+    assert.ok(end >= receiptBefore && end <= receiptAfter, 'invalid source timestamps fall back to local receipt time');
+    assert.equal(span.startTimeUnixNano, span.endTimeUnixNano);
+  }
+  assert.equal(JSON.stringify(native).includes('malicious-time-value'), false);
+});

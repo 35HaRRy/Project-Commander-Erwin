@@ -152,6 +152,7 @@ export interface EventFields {
   step?: Step;
   simulated?: boolean;
   durationMs?: number;
+  sourceTimeUnixNano?: unknown;
   usageTokens?: number;
   outputTokenSample?: number;
   contextTokens?: number;
@@ -163,16 +164,29 @@ export interface EventFields {
 function metric(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
+// OTLP JSON encodes uint64 nanoseconds as decimal strings. Reject unknown
+// types (including lossy JS numbers), zero/unset, overlong input and timestamps
+// more than five minutes ahead of our worker clock.
+function sourceTimestamp(value: unknown, receipt: bigint): bigint {
+  if (typeof value !== 'string' || !/^[1-9][0-9]{0,19}$/.test(value)) return receipt;
+  const source = BigInt(value);
+  return source <= 0xffffffffffffffffn && source <= receipt + 300_000_000_000n ? source : receipt;
+}
 export function emitTelemetry(name: EventName, fields: EventFields = {}, scope = currentTelemetry(), stableKey?: string): void {
   if (!scope?.exporter.enabled) return;
   try {
-    const now = Date.now();
+    const receipt = BigInt(Date.now()) * 1_000_000n;
+    const end = sourceTimestamp(fields.sourceTimeUnixNano, receipt);
     const duration = metric(fields.durationMs) ?? 0;
+    // Bound before converting to integer nanoseconds so extreme finite duration
+    // values cannot overflow or produce a start before the Unix epoch.
+    const durationNs = BigInt(Math.floor(Math.min(duration, Number(end) / 1_000_000) * 1_000_000));
+    const start = durationNs >= end ? 0n : end - durationNs;
     scope.exporter.enqueue({
       traceId: scope.traceId, spanId: stableKey ? digestIdentifier(stableKey).slice(0, 16) : randomBytes(8).toString('hex'),
       parentSpanId: scope.spanId, name, kind: 1,
-      startTimeUnixNano: String(BigInt(Math.max(0, Math.floor(now - duration))) * 1_000_000n),
-      endTimeUnixNano: String(BigInt(now) * 1_000_000n),
+      startTimeUnixNano: String(start),
+      endTimeUnixNano: String(end),
       attributes: attributeList({
         ...common(scope.run), 'erwin.step.number': positiveInteger(fields.stepNumber) ?? positiveInteger(scope.run.stepNumber),
         'erwin.step.name': fields.step, 'erwin.simulated': fields.simulated, 'erwin.outcome': fields.outcome,

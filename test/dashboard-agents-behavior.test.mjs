@@ -512,3 +512,27 @@ test('editing a role draft clears obsolete validation success, disables submit, 
   await sees('Assignment validation passed');
   assert.equal(await isSubmitDisabled(), false);
 });
+
+test('URL deep link, roving keyboard tabs and associated panel survive history on Agents and subscriptions views', async (t) => {
+  const { page, baseUrl } = await startAgentsDashboard(t);
+  await page.navigate(`${baseUrl}settings/agents?view=roles`);
+  const group = '[role="tablist"][aria-label="Agents and subscriptions views"]';
+  const selected = group + ' [aria-selected="true"]';
+  await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-roles')`, 'deep linked selected tab');
+  assert.equal(await page.evaluate(`(() => {
+    const tab = document.querySelector(${JSON.stringify(selected)});
+    const panel = document.getElementById(tab.getAttribute('aria-controls'));
+    return panel?.getAttribute('role') === 'tabpanel' && panel.getAttribute('aria-labelledby') === tab.id &&
+      tab.tabIndex === 0 && [...document.querySelectorAll(${JSON.stringify(group + ' [role="tab"]')})].filter(t => t.tabIndex === 0).length === 1;
+  })()`), true);
+  await page.evaluate(`(() => {
+    const tab = document.querySelector(${JSON.stringify(selected)});
+    tab.focus();
+    tab.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));
+  })()`);
+  await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-history')`, 'keyboard selected next tab');
+  assert.equal(await page.evaluate(`new URLSearchParams(location.search).get('view')`), 'history');
+  assert.equal(await page.evaluate(`document.activeElement.id.endsWith('-history')`), true);
+  await page.evaluate('history.back()');
+  await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-roles')`, 'history restored tab');
+});

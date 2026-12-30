@@ -1379,6 +1379,7 @@ interface SandboxedStepResult {
   step: StepEvidence;
   diskLimitExceeded: boolean;
   workspaceBytes: number;
+  diskScanFailure?: string;
 }
 
 async function runSandboxedCommand(
@@ -1511,16 +1512,19 @@ async function runSandboxedCommand(
         await envHandle.close().catch(() => undefined);
         await rm(gitDirFile, { force: true }).catch(() => undefined);
       }
-      if (diskScanFailure) throw diskScanFailure;
-      if (write) {
-        monitoredBytes = await directoryBytes(worktree);
-        if (monitoredBytes > diskLimits.workspaceBytes || isDiskLimitError(result)) {
-          diskLimitExceeded = true;
+      if (write && !diskScanFailure) {
+        try {
+          monitoredBytes = await directoryBytes(worktree);
+          if (monitoredBytes > diskLimits.workspaceBytes || isDiskLimitError(result)) {
+            diskLimitExceeded = true;
+          }
+        } catch (error) {
+          diskScanFailure = error instanceof Error ? error : quotaScanFailure(error);
         }
       }
       const stdout = redact(result.stdout, secrets).slice(-8_000);
       const stderr = redact(result.stderr, secrets).slice(-8_000);
-      if (result.code === 125 && !diskLimitExceeded) {
+      if (result.code === 125 && !diskLimitExceeded && !diskScanFailure) {
         throw new Error(`Docker could not start the isolated command container: ${stderr || stdout}`);
       }
       return {
@@ -1528,7 +1532,7 @@ async function runSandboxedCommand(
           phase,
           name: command.name,
           command: command.run.map((part) => redact(part, secrets)),
-          status: result.code === 0 && !result.timedOut && !diskLimitExceeded ? 'succeeded' : 'failed',
+          status: result.code === 0 && !result.timedOut && !diskLimitExceeded && !diskScanFailure ? 'succeeded' : 'failed',
           exitCode: result.code,
           timedOut: result.timedOut,
           durationMs: Date.now() - started,
@@ -1539,6 +1543,7 @@ async function runSandboxedCommand(
         },
         diskLimitExceeded,
         workspaceBytes: monitoredBytes,
+        diskScanFailure: diskScanFailure?.message,
       };
     } finally {
       await rm(envDirectory, { recursive: true, force: true }).catch(() => undefined);
@@ -1934,8 +1939,21 @@ export async function runIsolatedBuild(
         await finalizeEvidence(report, paths.evidenceDirectory, environment);
         return report;
       }
-      const { step, diskLimitExceeded, workspaceBytes } = stepResult;
+      const { step, diskLimitExceeded, workspaceBytes, diskScanFailure } = stepResult;
       report.steps.push(step);
+      if (diskScanFailure) {
+        // The command already ran. Keep its redacted output and exit status
+        // but fail closed before any further workspace mutations.
+        report.status = 'blocked';
+        report.prerequisites.push(prerequisite(
+          'sandbox-isolation-failed',
+          diskScanFailure,
+          'Repair workspace quota scan access or storage errors before retrying; the build was blocked.',
+        ));
+        report.failure = { step: phase, exitCode: step.exitCode, detail: diskScanFailure };
+        await finalizeEvidence(report, paths.evidenceDirectory, environment);
+        return report;
+      }
       if (step.status !== 'succeeded') {
         const output = `${step.stdout}\n${step.stderr}`;
         if (diskLimitExceeded) {

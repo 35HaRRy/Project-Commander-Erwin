@@ -1042,3 +1042,67 @@ test('workspace quota scan fails on actual unreadable POSIX directory', {
   chmodSync(output, 0o700);
   assert.equal(await directoryBytes(root), 32);
 });
+test('quota scan failure retains executed step evidence and prevents subsequent commands', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { runIsolatedBuild } = await builder();
+  for (const periodic of [true, false]) {
+    const fixture = fixtureProject(t);
+    const marker = join(fixture.root, 'started');
+    const stopped = join(fixture.root, 'stopped');
+    const runs = join(fixture.root, 'runs');
+    const worktree = join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer', 'worktree');
+    const dockerBinary = join(fixture.root, 'fake-docker.sh');
+    writeFileSync(dockerBinary, `#!/usr/bin/env sh
+case "$1" in
+  info) printf '29.10.0\\n["name=seccomp"]\\n';;
+  image) printf '[{"Id":"sha256:fixture"}]\\n';;
+  run)
+    printf 'x\\n' >> "${runs}"
+    printf 'captured stdout password=fixture-secret\\n'
+    printf 'captured stderr\\n' >&2
+    touch "${marker}"
+    ${periodic ? 'sleep 1' : ''}
+    exit 7
+    ;;
+  rm) touch "${stopped}";;
+  *) exit 1;;
+esac
+`);
+    chmodSync(dockerBinary, 0o700);
+
+    const originalReadDir = fsPromises.readdir;
+    let failed = false;
+    const scan = t.mock.method(fsPromises, 'readdir', async (path, ...options) => {
+      if (path === worktree && existsSync(marker) && !failed) {
+        failed = true;
+        const code = periodic ? 'EACCES' : 'EIO';
+        throw Object.assign(new Error('quota scan failure'), { code });
+      }
+      return originalReadDir(path, ...options);
+    });
+    try {
+      const report = await runIsolatedBuild(inputFor(fixture), {
+        dockerBinary,
+        requireRootlessDaemon: false,
+      });
+      assert.equal(report.status, 'blocked', JSON.stringify(report.prerequisites));
+      assert.equal(failed, true, 'quota scan failed after execution started');
+      assert.equal(report.steps.length, 1, 'only the executed step is retained');
+      const [step] = report.steps;
+      assert.equal(step.status, 'failed');
+      assert.equal(step.exitCode, 7);
+      assert.match(step.stdout, /captured stdout password=\[redacted\]/);
+      assert.match(step.stderr, /captured stderr/);
+      assert.ok(report.prerequisites.some((item) => item.code === 'sandbox-isolation-failed'));
+      assert.match(report.failure.detail, periodic ? /EACCES/ : /EIO/);
+      assert.equal(lines(runs), 1, 'no subsequent command was started');
+      assert.equal(existsSync(stopped), true);
+      const evidence = readFileSync(report.evidence.path, 'utf8');
+      assert.match(evidence, /captured stdout password=\[redacted\]/);
+      assert.doesNotMatch(evidence, /fixture-secret/);
+    } finally {
+      scan.mock.restore();
+    }
+  }
+});

@@ -298,6 +298,7 @@ test('HTTP scheduler API enqueues, dispatches, finishes and reports calibration 
   let executionState = 'active';
   await app.register(registerTaskScheduler, {
     store,
+    allowSimulatedWrites: true,
     async dispatch(task) {
       dispatched.push(task.jiraKey);
       return `execution-${task.jiraKey}`;
@@ -357,7 +358,7 @@ test('HTTP scheduler API updates plans, Jira blockers and concurrency configurat
   const app = Fastify();
   t.after(() => app.close());
   const store = inMemoryTaskSchedulerStore();
-  await app.register(registerTaskScheduler, { store, async dispatch() { return 'execution-api'; } });
+  await app.register(registerTaskScheduler, { store, allowSimulatedWrites: true, async dispatch() { return 'execution-api'; } });
 
   assert.equal((await app.inject({ method: 'PUT', url: '/scheduler/config', payload: { scope: 'project', key: 'ALPHA', limit: 2, actor: 'owner@example.com' } })).statusCode, 200);
   assert.equal((await app.inject({ method: 'POST', url: '/scheduler/blockers/BETA-1', payload: { status: 'done', actor: 'jira-reconcile' } })).statusCode, 202);
@@ -497,7 +498,7 @@ test('scheduler requires a nonempty reservation and carries it into the Lead inp
     async attachCancellationExecution() {},
     async deleteLeadDispatch() {},
   };
-  const dispatcher = createTaskSchedulerDispatcher({ temporal, cancellationStore });
+  const dispatcher = createTaskSchedulerDispatcher({ temporal, cancellationStore, allowSimulatedWrites: true });
   assert.deepEqual(await dispatcher(leased), { executionId: 'execution-scheduled' });
   const input = started.options.args[0];
   assert.equal(input.schedulerCapacity.leaseToken, leased.leaseToken);

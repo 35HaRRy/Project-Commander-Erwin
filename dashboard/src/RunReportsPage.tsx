@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   computeRunTimeSplit,
   computeUsageSharePercent,
-  fixtureRunReportsScorecards,
   formatReportDuration,
   formatReportPercent,
   formatReportTokens,
@@ -33,6 +32,10 @@ import {
   type DataTableColumn,
 } from './components';
 import { readDashboardReports } from './reports-api';
+import {
+  fixtureRunReportsScorecards,
+  readFixtureSelector,
+} from './fixtures';
 
 type ReportsViewTab = 'overview' | 'runs' | 'scorecard' | 'proposal';
 type RunsSubTab = 'list' | 'roles' | 'models';
@@ -66,7 +69,7 @@ function parseScorecardSubTab(raw: string | null): ScorecardSubTab {
 function withQueryParam(path: string, query: URLSearchParams, keepKeys: readonly string[]): string {
   const next = new URLSearchParams();
   for (const key of keepKeys) {
-    const value = query.get(key);
+    const value = key === 'fixture' ? readFixtureSelector(query) : query.get(key);
     if (value) next.set(key, value);
   }
   const suffix = next.toString() ? `?${next.toString()}` : '';
@@ -849,7 +852,7 @@ export function RunReportsPage({
 }) {
   const project = query.get('project') ?? '';
   const month = query.get('month') ?? '';
-  const fixture = query.get('fixture');
+  const fixture = readFixtureSelector(query);
   const activeView = parseViewTab(query.get('view'));
   const runsSubTab = parseRunsSubTab(query.get('sub'));
   const scorecardSubTab = parseScorecardSubTab(query.get('sub'));

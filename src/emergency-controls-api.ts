@@ -31,6 +31,7 @@ import {
   type ResumeTaskOverride,
 } from './emergency-controls';
 import type { EmergencyControlsStore } from './emergency-controls-store';
+import { SIMULATED_WRITES_DISABLED_MESSAGE } from './simulation-policy';
 import type { JiraTaskStatus } from './task-scheduler';
 import type { jiraLead, lead } from './workflows';
 
@@ -39,6 +40,7 @@ export interface EmergencyControlsApiOptions {
   temporal: Client;
   cancellationStore: ReturnType<typeof pgCancellationStore>;
   emergencyControlsStore: EmergencyControlsStore;
+  allowSimulatedWrites?: boolean;
   supervisor?: string;
   decisionEvidenceBaseUrl?: string;
 }
@@ -345,6 +347,17 @@ async function admitQueuedCandidates(
           });
         }
       }
+      continue;
+    }
+
+    if (!options.allowSimulatedWrites) {
+      await emergencyControlsStore.updateQueuedTaskStatus(key, 'deferred', SIMULATED_WRITES_DISABLED_MESSAGE);
+      deferredTasks.push({
+        jiraKey: key.jiraKey,
+        run: key.run,
+        status: 'deferred',
+        reason: SIMULATED_WRITES_DISABLED_MESSAGE,
+      });
       continue;
     }
 
@@ -791,6 +804,14 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
             jiraKey: action.jiraKey,
             run: action.run,
             reason: `Jira-backed Run kept paused: choose restart-from-plan to restart in place, or cancel Run ${action.run} first (to release its scheduler slot) before updating Jira Run to ${nextRun} and returning the issue to Ready`,
+          });
+          continue;
+        }
+        if (!options.allowSimulatedWrites) {
+          skippedRestarts.push({
+            jiraKey: action.jiraKey,
+            run: action.run,
+            reason: SIMULATED_WRITES_DISABLED_MESSAGE,
           });
           continue;
         }

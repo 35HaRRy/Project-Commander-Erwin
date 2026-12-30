@@ -16,6 +16,8 @@ The smoke check uses a fresh synthetic Jira key, submits two concurrent requests
 
 The API is at `http://127.0.0.1:3000` and n8n is at `http://127.0.0.1:5678`. PostgreSQL and Temporal have no published host ports. The bundled database credentials are for local use only.
 
+Simulated writes (`POST /simulated-runs` and simulated scheduler dispatch payloads) are disabled by default outside the local Compose stack and require explicit opt-in via `PC_ERWIN_ALLOW_SIMULATIONS=true`. Dashboard fixture data and the design baseline view are omitted from production builds (`npm run build:dashboard`) and require explicit build-time opt-in via `PC_ERWIN_ENABLE_DASHBOARD_FIXTURES=true` (used automatically by `scripts/capture-dashboard.mjs` when capturing visual baselines).
+
 ## Schema migrations
 
 The one-shot `migrate` service runs `node dist/migrate.js` as the `erwin` database owner after PostgreSQL is healthy, and `worker`, `api`, `maintenance-worker` and `maintenance-api` start only after it exits successfully. It applies every pending `db/NNN-name.sql` file in filename order, one transaction per file, and records each in `schema_migrations` with its SHA-256 checksum and applied time. Re-running it changes nothing. The application roles get no DDL rights and no access to `schema_migrations`.

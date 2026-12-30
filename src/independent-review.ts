@@ -94,6 +94,9 @@ export interface IndependentReviewRoundRecord {
   implementationTier: Tier;
   reviewerTier: Tier;
   review: IndependentReviewResult;
+  /** The model and authorization at the time of this particular completed session. */
+  reviewerModel?: string | null;
+  reviewAuthorization?: ReviewAuthorization;
   blockingFindings: ReviewFinding[];
   handoff: string | null;
   correction: (IndependentReviewCorrection & { tier: Tier }) | null;
@@ -269,12 +272,25 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
   }
   const isComplete = (round: IndependentReviewRoundRecord) => round.superseded === true
     || (round.correction?.status === 'corrected' && round.verification?.status === 'verified');
-  const preservedRounds = (input.preservedRounds ?? []).map((round) => ({ ...structuredClone(round), superseded: true }));
+  // Legacy records predate same-provider review. Never infer consent for a retained
+  // same-provider session from today's (possibly different) selection.
+  const retain = (round: IndependentReviewRoundRecord): IndependentReviewRoundRecord => {
+    const retained = structuredClone(round);
+    if (!retained.reviewAuthorization) {
+      if (retained.review.provider.trim().toLowerCase() === input.implementationProvider.trim().toLowerCase()) {
+        throw new Error('A retained same-provider review has no recorded session authorization.');
+      }
+      retained.reviewAuthorization = { separation: 'different-provider', consentId: null };
+      retained.reviewerModel = retained.reviewerModel ?? null;
+    }
+    return retained;
+  };
+  const preservedRounds = (input.preservedRounds ?? []).map((round) => ({ ...retain(round), superseded: true }));
   const resumedRounds = input.resume?.rounds ?? [];
   const firstIncomplete = resumedRounds.findIndex((round) => !isComplete(round));
   const completedRounds = (firstIncomplete === -1 ? resumedRounds : resumedRounds.slice(0, firstIncomplete))
-    .map((round) => structuredClone(round));
-  const pendingRound = firstIncomplete === -1 ? null : structuredClone(resumedRounds[firstIncomplete]);
+    .map(retain);
+  const pendingRound = firstIncomplete === -1 ? null : retain(resumedRounds[firstIncomplete]);
   const record = input.resume
     ? {
         ...structuredClone(input.resume),
@@ -388,6 +404,8 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     const blocking = review.findings.filter(isBlockingFinding);
     const roundRecord: IndependentReviewRoundRecord = {
       round,
+      reviewerModel: input.reviewerModel ?? null,
+      reviewAuthorization: structuredClone(input.reviewAuthorization ?? { separation: 'different-provider', consentId: null }),
       implementationTier,
       reviewerTier,
       review,

@@ -268,6 +268,77 @@ ALTER TABLE independent_review_runs
             AND reviewer_separation <> 'different-provider' AND review_consent_id IS NOT NULL)
     );
 
+-- Before this migration every saved review was required to be independent.
+-- Preserve that known legacy provenance without inventing a historical model id.
+UPDATE independent_review_runs r
+SET rounds = COALESCE((
+    SELECT jsonb_agg(round_entry || '{"reviewAuthorization":{"separation":"different-provider","consentId":null},"reviewerModel":null}'::jsonb ORDER BY ord)
+    FROM jsonb_array_elements(r.rounds) WITH ORDINALITY AS historic(round_entry, ord)
+), '[]'::jsonb)
+WHERE jsonb_typeof(rounds) = 'array';
+
+-- The top-level columns describe the current Reviewer, while each retained round
+-- is evidence of its original session (including a consent which may now be expired).
+CREATE FUNCTION validate_independent_review_round_authorization() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+DECLARE
+    round_entry jsonb;
+    auth jsonb;
+    round_provider text;
+    prior_round jsonb;
+    project text := split_part(NEW.jira_key, '-', 1);
+BEGIN
+    IF NEW.review_consent_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM public.project_review_consents
+        WHERE consent_id = NEW.review_consent_id AND project_key = project
+    ) THEN
+        RAISE EXCEPTION 'Independent review consent belongs to another Project' USING ERRCODE = '23514';
+    END IF;
+    FOR round_entry IN SELECT value FROM jsonb_array_elements(NEW.rounds)
+    LOOP
+        auth := round_entry -> 'reviewAuthorization';
+        round_provider := round_entry #>> '{review,provider}';
+        IF auth IS NULL THEN
+            -- Historical report fixtures and older independent-only writers may have
+            -- omitted round metadata, but omission cannot authorize same-provider review.
+            IF lower(COALESCE(round_provider, NEW.reviewer_provider)) = lower(NEW.implementation_provider) THEN
+                RAISE EXCEPTION 'Same-provider review round needs original consent evidence' USING ERRCODE = '23514';
+            END IF;
+        ELSIF auth ->> 'separation' = 'different-provider' THEN
+            IF auth ->> 'consentId' IS NOT NULL OR lower(round_provider) = lower(NEW.implementation_provider) THEN
+                RAISE EXCEPTION 'Independent round authorization does not match its provider' USING ERRCODE = '23514';
+            END IF;
+        ELSIF auth ->> 'separation' IN ('different-model', 'isolated-session') THEN
+            IF round_provider IS NULL OR lower(round_provider) <> lower(NEW.implementation_provider)
+               OR NOT EXISTS (
+                    SELECT 1 FROM public.project_review_consents
+                    WHERE consent_id::text = auth ->> 'consentId' AND project_key = project
+               ) THEN
+                RAISE EXCEPTION 'Same-provider round has no matching Project consent' USING ERRCODE = '23514';
+            END IF;
+        ELSE
+            RAISE EXCEPTION 'Invalid review round authorization' USING ERRCODE = '23514';
+        END IF;
+        IF TG_OP = 'UPDATE' THEN
+            FOR prior_round IN SELECT value FROM jsonb_array_elements(OLD.rounds)
+            WHERE value -> 'round' = round_entry -> 'round'
+              AND value #>> '{review,sessionId}' = round_entry #>> '{review,sessionId}'
+            LOOP
+                IF prior_round ? 'reviewAuthorization'
+                    AND (prior_round -> 'reviewAuthorization' IS DISTINCT FROM auth
+                         OR prior_round -> 'reviewerModel' IS DISTINCT FROM round_entry -> 'reviewerModel') THEN
+                    RAISE EXCEPTION 'Retained review session authorization cannot be rewritten' USING ERRCODE = '23514';
+                END IF;
+            END LOOP;
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER independent_review_round_authorization
+    BEFORE INSERT OR UPDATE OF rounds, review_consent_id, reviewer_separation, implementation_provider, reviewer_provider
+    ON independent_review_runs FOR EACH ROW EXECUTE FUNCTION validate_independent_review_round_authorization();
+
 ALTER TABLE provider_routing_sessions
     ADD COLUMN review_consent_id uuid REFERENCES project_review_consents (consent_id),
     ADD CONSTRAINT provider_routing_sessions_review_separation_check CHECK (

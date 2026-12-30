@@ -24,6 +24,6 @@ The Reviewer must use a different provider from the Implementer. A Project with 
 ## Consequences
 
 - Single-provider Projects can deliver work, with a recorded person accepting the weaker review.
-- Same-provider evidence is always tied to the consent that allowed it; the database rejects it otherwise.
+- Same-provider evidence is always tied to the consent that allowed that particular review session. Each retained round stores its original Reviewer model and authorization even after reselection, expiration, or a different consent. The database rejects mismatched Project consent, missing same-provider authorization and reassignment of retained session evidence; pre-consent historical rounds are marked independent without inventing a model id.
 - The Claude Code reviewer is limited to its read, glob and grep tools and ignores repository settings. A review that changes the workspace is rejected.
 - A held Run keeps its place in work in progress until someone acts.

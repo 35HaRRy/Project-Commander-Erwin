@@ -981,3 +981,46 @@ test('a consented Reviewer sharing an interrupted Implementer account enters the
   assert.equal(calls.some(({ sql }) => sql.includes('pin.role') && sql.includes('LEFT JOIN subscription_accounts')), false);
   assert.equal(calls.some(({ sql }) => sql.includes("INSERT INTO lead_events") && sql.includes('duration_ms')), false);
 });
+test('review sessions retain their exact consent and model through reselection and stale-head preservation', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  const { inMemoryIndependentReviewStore } = await import('../dist/independent-review-store.js');
+  const store = inMemoryIndependentReviewStore();
+  const run = { jiraKey: 'PILOT-165', run: 1, workflowId: 'review-evidence', executionId: crypto.randomUUID() };
+  const consentA = { separation: 'different-model', consentId: crypto.randomUUID() };
+  const consentB = { separation: 'isolated-session', consentId: crypto.randomUUID() };
+  const persist = (record) => store.save(run, { ...record, mode: 'native' });
+  let calls = 0;
+  await assert.rejects(() => runIndependentReviewLoop(reviewInput({
+    reviewerProvider: 'claude-code', reviewerModel: 'Opus', reviewAuthorization: consentA,
+    reviewer: { async review() {
+      if (++calls > 1) throw new Error('account interrupted before next session');
+      return reviewResult([finding()], { provider: 'claude-code', sessionId: 'consent-A-session' });
+    } },
+    corrector: async () => ({ status: 'corrected', headSha: 'corrected', summary: 'fixed' }),
+    verifier: async () => ({ status: 'verified', detail: 'verified' }), persist,
+  })), /account interrupted/);
+  const interrupted = await store.read(run);
+  assert.deepEqual(interrupted.rounds[0].reviewAuthorization, consentA);
+  assert.equal(interrupted.rounds[0].reviewerModel, 'Opus');
+  const resume = await runIndependentReviewLoop(reviewInput({
+    reviewerModel: 'gpt-5.1-codex',
+    reviewer: { async review() { return reviewResult([], { sessionId: 'separate-session' }); } },
+    corrector: async () => { throw new Error('unexpected correction'); },
+    verifier: async () => { throw new Error('unexpected verification'); },
+    resume: interrupted, persist,
+  }));
+  assert.deepEqual(resume.rounds.map((round) => round.reviewAuthorization), [
+    consentA, { separation: 'different-provider', consentId: null },
+  ]);
+  const preserved = await runIndependentReviewLoop(reviewInput({
+    reviewerProvider: 'claude-code', reviewerModel: 'Sonnet', reviewAuthorization: consentB,
+    reviewer: { async review() { return reviewResult([], { provider: 'claude-code', sessionId: 'consent-B-session' }); } },
+    corrector: async () => { throw new Error('unexpected correction'); },
+    verifier: async () => { throw new Error('unexpected verification'); },
+    preservedRounds: resume.rounds, persist,
+  }));
+  assert.deepEqual(preserved.rounds.map((round) => round.reviewAuthorization), [
+    consentA, { separation: 'different-provider', consentId: null }, consentB,
+  ]);
+  assert.deepEqual((await store.read(run)).rounds.map((round) => round.reviewerModel), ['Opus', 'gpt-5.1-codex', 'Sonnet']);
+});

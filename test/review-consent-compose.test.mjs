@@ -181,3 +181,7 @@ test('review consent survives restart and ends on revocation, restoration and th
 test('account interruption and paid default eligibility preserve consent and provider scope', () => {
   assert.match(psql(readFileSync(new URL('./fixtures/reviewer-account-interruption.sql', import.meta.url), 'utf8')), /REVIEW_ACCOUNT_SCOPE_OK/);
 });
+
+test('each retained review session keeps immutable Project-specific authorization', () => {
+  assert.match(psql(readFileSync(new URL('./fixtures/review-round-authorization.sql', import.meta.url), 'utf8')), /REVIEW_ROUND_AUTHORIZATION_OK/);
+});

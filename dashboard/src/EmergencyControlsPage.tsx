@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useVerifiedSession, projectFilterForSession } from './operator-session';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   controlConfirmationPhrase,
   resumeChoices,
@@ -143,15 +144,21 @@ export function EmergencyControlsPage({
   actorEmail?: string;
 }) {
   const fixture = query.get('fixture');
-  const projectFilter = query.get('project') ?? '';
+  const session = useVerifiedSession();
+  const projectFilter = projectFilterForSession(session, query.get('project') ?? '');
 
-  const [status, setStatus] = useState<EmergencyControlsStatusPayload | null>(null);
+  const snapshotSessionId = session?.sessionId ?? null;
+  const [snapshot, setStatus] = useState<{ project: string; sessionId: string | null; data: EmergencyControlsStatusPayload } | null>(null);
+  const status = snapshot?.project === projectFilter && snapshot.sessionId === snapshotSessionId ? snapshot.data : null;
+  const requestId = useRef(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [transientRefreshFailure, setTransientRefreshFailure] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'success' | 'error'; title: string; body: string } | null>(null);
 
   const [pending, setPending] = useState<PendingConfirmation | null>(null);
-  const [actor, setActor] = useState(actorEmail ?? 'operator@local');
+  const [enteredActor, setActor] = useState('operator@local');
+  const actor = actorEmail ?? enteredActor;
   const [confirmationInput, setConfirmationInput] = useState('');
   const [reasonInput, setReasonInput] = useState('');
   const [defaultChoice, setDefaultChoice] = useState<ResumeChoice>('resume-from-checkpoint');
@@ -160,29 +167,57 @@ export function EmergencyControlsPage({
   const [submitting, setSubmitting] = useState(false);
 
   const load = useCallback(async () => {
+    const id = ++requestId.current;
     if (fixture) {
-      setStatus(FIXTURE_STATUS);
+      setStatus({ project: projectFilter, sessionId: snapshotSessionId, data: FIXTURE_STATUS });
       setLoading(false);
       setError(null);
+      setTransientRefreshFailure(false);
       return;
     }
     setLoading(true);
-    setError(null);
     try {
       const data = await readEmergencyControlsStatus(projectFilter || undefined);
-      setStatus(data);
+      if (requestId.current === id) { setStatus({ project: projectFilter, sessionId: snapshotSessionId, data }); setError(null); setTransientRefreshFailure(false); }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (requestId.current === id) {
+        const code = typeof err === 'object' && err !== null && 'status' in err ? err.status : null;
+        setTransientRefreshFailure(err instanceof TypeError || (typeof code === 'number' && code >= 500 && code < 600));
+        if (code === 401 || code === 403) { setStatus(null); setPending(null); }
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      if (requestId.current === id) setLoading(false);
     }
-  }, [fixture, projectFilter]);
+  }, [fixture, projectFilter, snapshotSessionId]);
 
   useEffect(() => {
+    setPending(null);
+    setStatus(null);
+    setError(null);
+    setTransientRefreshFailure(false);
     void load();
-  }, [load]);
+    const timer = fixture ? null : window.setInterval(() => void load(), 30_000);
+    return () => { requestId.current += 1; if (timer !== null) window.clearInterval(timer); };
+  }, [load, fixture]);
+
+  // Only Emergency Stop is monotonic. Weaker holds may replace a stronger
+  // hold, and resume/admission may start work. The POST still verifies scope,
+  // fresh auth, CSRF and confirmation and discovers current runs server-side.
+  const canControl = (action: ControlAction, scope: ControlScope, scopeKey: string) => {
+    if (!status || submitting) return false;
+    if (!error) return true;
+    if (action !== 'emergency-stop' || !transientRefreshFailure || !session?.csrfToken || !session.isFresh || actorEmail !== session.user.email) return false;
+    // This is a conservative visibility gate, not the authorization boundary.
+    const isAdminRole = (role: string | null | undefined) => role === 'admin' || role === 'owner';
+    const globalAdmin = isAdminRole(session.user.globalRole);
+    if (scope === 'global') return scopeKey === 'global' && globalAdmin;
+    return status.effectiveProjects.some(project => project.projectKey === scopeKey)
+      && (globalAdmin || (Object.hasOwn(session.user.projectRoles, scopeKey) && isAdminRole(session.user.projectRoles[scopeKey])));
+  };
 
   const openConfirmation = (action: ControlAction, scope: ControlScope, scopeKey: string) => {
+    if (!canControl(action, scope, scopeKey)) return;
     setPending({ action, scope, scopeKey });
     setConfirmationInput('');
     setReasonInput('');
@@ -191,7 +226,7 @@ export function EmergencyControlsPage({
 
   const handleConfirmSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!pending) return;
+    if (!pending || !canControl(pending.action, pending.scope, pending.scopeKey)) return;
     const expected = controlConfirmationPhrase(pending.action, pending.scope, pending.scopeKey);
     if (confirmationInput.trim() !== expected) {
       setNotice({
@@ -241,6 +276,15 @@ export function EmergencyControlsPage({
       setPending(null);
       await load();
     } catch (err) {
+      const code = typeof err === 'object' && err !== null && 'status' in err ? err.status : null;
+      if (code === 401 || code === 403) {
+        requestId.current += 1;
+        setLoading(false);
+        setStatus(null);
+        setPending(null);
+        setTransientRefreshFailure(false);
+        setError(err instanceof Error ? err.message : String(err));
+      }
       setNotice({
         kind: 'error',
         title: `${ACTION_LABELS[pending.action]} failed`,
@@ -252,7 +296,7 @@ export function EmergencyControlsPage({
   };
 
   const handleAdmitBatch = async (scope: ControlScope, projectKey?: string) => {
-    if (fixture) return;
+    if (fixture || error) return;
     setSubmitting(true);
     try {
       const result = await submitAdmitQueuedBatch({ scope, projectKey, maxAdmitBatch });
@@ -264,6 +308,15 @@ export function EmergencyControlsPage({
       });
       await load();
     } catch (err) {
+      const code = typeof err === 'object' && err !== null && 'status' in err ? err.status : null;
+      if (code === 401 || code === 403) {
+        requestId.current += 1;
+        setLoading(false);
+        setStatus(null);
+        setPending(null);
+        setTransientRefreshFailure(false);
+        setError(err instanceof Error ? err.message : String(err));
+      }
       setNotice({
         kind: 'error',
         title: 'Admission evaluation failed',
@@ -282,10 +335,10 @@ export function EmergencyControlsPage({
     );
   }
 
-  if (error || !status) {
+  if (!status) {
     return (
       <main className="page">
-        <StateView kind="error" title="Could not load emergency controls" body={error ?? 'Unknown error'} />
+        <StateView kind="error" title="Could not load emergency controls" body={error ?? 'Unknown error'} action={<button type="button" className="primary-button" onClick={() => void load()}>Retry</button>} />
       </main>
     );
   }
@@ -318,6 +371,7 @@ export function EmergencyControlsPage({
         </button>
       </header>
 
+      {error && <p className="notice notice-error" role="alert">Refresh failed: {error}. Showing last successful snapshot. Refresh before changing controls. Only an authorized Emergency Stop may be requested during a temporary read failure.</p>}
       {notice && (
         <section className="card" role="status" aria-live="polite">
           <div className="badge-row">
@@ -338,20 +392,20 @@ export function EmergencyControlsPage({
           {status.globalHold?.reason ?? 'All intake and active Runs are operating normally unless a Project hold is active.'}
         </p>
         <div className="card-actions">
-          <button type="button" className="secondary-button" onClick={() => openConfirmation('pause-intake', 'global', 'global')}>
+          <button type="button" className="secondary-button" disabled={Boolean(error)} onClick={() => openConfirmation('pause-intake', 'global', 'global')}>
             Pause Intake (Global)
           </button>
-          <button type="button" className="secondary-button" onClick={() => openConfirmation('emergency-pause', 'global', 'global')}>
+          <button type="button" className="secondary-button" disabled={Boolean(error)} onClick={() => openConfirmation('emergency-pause', 'global', 'global')}>
             Emergency Pause (Global)
           </button>
-          <button type="button" className="danger-button" onClick={() => openConfirmation('emergency-stop', 'global', 'global')}>
+          <button type="button" className="danger-button" disabled={!canControl('emergency-stop', 'global', 'global')} onClick={() => openConfirmation('emergency-stop', 'global', 'global')}>
             Emergency Stop (Global)
           </button>
           <button
             type="button"
             className="primary-button"
             onClick={() => openConfirmation('resume', 'global', 'global')}
-            disabled={!status.globalHold && status.pausedRuns.length === 0}
+            disabled={Boolean(error) || (!status.globalHold && status.pausedRuns.length === 0)}
           >
             Resume (Global)
           </button>
@@ -368,9 +422,10 @@ export function EmergencyControlsPage({
           </p>
           <form onSubmit={handleConfirmSubmit} className="decision-form">
             <label>
-              Actor
+              {actorEmail ? 'Verified operator' : 'Actor'}
               <input
                 type="text"
+                readOnly={Boolean(actorEmail)}
                 value={actor}
                 onChange={(e) => setActor(e.target.value)}
                 required
@@ -423,7 +478,7 @@ export function EmergencyControlsPage({
             )}
 
             <div className="card-actions">
-              <button type="submit" className="primary-button" disabled={submitting}>
+              <button type="submit" className="primary-button" disabled={!canControl(pending.action, pending.scope, pending.scopeKey)}>
                 {submitting ? 'Applying...' : `Confirm ${ACTION_LABELS[pending.action]}`}
               </button>
               <button type="button" className="secondary-button" onClick={() => setPending(null)} disabled={submitting}>
@@ -462,6 +517,7 @@ export function EmergencyControlsPage({
                       <button
                         type="button"
                         className="secondary-button"
+                        disabled={Boolean(error)}
                         onClick={() => openConfirmation('pause-intake', 'project', project.projectKey)}
                       >
                         Pause Intake
@@ -469,6 +525,7 @@ export function EmergencyControlsPage({
                       <button
                         type="button"
                         className="secondary-button"
+                        disabled={Boolean(error)}
                         onClick={() => openConfirmation('emergency-pause', 'project', project.projectKey)}
                       >
                         Emergency Pause
@@ -476,6 +533,7 @@ export function EmergencyControlsPage({
                       <button
                         type="button"
                         className="danger-button"
+                        disabled={!canControl('emergency-stop', 'project', project.projectKey)}
                         onClick={() => openConfirmation('emergency-stop', 'project', project.projectKey)}
                       >
                         Emergency Stop
@@ -484,7 +542,7 @@ export function EmergencyControlsPage({
                         type="button"
                         className="primary-button"
                         onClick={() => openConfirmation('resume', 'project', project.projectKey)}
-                        disabled={project.overriddenByGlobal}
+                        disabled={Boolean(error) || project.overriddenByGlobal}
                         title={project.overriddenByGlobal ? 'Lift the active Global hold before resuming this Project' : undefined}
                       >
                         Resume
@@ -563,7 +621,7 @@ export function EmergencyControlsPage({
               type="button"
               className="secondary-button"
               onClick={() => void handleAdmitBatch('global')}
-              disabled={submitting}
+              disabled={submitting || Boolean(error)}
             >
               Admit next batch ({maxAdmitBatch})
             </button>

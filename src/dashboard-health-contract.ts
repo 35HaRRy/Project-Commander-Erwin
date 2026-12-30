@@ -268,7 +268,7 @@ export function computeHealthRunsSubTabCounts(
 ): Record<HealthRunsSubTab, number> {
   return {
     all: rows.length,
-    wip: rows.filter((row) => matchesRunsSubTab(row, 'wip')).length,
+    wip: filterDeliveryOutcomes(rows, { subTab: 'wip', statusFilter: 'ALL', query: '', latestRunOnly: true }).length,
     attention: rows.filter((row) => matchesRunsSubTab(row, 'attention')).length,
     completed: rows.filter((row) => matchesRunsSubTab(row, 'completed')).length,
   };
@@ -284,7 +284,7 @@ export function filterDeliveryOutcomes(
   },
 ): DashboardDeliveryOutcomeRow[] {
   let source = rows;
-  if (options.latestRunOnly) {
+  if (options.latestRunOnly || options.subTab === 'wip') {
     const latestByTask = new Map<string, DashboardDeliveryOutcomeRow>();
     for (const row of rows) {
       const existing = latestByTask.get(row.jiraKey);

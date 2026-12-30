@@ -1,3 +1,5 @@
+import { useRetainedSnapshot } from './retained-snapshot';
+import { useVerifiedSession, projectChoices, projectFilterForSession } from './operator-session';
 import { queryValue, useQueryText, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
 import { useEffect, useState } from 'react';
 import { TASK_STATUSES, type TaskStatus } from '../../src/dashboard-baseline';
@@ -41,14 +43,7 @@ import {
 } from './components';
 import { readProjectHealth } from './health-api';
 
-type LoadState<T> =
-  | { status: 'loading'; data: null; error: null }
-  | { status: 'ready'; data: T; error: null }
-  | { status: 'error'; data: null; error: string };
 
-function loadingState<T>(): LoadState<T> {
-  return { status: 'loading', data: null, error: null };
-}
 
 function buildTaskHref(taskHref: string, query: URLSearchParams): string {
   const next = new URLSearchParams();
@@ -196,9 +191,9 @@ export function ProjectHealthPage({
   query: URLSearchParams;
   navigate: (path: string, query?: URLSearchParams) => void;
 }) {
-  const project = query.get('project') ?? '';
+  const session = useVerifiedSession();
+  const project = projectFilterForSession(session, query.get('project') ?? '');
   const fixture = readFixtureSelector(query);
-  const [state, setState] = useState<LoadState<DashboardProjectHealth>>(() => loadingState());
   const [reloadIndex, setReloadIndex] = useState(0);
   const [clockMs, setClockMs] = useState(() => Date.now());
 
@@ -214,27 +209,12 @@ export function ProjectHealthPage({
   const [runsSortKey, setRunsSortKey] = queryValue<HealthRunsSortKey>(query, 'sort', 'updated', updateUrl, ['updated', 'jiraKey', 'escalations', 'status']);
   const [hoveredStatus, setHoveredStatus] = useState<TaskStatus | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    if (fixture === 'loading') {
-      setState(loadingState());
-      return () => { cancelled = true; };
-    }
-    if (fixture === 'error') {
-      setState({ status: 'error', data: null, error: healthFixtureModeCopy.error.body });
-      return () => { cancelled = true; };
-    }
-    if (fixture) {
-      const mode = fixture === 'empty' ? 'empty' : fixture === 'stale' ? 'stale' : 'health';
-      setState({ status: 'ready', data: fixtureProjectHealth(mode, project || undefined), error: null });
-      return () => { cancelled = true; };
-    }
-    setState(loadingState());
-    readProjectHealth(project || undefined)
-      .then((data) => { if (!cancelled) setState({ status: 'ready', data, error: null }); })
-      .catch((error: Error) => { if (!cancelled) setState({ status: 'error', data: null, error: error.message }); });
-    return () => { cancelled = true; };
-  }, [fixture, project, reloadIndex]);
+  const { state, refreshError } = useRetainedSnapshot<DashboardProjectHealth>(JSON.stringify([fixture, project]), reloadIndex, () => {
+    if (fixture === 'loading') return null;
+    if (fixture === 'error') throw new Error(healthFixtureModeCopy.error.body);
+    if (fixture) return fixtureProjectHealth(fixture === 'empty' ? 'empty' : fixture === 'stale' ? 'stale' : 'health', project || undefined);
+    return readProjectHealth(project || undefined);
+  }, fixture ? 0 : 30_000);
 
   const updateProject = (nextProject: string) => {
     const next = new URLSearchParams(query);
@@ -258,7 +238,7 @@ export function ProjectHealthPage({
     return () => window.clearTimeout(timer);
   }, [fixture, data]);
 
-  const projects = [...new Set([...(data?.projects ?? []), ...(project ? [project] : [])])].sort();
+  const projects = projectChoices(session, data?.projects ?? []);
   const referenceNowMs = fixture ? Date.parse(fixtureNow) : Math.max(clockMs, Date.now());
   const stale = data
     ? fixture === 'stale' || isHealthSnapshotStale(data.generatedAt, referenceNowMs, data.staleThresholdMs)
@@ -497,7 +477,7 @@ export function ProjectHealthPage({
       subtext: `${data.taskCounts.totalTasks} Tasks across ${data.taskCounts.totalRuns} Runs`,
       alert: false,
       subTone: 'muted' as const,
-      onClick: () => jumpToRunsByStatus('ALL'),
+      onClick: () => jumpToRuns({ subTab: 'wip', status: 'ALL', latestRunOnly: true }),
     },
     {
       label: 'Waiting decisions',
@@ -618,6 +598,7 @@ export function ProjectHealthPage({
         </div>
       </header>
 
+      {refreshError && <p className="notice notice-error" role="alert">Refresh failed: {refreshError}. Showing last successful snapshot.</p>}
       {showTabs && (
         <div className="health-view-bar">
           <div className="health-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Project health views">

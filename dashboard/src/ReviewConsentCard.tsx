@@ -9,7 +9,7 @@ const endReasonLabels = {
   'interruption-ended': 'Expired: interruption ended',
 } as const;
 
-export function ReviewConsentCard({ projectKey, reloadIndex }: { projectKey: string; reloadIndex: number }) {
+export function ReviewConsentCard({ projectKey, reloadIndex, disabled = false }: { projectKey: string; reloadIndex: number; disabled?: boolean }) {
   const [state, setState] = useState<DashboardReviewConsentState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -25,6 +25,7 @@ export function ReviewConsentCard({ projectKey, reloadIndex }: { projectKey: str
   }, [projectKey, reloadIndex]);
 
   async function change(action: (key: string) => Promise<DashboardReviewConsentState>) {
+    if (disabled || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -63,12 +64,12 @@ export function ReviewConsentCard({ projectKey, reloadIndex }: { projectKey: str
           )}
           <div className="card-actions">
             {!current.policyMissing && current.reviewer.status === 'held' && current.reviewer.continueAvailable && (
-              <button type="button" className="primary-button" disabled={busy} onClick={() => void change(grantReviewConsent)}>
+              <button type="button" className="primary-button" disabled={busy || disabled} onClick={() => void change(grantReviewConsent)}>
                 Continue
               </button>
             )}
             {current.activeConsent && (
-              <button type="button" className="secondary-button" disabled={busy} onClick={() => void change(revokeReviewConsent)}>
+              <button type="button" className="secondary-button" disabled={busy || disabled} onClick={() => void change(revokeReviewConsent)}>
                 Revoke consent
               </button>
             )}

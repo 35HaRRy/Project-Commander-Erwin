@@ -1,3 +1,5 @@
+import { useRetainedSnapshot } from './retained-snapshot';
+import { useVerifiedSession, projectChoices, projectFilterForSession } from './operator-session';
 import { TabPanel, tabProps, onTabKeyDown } from './navigation';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -43,14 +45,7 @@ type RunsSubTab = 'list' | 'roles' | 'models';
 type ScorecardSubTab = 'matrix' | 'compare';
 type InspectorSubTab = 'summary' | 'evidence' | 'steps';
 
-type LoadState<T> =
-  | { status: 'loading'; data: null; error: null }
-  | { status: 'ready'; data: T; error: null }
-  | { status: 'error'; data: null; error: string };
 
-function loadingState<T>(): LoadState<T> {
-  return { status: 'loading', data: null, error: null };
-}
 
 function parseViewTab(raw: string | null): ReportsViewTab {
   if (raw === 'runs' || raw === 'scorecard' || raw === 'proposal') return raw;
@@ -855,7 +850,8 @@ export function RunReportsPage({
   query: URLSearchParams;
   navigate: (path: string, query?: URLSearchParams) => void;
 }) {
-  const project = query.get('project') ?? '';
+  const session = useVerifiedSession();
+  const project = projectFilterForSession(session, query.get('project') ?? '');
   const month = query.get('month') ?? '';
   const fixture = readFixtureSelector(query);
   const activeView = parseViewTab(query.get('view'));
@@ -863,7 +859,6 @@ export function RunReportsPage({
   const scorecardSubTab = parseScorecardSubTab(query.get('sub'));
   const requestedRunKey = query.get('run');
 
-  const [state, setState] = useState<LoadState<DashboardReportsPayload>>(() => loadingState<DashboardReportsPayload>());
   const [reloadIndex, setReloadIndex] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const inspectorSubTab: InspectorSubTab = query.get('inspector') === 'evidence' ? 'evidence' : query.get('inspector') === 'steps' ? 'steps' : 'summary';
@@ -876,45 +871,15 @@ export function RunReportsPage({
     }
   }, [project, traceNotice]);
 
-  useEffect(() => {
-    let cancelled = false;
-    if (fixture === 'loading') {
-      setState(loadingState());
-      return () => { cancelled = true; };
-    }
-    if (fixture === 'error') {
-      setState({ status: 'error', data: null, error: reportsFixtureModeCopy.error.body });
-      return () => { cancelled = true; };
-    }
+  const { state, refreshError } = useRetainedSnapshot<DashboardReportsPayload>(JSON.stringify([fixture, project, month]), reloadIndex, () => {
+    if (fixture === 'loading') return null;
+    if (fixture === 'error') throw new Error(reportsFixtureModeCopy.error.body);
     if (fixture) {
-      const mode: DashboardReportsFixtureMode = fixture === 'empty'
-        ? 'empty'
-        : fixture === 'stale'
-          ? 'stale'
-          : 'reports';
-      setState({
-        status: 'ready',
-        data: fixtureRunReportsScorecards(mode, project || undefined, month || undefined),
-        error: null,
-      });
-      return () => { cancelled = true; };
+      const mode: DashboardReportsFixtureMode = fixture === 'empty' ? 'empty' : fixture === 'stale' ? 'stale' : 'reports';
+      return fixtureRunReportsScorecards(mode, project || undefined, month || undefined);
     }
-    setState(loadingState());
-    readDashboardReports({
-      project: project || undefined,
-      month: month || undefined,
-    })
-      .then((data) => {
-        if (!cancelled) {
-          setNowMs(Date.now());
-          setState({ status: 'ready', data, error: null });
-        }
-      })
-      .catch((error: Error) => {
-        if (!cancelled) setState({ status: 'error', data: null, error: error.message });
-      });
-    return () => { cancelled = true; };
-  }, [fixture, project, month, reloadIndex]);
+    return readDashboardReports({ project: project || undefined, month: month || undefined });
+  }, fixture ? 0 : 30_000);
 
   useEffect(() => {
     if (fixture) return;
@@ -976,8 +941,8 @@ export function RunReportsPage({
 
   const data = state.data;
   const projects = useMemo(
-    () => [...new Set([...(data?.projects ?? []), ...(project ? [project] : [])])].sort(),
-    [data?.projects, project],
+    () => projectChoices(session, data?.projects ?? []),
+    [data?.projects, session],
   );
   const swap = useMemo(() => resolveScorecardSwapPair(data?.scorecard ?? null), [data?.scorecard]);
 
@@ -1317,6 +1282,7 @@ export function RunReportsPage({
         )}
       </header>
 
+      {refreshError && <p className="notice notice-error" role="alert">Refresh failed: {refreshError}. Showing last successful snapshot.</p>}
       {isStale && (
         <div className="outcome health-stale-banner" role="status">
           <Icon name="clock" />

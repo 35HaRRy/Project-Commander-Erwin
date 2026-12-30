@@ -5,6 +5,7 @@ import {
   type DashboardGate,
 } from '../../src/dashboard-ui-contract';
 import type { DecisionOutcome } from './api';
+import { useVerifiedSession } from './operator-session';
 
 const iconPaths = {
   alert: 'M12 3 2 20h20L12 3Zm0 7v4m0 3v.01',
@@ -73,6 +74,7 @@ export function Shell({
   navItems?: readonly NavItem[];
   subtitle?: string;
 }) {
+  const session = useVerifiedSession();
   const resolvedNav = navItems ?? [{ id: 'queue', label: 'Human queue', href: queueHref, active: true }];
   return (
     <div className="app-shell">
@@ -85,6 +87,7 @@ export function Shell({
           </span>
         </a>
         <Navigation items={resolvedNav} />
+        {session && <a className="verified-identity" href="/dashboard/settings/sessions" title={session.user.email} aria-label={`Verified operator ${session.user.email}`}><span>Verified operator</span><strong>{session.user.email}</strong></a>}
       </header>
       {children}
     </div>
@@ -270,6 +273,7 @@ export interface ApprovalDialogProps {
   actor: string;
   onActorChange: (value: string) => void;
   actorPlaceholder?: string;
+  verifiedActor?: boolean;
   action: DashboardAction;
   onActionChange: (value: DashboardAction) => void;
   reason: string;
@@ -304,6 +308,7 @@ export function ApprovalDialog({
   actor,
   onActorChange,
   actorPlaceholder = 'Supervisor used to start the Run',
+  verifiedActor = false,
   action,
   onActionChange,
   reason,
@@ -403,9 +408,10 @@ export function ApprovalDialog({
       {result && <OutcomeNotice result={result} />}
       <form onSubmit={onSubmit} className="decision-form">
         <label className="field">
-          Supervisor actor
+          {verifiedActor ? 'Verified operator' : 'Supervisor actor'}
           <input
             name="actor"
+            readOnly={verifiedActor}
             value={actor}
             onChange={(event) => onActorChange(event.target.value)}
             placeholder={actorPlaceholder}

@@ -8,8 +8,8 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok && body.status !== 'unauthorized') {
-    throw new Error(typeof body.message === 'string' ? body.message : `Request failed with HTTP ${response.status}`);
+  if (!response.ok && !(init?.method === 'POST' && body.status === 'unauthorized')) {
+    throw Object.assign(new Error(typeof body.message === 'string' ? body.message : `Request failed with HTTP ${response.status}`), { status: response.status });
   }
   return body as T;
 }

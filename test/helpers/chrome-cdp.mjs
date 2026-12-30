@@ -135,7 +135,7 @@ export async function launchChromePage() {
 
   async function pressEnter() {
     const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
-    await send('Input.dispatchKeyEvent', { ...key, type: 'rawKeyDown' });
+    await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: '\r', unmodifiedText: '\r' });
     await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
   }
 

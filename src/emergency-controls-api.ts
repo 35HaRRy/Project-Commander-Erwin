@@ -9,6 +9,7 @@ import {
 import type { Pool } from 'pg';
 import { jiraDeliverySignal, taskQueue, workflowIdFor, type RunKey, type Simulation } from './contracts';
 import { projectKeyFromJiraKey } from './auth';
+import { allowedProjectsForRequest } from './auth-middleware';
 import type { pgCancellationStore } from './cancellation-store';
 import {
   canResumeScope,
@@ -472,34 +473,39 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
       },
     },
   }, async (request) => {
+    const allowed = allowedProjectsForRequest(request);
+    const requestedProject = request.query.projectKey?.trim().toUpperCase();
+    const canViewProject = (key: string) => (!requestedProject || requestedProject === key)
+      && (!allowed || allowed === 'all' || allowed.has(key));
+    const unrestricted = !requestedProject && (!allowed || allowed === 'all');
     const activeHoldsBefore = await emergencyControlsStore.listActiveHolds();
     for (const hold of activeHoldsBefore) {
-      if (hold.holdType === 'emergency-pause' && hold.status === 'pausing') {
+      if (hold.holdType === 'emergency-pause' && hold.status === 'pausing' && (hold.scope === 'global' || canViewProject(hold.scopeKey))) {
         await emergencyControlsStore.refreshEmergencyPauseStatus(hold.scope, hold.scope === 'project' ? hold.scopeKey : undefined);
       }
     }
 
     const activeHolds = await emergencyControlsStore.listActiveHolds();
     const globalHold = activeHolds.find((hold) => hold.scope === 'global') ?? null;
-    const projectHolds = activeHolds.filter((hold) => hold.scope === 'project');
+    const projectHolds = activeHolds.filter((hold) => hold.scope === 'project' && canViewProject(hold.scopeKey));
 
     const projectSet = new Set<string>();
-    if (request.query.projectKey) projectSet.add(request.query.projectKey.trim().toUpperCase());
+    if (requestedProject && canViewProject(requestedProject)) projectSet.add(requestedProject);
     for (const hold of projectHolds) projectSet.add(hold.scopeKey);
 
     const projectRows = await pool.query<{ project_key: string }>('SELECT project_key FROM project_lifecycle ORDER BY project_key ASC');
-    for (const row of projectRows.rows) projectSet.add(row.project_key);
+    for (const row of projectRows.rows) if (canViewProject(row.project_key)) projectSet.add(row.project_key);
 
-    const pausedRuns = await emergencyControlsStore.listPausedRuns({
+    const pausedRuns = (await emergencyControlsStore.listPausedRuns({
       ...(request.query.projectKey ? { projectKey: request.query.projectKey.trim().toUpperCase() } : {}),
       includeResumed: false,
-    });
+    })).filter(run => canViewProject(run.projectKey));
     for (const run of pausedRuns) projectSet.add(run.projectKey);
 
-    const queuedTasks = await emergencyControlsStore.listQueuedTasks({
+    const queuedTasks = (await emergencyControlsStore.listQueuedTasks({
       ...(request.query.projectKey ? { projectKey: request.query.projectKey.trim().toUpperCase() } : {}),
       includeSettled: false,
-    });
+    })).filter(task => canViewProject(task.projectKey));
     for (const task of queuedTasks) projectSet.add(task.projectKey);
 
     const effectiveProjects = [...projectSet]
@@ -509,7 +515,11 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
         return resolveEffectiveProjectControl(projectKey, globalHold, projectHold);
       });
 
-    const recentEvents = await emergencyControlsStore.listRecentEvents(30);
+    // Global hold is authoritative for every visible Project, but global audit
+    // details can reference other Projects' Runs. Only unrestricted callers may
+    // read global events; scoped callers see only events for visible Projects.
+    const recentEvents = (await emergencyControlsStore.listRecentEvents(30))
+      .filter(event => unrestricted || (event.scope === 'project' && canViewProject(event.scopeKey)));
 
     return {
       globalHold,

@@ -16,9 +16,11 @@ const steps = [
 async function request(path, body) {
   const response = await fetch(baseUrl + path, {
     signal: AbortSignal.timeout(5_000),
+    // Tests synchronously stop/restart the API. Do not carry a pooled HTTP
+    // connection across that boundary or retry a potentially committed POST.
+    headers: { connection: 'close', ...(body && { 'content-type': 'application/json' }) },
     ...(body && {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     }),
   });

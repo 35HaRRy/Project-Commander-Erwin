@@ -1,4 +1,4 @@
-# ADR-0013: Review consent without a second provider
+# ADR-0013: Allow same-provider review with explicit Project consent
 
 - Status: Accepted
 - Date: 2026-12-29
@@ -10,10 +10,10 @@ The Reviewer must use a different provider from the Implementer. A Project with 
 
 ## Decision
 
-- A Run without an eligible second provider is held. It continues when a second provider becomes eligible or an authorized user selects **Continue** for the Project.
+- A Run without an eligible second provider is held. The dashboard offers **Add a model provider** or **Continue**. It continues when a second provider becomes eligible or an authorized user selects **Continue** for the Project. Continue clears only this hold. Zero eligible providers or an unreadable policy cannot be overridden.
 - Reviewer preference: another provider, then another model on the same provider, then an isolated session on the same model. The last two require active consent.
 - **Standing consent** applies when no second provider is available to the Project. It persists across Runs and restarts, does not repeat the warning, and expires when a second provider returns.
-- **Outage consent** applies when a second provider is connected but interrupted. It lasts only for that interruption; a later outage needs a new decision.
+- **Outage consent** applies when a second provider is connected but interrupted, including exhausted quota. It lasts only for that interruption; a later outage needs a new decision.
 - A Project `admin` can grant and revoke consent. Revocation applies to the next review session.
 - Consent changes provider separation only. The provider allowlist, confidentiality, billing and reviewer tier rules still apply to every model call.
 - Every review stays read-only, starts a fresh session without Implementer history, and is followed by human PR approval.

@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   agentsEffectiveTimingCopy,
   agentsSettingsModeCopy,
+  countAffectedPinnedRuns,
   DASHBOARD_AGENT_PROVIDERS,
   DASHBOARD_ASSIGNMENT_ROLES,
   DASHBOARD_ROLE_LABELS,
-  fixtureAgentsSettings,
   formatAccountModelNames,
   parseAgentsViewTab,
   parseGithubPrNumber,
@@ -24,6 +24,11 @@ import {
   type DashboardSubscriptionAccount,
 } from '../../src/dashboard-agents-contract';
 import { readConfig } from './api';
+import {
+  FIXTURE_PREVIEW_ACTOR,
+  fixtureAgentsSettings,
+  readFixtureSelector,
+} from './fixtures';
 import {
   AgentsApiError,
   connectSubscriptionAccount,
@@ -71,6 +76,14 @@ const FOCUSABLE_SELECTOR = [
   'textarea:not([disabled])',
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
+
+function emptyRoleDrafts(): RoleDraftMap {
+  return {
+    planner: { override: false, agent: 'claude-code', model: '', accountAlias: '' },
+    implementer: { override: false, agent: 'claude-code', model: '', accountAlias: '' },
+    reviewer: { override: false, agent: 'claude-code', model: '', accountAlias: '' },
+  };
+}
 
 function draftsFromEffective(
   assignments: Record<DashboardAssignmentRole, DashboardEffectiveRoleAssignment>,
@@ -446,8 +459,156 @@ function ConnectSubscriptionDrawer({
   );
 }
 
+interface DisconnectAccountDialogProps {
+  account: DashboardSubscriptionAccount | null;
+  loadingCount: boolean;
+  loadError: string | null;
+  submitting: boolean;
+  controlsLocked: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}
+
+function DisconnectAccountDialog({
+  account,
+  loadingCount,
+  loadError,
+  submitting,
+  controlsLocked,
+  onConfirm,
+  onCancel,
+}: DisconnectAccountDialogProps) {
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
+  const submittingRef = useRef(submitting);
+  submittingRef.current = submitting;
+
+  useEffect(() => {
+    if (!account) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const getFocusable = () => [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+      (element) => element.offsetParent !== null || element === document.activeElement,
+    );
+    (getFocusable()[0] ?? dialog).focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (!submittingRef.current) {
+          event.preventDefault();
+          onCancelRef.current();
+        }
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusables = getFocusable();
+      if (focusables.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !dialog.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (previousFocus && previousFocus.isConnected) previousFocus.focus();
+    };
+  }, [account]);
+
+  if (!account) return null;
+
+  const affectedRunCount = countAffectedPinnedRuns(account.runReferences);
+  const affectedRunLabel = `${affectedRunCount} affected pinned Run${affectedRunCount === 1 ? '' : 's'}`;
+
+  return (
+    <div
+      className="dialog-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !submitting) onCancel();
+      }}
+    >
+      <section
+        ref={dialogRef}
+        className="card decision-panel approval-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="disconnect-account-title"
+        tabIndex={-1}
+      >
+        <div className="split dialog-header">
+          <h2 id="disconnect-account-title">
+            <Icon name="alert" />
+            Disconnect <span className="mono">{account.accountAlias}</span>?
+          </h2>
+          <button
+            type="button"
+            className="secondary-button dialog-close"
+            onClick={onCancel}
+            disabled={submitting}
+            aria-label="Close disconnect confirmation dialog"
+          >
+            <Icon name="cross" />
+            Close
+          </button>
+        </div>
+
+        {loadingCount ? (
+          <p role="status">Checking current affected pinned Runs…</p>
+        ) : loadError ? (
+          <p className="form-error" role="alert">
+            <Icon name="alert" />
+            {loadError}
+          </p>
+        ) : (
+          <>
+            <p>
+              Currently referenced by <strong className="mono">{affectedRunLabel}</strong>.
+            </p>
+            <p className="muted">{agentsEffectiveTimingCopy.disconnect}</p>
+          </>
+        )}
+
+        <div className="card-actions">
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={onCancel}
+            disabled={submitting}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="primary-button reject"
+            onClick={onConfirm}
+            disabled={controlsLocked || loadingCount || Boolean(loadError) || submitting}
+          >
+            {submitting ? 'Disconnecting…' : 'Confirm disconnect'}
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSearchParams; defaultProjectKey?: string }) {
-  const fixture = query.get('fixture');
+  const fixture = readFixtureSelector(query);
   const queryView = query.get('view');
   const resolvedInitialProject = query.get('project')?.trim()
     ? initialProjectKey(query)
@@ -466,7 +627,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     error: null,
   });
 
-  const [actor, setActor] = useState(() => (fixture ? 'supervisor@example.test' : ''));
+  const [actor, setActor] = useState(() => (fixture ? FIXTURE_PREVIEW_ACTOR : ''));
   const [staleNotice, setStaleNotice] = useState<DashboardStaleNotice | null>(null);
 
   // Connect subscription drawer form state
@@ -483,19 +644,26 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
   const [connectSubmitting, setConnectSubmitting] = useState(false);
   const [accountNotice, setAccountNotice] = useState<{ tone: 'accepted' | 'invalid'; text: string } | null>(null);
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
+  const [disconnectDialog, setDisconnectDialog] = useState<{
+    account: DashboardSubscriptionAccount;
+    loadingCount: boolean;
+    loadError: string | null;
+  } | null>(null);
+  const disconnectRequestSeqRef = useRef(0);
 
   // Assignment preview & override state
-  const [drafts, setDrafts] = useState<RoleDraftMap>(() =>
-    draftsFromEffective(fixtureAgentsSettings('settings').effective.assignments, 'project'),
-  );
+  const [drafts, setDrafts] = useState<RoleDraftMap>(() => emptyRoleDrafts());
   const [confidential, setConfidential] = useState(false);
   const [permittedAnthropic, setPermittedAnthropic] = useState(true);
   const [permittedOpenai, setPermittedOpenai] = useState(true);
   const [policyTouched, setPolicyTouched] = useState(false);
   const [loadedProjectPolicy, setLoadedProjectPolicy] = useState<{ confidential?: boolean; permittedProviders?: readonly string[] } | null>(null);
   const [fallbackImplementerProvider, setFallbackImplementerProvider] = useState('');
+  const [previewStatus, setPreviewStatus] = useState<'current' | 'dirty'>('current');
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const draftRevisionRef = useRef(0);
+  const previewRequestSeqRef = useRef(0);
 
   // Routing PR submission state
   const [prUrl, setPrUrl] = useState('');
@@ -536,9 +704,13 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     }
     if (fixture === 'settings' || fixture === 'empty' || fixture === 'stale') {
       const snapshot = fixtureAgentsSettings(fixture);
+      draftRevisionRef.current += 1;
+      previewRequestSeqRef.current += 1;
       setState({ status: 'ready', data: snapshot, error: null });
       setStaleNotice(snapshot.staleNotice);
       setDrafts(draftsFromEffective(snapshot.effective.assignments, scopeType));
+      setPreviewStatus('current');
+      setPreviewBusy(false);
       return () => { cancelled = true; };
     }
 
@@ -569,7 +741,11 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         };
         setState({ status: 'ready', data: snapshot, error: null });
         setStaleNotice(null);
+        draftRevisionRef.current += 1;
+        previewRequestSeqRef.current += 1;
         setDrafts(draftsFromEffective(effective.assignments, scopeType));
+        setPreviewStatus('current');
+        setPreviewBusy(false);
         const storedPolicy = activeProjectPolicyFor(changes, effectiveKey);
         setLoadedProjectPolicy(storedPolicy);
         setConfidential(Boolean(storedPolicy?.confidential));
@@ -636,6 +812,15 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     };
   }, [policyTouched, loadedProjectPolicy, confidential, permittedAnthropic, permittedOpenai]);
 
+  const markDraftDirty = useCallback(() => {
+    draftRevisionRef.current += 1;
+    previewRequestSeqRef.current += 1;
+    setPreviewStatus('dirty');
+    setPreviewBusy(false);
+    setPreviewError(null);
+    setChangeError(null);
+  }, []);
+
   const runPreview = useCallback(async (nextDrafts: RoleDraftMap) => {
     if (fixture || state.status !== 'ready') return;
     if (projectKeyUnloaded) {
@@ -646,6 +831,8 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
       setPreviewError('Select at least one permitted provider for this project.');
       return;
     }
+    const targetRevision = draftRevisionRef.current;
+    const requestId = ++previewRequestSeqRef.current;
     setPreviewBusy(true);
     setPreviewError(null);
     try {
@@ -656,9 +843,11 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         ...(scopeType === 'project' && normalizedProject ? { projectKey: normalizedProject } : {}),
         ...(projectPolicy ? { project: projectPolicy } : {}),
         overrides: buildOverridesPayload(nextDrafts, scopeType),
-        ...(fallbackImplementerProvider ? { implementerActualProvider: fallbackImplementerProvider } : {}),
+        ...(scopeType === 'project' && fallbackImplementerProvider ? { implementerActualProvider: fallbackImplementerProvider } : {}),
       });
+      if (requestId !== previewRequestSeqRef.current || targetRevision !== draftRevisionRef.current) return;
       setState((current) => (current.status === 'ready' ? { ...current, data: { ...current.data, effective: result } } : current));
+      setPreviewStatus('current');
       if (scopeType === 'project') {
         setDrafts((current) => {
           const synced: RoleDraftMap = { ...current };
@@ -677,6 +866,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         });
       }
     } catch (error) {
+      if (requestId !== previewRequestSeqRef.current || targetRevision !== draftRevisionRef.current) return;
       if (error instanceof AgentsApiError && error.status === 409) {
         setStaleNotice({
           title: agentsSettingsModeCopy.stale.title,
@@ -687,7 +877,9 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         setPreviewError(error instanceof Error ? error.message : 'Preview request failed.');
       }
     } finally {
-      setPreviewBusy(false);
+      if (requestId === previewRequestSeqRef.current && targetRevision === draftRevisionRef.current) {
+        setPreviewBusy(false);
+      }
     }
   }, [fixture, state.status, activeProjectKey, scopeType, currentProjectPolicy, fallbackImplementerProvider, projectKey, projectKeyUnloaded, noPermittedProviders]);
 
@@ -807,6 +999,47 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     }
   };
 
+  const handleRequestDisconnect = async (account: DashboardSubscriptionAccount) => {
+    if (fixture || staleNotice) return;
+    if (!actor.trim()) {
+      setAccountNotice({ tone: 'invalid', text: 'Operator actor is required to disconnect an account.' });
+      return;
+    }
+    const requestSeq = ++disconnectRequestSeqRef.current;
+    setAccountNotice(null);
+    setDisconnectDialog({ account, loadingCount: true, loadError: null });
+    try {
+      const accounts = await listSubscriptionAccounts(true);
+      if (requestSeq !== disconnectRequestSeqRef.current) return;
+      setState((current) => (current.status === 'ready'
+        ? { ...current, data: { ...current.data, accounts } }
+        : current));
+      const fresh = accounts.find((item) => item.accountId === account.accountId);
+      if (!fresh || fresh.connectionState === 'disconnected') {
+        setDisconnectDialog(null);
+        setStaleNotice({
+          title: agentsSettingsModeCopy.stale.title,
+          body: agentsSettingsModeCopy.stale.body,
+          detail: `${account.accountAlias} was already disconnected or removed in another session.`,
+        });
+        return;
+      }
+      setDisconnectDialog({ account: fresh, loadingCount: false, loadError: null });
+    } catch (error) {
+      if (requestSeq !== disconnectRequestSeqRef.current) return;
+      setDisconnectDialog({
+        account,
+        loadingCount: false,
+        loadError: error instanceof Error ? error.message : 'Unable to load current affected pinned Run count.',
+      });
+    }
+  };
+
+  const handleCancelDisconnect = useCallback(() => {
+    disconnectRequestSeqRef.current += 1;
+    setDisconnectDialog(null);
+  }, []);
+
   const handleDisconnectAccount = async (account: DashboardSubscriptionAccount) => {
     if (fixture || staleNotice) return;
     if (!actor.trim()) {
@@ -820,12 +1053,16 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         actor: actor.trim(),
         reason: 'Disconnected from dashboard Agents & Subscriptions settings',
       });
+      disconnectRequestSeqRef.current += 1;
+      setDisconnectDialog(null);
       setAccountNotice({
         tone: 'accepted',
         text: `Disconnected ${updated.accountAlias}. Access was removed immediately.`,
       });
       setReloadIndex((value) => value + 1);
     } catch (error) {
+      disconnectRequestSeqRef.current += 1;
+      setDisconnectDialog(null);
       if (error instanceof AgentsApiError && error.status === 409) {
         setStaleNotice({
           title: agentsSettingsModeCopy.stale.title,
@@ -843,12 +1080,18 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     }
   };
 
+  const handleConfirmDisconnect = () => {
+    if (!disconnectDialog || disconnectDialog.loadingCount || disconnectDialog.loadError) return;
+    void handleDisconnectAccount(disconnectDialog.account);
+  };
+
   const handleRestoreRoleInheritance = (role: DashboardAssignmentRole) => {
     const nextDrafts: RoleDraftMap = {
       ...drafts,
       [role]: { ...drafts[role], override: false },
     };
     setDrafts(nextDrafts);
+    markDraftDirty();
     void runPreview(nextDrafts);
   };
 
@@ -859,6 +1102,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
       reviewer: { ...drafts.reviewer, override: false },
     };
     setDrafts(nextDrafts);
+    markDraftDirty();
     void runPreview(nextDrafts);
   };
 
@@ -882,6 +1126,10 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     }
     if (noPermittedProviders) {
       setChangeError('Select at least one permitted provider for this project.');
+      return;
+    }
+    if (previewStatus !== 'current' || state.data.effective.validation.status !== 'valid') {
+      setChangeError('Preview the updated role assignments and pass validation before submitting.');
       return;
     }
     const prNumber = parseGithubPrNumber(prUrl);
@@ -1020,10 +1268,11 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
       header: 'Quota & pins',
       render: (account) => {
         const quotaDetail = account.capabilities.quotaVisibility?.detail ?? 'ACP v1 quota not exposed';
+        const pinnedCount = countAffectedPinnedRuns(account.runReferences);
         return (
           <div className="cell-stack">
             <small>{quotaDetail}</small>
-            <small className="muted">{account.runReferences.length} pinned Run{account.runReferences.length === 1 ? '' : 's'}</small>
+            <small className="muted">{pinnedCount} pinned Run{pinnedCount === 1 ? '' : 's'}</small>
           </div>
         );
       },
@@ -1068,7 +1317,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
               type="button"
               className="secondary-button action-button-sm agents-danger-button"
               disabled={controlsLocked || disconnected || busy}
-              onClick={() => void handleDisconnectAccount(account)}
+              onClick={() => void handleRequestDisconnect(account)}
               aria-label={`Disconnect ${account.accountAlias}`}
             >
               Disconnect
@@ -1384,6 +1633,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
                   onChange={(event) => {
                     const nextScope = event.target.value as 'global' | 'project';
                     setScopeType(nextScope);
+                    markDraftDirty();
                     if (state.status === 'ready') {
                       setDrafts(draftsFromEffective(state.data.effective.assignments, nextScope));
                     }
@@ -1411,7 +1661,15 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
             <ReviewConsentCard projectKey={activeProjectKey} reloadIndex={reloadIndex} />
           )}
 
-          {validation.status === 'valid' ? (
+          {previewStatus === 'dirty' ? (
+            <div className="outcome" role="status">
+              <Icon name="alert" />
+              <div>
+                <strong>Preview required before submitting</strong>
+                <p>Role assignments or project policy changed. Run Preview override to validate the updated draft before submitting a routing PR.</p>
+              </div>
+            </div>
+          ) : validation.status === 'valid' ? (
             <div className="outcome accepted" role="status">
               <Icon name="check" />
               <div>
@@ -1471,6 +1729,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
                               ...current,
                               [role]: { ...current[role], override: checked },
                             }));
+                            markDraftDirty();
                           }}
                           disabled={controlsLocked}
                         />
@@ -1497,6 +1756,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
                             accountAlias: nextAccounts[0] ?? '',
                           },
                         }));
+                        markDraftDirty();
                       }}
                       disabled={roleDisabled}
                     >
@@ -1517,6 +1777,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
                           ...current,
                           [role]: { ...current[role], model: nextModel },
                         }));
+                        markDraftDirty();
                       }}
                       disabled={roleDisabled}
                     >
@@ -1543,6 +1804,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
                           ...current,
                           [role]: { ...current[role], accountAlias: nextAlias },
                         }));
+                        markDraftDirty();
                       }}
                       disabled={roleDisabled}
                     >
@@ -1605,6 +1867,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
                     onChange={(event) => {
                       setConfidential(event.target.checked);
                       setPolicyTouched(true);
+                      markDraftDirty();
                     }}
                     disabled={controlsLocked}
                   />
@@ -1617,6 +1880,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
                     onChange={(event) => {
                       setPermittedAnthropic(event.target.checked);
                       setPolicyTouched(true);
+                      markDraftDirty();
                     }}
                     disabled={controlsLocked}
                   />
@@ -1629,6 +1893,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
                     onChange={(event) => {
                       setPermittedOpenai(event.target.checked);
                       setPolicyTouched(true);
+                      markDraftDirty();
                     }}
                     disabled={controlsLocked}
                   />
@@ -1646,7 +1911,10 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
                 <select
                   name="fallbackImplementerProvider"
                   value={fallbackImplementerProvider}
-                  onChange={(event) => setFallbackImplementerProvider(event.target.value)}
+                  onChange={(event) => {
+                    setFallbackImplementerProvider(event.target.value);
+                    markDraftDirty();
+                  }}
                   disabled={controlsLocked}
                 >
                   <option value="">Use effective Implementer provider</option>
@@ -1660,7 +1928,10 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
           <section className="card">
             <header className="card-heading">
               <h2><Icon name="pull" />Submit routing PR for role changes</h2>
-              <StatusLabel status={validation.status} />
+              <StatusLabel
+                status={previewStatus === 'dirty' ? 'preview required' : validation.status}
+                tone={previewStatus === 'dirty' ? 'warning' : undefined}
+              />
             </header>
 
             <form
@@ -1742,7 +2013,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
                 <button
                   type="submit"
                   className="primary-button"
-                  disabled={controlsLocked || changeSubmitting || validation.status !== 'valid' || projectKeyUnloaded || noPermittedProviders}
+                  disabled={controlsLocked || changeSubmitting || previewStatus !== 'current' || validation.status !== 'valid' || projectKeyUnloaded || noPermittedProviders}
                 >
                   {changeSubmitting ? 'Submitting…' : 'Submit routing PR change'}
                 </button>
@@ -1801,6 +2072,16 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         connectError={connectError}
         connectSubmitting={connectSubmitting}
         onSubmit={(event) => void handleConnectSubmit(event)}
+      />
+
+      <DisconnectAccountDialog
+        account={disconnectDialog?.account ?? null}
+        loadingCount={disconnectDialog?.loadingCount ?? false}
+        loadError={disconnectDialog?.loadError ?? null}
+        submitting={disconnectDialog ? busyAccountId === disconnectDialog.account.accountId : false}
+        controlsLocked={controlsLocked}
+        onConfirm={handleConfirmDisconnect}
+        onCancel={handleCancelDisconnect}
       />
     </main>
   );

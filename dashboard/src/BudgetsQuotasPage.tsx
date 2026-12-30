@@ -6,7 +6,6 @@ import {
   filterBlockedReservationsByWaitKind,
   filterBudgetAccountsByScopeTab,
   filterPendingDecisionsByKind,
-  fixtureBudgetsQuotas,
   formatPercent,
   formatTokens,
   formatUsdFromMicros,
@@ -23,7 +22,13 @@ import {
   type DashboardBudgetsQuotas,
   type DashboardProviderQuota,
 } from '../../src/dashboard-budgets-contract';
-import { fixtureNow, formatElapsed } from '../../src/dashboard-ui-contract';
+import { formatElapsed } from '../../src/dashboard-ui-contract';
+import {
+  FIXTURE_PACE_PREVIEW_TITLE,
+  fixtureBudgetsQuotas,
+  fixtureNow,
+  readFixtureSelector,
+} from './fixtures';
 import type { WeeklyPaceDecision } from '../../src/provider-capacity';
 import { readConfig } from './api';
 import { readBudgetsQuotas, submitPaceDecision } from './budgets-api';
@@ -59,7 +64,7 @@ function loadingState<T>(): LoadState<T> {
 
 function buildTaskHref(taskHref: string, query: URLSearchParams): string {
   const next = new URLSearchParams();
-  if (query.get('fixture')) next.set('fixture', 'task');
+  if (readFixtureSelector(query)) next.set('fixture', 'task');
   if (query.get('viewport')) next.set('viewport', query.get('viewport')!);
   const suffix = next.toString() ? `?${next.toString()}` : '';
   return `${taskHref}${suffix}`;
@@ -193,7 +198,7 @@ export function BudgetsQuotasPage({
   query: URLSearchParams;
   navigate: (path: string, query?: URLSearchParams) => void;
 }) {
-  const fixture = query.get('fixture');
+  const fixture = readFixtureSelector(query);
   const project = query.get('project') || '';
   const [reloadTick, setReloadTick] = useState(0);
   const [state, setState] = useState<LoadState<DashboardBudgetsQuotas>>(loadingState);
@@ -354,7 +359,7 @@ export function BudgetsQuotasPage({
       updatePaceForm(providerName, {
         notice: {
           tone: 'success',
-          title: 'Weekly pace decision recorded (fixture preview)',
+          title: FIXTURE_PACE_PREVIEW_TITLE,
           message: `${providerName}: ${paceDecisionLabel(form.decision)} by ${form.actor.trim()}.`,
         },
       });
@@ -417,7 +422,7 @@ export function BudgetsQuotasPage({
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
     event.preventDefault();
     const nextQuery = new URLSearchParams();
-    if (query.get('fixture')) nextQuery.set('fixture', 'task');
+    if (readFixtureSelector(query)) nextQuery.set('fixture', 'task');
     if (query.get('viewport')) nextQuery.set('viewport', query.get('viewport')!);
     navigate(targetHref, nextQuery);
   }

@@ -41,7 +41,7 @@ Compose applies `015-independent-review.sql` automatically through the `migrate`
 
 ## Review without a second provider
 
-When no separate provider can review, the Run is held and the supervisor is told in Slack. A Project admin can connect or restore a provider, or select **Continue** in *Settings > Agents & Subscriptions > Role assignments*. The same card revokes the consent and shows its history. [ADR-0013](architecture/0013-review-consent-without-second-provider.md) defines the rules.
+When no separate provider can review, the Run is held and the supervisor is told in Slack. A Project admin can connect or restore a provider, or select **Continue** in *Settings > Agents & Subscriptions > Role assignments*. The same card revokes the consent and shows its history. [ADR-0013](architecture/0013-single-provider-review.md) defines the rules.
 
 | Endpoint | Role | Effect |
 | --- | --- | --- |

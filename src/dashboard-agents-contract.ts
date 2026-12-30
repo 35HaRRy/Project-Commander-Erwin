@@ -321,6 +321,14 @@ export function formatAccountModelNames(account: Pick<DashboardSubscriptionAccou
   return models.map((model) => model.name || model.value).join(', ');
 }
 
+export function countAffectedPinnedRuns(runReferences: readonly DashboardSubscriptionRunReference[]): number {
+  const runs = new Set<string>();
+  for (const reference of runReferences) {
+    runs.add(`${reference.jiraKey}#${reference.run}`);
+  }
+  return runs.size;
+}
+
 const fixtureCatalog: DashboardDecisionOption[] = [
   {
     decisionKey: 'planner:claude-code:Opus',

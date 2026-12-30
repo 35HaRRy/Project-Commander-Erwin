@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const baseUrl = process.env.SIMULATION_URL ?? 'http://127.0.0.1:3000';
@@ -175,4 +176,8 @@ test('review consent survives restart and ends on revocation, restoration and th
   const resumed = await control('resume');
   assert.ok(resumed.status < 300, JSON.stringify(resumed.body));
   assert.equal((await pinned(fifth)).reviewer.modelProvider, 'anthropic');
+});
+
+test('account interruption and paid default eligibility preserve consent and provider scope', () => {
+  assert.match(psql(readFileSync(new URL('./fixtures/reviewer-account-interruption.sql', import.meta.url), 'utf8')), /REVIEW_ACCOUNT_SCOPE_OK/);
 });

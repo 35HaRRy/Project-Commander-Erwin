@@ -36,6 +36,7 @@ export interface PinnedAgentExecution {
   env: NodeJS.ProcessEnv;
   /** Rechecks account, billing and Project policy. Runners call it before every model prompt. */
   authorize: () => Promise<void>;
+  recordVerifiedAccountInterruption?: () => Promise<boolean>;
 }
 
 export type ReviewerExecution =
@@ -59,6 +60,8 @@ interface ExecutionRow {
   account_alias: string | null;
   model_provider: string;
   account_id: string | null;
+  connection_revision: string | null;
+  validation_id: string | null;
   provider: AgentProvider | null;
   connection_state: 'available' | 'unavailable' | 'disconnected' | null;
   validation_status: 'available' | 'unavailable' | null;
@@ -86,6 +89,8 @@ function fail(code: string, message: string): never {
 }
 
 const executionColumns = `account.account_id,
+       account.connection_revision,
+       account.validation_id,
        account.provider,
        account.connection_state,
        account.validation_status,
@@ -221,7 +226,18 @@ async function resolveReviewerCandidate(
   if (!rows[0]) fail('assignment-account-missing', `The reviewer account alias '${candidate.accountAlias}' is not connected.`);
   const execution = await executionFromRow(rows[0], env);
   await assertRunPolicy(pool, run, rows[0], task);
-  return execution;
+  const row = rows[0];
+  return {
+    ...execution,
+    recordVerifiedAccountInterruption: async () => {
+      if (!row.account_id || !row.connection_revision || !row.validation_id) return false;
+      const { rows: result } = await pool.query<{ interrupted: boolean }>(
+        'SELECT mark_reviewer_account_interrupted($1, $2, $3) AS interrupted',
+        [row.account_id, row.connection_revision, row.validation_id],
+      );
+      return result[0]?.interrupted === true;
+    },
+  };
 }
 
 async function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv): Promise<Omit<PinnedAgentExecution, 'authorize'>> {

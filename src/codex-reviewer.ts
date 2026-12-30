@@ -16,6 +16,13 @@ export class ReviewerCancelledError extends Error {
   }
 }
 
+export class ReviewerAccountInterruptedError extends Error {
+  constructor() {
+    super('The configured reviewer account explicitly reported unauthenticated.');
+    this.name = 'ReviewerAccountInterruptedError';
+  }
+}
+
 export class ReviewConsentChangedError extends Error {
   constructor() {
     super('The review consent ended before the review session started.');
@@ -176,6 +183,7 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
   let responseText = '';
   let sessionId = '';
   let closeSupported = false;
+  let authStatusSupported = false;
   const reviewerProvider = options.request.reviewerProvider ?? 'codex';
   if (reviewerProvider !== 'codex' && reviewerProvider !== 'claude-code') {
     throw new Error(`Pinned reviewer '${reviewerProvider}' is not executable as an enforced read-only reviewer.`);
@@ -215,6 +223,7 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
       clientInfo: { name: 'pc-erwin', title: 'Project Commander Erwin', version: '0.1.0' },
     }, options.timeoutMs ?? 60_000);
     const capabilities = isObject(initialized) && isObject(initialized.agentCapabilities) ? initialized.agentCapabilities : {};
+    authStatusSupported = isObject(capabilities.auth) && isObject(capabilities.auth.status);
     closeSupported = isObject(capabilities.sessionCapabilities) && capabilities.sessionCapabilities.close !== undefined;
     const initialModelSelectionSupported = isObject(capabilities.sessionCapabilities) && isObject(capabilities.sessionCapabilities.options);
     const modelConfigId = options.modelConfigId ?? 'model';
@@ -281,6 +290,12 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
   } catch (error) {
     if (options.cancellationSignal?.aborted || error instanceof ReviewerCancelledError) throw cancellation;
     if (error instanceof AcpRpcError) {
+      // An ACP error code or message alone cannot establish an account outage.
+      if (authStatusSupported) {
+        const status = await client.request('auth/status', {}, 5_000).catch(() => null);
+        throwIfReviewerCancelled(options.cancellationSignal);
+        if (isObject(status) && status.state === 'unauthenticated') throw new ReviewerAccountInterruptedError();
+      }
       throw new Error(`Reviewer ACP request failed (${error.code}): provider details omitted.`);
     }
     throw error;

@@ -928,3 +928,22 @@ test('preserved review rounds survive a later activity retry', async () => {
   assert.equal(retried.rounds[0].review.sessionId, 'stale-approved-review');
   assert.equal(retried.rounds[0].superseded, true);
 });
+test('reviewer reports only explicit account authentication interruption, without prompting', async (t) => {
+  const { runReadOnlyReviewer } = await import('../dist/codex-reviewer.js');
+  const workspace = mkdtempSync(join(tmpdir(), 'pc-erwin-review-auth-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const capture = join(workspace, 'prompt.txt');
+  const review = async (profile, authState = '') => runReadOnlyReviewer({
+    command: process.execPath,
+    args: [(await import('node:url')).fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url)), profile, authState, capture],
+    cwd: workspace,
+    env: { PATH: process.env.PATH ?? '', HOME: workspace },
+    request: reviewInput({ reviewerTier: 'mid', round: 1 }),
+  });
+  await assert.rejects(() => review('auth-required'), (error) => error.name === 'ReviewerAccountInterruptedError');
+  await assert.rejects(() => review('no-auth-status', join(workspace, 'missing-auth')),
+    (error) => error.name !== 'ReviewerAccountInterruptedError' && /ACP request failed/.test(error.message));
+  await assert.rejects(() => review('prompt-auth-error'),
+    (error) => error.name !== 'ReviewerAccountInterruptedError' && /ACP request failed/.test(error.message));
+  assert.throws(() => readFileSync(capture, 'utf8'), /ENOENT/);
+});

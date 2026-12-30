@@ -92,6 +92,72 @@ CREATE TRIGGER project_review_consents_expired
 -- Restoration is recorded when it happens. Consent must not survive a provider that
 -- returned and failed again while no Run was evaluating it. A provider counts as returned
 -- only while current Project policy permits it. Null arguments match every provider or Project.
+-- Mirror accountHasExecutableEvidence/accountSupportsModel for the persisted candidate rows.
+CREATE FUNCTION review_account_model_eligible(account public.subscription_accounts, wanted_model text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, public AS $$
+    SELECT account.connection_state = 'available' AND account.validation_status = 'available'
+              AND account.capabilities #>> '{authentication,status}' = 'verified'
+              AND account.capabilities #> '{acp,protocolVersion}' = '1'::jsonb
+              AND account.capabilities #>> '{acp,modelSelection}' = 'verified'
+              AND account.validation_sample -> 'sessionCreated' = 'true'::jsonb
+              AND account.validation_sample -> 'modelSelectionVerified' = 'true'::jsonb
+              AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(CASE
+                  WHEN jsonb_typeof(account.capabilities #> '{acp,availableModels}') = 'array'
+                  THEN account.capabilities #> '{acp,availableModels}' ELSE '[]'::jsonb END) AS available_model(entry)
+                WHERE jsonb_typeof(available_model.entry -> 'value') = 'string' AND (
+                  lower(available_model.entry ->> 'value') = lower(trim(wanted_model))
+                  OR (account.provider = 'claude-code' AND lower(wanted_model) IN ('opus', 'sonnet', 'haiku')
+                    AND EXISTS (
+                      SELECT 1 FROM unnest(ARRAY[available_model.entry->>'value', available_model.entry->>'name', available_model.entry->>'description']) AS model_field(value)
+                      WHERE lower(model_field.value) ~ ('(^|[^a-z0-9])' || lower(wanted_model) || '([^a-z0-9]|$)')))));
+$$;
+
+-- Resolve the default role account from the same persisted decision and validation evidence.
+-- Existing explicit Project/global overrides keep precedence, including a missing alias.
+CREATE FUNCTION effective_review_billing_account(changed_project text, wanted_role text)
+RETURNS TABLE(agent text, account_alias text)
+LANGUAGE sql STABLE SET search_path = pg_catalog, public AS $$
+    WITH configured AS (
+        SELECT version.assignments -> wanted_role AS assignment
+        FROM public.agent_assignment_versions version
+        WHERE version.status = 'active'
+          AND (version.scope_type = 'global' OR version.project_key = changed_project)
+          AND version.assignments ? wanted_role
+        ORDER BY (version.scope_type = 'project') DESC LIMIT 1
+    ), default_account AS (
+        SELECT account.provider, account.account_alias
+        FROM public.agent_assignment_decision_options decision
+        JOIN public.subscription_accounts account ON account.provider = decision.agent
+        WHERE decision.role = wanted_role AND decision.operator_selectable
+          AND ((wanted_role = 'implementer' AND decision.agent = 'claude-code' AND decision.model = 'Sonnet')
+            OR (wanted_role = 'reviewer' AND decision.agent = 'codex' AND decision.model = 'gpt-5.1-codex'))
+          AND public.review_account_model_eligible(account, decision.model)
+        ORDER BY decision.default_rank, decision.decision_key, account.account_alias COLLATE "und-x-icu"
+        LIMIT 1
+    )
+    SELECT configured.assignment ->> 'agent', configured.assignment ->> 'accountAlias' FROM configured
+    UNION ALL SELECT provider, default_account.account_alias FROM default_account WHERE NOT EXISTS (SELECT 1 FROM configured);
+$$;
+
+-- The worker can only mark the exact still-current validated account interrupted.
+-- No provider-wide update; a subsequent successful operator validation restores it.
+CREATE FUNCTION mark_reviewer_account_interrupted(target_account uuid, expected_revision uuid, expected_validation uuid)
+RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+    WITH interrupted AS (
+        UPDATE public.subscription_accounts a
+           SET connection_state = 'unavailable',
+               unavailable_reasons = '[{"code":"authentication-unverified","detail":"Reviewer ACP auth/status explicitly reported unauthenticated."}]'::jsonb,
+               updated_at = clock_timestamp()
+         WHERE a.account_id = target_account AND a.connection_revision = expected_revision
+           AND a.validation_id = expected_validation AND a.connection_state = 'available'
+           AND a.validation_status = 'available'
+        RETURNING 1
+    ) SELECT EXISTS (SELECT 1 FROM interrupted);
+$$;
+REVOKE ALL ON FUNCTION mark_reviewer_account_interrupted(uuid, uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION mark_reviewer_account_interrupted(uuid, uuid, uuid) TO event_writer;
+
 CREATE FUNCTION expire_restored_review_consents(restored_provider text, changed_project text) RETURNS void
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
     UPDATE public.project_review_consents consent
@@ -109,39 +175,17 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
             JOIN public.agent_assignment_decision_options decision
               ON decision.role = 'reviewer' AND decision.agent = account.provider
             WHERE decision.model_provider = awaited.provider
-              AND account.connection_state = 'available' AND account.validation_status = 'available'
               AND decision.tier IN ('mid', 'top')
-              AND account.capabilities #>> '{authentication,status}' = 'verified'
-              AND account.capabilities #> '{acp,protocolVersion}' = '1'::jsonb
-              AND account.capabilities #>> '{acp,modelSelection}' = 'verified'
-              AND account.validation_sample -> 'sessionCreated' = 'true'::jsonb
-              AND account.validation_sample -> 'modelSelectionVerified' = 'true'::jsonb
-              AND EXISTS (
-                SELECT 1 FROM jsonb_array_elements(CASE
-                  WHEN jsonb_typeof(account.capabilities #> '{acp,availableModels}') = 'array'
-                  THEN account.capabilities #> '{acp,availableModels}' ELSE '[]'::jsonb END) AS available_model(entry)
-                WHERE jsonb_typeof(available_model.entry -> 'value') = 'string' AND (
-                  lower(available_model.entry ->> 'value') = lower(trim(decision.model))
-                  OR (account.provider = 'claude-code' AND lower(decision.model) IN ('opus', 'sonnet', 'haiku')
-                    AND EXISTS (
-                      SELECT 1 FROM unnest(ARRAY[available_model.entry->>'value', available_model.entry->>'name', available_model.entry->>'description']) AS model_field(value)
-                      WHERE lower(model_field.value) ~ ('(^|[^a-z0-9])' || lower(decision.model) || '([^a-z0-9]|$)')))))
+              AND public.review_account_model_eligible(account, decision.model)
               AND (
                 account.billing ->> 'choice' = 'subscription'
                 OR (account.billing ->> 'choice' = 'paid-api'
                     AND account.billing -> 'paidApiOptIn' = 'true'::jsonb
                     AND EXISTS (
                       SELECT 1 FROM unnest(ARRAY['implementer', 'reviewer']) AS assignment_role(name)
-                      CROSS JOIN LATERAL (
-                        SELECT version.assignments -> assignment_role.name AS assignment
-                        FROM public.agent_assignment_versions version
-                        WHERE version.status = 'active'
-                          AND (version.scope_type = 'global' OR version.project_key = consent.project_key)
-                          AND version.assignments ? assignment_role.name
-                        ORDER BY (version.scope_type = 'project') DESC
-                        LIMIT 1) configured
-                      WHERE configured.assignment ->> 'agent' = account.provider
-                        AND configured.assignment ->> 'accountAlias' = account.account_alias))))
+                      CROSS JOIN LATERAL public.effective_review_billing_account(consent.project_key, assignment_role.name) configured
+                      WHERE configured.agent = account.provider
+                        AND configured.account_alias = account.account_alias))))
           AND (
             SELECT COALESCE(bool_and(EXISTS (
                 SELECT 1 FROM jsonb_array_elements_text(source.providers) AS permitted(provider)
@@ -206,8 +250,7 @@ CREATE TRIGGER project_lifecycle_restore_review_separation
 
 CREATE TRIGGER agent_assignment_versions_restore_review_separation
     AFTER UPDATE OF status ON agent_assignment_versions
-    FOR EACH ROW WHEN (NEW.scope_type = 'project' AND NEW.status = 'active' AND OLD.status <> 'active'
-        AND NEW.project_policy IS NOT NULL)
+    FOR EACH ROW WHEN (NEW.status = 'active' AND OLD.status <> 'active')
     EXECUTE FUNCTION expire_review_consent_on_policy();
 
 REVOKE ALL ON FUNCTION expire_restored_review_consents(text, text) FROM PUBLIC;

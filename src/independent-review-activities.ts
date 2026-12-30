@@ -16,7 +16,7 @@ import { githubCiVerificationProvider } from './github-verification';
 import { defaultRequiredVerificationChecks } from './verification-simulation';
 import { correctionAcpEnv, type VerificationActivityConfig } from './verification-activities';
 import { runVerificationLoop, TransientVerificationError, type VerificationLoopRecord } from './verification';
-import { ReviewConsentChangedError, runReadOnlyReviewer, ReviewerCancelledError } from './codex-reviewer';
+import { ReviewConsentChangedError, ReviewerAccountInterruptedError, runReadOnlyReviewer, ReviewerCancelledError } from './codex-reviewer';
 import {
   runIndependentReviewLoop,
   type IndependentReviewContext,
@@ -680,6 +680,13 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                   changeEvidence,
                 },
                 cancellationSignal: activity?.cancellationSignal,
+              }).catch(async (error: unknown) => {
+                // An interrupted session cannot bypass the read-only and head integrity gates.
+                if (error instanceof ReviewerAccountInterruptedError) {
+                  await assertWorkspaceUnchanged();
+                  await assertReviewedHeadCurrent();
+                }
+                throw error;
               });
               await assertWorkspaceUnchanged();
               await assertReviewedHeadCurrent();
@@ -751,6 +758,10 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       } catch (error) {
         if (error instanceof ImplementerCancelledError || error instanceof ReviewerCancelledError || error instanceof TransientVerificationError) throw error;
         if (error instanceof ReviewConsentChangedError) return { status: 'reselect-reviewer' };
+        if (error instanceof ReviewerAccountInterruptedError
+          && await pinnedReviewer.recordVerifiedAccountInterruption?.()) {
+          return { status: 'reselect-reviewer' };
+        }
         const message = error instanceof Error ? error.message : String(error);
         const latest = await reviewStore.read(run).catch(() => null);
         if (latest) {

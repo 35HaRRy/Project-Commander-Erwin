@@ -94,14 +94,15 @@ test('Active WIP shortcut selects only latest active runs instead of all deliver
 });
 
 
-for (const globalAdmin of [true, false]) {
-  test(`retained emergency status permits only an authorized Emergency Stop during transient refresh failure (${globalAdmin ? 'global' : 'project'} admin)`, async (t) => {
+for (const [globalAdmin, projectRole] of [[true, 'admin'], [false, 'admin'], [false, 'owner'], [false, 'operator'], [false, 'viewer']]) {
+  const projectAdmin = projectRole === 'admin' || projectRole === 'owner';
+  test(`retained emergency status permits only an authorized Emergency Stop during transient refresh failure (${globalAdmin ? 'global admin' : `project ${projectRole}`})`, async (t) => {
     const app = Fastify();
     let failure = 0;
     let stopFailure = false;
     const actions = [];
     app.get('/api/auth/session', async () => ({ kind: 'user', sessionId: 'test', csrfToken: 'test-csrf', isFresh: true,
-      user: { userId: '1', email: actor, displayName: actor, globalRole: globalAdmin ? 'admin' : null, projectRoles: { ALPHA: 'admin' } } }));
+      user: { userId: '1', email: actor, displayName: actor, globalRole: globalAdmin ? 'admin' : null, projectRoles: { ALPHA: projectRole } } }));
     app.get('/api/dashboard/config', async () => ({ supervisor: 'unverified@example.test', decisionToken: null }));
     app.get('/api/emergency-controls/status', async (_request, reply) => failure ? reply.code(failure).send({ message: `Fixture status failed ${failure}` }) : ({
       globalHold: null, projectHolds: [],
@@ -127,10 +128,14 @@ for (const globalAdmin of [true, false]) {
     const alpha = 'section[aria-label="Project scoped controls"] tbody tr:first-child';
     const beta = 'section[aria-label="Project scoped controls"] tbody tr:nth-child(2)';
     assert.equal(await page.evaluate(`${buttons(global, 'Emergency Stop (Global)')}.disabled`), !globalAdmin);
-    assert.equal(await page.evaluate(`${buttons(alpha, 'Emergency Stop')}.disabled`), false);
+    assert.equal(await page.evaluate(`${buttons(alpha, 'Emergency Stop')}.disabled`), !projectAdmin);
     assert.equal(await page.evaluate(`${buttons(beta, 'Emergency Stop')}.disabled`), !globalAdmin);
     for (const [scope, label] of [[global, 'Pause Intake (Global)'], [global, 'Emergency Pause (Global)'], [global, 'Resume (Global)'], [alpha, 'Pause Intake'], [alpha, 'Emergency Pause'], [alpha, 'Resume'], ['section[aria-label="Queued intake during holds"]', 'Admit next batch (3)']]) {
       assert.equal(await page.evaluate(`${buttons(scope, label)}.disabled`), true, label);
+    }
+    if (!projectAdmin) {
+      assert.equal(actions.length, 0);
+      return;
     }
     const scope = globalAdmin ? 'global' : 'project'; const key = globalAdmin ? 'global' : 'ALPHA';
     await page.evaluate(`${buttons(globalAdmin ? global : alpha, globalAdmin ? 'Emergency Stop (Global)' : 'Emergency Stop')}.click()`);

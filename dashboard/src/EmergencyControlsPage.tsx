@@ -209,10 +209,11 @@ export function EmergencyControlsPage({
     if (!error) return true;
     if (action !== 'emergency-stop' || !transientRefreshFailure || !session?.csrfToken || !session.isFresh || actorEmail !== session.user.email) return false;
     // This is a conservative visibility gate, not the authorization boundary.
-    const globalAdmin = session.user.globalRole === 'admin' || session.user.globalRole === 'owner';
+    const isAdminRole = (role: string | null | undefined) => role === 'admin' || role === 'owner';
+    const globalAdmin = isAdminRole(session.user.globalRole);
     if (scope === 'global') return scopeKey === 'global' && globalAdmin;
     return status.effectiveProjects.some(project => project.projectKey === scopeKey)
-      && (globalAdmin || (Object.hasOwn(session.user.projectRoles, scopeKey) && session.user.projectRoles[scopeKey] === 'admin'));
+      && (globalAdmin || (Object.hasOwn(session.user.projectRoles, scopeKey) && isAdminRole(session.user.projectRoles[scopeKey])));
   };
 
   const openConfirmation = (action: ControlAction, scope: ControlScope, scopeKey: string) => {

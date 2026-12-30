@@ -114,11 +114,14 @@ export interface RunWorkflowVersionRecord {
   recordedAt: string;
 }
 
+export type JiraCorrectionStore = Pick<JiraReconciliationStore, 'recordCorrection' | 'reserveComment' | 'releaseComment'>;
+
 export interface JiraReconciliationStore {
   listManagedProjects(): Promise<ManagedJiraProject[]>;
   listBacklogCandidates(projectKey: string): Promise<JiraBacklogCandidate[]>;
   approveBacklogCandidates(projectKey: string, actionIds: string[], actor: string): Promise<JiraBacklogApproval[]>;
   withAllocationLock<T>(jiraKey: string, run: unknown, work: (evidence: JiraAllocationEvidence, reserveRecoveredReopen?: (candidate: RecoveredReopenEvidence) => Promise<boolean>) => Promise<T>): Promise<T>;
+  withCorrectionLock<T>(jiraKey: string, work: (pendingRun: number | null, store: JiraCorrectionStore) => Promise<T>): Promise<T>;
   startRun(input: { scheduleId?: string | null; workflowId?: string | null; trigger: string }): Promise<string>;
   finishRun(
     reconciliationId: string,
@@ -251,11 +254,84 @@ export function deliveryEvidence(row: DeliveryRow | undefined): DeliveryEvidence
   return { ...evidence, deployRequired: true, deployment };
 }
 
+function jiraCorrectionStore(connection: Pick<Pool, 'query'>): JiraCorrectionStore {
+  return {
+    async reserveComment(run) {
+      if (!run.workflowId.startsWith('jira-lead/')) {
+        await connection.query(
+          `INSERT INTO jira_runs (jira_key, run, execution_id)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (jira_key, run) DO NOTHING`,
+          [run.jiraKey, run.run, run.executionId],
+        );
+      }
+      const { rowCount } = await connection.query(
+        `UPDATE jira_runs SET comment_reserved = true
+         WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND NOT comment_reserved`,
+        [run.jiraKey, run.run, run.executionId],
+      );
+      return rowCount === 1;
+    },
+
+    async releaseComment(run) {
+      await connection.query(
+        `UPDATE jira_runs SET comment_reserved = false
+         WHERE jira_key = $1 AND run = $2 AND execution_id = $3`,
+        [run.jiraKey, run.run, run.executionId],
+      );
+    },
+
+    async recordCorrection({ jiraKey, run, fromStatus, toStatus }) {
+      await connection.query(
+        'INSERT INTO jira_status_corrections (jira_key, run, from_status, to_status) VALUES ($1, $2, $3, $4)',
+        [jiraKey, run, fromStatus, toStatus],
+      );
+    },
+
+  };
+}
+
 export function pgJiraReconciliationStore(
   pool: Pool,
   readLegacyPilot?: () => Promise<unknown>,
 ): JiraReconciliationStore {
   return {
+    ...jiraCorrectionStore(pool),
+    async withCorrectionLock(jiraKey, work) {
+      const client = await pool.connect();
+      const key = `jira-reopen:${jiraKey}`;
+      let locked = false;
+      try {
+        // Session lock shares the key with the transaction-scoped allocation lock.
+        // Each correction/reservation write autocommits before the external Jira call,
+        // so the webhook can see the marker and a lost response cannot roll it back.
+        await client.query('SELECT pg_advisory_lock(hashtext($1))', [key]);
+        locked = true;
+        const { rows: [pending] } = await client.query<{ allocated_run: number }>(
+          `SELECT allocated_run FROM jira_task_reopens WHERE jira_key = $1
+             AND allocated_run > GREATEST(
+               COALESCE((SELECT MAX(run) FROM jira_runs WHERE jira_key = $1), 0),
+               COALESCE((SELECT MAX(run) FROM lead_dispatches WHERE jira_key = $1), 0))
+             ORDER BY allocated_run DESC LIMIT 1`,
+          [jiraKey],
+        );
+        return await work(pending?.allocated_run ?? null, jiraCorrectionStore(client));
+      } finally {
+        // Never return a connection with an uncertain session lock to the pool.
+        let discard = !locked;
+        if (locked) {
+          try {
+            const { rows: [result] } = await client.query<{ unlocked: boolean }>(
+              'SELECT pg_advisory_unlock(hashtext($1)) AS unlocked', [key],
+            );
+            discard = result?.unlocked !== true;
+          } catch {
+            discard = true;
+          }
+        }
+        client.release(discard);
+      }
+    },
     async withAllocationLock(jiraKey, run, work) {
       const client = await pool.connect();
       try {
@@ -635,31 +711,6 @@ export function pgJiraReconciliationStore(
       );
     },
 
-    async reserveComment(run) {
-      if (!run.workflowId.startsWith('jira-lead/')) {
-        await pool.query(
-          `INSERT INTO jira_runs (jira_key, run, execution_id)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (jira_key, run) DO NOTHING`,
-          [run.jiraKey, run.run, run.executionId],
-        );
-      }
-      const { rowCount } = await pool.query(
-        `UPDATE jira_runs SET comment_reserved = true
-         WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND NOT comment_reserved`,
-        [run.jiraKey, run.run, run.executionId],
-      );
-      return rowCount === 1;
-    },
-
-    async releaseComment(run) {
-      await pool.query(
-        `UPDATE jira_runs SET comment_reserved = false
-         WHERE jira_key = $1 AND run = $2 AND execution_id = $3`,
-        [run.jiraKey, run.run, run.executionId],
-      );
-    },
-
     async previewRepair({ projectKey, jiraKey, run, fromStatus, toStatus, evidence }) {
       await pool.query(
         `UPDATE jira_status_repairs SET status = 'superseded', settled_at = clock_timestamp()
@@ -682,13 +733,6 @@ export function pgJiraReconciliationStore(
         `UPDATE jira_status_repairs SET status = $2, settled_at = clock_timestamp()
          WHERE repair_id = $1 AND status IN ('pending', 'approved')`,
         [repairId, status],
-      );
-    },
-
-    async recordCorrection({ jiraKey, run, fromStatus, toStatus }) {
-      await pool.query(
-        'INSERT INTO jira_status_corrections (jira_key, run, from_status, to_status) VALUES ($1, $2, $3, $4)',
-        [jiraKey, run, fromStatus, toStatus],
       );
     },
 

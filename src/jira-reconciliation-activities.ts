@@ -17,6 +17,7 @@ import {
 } from './jira-reconciliation';
 import type {
   JiraReconciliationStore,
+  JiraCorrectionStore,
   ManagedJiraProject,
   ReconciliationSummary,
   RunDbReconciliationState,
@@ -156,7 +157,7 @@ export function createJiraReconciliationActivities(deps: {
     | 'previewRepair'
     | 'settleRepair'
     | 'recordCorrection'
-  > & Partial<Pick<JiraReconciliationStore, 'withAllocationLock'>>;
+  > & Partial<Pick<JiraReconciliationStore, 'withAllocationLock' | 'withCorrectionLock'>>;
   temporal: Pick<Client, 'workflow'>;
   send?: typeof fetch;
   schedulerStore?: TaskSchedulerStore;
@@ -278,6 +279,7 @@ export function createJiraReconciliationActivities(deps: {
     targetStatus: CanonicalJiraStatus,
     targetStep: Step | null,
     config: JiraReconciliationConfig,
+    correctionStore: JiraCorrectionStore,
   ): Promise<void> {
     const namespace = config.namespace ?? 'default';
     const outputUrl = `${config.temporalUi}/namespaces/${encodeURIComponent(namespace)}/workflows/`
@@ -316,14 +318,14 @@ export function createJiraReconciliationActivities(deps: {
     }
 
     // Never create a duplicate comment when a concurrent intake or earlier reconciliation reserved it.
-    if (!await deps.store.reserveComment(run)) {
+    if (!await correctionStore.reserveComment(run)) {
       return;
     }
     try {
       await request(`${issuePath}/comment`, 'POST', comment);
     } catch (error) {
       if (error instanceof JiraConnectionUnavailable || (error instanceof JiraHttpError && error.status === 429)) {
-        await deps.store.releaseComment(run);
+        await correctionStore.releaseComment(run);
       }
       throw error;
     }
@@ -436,6 +438,7 @@ export function createJiraReconciliationActivities(deps: {
       targetStep: Step | null;
       fromStatus: string;
     },
+    correctionStore: JiraCorrectionStore,
   ): Promise<'corrected' | 'transition-unavailable' | 'status-changed'> {
     const request = jiraRequest(project, config);
     const issuePath = `/rest/api/3/issue/${encodeURIComponent(input.jiraKey)}`;
@@ -454,7 +457,7 @@ export function createJiraReconciliationActivities(deps: {
       const { transitions } = await request<{ transitions: { id: string; to: { name: string } }[] }>(`${issuePath}/transitions`);
       const target = transitions.find(({ to }) => to.name.trim().toLowerCase() === input.toStatus.toLowerCase());
       if (!target) return 'transition-unavailable';
-      await deps.store.recordCorrection({
+      await correctionStore.recordCorrection({
         jiraKey: input.jiraKey, run: input.run, fromStatus: currentStatus, toStatus: input.toStatus,
       });
       await request(`${issuePath}/transitions`, 'POST', { transition: { id: target.id } });
@@ -476,6 +479,7 @@ export function createJiraReconciliationActivities(deps: {
         input.toStatus,
         input.targetStep,
         config,
+        correctionStore,
       );
     }
     return 'corrected';
@@ -670,11 +674,11 @@ export function createJiraReconciliationActivities(deps: {
                 detail: { repairId: repair.repairId, fromStatus: planned.fromStatus, toStatus: planned.toStatus },
               });
             } else if (planned.action === 'status-corrected') {
-              const result = deps.store.withAllocationLock
-                ? await deps.store.withAllocationLock(planned.jiraKey, planned.run, async evidence =>
-                  evidence.pendingReopen && evidence.pendingReopen.allocatedRun !== planned.run
-                    ? 'status-changed' as const : correctJiraStatus(project, config, planned))
-                : await correctJiraStatus(project, config, planned);
+              const result = deps.store.withCorrectionLock
+                ? await deps.store.withCorrectionLock(planned.jiraKey, async (pendingRun, correctionStore) =>
+                  pendingRun !== null && pendingRun !== planned.run
+                    ? 'status-changed' as const : correctJiraStatus(project, config, planned, correctionStore))
+                : await correctJiraStatus(project, config, planned, deps.store);
               if (result === 'corrected') {
                 summary.statusCorrected += 1;
                 if (planned.repairId) await deps.store.settleRepair(planned.repairId, 'applied');

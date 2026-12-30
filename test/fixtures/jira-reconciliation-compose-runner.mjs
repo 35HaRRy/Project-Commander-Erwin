@@ -381,6 +381,36 @@ async function runReconciliationTest() {
     assert.deepEqual(ledger.rows, [{ previous_run: 1, allocated_run: 2 }]);
     const audit = await pool.query("SELECT count(*)::int AS n FROM run_recovery_events WHERE jira_key = $1 AND event_type = 'jira-reopen-allocated'", [recoveryKey]);
     assert.equal(audit.rows[0].n, 1);
+    // The worker can have all pool slots occupied by correction callbacks. The
+    // marker and comment reservation must use the already checked-out connection,
+    // but remain visible to an independent webhook/observer before Jira POST.
+    const smallPool = new Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 1000 });
+    const smallStore = pgJiraReconciliationStore(smallPool);
+    const correctionKey = `${projectKey}-998`;
+    const correctionRun = { jiraKey: correctionKey, run: 1,
+      workflowId: `jira-lead/${correctionKey}/1`, executionId: randomUUID() };
+    try {
+      await pool.query('INSERT INTO jira_runs (jira_key, run, execution_id) VALUES ($1, 1, $2)',
+        [correctionKey, correctionRun.executionId]);
+      const first = smallStore.withCorrectionLock(correctionKey, async (pending, scoped) => {
+        assert.equal(pending, null);
+        await scoped.recordCorrection({ ...correctionRun, fromStatus: 'Ready', toStatus: 'In Progress' });
+        assert.equal(await scoped.reserveComment(correctionRun), true);
+        const visible = await pool.query('SELECT comment_reserved FROM jira_runs WHERE jira_key = $1 AND run = 1', [correctionKey]);
+        assert.equal(visible.rows[0].comment_reserved, true);
+        const marker = await pool.query('SELECT from_status FROM jira_status_corrections WHERE jira_key = $1', [correctionKey]);
+        assert.equal(marker.rows[0].from_status, 'Ready');
+        throw new Error('simulated ambiguous Jira POST failure');
+      });
+      const second = smallStore.withCorrectionLock(correctionKey, async (_, scoped) => {
+        assert.equal(await scoped.reserveComment(correctionRun), false);
+        await scoped.releaseComment(correctionRun);
+        assert.equal(await scoped.reserveComment(correctionRun), true);
+      });
+      const attempts = await Promise.allSettled([first, second]);
+      assert.match(attempts[0].reason.message, /ambiguous Jira POST/);
+      assert.equal(attempts[1].status, 'fulfilled');
+    } finally { await smallPool.end(); }
     const disengagedIssue = mockJira.state.issuesByProject.get(projectKey).find((i) => i.key === disengagedKey);
     assert.equal(disengagedIssue.fields.status.name, 'Ready');
     assert.equal((mockJira.state.commentsByIssue.get(disengagedKey) ?? []).length, 0);

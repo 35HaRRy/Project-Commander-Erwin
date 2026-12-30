@@ -51,7 +51,11 @@ rereads the current issue against the registered Project, then verifies the resu
 Run field and Ready eligibility before queueing. The PostgreSQL advisory lock uses
 the existing Jira reopen allocation lock. A reserved reopen number is not applied
 until the Task returns to Ready; reconciliation avoids changing the prior Run status
-while a pending allocation exists. The scheduler continues to own dispatch and its
+while a pending allocation exists. Status corrections hold the same advisory
+key with a session-scoped lock: correction markers and comment reservations
+commit through that checked-out connection before Jira writes, preserving
+webhook suppression and ambiguous-response deduplication without requiring a
+second pool connection. The scheduler continues to own dispatch and its
 dependency, WIP, emergency-control, budget and capacity gates.
 
 Managed Projects may set an optional `jira.triggerLabel` at onboarding. No label is

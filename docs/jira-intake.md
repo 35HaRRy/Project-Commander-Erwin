@@ -42,3 +42,52 @@ The repository check uses synthetic signed deliveries and a mocked Jira REST API
 npm run build
 node --test test/jira-intake.test.mjs
 ```
+
+## Managed Project Run allocation and safety gates (issue #142)
+
+A signed Ready webhook requests a targeted Jira reconciliation, which shares the same
+allocation path as the periodic reconciliation. Before writing the Run field the worker
+rereads the current issue against the registered Project, then verifies the resulting
+Run field and Ready eligibility before queueing. The PostgreSQL advisory lock uses
+the existing Jira reopen allocation lock. A reserved reopen number is not applied
+until the Task returns to Ready; reconciliation avoids changing the prior Run status
+while a pending allocation exists. Status corrections hold the same advisory
+key with a session-scoped lock: correction markers and comment reservations
+commit through that checked-out connection before Jira writes, preserving
+webhook suppression and ambiguous-response deduplication without requiring a
+second pool connection. The scheduler continues to own dispatch and its
+dependency, WIP, emergency-control, budget and capacity gates.
+
+Managed Projects may set an optional `jira.triggerLabel` at onboarding. No label is
+required by default; a configured label is checked again by Lead at admission. Tasks
+labelled `disengaged` or with invalid Run values remain excluded. Initial allocation
+is limited to blank Runs without local Run history and with evidence that the Task was
+created or genuinely transitioned to Ready after Project registration. Legacy pilots
+keep the existing manual numbered-Run workflow.
+
+**Existing Ready backlog requires explicit approval.** The authenticated Project admin
+can list up to 500 observed candidates with
+`GET /reconciliation/jira/backlog/:projectKey` and explicitly approve a selected set
+of action IDs with `POST /reconciliation/jira/backlog/:projectKey/approve`
+(body: `{"actionIds":["123","124"]}`). The action requires a fresh human admin
+session and CSRF token. Approval persists the verified actor, exact observed Task/Run,
+and Project connection timestamp. Repeated approval is idempotent; stale and
+cross-Project selections are rejected. If the Run changes, the latest observation
+is listed again for a fresh administrator approval. The prior receipt remains
+immutable for audit, but only the newest approved observation grants admission. The next reconciliation verifies current
+Ready eligibility and the Run before queuing. No generic Project resume, onboarding
+completion or service token implies backlog approval.
+
+**Missed reopen webhook recovery.** For a managed Project, reconciliation may
+recover a missing reservation from the tenant's authenticated
+[issue changelog endpoint](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-issueidorkey-changelog-get).
+It requires an admitted, terminal Temporal Run with a known close time, a
+complete and continuous post-close status history ending at the current
+Ready or Waiting status, and the Jira changelog ID and actor. It bounds
+pagination to 20 pages of 50 entries, rejects duplicate IDs, changing totals,
+ambiguous histories and changes during the read, and checks the ledger for
+reconciler-generated transitions. A recovered reservation uses the same key
+lock and unique previous Run as the webhook. It commits before the normal
+allocation path writes the Run field or dispatches. Missing permissions,
+expired Temporal history, ambiguous events or incomplete history do not
+authorize a new Run. Legacy pilots retain the manually numbered workflow.

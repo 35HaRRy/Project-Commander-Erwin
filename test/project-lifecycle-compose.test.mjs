@@ -13,6 +13,7 @@ test('postgres lifecycle store enforces project isolation and intake state trans
   const suffix = randomInt(100000, 1000000);
   const script = `
     import { createRequire } from 'node:module';
+    import { execFileSync } from 'node:child_process';
     import { randomUUID } from 'node:crypto';
     const require = createRequire(import.meta.url);
     const { Pool } = require('pg');
@@ -34,6 +35,18 @@ test('postgres lifecycle store enforces project isolation and intake state trans
       const store = pgProjectLifecycleStore(pool);
       const first = await store.beginOnboarding(settings);
       if (!first.created) throw new Error('first insert was not created');
+      const readBudgetReports = (...args) => execFileSync(process.execPath,
+        ['dist/project-lifecycle-command.js', 'budgets', ...args], {
+          encoding: 'utf8',
+          env: { ...process.env, PROJECT_LIFECYCLE_DATABASE_URL: 'postgresql://control_writer:local-control-writer@postgres:5432/erwin' },
+        }).trim().split('\\n').map(line => JSON.parse(line));
+      const singleReport = readBudgetReports(key);
+      if (singleReport.length !== 1 || singleReport[0].projectKey !== key || singleReport[0].status !== 'synchronized') {
+        throw new Error('budget CLI did not report the selected Project');
+      }
+      if (!readBudgetReports().some(report => report.projectKey === key && report.status === 'synchronized')) {
+        throw new Error('budget CLI did not enumerate managed Projects');
+      }
       const repeat = await store.beginOnboarding(settings);
       if (repeat.created) throw new Error('repeat insert was not idempotent');
       const conflicting = {

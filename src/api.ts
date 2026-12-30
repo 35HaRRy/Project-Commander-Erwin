@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Client, Connection, WorkflowNotFoundError } from '@temporalio/client';
+import { Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError } from '@temporalio/client';
 import Fastify from 'fastify';
 import { createApiPool } from './api-pool';
 import { createHealthChecks, registerHealthRoutes } from './health';
@@ -10,6 +10,7 @@ import { registerAuthGuard } from './auth-middleware';
 import { oauthConfigFromEnv } from './auth-oauth';
 import { bootstrapPreauthorizedUsers, pgAuthStore } from './auth-store';
 import { jiraDeliverySignal, workflowIdFor } from './contracts';
+import { maintenanceTaskQueue } from './maintenance';
 import { decisionStore } from './decision-store';
 import { assertProductionRuntimeConfig, resolveDatabaseConnectionString } from './deployment-security';
 import { decisionUpdateName, type DecisionReply, type DecisionResult } from './human-decision';
@@ -200,6 +201,18 @@ async function main() {
       },
       async handleEdit(edit) {
         await recoveryController.handleJiraEdit(edit);
+      },
+      async routeAllocation(jiraKey) {
+        try {
+          await temporal.workflow.start('jiraReconciliationWorkflow', {
+            taskQueue: maintenanceTaskQueue,
+            workflowId: `jira-intake/${jiraKey}`,
+            args: [{ trigger: 'jira-webhook', jiraKey }],
+          });
+        } catch (error) {
+          if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+          // A running reconciliation or the next periodic pass handles subsequent Ready events.
+        }
       },
       async routeRun(input, metadata) {
         if (await findJiraExecution(pool, input)) return;

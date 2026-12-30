@@ -320,3 +320,42 @@ test('the Jira webhook distinguishes an actual Ready transition from a current-s
     ['PILOT-4', 'ready', new Date(1766000120000).toISOString(), 'ready'],
   ]);
 });
+
+test('signed Ready webhooks route allocation and never directly start a stale reopened or blank Run', async (t) => {
+  const { registerJiraWebhook } = await import('../dist/jira-webhook.js');
+  const app = Fastify();
+  t.after(() => app.close());
+  const allocations = [];
+  const routed = [];
+  const edits = [];
+  await app.register(registerJiraWebhook, {
+    secret, runField: 'customfield_10001',
+    routeRun: async (run) => { routed.push(run); },
+    routeAllocation: async (key) => { allocations.push(key); },
+    handleEdit: async (edit) => { edits.push(edit); },
+  });
+  const send = (key, run, status, labels = [], previous = null) => {
+    const payload = JSON.stringify({
+      webhookEvent: 'jira:issue_updated', timestamp: Date.now(),
+      issue: { key, fields: { status: { name: status }, labels, customfield_10001: run } },
+      ...(previous ? { changelog: { id: 'reopen', items: [{ field: 'status', fromString: previous, toString: status }] } } : {}),
+    });
+    return app.inject({ method: 'POST', url: '/webhooks/jira', payload,
+      headers: { 'content-type': 'application/json', 'x-hub-signature': signature(payload) } });
+  };
+  assert.equal((await send('PILOT-11', null, 'Ready')).statusCode, 202);
+  assert.equal((await send('PILOT-12', 1, 'Waiting', [], 'Done')).statusCode, 202);
+  assert.equal((await send('PILOT-12', 1, 'Ready', [], 'Waiting')).statusCode, 202);
+  assert.equal((await send('PILOT-13', null, 'Ready', ['disengaged'])).statusCode, 204);
+  assert.deepEqual(allocations, ['PILOT-11', 'PILOT-12']);
+  assert.equal(routed.length, 0);
+  assert.equal(edits.length, 1);
+});
+
+test('Lead revalidates the configured trigger label before claiming a scheduled Jira Run', async () => {
+  const { activities, state } = await jiraFixture();
+  state.record.project.jira.triggerLabel = 'agent';
+  assert.equal(await activities.admitJiraRun(identity), null);
+  state.issue.fields.labels.push('agent');
+  assert.ok(await activities.admitJiraRun(identity));
+});

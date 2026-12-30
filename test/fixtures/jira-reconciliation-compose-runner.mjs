@@ -190,6 +190,7 @@ async function runReconciliationTest() {
   const readyKey = `${projectKey}-1`;
   const driftedKey = `${projectKey}-2`;
   const disengagedKey = `${projectKey}-3`;
+  const backlogKey = `${projectKey}-4`;
   const testQueue = `pc-erwin-reconcile-${randomUUID().slice(0, 8)}`;
 
   let mockJira;
@@ -207,10 +208,12 @@ async function runReconciliationTest() {
             key: readyKey,
             fields: {
               summary: 'Missed Ready Task',
+              project: { key: projectKey },
+              created: new Date().toISOString(),
               description: 'Needs intake via reconciliation',
               status: { name: 'Ready' },
               labels: [],
-              [RUN_FIELD]: 1,
+              [RUN_FIELD]: null,
               [STEP_FIELD]: null,
             },
           },
@@ -222,6 +225,18 @@ async function runReconciliationTest() {
               status: { name: 'Ready' },
               labels: [],
               [RUN_FIELD]: 1,
+              [STEP_FIELD]: null,
+            },
+          },
+          {
+            key: backlogKey,
+            fields: {
+              summary: 'Existing Ready backlog',
+              project: { key: projectKey },
+              created: '2020-01-01T00:00:00Z',
+              status: { name: 'Ready' },
+              labels: [],
+              [RUN_FIELD]: null,
               [STEP_FIELD]: null,
             },
           },
@@ -262,8 +277,8 @@ async function runReconciliationTest() {
     await pool.query(
       `INSERT INTO project_lifecycle (
          project_key, repository, lifecycle_status, intake_enabled, settings,
-         workspace_root, credential_namespace, readiness
-       ) VALUES ($1, $2, 'ready', true, $3::jsonb, $4, $5, '{"canAcceptWork":true}'::jsonb)
+         workspace_root, credential_namespace, readiness, created_at
+       ) VALUES ($1, $2, 'ready', true, $3::jsonb, $4, $5, '{"canAcceptWork":true}'::jsonb, clock_timestamp() - interval '1 day')
        ON CONFLICT (project_key) DO UPDATE SET
          lifecycle_status = 'ready',
          intake_enabled = true,
@@ -333,11 +348,69 @@ async function runReconciliationTest() {
 
     assert.equal(first.status, 'succeeded');
     assert.equal(second.status, 'succeeded');
+    const allocatedIssue = mockJira.state.issuesByProject.get(projectKey).find(i => i.key === readyKey);
+    assert.equal(allocatedIssue.fields[RUN_FIELD], 1);
 
     const driftedIssue = mockJira.state.issuesByProject.get(projectKey).find((i) => i.key === driftedKey);
     assert.ok(['In Progress', 'Awaiting Human'].includes(driftedIssue.fields.status.name));
     assert.equal((mockJira.state.commentsByIssue.get(driftedKey) ?? []).length, 1);
 
+    const originalBacklog = mockJira.state.issuesByProject.get(projectKey).find(i => i.key === backlogKey);
+    assert.equal(originalBacklog.fields[RUN_FIELD], null, 'Unapproved existing backlog must stay unnumbered');
+    const backlog = await store.listBacklogCandidates(projectKey);
+    const candidate = backlog.find(entry => entry.jiraKey === backlogKey);
+    assert.ok(candidate, 'Observed backlog can be shown to the Project administrator');
+    const approved = await store.approveBacklogCandidates(projectKey, [candidate.actionId], 'admin@example.test');
+    assert.equal(approved.length, 1);
+    const repeated = await store.approveBacklogCandidates(projectKey, [candidate.actionId], 'other@example.test');
+    assert.equal(repeated[0].approvedBy, 'admin@example.test');
+    assert.deepEqual(await store.approveBacklogCandidates('OTHER', [candidate.actionId], 'admin@example.test'), []);
+    assert.equal(await store.withAllocationLock(backlogKey, null, evidence => Promise.resolve(evidence.backlogApproved)), true);
+    assert.equal(await store.withAllocationLock(backlogKey, 2, evidence => Promise.resolve(evidence.backlogApproved)), false);
+    // Two workers (or a delayed signed webhook) use the same advisory-lock and
+    // unique previous-Run ledger; a reconstructed event is committed only once.
+    const recoveryKey = `${projectKey}-999`;
+    await pool.query('INSERT INTO lead_dispatches (jira_key, run, workflow_id) VALUES ($1, 1, $2)',
+      [recoveryKey, `jira-lead/${recoveryKey}/1`]);
+    const candidateEvent = { eventId: randomUUID(), actor: 'mock-operator',
+      fromStatus: 'Failed', toStatus: 'Ready', occurredAt: new Date().toISOString() };
+    const recordRecovered = () => store.withAllocationLock(recoveryKey, 1, (_evidence, reserve) => reserve(candidateEvent));
+    const reservations = await Promise.all([recordRecovered(), recordRecovered()]);
+    assert.deepEqual(reservations.sort(), [false, true]);
+    const ledger = await pool.query('SELECT previous_run, allocated_run FROM jira_task_reopens WHERE jira_key = $1', [recoveryKey]);
+    assert.deepEqual(ledger.rows, [{ previous_run: 1, allocated_run: 2 }]);
+    const audit = await pool.query("SELECT count(*)::int AS n FROM run_recovery_events WHERE jira_key = $1 AND event_type = 'jira-reopen-allocated'", [recoveryKey]);
+    assert.equal(audit.rows[0].n, 1);
+    // The worker can have all pool slots occupied by correction callbacks. The
+    // marker and comment reservation must use the already checked-out connection,
+    // but remain visible to an independent webhook/observer before Jira POST.
+    const smallPool = new Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 1000 });
+    const smallStore = pgJiraReconciliationStore(smallPool);
+    const correctionKey = `${projectKey}-998`;
+    const correctionRun = { jiraKey: correctionKey, run: 1,
+      workflowId: `jira-lead/${correctionKey}/1`, executionId: randomUUID() };
+    try {
+      await pool.query('INSERT INTO jira_runs (jira_key, run, execution_id) VALUES ($1, 1, $2)',
+        [correctionKey, correctionRun.executionId]);
+      const first = smallStore.withCorrectionLock(correctionKey, async (pending, scoped) => {
+        assert.equal(pending, null);
+        await scoped.recordCorrection({ ...correctionRun, fromStatus: 'Ready', toStatus: 'In Progress' });
+        assert.equal(await scoped.reserveComment(correctionRun), true);
+        const visible = await pool.query('SELECT comment_reserved FROM jira_runs WHERE jira_key = $1 AND run = 1', [correctionKey]);
+        assert.equal(visible.rows[0].comment_reserved, true);
+        const marker = await pool.query('SELECT from_status FROM jira_status_corrections WHERE jira_key = $1', [correctionKey]);
+        assert.equal(marker.rows[0].from_status, 'Ready');
+        throw new Error('simulated ambiguous Jira POST failure');
+      });
+      const second = smallStore.withCorrectionLock(correctionKey, async (_, scoped) => {
+        assert.equal(await scoped.reserveComment(correctionRun), false);
+        await scoped.releaseComment(correctionRun);
+        assert.equal(await scoped.reserveComment(correctionRun), true);
+      });
+      const attempts = await Promise.allSettled([first, second]);
+      assert.match(attempts[0].reason.message, /ambiguous Jira POST/);
+      assert.equal(attempts[1].status, 'fulfilled');
+    } finally { await smallPool.end(); }
     const disengagedIssue = mockJira.state.issuesByProject.get(projectKey).find((i) => i.key === disengagedKey);
     assert.equal(disengagedIssue.fields.status.name, 'Ready');
     assert.equal((mockJira.state.commentsByIssue.get(disengagedKey) ?? []).length, 0);

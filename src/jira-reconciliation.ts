@@ -235,6 +235,12 @@ export function planIssueReconciliation(input: IssueReconciliationInput): Planne
     }
 
     const authoritative = deriveAuthoritativeJiraStatus(temporalState);
+    // Ready on an ended Run may be a reopen whose webhook was missed.
+    // Without a durable reservation, do not overwrite the operator's intent.
+    if (input.projectReady && !isRunning && normalizeStatusName(issue.statusName) === 'ready'
+        && authoritative !== null && authoritative !== 'In Progress') {
+      return { action: 'skipped-ineligible', reason: 'Ready after a terminal Run requires verified reopen allocation' };
+    }
     const statusDrifted = authoritative !== null
       && normalizeStatusName(issue.statusName) !== normalizeStatusName(authoritative);
     const stepDrifted = temporalState.currentStep !== null
@@ -289,6 +295,9 @@ export function planIssueReconciliation(input: IssueReconciliationInput): Planne
   }
 
   if (input.cancelledInDb) {
+    if (input.projectReady && normalizeStatusName(issue.statusName) === 'ready') {
+      return { action: 'skipped-ineligible', reason: 'Ready after a terminal Run requires verified reopen allocation' };
+    }
     if (!isJiraCancelledStatus(issue.statusName)) {
       return {
         action: 'status-corrected',

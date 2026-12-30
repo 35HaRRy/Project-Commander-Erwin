@@ -1,3 +1,4 @@
+import { queryValue, useQueryText, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
 import { useEffect, useState } from 'react';
 import { TASK_STATUSES, type TaskStatus } from '../../src/dashboard-baseline';
 import {
@@ -201,14 +202,16 @@ export function ProjectHealthPage({
   const [reloadIndex, setReloadIndex] = useState(0);
   const [clockMs, setClockMs] = useState(() => Date.now());
 
-  const [activeView, setActiveView] = useState<HealthViewTab>('overview');
-  const [attentionSubTab, setAttentionSubTab] = useState<HealthAttentionSubTab>('all');
-  const [projectsSubTab, setProjectsSubTab] = useState<HealthProjectsSubTab>('cards');
-  const [runsSubTab, setRunsSubTab] = useState<HealthRunsSubTab>('all');
-  const [runsStatusFilter, setRunsStatusFilter] = useState<TaskStatus | 'ALL'>('ALL');
-  const [runsLatestOnly, setRunsLatestOnly] = useState(false);
-  const [runsSearchQuery, setRunsSearchQuery] = useState('');
-  const [runsSortKey, setRunsSortKey] = useState<HealthRunsSortKey>('updated');
+  const updateUrl = useQueryUpdater('/dashboard/health', navigate);
+  const [activeView, setActiveView] = queryValue<HealthViewTab>(query, 'view', 'overview', updateUrl, ['overview', 'attention', 'projects', 'runs']);
+  const [attentionSubTab, setAttentionSubTab] = queryValue<HealthAttentionSubTab>(query, 'attention', 'all', updateUrl, ['all', 'decisions', 'stalls']);
+  const [projectsSubTab, setProjectsSubTab] = queryValue<HealthProjectsSubTab>(query, 'projects', 'cards', updateUrl, ['cards', 'compare']);
+  const [runsSubTab, setRunsSubTab] = queryValue<HealthRunsSubTab>(query, 'runs', 'all', updateUrl, ['all', 'wip', 'attention', 'completed']);
+  const [runsStatusFilter, setRunsStatusFilter] = queryValue<TaskStatus | 'ALL'>(query, 'status', 'ALL', updateUrl, ['ALL', ...TASK_STATUSES]);
+  const runsLatestOnly = query.get('latest') === '1';
+  const setRunsLatestOnly = (value: boolean) => updateUrl('latest', value ? '1' : null);
+  const [runsSearchQuery, setRunsSearchQuery] = useQueryText(query, 'runsSearch', updateUrl);
+  const [runsSortKey, setRunsSortKey] = queryValue<HealthRunsSortKey>(query, 'sort', 'updated', updateUrl, ['updated', 'jiraKey', 'escalations', 'status']);
   const [hoveredStatus, setHoveredStatus] = useState<TaskStatus | null>(null);
 
   useEffect(() => {
@@ -269,6 +272,7 @@ export function ProjectHealthPage({
   );
   const showProjectsComparison = Boolean(data && activeView === 'projects' && data.projectSummaries.length > 0);
   const showEmptyState = isEmpty && !showProjectsComparison;
+  const showTabs = !showEmptyState && (state.status === 'ready' || (state.status === 'loading' && !fixture));
   const overdueDecisions = data ? data.waitingDecisions.filter((item) => item.overdue) : [];
   const verdict = data ? computeHealthVerdict(data) : null;
   const attentionTotal = data ? data.waitingDecisions.length + data.stalledRuns.length : 0;
@@ -606,6 +610,7 @@ export function ProjectHealthPage({
           <button
             type="button"
             className="secondary-button action-button-sm"
+            aria-label="Refresh project health"
             onClick={() => setReloadIndex((value) => value + 1)}
           >
             <Icon name="retry" />Refresh
@@ -613,17 +618,16 @@ export function ProjectHealthPage({
         </div>
       </header>
 
-      {state.status === 'ready' && data && !showEmptyState && (
+      {showTabs && (
         <div className="health-view-bar">
-          <div className="health-tablist" role="tablist" aria-label="Project health views">
+          <div className="health-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Project health views">
             {viewTabs.map((tab) => {
               const selected = activeView === tab.id;
               return (
                 <button
                   key={tab.id}
                   type="button"
-                  role="tab"
-                  aria-selected={selected}
+                  {...tabProps('health-view', tab.id, selected)}
                   className={`health-tab${selected ? ' is-active' : ''}`}
                   onClick={() => setActiveView(tab.id)}
                 >
@@ -647,7 +651,7 @@ export function ProjectHealthPage({
                 Open Attention queue<Icon name="chevron" />
               </button>
             )}
-            {activeView !== 'projects' && data.projectSummaries.length > 1 && (
+            {activeView !== 'projects' && data && data.projectSummaries.length > 1 && (
               <button
                 type="button"
                 className="secondary-button action-button-sm"
@@ -660,6 +664,7 @@ export function ProjectHealthPage({
         </div>
       )}
 
+      <TabPanel group="health-view" tab={activeView} enabled={showTabs}>
       {state.status === 'loading' && (
         <StateView kind="loading" title={healthFixtureModeCopy.loading.title} body={healthFixtureModeCopy.loading.body} />
       )}
@@ -689,6 +694,7 @@ export function ProjectHealthPage({
           <button
             type="button"
             className="secondary-button action-button-sm"
+            aria-label="Refresh project health"
             onClick={() => setReloadIndex((value) => value + 1)}
           >
             <Icon name="retry" />Refresh
@@ -711,7 +717,7 @@ export function ProjectHealthPage({
 
       {state.status === 'ready' && data && !isEmpty && activeView === 'overview' && (
         <>
-          <section className="health-kpi-strip" aria-label="Project health summary">
+          <section className="health-kpi-strip" role="group" aria-label="Project health summary">
             {kpiItems.map((item) => (
               <button
                 key={item.label}
@@ -750,7 +756,7 @@ export function ProjectHealthPage({
 
             <div
               className="health-status-bar"
-              role="img"
+              role="group"
               aria-label={TASK_STATUSES.map((s) => `${s}: ${data.taskCounts.byStatus[s]}`).join(', ')}
             >
               {TASK_STATUSES.map((status) => {
@@ -776,7 +782,7 @@ export function ProjectHealthPage({
               })}
             </div>
 
-            <div className="health-status-index">
+            <div className="health-status-index" role="group" aria-label="Task status filters">
               {TASK_STATUSES.map((status) => {
                 const count = data.taskCounts.byStatus[status];
                 return (
@@ -919,7 +925,7 @@ export function ProjectHealthPage({
               <h2>Attention queue</h2>
               <p>Human approvals awaiting decision (overdue &ge; 24h) and stalled heartbeat incidents.</p>
             </div>
-            <div className="health-tablist" role="tablist" aria-label="Attention queue categories">
+            <div className="health-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Attention queue categories">
               {(
                 [
                   { id: 'all', label: 'All items', count: attentionTotal, urgent: overdueDecisions.length > 0 || data.stalledRuns.length > 0 },
@@ -930,8 +936,7 @@ export function ProjectHealthPage({
                 <button
                   key={tab.id}
                   type="button"
-                  role="tab"
-                  aria-selected={attentionSubTab === tab.id}
+                  {...tabProps('health-attention', tab.id, attentionSubTab === tab.id)}
                   className={`health-tab${attentionSubTab === tab.id ? ' is-active' : ''}`}
                   onClick={() => setAttentionSubTab(tab.id)}
                 >
@@ -942,6 +947,7 @@ export function ProjectHealthPage({
             </div>
           </div>
 
+          <TabPanel group="health-attention" tab={attentionSubTab}>
           {(attentionSubTab === 'all' || attentionSubTab === 'decisions') && (
             <EvidenceCard
               icon="clock"
@@ -994,6 +1000,7 @@ export function ProjectHealthPage({
               )}
             </EvidenceCard>
           )}
+          </TabPanel>
         </section>
       )}
 
@@ -1014,11 +1021,10 @@ export function ProjectHealthPage({
                   Show all
                 </button>
               )}
-              <div className="health-tablist" role="tablist" aria-label="Projects view mode">
+              <div className="health-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Projects view mode">
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={projectsSubTab === 'cards'}
+                  {...tabProps('health-projects', 'cards', projectsSubTab === 'cards')}
                   className={`health-tab${projectsSubTab === 'cards' ? ' is-active' : ''}`}
                   onClick={() => setProjectsSubTab('cards')}
                 >
@@ -1026,8 +1032,7 @@ export function ProjectHealthPage({
                 </button>
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={projectsSubTab === 'compare'}
+                  {...tabProps('health-projects', 'compare', projectsSubTab === 'compare')}
                   className={`health-tab${projectsSubTab === 'compare' ? ' is-active' : ''}`}
                   onClick={() => setProjectsSubTab('compare')}
                 >
@@ -1037,6 +1042,7 @@ export function ProjectHealthPage({
             </div>
           </div>
 
+          <TabPanel group="health-projects" tab={projectsSubTab}>
           {projectsSubTab === 'cards' ? (
             <div className="health-projects-grid">
               {data.projectSummaries.map((row) => {
@@ -1123,6 +1129,7 @@ export function ProjectHealthPage({
               />
             </EvidenceCard>
           )}
+          </TabPanel>
         </section>
       )}
 
@@ -1133,7 +1140,7 @@ export function ProjectHealthPage({
               <h2>Delivery outcomes &amp; Runs</h2>
               <p>Task execution statuses, CI pass posture, pull requests, and escalation counts.</p>
             </div>
-            <div className="health-tablist" role="tablist" aria-label="Run view filter">
+            <div className="health-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Run view filter">
               {(
                 [
                   { id: 'all', label: 'All', count: runsSubTabCounts.all },
@@ -1145,8 +1152,7 @@ export function ProjectHealthPage({
                 <button
                   key={tab.id}
                   type="button"
-                  role="tab"
-                  aria-selected={runsSubTab === tab.id}
+                  {...tabProps('health-runs', tab.id, runsSubTab === tab.id)}
                   className={`health-tab${runsSubTab === tab.id ? ' is-active' : ''}`}
                   onClick={() => {
                     setRunsSubTab(tab.id);
@@ -1161,6 +1167,7 @@ export function ProjectHealthPage({
             </div>
           </div>
 
+          <TabPanel group="health-runs" tab={runsSubTab}>
           <div className="health-runs-toolbar">
             <input
               type="search"
@@ -1229,8 +1236,10 @@ export function ProjectHealthPage({
               emptyBody="Adjust your search, status filter, or project scope to see delivery records."
             />
           </EvidenceCard>
+          </TabPanel>
         </section>
       )}
+      </TabPanel>
     </main>
   );
 }

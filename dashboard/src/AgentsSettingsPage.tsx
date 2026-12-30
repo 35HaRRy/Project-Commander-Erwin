@@ -1,3 +1,4 @@
+import { type Navigate, queryValue, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   agentsEffectiveTimingCopy,
@@ -606,19 +607,22 @@ function DisconnectAccountDialog({
   );
 }
 
-export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSearchParams; defaultProjectKey?: string }) {
+export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { query: URLSearchParams; navigate: Navigate; defaultProjectKey?: string }) {
   const fixture = readFixtureSelector(query);
   const queryView = query.get('view');
   const resolvedInitialProject = query.get('project')?.trim()
     ? initialProjectKey(query)
     : (defaultProjectKey || initialProjectKey(query));
-  const [activeTab, setActiveTab] = useState<DashboardAgentsViewTab>(() => parseAgentsViewTab(queryView));
+  const updateUrl = useQueryUpdater('/dashboard/settings/agents', navigate);
+  const activeTab = parseAgentsViewTab(queryView);
+  const setActiveTab = (value: DashboardAgentsViewTab) => updateUrl('view', value === 'subscriptions' ? null : value);
   const [connectDrawerOpen, setConnectDrawerOpen] = useState(false);
 
   const [reloadIndex, setReloadIndex] = useState(0);
-  const [scopeType, setScopeType] = useState<'global' | 'project'>('project');
+  const [scopeType, setScopeType] = queryValue<'global' | 'project'>(query, 'scope', 'project', updateUrl, ['global', 'project']);
   const [projectKey, setProjectKey] = useState(() => resolvedInitialProject);
-  const [activeProjectKey, setActiveProjectKey] = useState(() => resolvedInitialProject);
+  const activeProjectKey = resolvedInitialProject;
+  const setActiveProjectKey = (key: string) => updateUrl('project', key);
   const [projectKeyError, setProjectKeyError] = useState<string | null>(null);
   const [state, setState] = useState<LoadState<DashboardAgentsSettingsSnapshot>>({
     status: 'loading',
@@ -673,10 +677,9 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
   const [createdChange, setCreatedChange] = useState<DashboardAssignmentChange | null>(null);
 
   useEffect(() => {
-    if (queryView) {
-      setActiveTab(parseAgentsViewTab(queryView));
-    }
-  }, [queryView]);
+    setProjectKey(activeProjectKey);
+    setProjectKeyError(null);
+  }, [activeProjectKey]);
 
   useEffect(() => {
     if (fixture) return;
@@ -781,7 +784,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     setConnectError(null);
   }, []);
 
-  const handleLoadProject = useCallback(() => {
+  const handleLoadProject = () => {
     const normalized = projectKey.trim().toUpperCase();
     if (!PROJECT_KEY_PATTERN.test(normalized)) {
       setProjectKeyError('Project key must be 2–20 uppercase letters, digits, or underscores starting with a letter (e.g. PILOT).');
@@ -790,7 +793,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     setProjectKeyError(null);
     setScopeType('project');
     setActiveProjectKey(normalized);
-  }, [projectKey]);
+  };
 
   const noPermittedProviders = scopeType === 'project' && !permittedAnthropic && !permittedOpenai;
   const projectKeyUnloaded = scopeType === 'project' && projectKey.trim().toUpperCase() !== activeProjectKey.trim().toUpperCase();
@@ -1446,7 +1449,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
             type="button"
             className="secondary-button action-button-sm"
             onClick={reloadAll}
-            aria-label="Refresh subscriptions"
+            aria-label="Refresh agents and subscriptions"
           >
             <Icon name="retry" />
             Refresh
@@ -1468,15 +1471,14 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
       )}
 
       <div className="agents-view-bar">
-        <div className="agents-tablist" role="tablist" aria-label="Agents and subscriptions views">
+        <div className="agents-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Agents and subscriptions views">
           {tabs.map((tab) => {
             const isActive = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
-                role="tab"
-                aria-selected={isActive}
+                {...tabProps('agents-view', tab.id, isActive)}
                 className={`agents-tab${isActive ? ' is-active' : ''}`}
                 onClick={() => setActiveTab(tab.id)}
               >
@@ -1551,6 +1553,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         </div>
       </section>
 
+      <TabPanel group="agents-view" tab={activeTab}>
       {activeTab === 'subscriptions' && (
         <section className="agents-subview" aria-label="Subscription accounts">
           <div className="agents-subview-header">
@@ -2042,6 +2045,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         </section>
       )}
 
+      </TabPanel>
       <ConnectSubscriptionDrawer
         open={connectDrawerOpen}
         onClose={handleCloseConnectDrawer}

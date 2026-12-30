@@ -59,3 +59,13 @@ test('native compose override requires the dedicated VM local rootless socket', 
     /PC_ERWIN_ROOTLESS_SOCKET_HOST_PATH/,
   );
 });
+
+test('rootless VM pilot selects a locally built Git-equipped sandbox image', () => {
+  const pilot = readFileSync('test/rootless-vm-pilot.test.mjs', 'utf8');
+  const docs = readFileSync('docs/isolated-build.md', 'utf8');
+  assert.match(pilot, /image: erwin-rootless-pilot-sandbox:local/);
+  assert.doesNotMatch(pilot, /image: node:24-bookworm-slim/);
+  const dockerfile = readFileSync('test/fixtures/rootless-pilot.Dockerfile', 'utf8');
+  assert.match(dockerfile, /apt-get install -y --no-install-recommends git/);
+  assert.match(docs, /docker build -f test\/fixtures\/rootless-pilot\.Dockerfile -t erwin-rootless-pilot-sandbox:local/);
+});

@@ -19,7 +19,7 @@ test('actual rootless VM writes as the mapped non-root identity and exhausts a b
   repo('config', 'user.email', 'pilot@example.invalid');
   repo('config', 'user.name', 'Rootless Pilot');
   writeFileSync(join(repositoryPath, 'environment.yaml'), [
-    'image: node:24-bookworm-slim',
+    'image: erwin-rootless-pilot-sandbox:local',
     'initialize:',
     '  - name: verify mapped identity and Git',
     '    run: [node, verify.mjs]',

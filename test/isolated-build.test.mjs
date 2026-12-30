@@ -4,6 +4,7 @@ import { chmodSync, mkdtempSync, existsSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import fsPromises from 'node:fs/promises';
 import http from 'node:http';
 
 const image = process.env.ERWIN_TEST_SANDBOX_IMAGE ?? 'erwin-simulation:local';
@@ -995,4 +996,49 @@ test('cleans up workspace on build failure when requested and retains evidence w
   const retainedEvidence = readFileSync(failedCleanup.evidence.path, 'utf8');
   assert.match(retainedEvidence, /cleanup-failed/);
   assert.match(retainedEvidence, /tests: 3 passed/);
+});
+
+test('workspace quota scan fails closed on unreadable directories and non-transient file errors', async (t) => {
+  const { directoryBytes } = await builder();
+  const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+  const ioError = Object.assign(new Error('I/O error'), { code: 'EIO' });
+  const missing = Object.assign(new Error('disappeared'), { code: 'ENOENT' });
+  const root = join(tmpdir(), 'quota-fixture');
+  const child = join(root, 'child');
+  const folder = { name: 'child', isDirectory: () => true };
+  const file = { name: 'file', isDirectory: () => false };
+  const scan = t.mock.method(fsPromises, 'readdir', async (path) => {
+    if (path === root) return [folder];
+    assert.equal(path, child);
+    throw denied;
+  });
+  await assert.rejects(directoryBytes(root), /EACCES/);
+  scan.mock.mockImplementation(async () => { throw missing; });
+  await assert.rejects(directoryBytes(root), /ENOENT/);
+  scan.mock.mockImplementation(async (path) => {
+    if (path === root) return [folder, file];
+    throw missing;
+  });
+  const inspect = t.mock.method(fsPromises, 'lstat', async () => { throw ioError; });
+  await assert.rejects(directoryBytes(root), /EIO/);
+  inspect.mock.mockImplementation(async () => { throw missing; });
+  assert.equal(await directoryBytes(root), 0, 'concurrent child deletion is transient');
+});
+
+test('workspace quota scan fails on actual unreadable POSIX directory', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, async (t) => {
+  const { directoryBytes } = await builder();
+  const root = mkdtempSync(join(tmpdir(), 'erwin-quota-posix-'));
+  const output = join(root, 'output');
+  mkdirSync(output);
+  writeFileSync(join(output, 'file.bin'), Buffer.alloc(32));
+  chmodSync(output, 0o300);
+  t.after(() => {
+    chmodSync(output, 0o700);
+    rmSync(root, { recursive: true, force: true });
+  });
+  await assert.rejects(directoryBytes(root), /EACCES/);
+  chmodSync(output, 0o700);
+  assert.equal(await directoryBytes(root), 32);
 });

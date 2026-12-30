@@ -906,7 +906,16 @@ function dockerProcessEnv(dockerHost: string | undefined): NodeJS.ProcessEnv | u
   return env;
 }
 
-async function directoryBytes(rootPath: string): Promise<number> {
+function quotaScanErrorCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) ? code : 'UNKNOWN';
+}
+
+function quotaScanFailure(error: unknown): Error {
+  return new Error(`Workspace disk quota scan failed (${quotaScanErrorCode(error)}).`);
+}
+
+export async function directoryBytes(rootPath: string): Promise<number> {
   let total = 0;
   const stack = [rootPath];
   while (stack.length) {
@@ -914,8 +923,11 @@ async function directoryBytes(rootPath: string): Promise<number> {
     let entries;
     try {
       entries = await readdir(current, { withFileTypes: true });
-    } catch {
-      continue;
+    } catch (error) {
+      // A child can disappear while a build is writing. An unreadable child,
+      // inaccessible workspace root, or other I/O failure is not zero usage.
+      if (current !== rootPath && quotaScanErrorCode(error) === 'ENOENT') continue;
+      throw quotaScanFailure(error);
     }
     for (const entry of entries) {
       const fullPath = join(current, entry.name);
@@ -925,8 +937,9 @@ async function directoryBytes(rootPath: string): Promise<number> {
         try {
           const info = await lstat(fullPath);
           if (info.isFile()) total += info.size;
-        } catch {
-          // Ignore transient files deleted by the build process.
+        } catch (error) {
+          // Only ignore files concurrently deleted by the build process.
+          if (quotaScanErrorCode(error) !== 'ENOENT') throw quotaScanFailure(error);
         }
       }
     }
@@ -1436,6 +1449,8 @@ async function runSandboxedCommand(
       let monitoredBytes = 0;
       const gitDirFile = join(dirname(worktree), `.sandbox-gitdir-${randomUUID()}`);
       let diskMonitor: ReturnType<typeof setInterval> | undefined;
+      let diskScan: Promise<void> | undefined;
+      let diskScanFailure: Error | undefined;
       try {
         await writeFile(gitDirFile, `gitdir: ${gitMetadata.containerGitDir}\n`, { encoding: 'utf8', mode: 0o600 });
         const dockerArgs = [
@@ -1458,22 +1473,28 @@ async function runSandboxedCommand(
           ...command.run.slice(1),
         ];
         if (write) {
-          let checking = false;
+          const stopContainer = async () => {
+            await runProcess(dockerBinary, ['rm', '-f', containerName], {
+              env: dockerEnv,
+              timeoutMs: 10_000,
+              maxOutput: 10_000,
+            });
+          };
           diskMonitor = setInterval(() => {
-            if (checking || diskLimitExceeded) return;
-            checking = true;
-            void directoryBytes(worktree).then((bytes) => {
+            if (diskScan || diskLimitExceeded || diskScanFailure) return;
+            diskScan = directoryBytes(worktree).then(async (bytes) => {
               monitoredBytes = bytes;
               if (bytes > diskLimits.workspaceBytes) {
                 diskLimitExceeded = true;
-                void runProcess(dockerBinary, ['rm', '-f', containerName], {
-                  env: dockerEnv,
-                  timeoutMs: 10_000,
-                  maxOutput: 10_000,
-                });
+                await stopContainer();
               }
+            }, async (error: Error) => {
+              // Preserve the first scan failure even if permissions are restored
+              // before the final scan; a command with unknown usage is unsafe.
+              diskScanFailure = error;
+              await stopContainer();
             }).finally(() => {
-              checking = false;
+              diskScan = undefined;
             });
           }, 200);
           diskMonitor.unref();
@@ -1486,9 +1507,11 @@ async function runSandboxedCommand(
         });
       } finally {
         if (diskMonitor) clearInterval(diskMonitor);
+        await diskScan;
         await envHandle.close().catch(() => undefined);
         await rm(gitDirFile, { force: true }).catch(() => undefined);
       }
+      if (diskScanFailure) throw diskScanFailure;
       if (write) {
         monitoredBytes = await directoryBytes(worktree);
         if (monitoredBytes > diskLimits.workspaceBytes || isDiskLimitError(result)) {

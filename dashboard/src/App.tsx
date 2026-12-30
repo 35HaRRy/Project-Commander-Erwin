@@ -476,8 +476,11 @@ export default function App() {
   const fixture = readFixtureSelector(query);
   const viewport = query.get('viewport') === 'mobile' ? 'viewport-mobile' : 'viewport-desktop';
   const match = path.match(/^\/dashboard\/tasks\/([A-Z][A-Z0-9_]{1,19}-\d+)\/(\d+)\/?$/);
-  const isQueue = /^\/dashboard\/?$/.test(path);
-  const isBaseline = FIXTURES_ENABLED && /^\/dashboard\/baseline\/?$/.test(path) && fixture === 'baseline';
+  const isBaselinePath = /^\/dashboard\/baseline\/?$/.test(path);
+  const isBaseline = FIXTURES_ENABLED && isBaselinePath && fixture === 'baseline';
+  // The known design-preview route falls back to live queue outside fixture mode.
+  // Unrecognized paths still render the accessible not-found page.
+  const isQueue = /^\/dashboard\/?$/.test(path) || (isBaselinePath && !isBaseline);
   const isHealth = /^\/dashboard\/health\/?$/.test(path);
   const isBudgets = /^\/dashboard\/budgets\/?$/.test(path);
   const isReports = /^\/dashboard\/reports\/?$/.test(path);

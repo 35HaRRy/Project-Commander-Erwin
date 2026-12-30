@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import {
   fixtureModeCopy,
   formatElapsed,
@@ -9,6 +9,7 @@ import {
   type DashboardQueueItem,
   type DashboardTaskDetail,
 } from '../../src/dashboard-ui-contract';
+import { type Navigate } from './navigation';
 import { readConfig, readQueue, readTask, submitDecision, type DecisionOutcome } from './api';
 import { probeAuthSession, readAuthProviders, type DashboardAuthProvider, type DashboardAuthSession } from './auth-api';
 import { VerifiedSessionContext, useVerifiedActor, useVerifiedSession, projectChoices, projectFilterForSession } from './operator-session';
@@ -48,20 +49,30 @@ function displayTime(value: string): string {
   return formatDisplayTime(value);
 }
 
-function useLocation(): { path: string; query: URLSearchParams; navigate: (path: string, query?: URLSearchParams) => void } {
-  const [location, setLocation] = useState(() => `${window.location.pathname}${window.location.search}`);
+function useLocation(): { path: string; query: URLSearchParams; navigate: Navigate } {
+  const readLocation = () => `${window.location.pathname}${window.location.search}`;
+  const [location, setLocation] = useState(readLocation);
   useEffect(() => {
-    const onPop = () => setLocation(`${window.location.pathname}${window.location.search}`);
-    window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
+    const normalize = () => {
+      if (window.location.pathname === '/dashboard') {
+        window.history.replaceState(null, '', `/dashboard/${window.location.search}${window.location.hash}`);
+      }
+      setLocation(readLocation());
+    };
+    normalize();
+    window.addEventListener('popstate', normalize);
+    return () => window.removeEventListener('popstate', normalize);
   }, []);
-  const navigate = useCallback((path: string, query?: URLSearchParams) => {
-    const suffix = query?.toString() ? `?${query!.toString()}` : '';
-    window.history.pushState(null, '', `${path}${suffix}`);
-    setLocation(`${path}${suffix}`);
+  const navigate = useCallback<Navigate>((path, query, replace = false) => {
+    const suffix = query?.toString() ? `?${query.toString()}` : '';
+    const target = `${path === '/dashboard' ? '/dashboard/' : path}${suffix}`;
+    if (target === readLocation()) return;
+    if (replace) window.history.replaceState(null, '', target);
+    else window.history.pushState(null, '', target);
+    setLocation(target);
   }, []);
-  const [path, search] = location.split('?');
-  return { path, query: new URLSearchParams(search ?? ''), navigate };
+  const url = new URL(location, window.location.origin);
+  return { path: url.pathname, query: url.searchParams, navigate };
 }
 
 function withFixture(query: URLSearchParams, path: string): string {
@@ -436,7 +447,11 @@ export default function App() {
   const fixture = readFixtureSelector(query);
   const viewport = query.get('viewport') === 'mobile' ? 'viewport-mobile' : 'viewport-desktop';
   const match = path.match(/^\/dashboard\/tasks\/([A-Z][A-Z0-9_]{1,19}-\d+)\/(\d+)\/?$/);
-  const isBaseline = FIXTURES_ENABLED && /^\/dashboard\/baseline\/?$/.test(path) && fixture === 'baseline';
+  const isBaselinePath = /^\/dashboard\/baseline\/?$/.test(path);
+  const isBaseline = FIXTURES_ENABLED && isBaselinePath && fixture === 'baseline';
+  // The known design-preview route falls back to live queue outside fixture mode.
+  // Unrecognized paths still render the accessible not-found page.
+  const isQueue = /^\/dashboard\/?$/.test(path) || (isBaselinePath && !isBaseline);
   const isHealth = /^\/dashboard\/health\/?$/.test(path);
   const isBudgets = /^\/dashboard\/budgets\/?$/.test(path);
   const isReports = /^\/dashboard\/reports\/?$/.test(path);
@@ -491,7 +506,7 @@ export default function App() {
   const navItems: readonly NavItem[] = isBaseline
     ? baselineNavItems()
     : [
-        { id: 'queue', label: 'Human queue', href: queueHref, active: !isAgentsSettings && !isSessionsSettings && !isHealth && !isBudgets && !isReports && !isControls },
+        { id: 'queue', label: 'Human queue', href: queueHref, active: isQueue || Boolean(match) },
         { id: 'health', label: 'Project health', href: healthHref, active: isHealth },
         { id: 'budgets', label: 'Budgets & Quotas', href: budgetsHref, active: isBudgets },
         { id: 'reports', label: 'Reports & Scorecards', href: reportsHref, active: isReports },
@@ -520,6 +535,7 @@ export default function App() {
                 : isAgentsSettings
                 ? <AgentsSettingsPage
                     query={query}
+                    navigate={navigate}
                     defaultProjectKey={
                       authSession && !authSession.user.globalRole
                         ? Object.keys(authSession.user.projectRoles).sort()[0]
@@ -529,10 +545,47 @@ export default function App() {
                 : isSessionsSettings
                   ? <SessionsSettingsPage session={authSession} onSignedOut={() => setAuthSession(null)} />
                   : match
-                    ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
-                    : <QueuePage query={query} navigate={navigate} />;
+                    ? <TaskDetailPage key={`${match[1]}/${match[2]}`} jiraKey={match[1]} run={Number(match[2])} query={query} />
+                    : isQueue
+                      ? <QueuePage query={query} navigate={navigate} />
+                      : <main className="page"><h1>Page not found</h1><p>The requested dashboard route does not exist.</p><a href="/dashboard/" className="primary-button">Return to Human queue</a></main>;
+  // Use native links for modified clicks, external URLs, downloads, and new tabs.
+  const followDashboardLink = (event: MouseEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[href]');
+    if (!anchor || anchor.hasAttribute('download') || (anchor.target && anchor.target !== '_self')) return;
+    const url = new URL(anchor.href);
+    const dashboardRoute = /^\/dashboard(?:\/(?:health|budgets|reports|controls|baseline|settings\/(?:agents|sessions)|tasks\/[A-Z][A-Z0-9_]{1,19}-\d+\/\d+))?\/?$/;
+    if (url.origin !== window.location.origin || !dashboardRoute.test(url.pathname) || url.hash) return;
+    if (readFixtureSelector(url.searchParams) !== fixture) return;
+    event.preventDefault();
+    navigate(url.pathname, url.searchParams);
+  };
+  const lastFocusedPath = useRef(path);
+  useLayoutEffect(() => {
+    if (lastFocusedPath.current === path) return;
+    lastFocusedPath.current = path;
+    // Loading states may not have a heading yet. Reset scroll immediately,
+    // then wait for the destination heading without relying on App re-renders.
+    window.scrollTo(0, 0);
+    const focusHeading = () => {
+      const heading = document.querySelector<HTMLElement>('.app-shell > main h1');
+      if (!heading) return false;
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+      return true;
+    };
+    if (focusHeading()) return;
+    const shell = document.querySelector('.app-shell');
+    if (!shell) return;
+    const observer = new MutationObserver(() => {
+      if (focusHeading()) observer.disconnect();
+    });
+    observer.observe(shell, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [path]);
   return (
-    <div className={viewport}>
+    <div className={viewport} onClick={followDashboardLink}>
       <VerifiedSessionContext.Provider value={fixture ? null : authSession}><Shell queueHref={queueHref} navItems={navItems}>{content}</Shell></VerifiedSessionContext.Provider>
     </div>
   );

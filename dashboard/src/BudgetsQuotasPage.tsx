@@ -1,5 +1,6 @@
 import { useRetainedSnapshot } from './retained-snapshot';
 import { useVerifiedSession, projectChoices, projectFilterForSession, useVerifiedActor } from './operator-session';
+import { type Navigate, queryValue, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
 import { useEffect, useMemo, useState } from 'react';
 import {
   PACE_DECISION_OPTIONS,
@@ -191,7 +192,7 @@ export function BudgetsQuotasPage({
   navigate,
 }: {
   query: URLSearchParams;
-  navigate: (path: string, query?: URLSearchParams) => void;
+  navigate: Navigate;
 }) {
   const fixture = readFixtureSelector(query);
   const verifiedActor = useVerifiedActor();
@@ -202,14 +203,15 @@ export function BudgetsQuotasPage({
     supervisor: null,
     decisionToken: null,
   });
-  const [activeView, setActiveView] = useState<BudgetsViewTab>('overview');
-  const [quotaProviderFilter, setQuotaProviderFilter] = useState<string>('all');
-  const [decisionsSubTab, setDecisionsSubTab] = useState<DecisionsSubTab>('queue');
-  const [decisionKindFilter, setDecisionKindFilter] = useState<BudgetsDecisionFilterTab>('all');
-  const [paceProvider, setPaceProvider] = useState<string>('claude-code');
-  const [waitFilter, setWaitFilter] = useState<BudgetsWaitFilterTab>('all');
+  const updateUrl = useQueryUpdater('/dashboard/budgets', navigate);
+  const [activeView, setActiveView] = queryValue<BudgetsViewTab>(query, 'view', 'overview', updateUrl, ['overview', 'quotas', 'decisions', 'waits', 'budgets']);
+  const [quotaProviderFilter, setQuotaProviderFilter] = queryValue<string>(query, 'provider', 'all', updateUrl);
+  const [decisionsSubTab, setDecisionsSubTab] = queryValue<DecisionsSubTab>(query, 'decisions', 'queue', updateUrl, ['queue', 'pace']);
+  const [decisionKindFilter, setDecisionKindFilter] = queryValue<BudgetsDecisionFilterTab>(query, 'decisionKind', 'all', updateUrl, ['all', 'budget-approval', 'pace-decision', 'task-gate']);
+  const [paceProvider, setPaceProvider] = queryValue<string>(query, 'paceProvider', 'claude-code', updateUrl);
+  const [waitFilter, setWaitFilter] = queryValue<BudgetsWaitFilterTab>(query, 'wait', 'all', updateUrl, ['all', 'human-approval', 'timed-wait']);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
-  const [budgetScopeTab, setBudgetScopeTab] = useState<BudgetsScopeFilterTab>('all');
+  const [budgetScopeTab, setBudgetScopeTab] = queryValue<BudgetsScopeFilterTab>(query, 'scope', 'all', updateUrl, ['all', 'attention', 'global', 'project', 'task']);
   const [paceForms, setPaceForms] = useState<Record<string, PaceFormState>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -251,9 +253,15 @@ export function BudgetsQuotasPage({
     const hasCurrent = data.providerQuotas.some((item) => item.provider === paceProvider);
     if (!hasCurrent) {
       const awaiting = data.providerQuotas.find((item) => item.paceStatus === 'awaiting-decision');
-      setPaceProvider(awaiting?.provider ?? data.providerQuotas[0]!.provider);
+      // Correct obsolete/default providers in the current URL, rather than
+      // adding a history entry that would re-trigger normalization on Back.
+      const replacement = awaiting?.provider ?? data.providerQuotas[0]!.provider;
+      const next = new URLSearchParams(window.location.search);
+      if (replacement === 'claude-code') next.delete('paceProvider');
+      else next.set('paceProvider', replacement);
+      navigate('/dashboard/budgets', next, true);
     }
-  }, [data, paceProvider]);
+  }, [data, paceProvider, navigate]);
 
   function selectProject(nextProject: string) {
     const next = new URLSearchParams(query);
@@ -600,7 +608,7 @@ export function BudgetsQuotasPage({
   ];
 
   return (
-    <div className="budgets-page" data-testid="budgets-quotas-page">
+    <main className="budgets-page" data-testid="budgets-quotas-page">
       <header className="budgets-hero">
         <div className="budgets-hero-copy">
           <div className="budgets-eyebrow">
@@ -641,6 +649,7 @@ export function BudgetsQuotasPage({
           <button
             type="button"
             className="secondary-button budgets-compact-btn"
+            aria-label="Refresh budgets and quotas"
             onClick={() => setReloadTick((tick) => tick + 1)}
           >
             <Icon name="retry" />
@@ -662,6 +671,7 @@ export function BudgetsQuotasPage({
           <button
             type="button"
             className="secondary-button budgets-compact-btn"
+            aria-label="Refresh budgets and quotas"
             onClick={() => setReloadTick((tick) => tick + 1)}
           >
             Refresh
@@ -685,11 +695,10 @@ export function BudgetsQuotasPage({
       ) : (
         <>
           <div className="budgets-view-bar">
-            <div className="budgets-tablist" role="tablist" aria-label="Budgets and quotas views">
+            <div className="budgets-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Budgets and quotas views">
               <button
                 type="button"
-                role="tab"
-                aria-selected={activeView === 'overview'}
+                {...tabProps('budget-view', 'overview', activeView === 'overview')}
                 className={`budgets-tab ${activeView === 'overview' ? 'is-active' : ''}`}
                 onClick={() => setActiveView('overview')}
               >
@@ -697,8 +706,7 @@ export function BudgetsQuotasPage({
               </button>
               <button
                 type="button"
-                role="tab"
-                aria-selected={activeView === 'quotas'}
+                {...tabProps('budget-view', 'quotas', activeView === 'quotas')}
                 className={`budgets-tab ${activeView === 'quotas' ? 'is-active' : ''}`}
                 onClick={() => setActiveView('quotas')}
               >
@@ -709,8 +717,7 @@ export function BudgetsQuotasPage({
               </button>
               <button
                 type="button"
-                role="tab"
-                aria-selected={activeView === 'decisions'}
+                {...tabProps('budget-view', 'decisions', activeView === 'decisions')}
                 className={`budgets-tab ${activeView === 'decisions' ? 'is-active' : ''}`}
                 onClick={() => setActiveView('decisions')}
               >
@@ -721,8 +728,7 @@ export function BudgetsQuotasPage({
               </button>
               <button
                 type="button"
-                role="tab"
-                aria-selected={activeView === 'waits'}
+                {...tabProps('budget-view', 'waits', activeView === 'waits')}
                 className={`budgets-tab ${activeView === 'waits' ? 'is-active' : ''}`}
                 onClick={() => setActiveView('waits')}
               >
@@ -731,8 +737,7 @@ export function BudgetsQuotasPage({
               </button>
               <button
                 type="button"
-                role="tab"
-                aria-selected={activeView === 'budgets'}
+                {...tabProps('budget-view', 'budgets', activeView === 'budgets')}
                 className={`budgets-tab ${activeView === 'budgets' ? 'is-active' : ''}`}
                 onClick={() => setActiveView('budgets')}
               >
@@ -765,6 +770,7 @@ export function BudgetsQuotasPage({
             </div>
           </div>
 
+          <TabPanel group="budget-view" tab={activeView}>
           {activeView === 'overview' && (
             <div className="budgets-overview">
               <section className="budgets-kpi-strip" aria-label="Spend and budget summary">
@@ -1166,11 +1172,10 @@ export function BudgetsQuotasPage({
                     Open task-scoped budget approvals or record a provider-wide weekly pace decision.
                   </p>
                 </div>
-                <div className="budgets-segmented" role="tablist" aria-label="Decision views">
+                <div className="budgets-segmented" role="tablist" onKeyDown={onTabKeyDown} aria-label="Decision views">
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={decisionsSubTab === 'queue'}
+                    {...tabProps('budget-decisions', 'queue', decisionsSubTab === 'queue')}
                     className={decisionsSubTab === 'queue' ? 'is-active' : ''}
                     onClick={() => setDecisionsSubTab('queue')}
                   >
@@ -1178,8 +1183,7 @@ export function BudgetsQuotasPage({
                   </button>
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={decisionsSubTab === 'pace'}
+                    {...tabProps('budget-decisions', 'pace', decisionsSubTab === 'pace')}
                     className={decisionsSubTab === 'pace' ? 'is-active' : ''}
                     onClick={() => setDecisionsSubTab('pace')}
                   >
@@ -1188,6 +1192,7 @@ export function BudgetsQuotasPage({
                 </div>
               </div>
 
+              <TabPanel group="budget-decisions" tab={decisionsSubTab}>
               {decisionsSubTab === 'queue' ? (
                 <EvidenceCard
                   icon="alert"
@@ -1375,6 +1380,7 @@ export function BudgetsQuotasPage({
                   })()}
                 </EvidenceCard>
               ) : null}
+              </TabPanel>
             </div>
           )}
 
@@ -1627,8 +1633,9 @@ export function BudgetsQuotasPage({
               </EvidenceCard>
             </div>
           )}
+          </TabPanel>
         </>
       )}
-    </div>
+    </main>
   );
 }

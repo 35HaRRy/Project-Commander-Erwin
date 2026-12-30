@@ -16,6 +16,7 @@ async function startDashboard(t, options = {}) {
     decided: new Set(),
     submissions: [],
     queueFails: false,
+    taskDelayMs: 0,
     renewed: false,
     reply: (body) => ({ code: 200, body: { status: 'accepted', current: { ...body, decidedAt: '2026-12-16T12:00:00.000Z' } } }),
   };
@@ -27,6 +28,7 @@ async function startDashboard(t, options = {}) {
     return { ...queue, items: queue.items.filter((item) => !state.decided.has(item.jiraKey)) };
   });
   app.get('/api/dashboard/tasks/:jiraKey/:run', async (request) => {
+    if (state.taskDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, state.taskDelayMs));
     const detail = fixtureTaskDetail(request.params.jiraKey, Number(request.params.run));
     if (state.decided.has(detail.jiraKey)) return { ...detail, status: 'In Progress', pendingDecision: null };
     if (state.renewed) return { ...detail, pendingDecision: { ...detail.pendingDecision, decisionRound: 2, revision: 'f'.repeat(40) } };
@@ -275,4 +277,22 @@ test('baseline showcase exercises reusable navigation, status labels, tables and
   // Mobile viewport (390x844) does not overflow horizontally even with DataTable
   await page.setViewport(390, 844);
   assert.equal(await page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), true, 'baseline showcase overflows at 390px');
+});
+
+test('SPA route resets scroll before the asynchronously loaded Task heading and then focuses it', async (t) => {
+  const { state, page, url, sees } = await startDashboard(t);
+  await page.setViewport(700, 250);
+  await page.navigate(url);
+  await sees('2 pending');
+  state.taskDelayMs = 700;
+  await page.evaluate(`(() => {
+    const link = document.querySelector('.queue-card a');
+    link.focus();
+    window.scrollTo(0, 300);
+  })()`);
+  assert.ok(await page.evaluate('window.scrollY > 0'), 'queue should begin scrolled');
+  await page.evaluate(`document.querySelector('.queue-card a').click()`);
+  await untilBrowser(page, `location.pathname.includes('/dashboard/tasks/') && !document.querySelector('main h1')`, 'Task loading before heading');
+  assert.equal(await page.evaluate('window.scrollY'), 0, 'scroll resets during loading');
+  await untilBrowser(page, `document.querySelector('main h1') && document.activeElement === document.querySelector('main h1')`, 'asynchronous Task heading focused');
 });

@@ -1,5 +1,6 @@
 import { useVerifiedActor, useVerifiedSession, projectChoices } from './operator-session';
 import { readProjectHealth } from './health-api';
+import { type Navigate, queryValue, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   agentsEffectiveTimingCopy,
@@ -608,7 +609,7 @@ function DisconnectAccountDialog({
   );
 }
 
-export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSearchParams; defaultProjectKey?: string }) {
+export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { query: URLSearchParams; navigate: Navigate; defaultProjectKey?: string }) {
   const session = useVerifiedSession();
   const verifiedActor = useVerifiedActor();
   const [serverProjects, setServerProjects] = useState<string[] | null>(null);
@@ -617,15 +618,17 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
   const queryView = query.get('view');
   const requestedProject = query.get('project')?.trim() ? initialProjectKey(query) : (defaultProjectKey || initialProjectKey(query));
   const resolvedInitialProject = scopedProjects ? (scopedProjects.includes(requestedProject) ? requestedProject : scopedProjects[0] ?? '') : requestedProject;
-  const [activeTab, setActiveTab] = useState<DashboardAgentsViewTab>(() => parseAgentsViewTab(queryView));
+  const updateUrl = useQueryUpdater('/dashboard/settings/agents', navigate);
+  const activeTab = parseAgentsViewTab(queryView);
+  const setActiveTab = (value: DashboardAgentsViewTab) => updateUrl('view', value === 'subscriptions' ? null : value);
   const [connectDrawerOpen, setConnectDrawerOpen] = useState(false);
 
   const [reloadIndex, setReloadIndex] = useState(0);
-  const [scopeType, setScopeType] = useState<'global' | 'project'>('project');
+  const [requestedScope, setScopeType] = queryValue<'global' | 'project'>(query, 'scope', 'project', updateUrl, ['global', 'project']);
+  const scopeType = session?.user.globalRole && serverProjects?.length === 0 ? 'global' : requestedScope;
   const [projectKey, setProjectKey] = useState(() => resolvedInitialProject);
-  const [activeProjectKey, setActiveProjectKey] = useState(() => resolvedInitialProject);
-  const activeProjectRef = useRef(activeProjectKey);
-  activeProjectRef.current = activeProjectKey;
+  const activeProjectKey = resolvedInitialProject;
+  const setActiveProjectKey = (key: string) => updateUrl('project', key);
   const [projectKeyError, setProjectKeyError] = useState<string | null>(null);
   const loadedScopeRef = useRef<string | null>(null);
   const [state, setState] = useState<LoadState<DashboardAgentsSettingsSnapshot>>({
@@ -688,10 +691,6 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
       if (cancelled) return;
       const options = projectChoices(session, data.projects);
       setServerProjects(options);
-      const selected = options.includes(activeProjectRef.current) ? activeProjectRef.current : options.includes(requestedProject) ? requestedProject : options[0] ?? '';
-      setProjectKey(selected);
-      setActiveProjectKey(selected);
-      if (!selected) setScopeType('global');
     }).catch(error => {
       if (!cancelled) setState({ status: 'error', data: null, error: error instanceof Error ? error.message : 'Unable to load authorized Projects.' });
     });
@@ -699,10 +698,9 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
   }, [session, requestedProject, reloadIndex, serverProjects]);
 
   useEffect(() => {
-    if (queryView) {
-      setActiveTab(parseAgentsViewTab(queryView));
-    }
-  }, [queryView]);
+    setProjectKey(activeProjectKey);
+    setProjectKeyError(null);
+  }, [activeProjectKey]);
 
   useEffect(() => {
     if (fixture || verifiedActor) return;
@@ -815,7 +813,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     setConnectError(null);
   }, []);
 
-  const handleLoadProject = useCallback(() => {
+  const handleLoadProject = () => {
     const normalized = projectKey.trim().toUpperCase();
     if (scopedProjects && !scopedProjects.includes(normalized)) {
       setProjectKeyError('Select an authorized Project.');
@@ -828,7 +826,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     setProjectKeyError(null);
     setScopeType('project');
     setActiveProjectKey(normalized);
-  }, [projectKey, scopedProjects]);
+  };
 
   const noPermittedProviders = scopeType === 'project' && !permittedAnthropic && !permittedOpenai;
   const projectKeyUnloaded = scopeType === 'project' && projectKey.trim().toUpperCase() !== activeProjectKey.trim().toUpperCase();
@@ -1487,7 +1485,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
             type="button"
             className="secondary-button action-button-sm"
             onClick={reloadAll}
-            aria-label="Refresh subscriptions"
+            aria-label="Refresh agents and subscriptions"
           >
             <Icon name="retry" />
             Refresh
@@ -1509,15 +1507,14 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
       )}
 
       <div className="agents-view-bar">
-        <div className="agents-tablist" role="tablist" aria-label="Agents and subscriptions views">
+        <div className="agents-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Agents and subscriptions views">
           {tabs.map((tab) => {
             const isActive = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
-                role="tab"
-                aria-selected={isActive}
+                {...tabProps('agents-view', tab.id, isActive)}
                 className={`agents-tab${isActive ? ' is-active' : ''}`}
                 onClick={() => setActiveTab(tab.id)}
               >
@@ -1593,6 +1590,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         </div>
       </section>
 
+      <TabPanel group="agents-view" tab={activeTab}>
       {activeTab === 'subscriptions' && (
         <section className="agents-subview" aria-label="Subscription accounts">
           <div className="agents-subview-header">
@@ -2084,6 +2082,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         </section>
       )}
 
+      </TabPanel>
       <ConnectSubscriptionDrawer
         open={connectDrawerOpen}
         onClose={handleCloseConnectDrawer}

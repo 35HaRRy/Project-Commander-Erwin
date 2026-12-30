@@ -10,6 +10,10 @@ import { createActivities } from './dist/activities.js';
 import { createJiraActivities } from './dist/jira-activities.js';
 import { defaultStage1Bundle } from './dist/triage-rules.js';
 import { findJiraExecution, jiraRunStore } from './dist/jira-runs.js';
+import { createJiraReconciliationActivities } from './dist/jira-reconciliation-activities.js';
+import { pgJiraReconciliationStore } from './dist/jira-reconciliation-store.js';
+import { pgTaskSchedulerStore } from './dist/task-scheduler-store.js';
+import { maintenanceTaskQueue } from './dist/maintenance.js';
 
 const firstRead = Promise.withResolvers();
 const finishFirstRead = Promise.withResolvers();
@@ -26,6 +30,33 @@ const nativeConnection = await NativeConnection.connect({ address });
 const connection = await Connection.connect({ address });
 const temporal = new Client({ connection });
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const maintenancePool = new Pool({ connectionString: 'postgresql://maintenance_writer:local-maintenance-writer@postgres:5432/erwin' });
+const reconcileStore = pgJiraReconciliationStore(maintenancePool);
+const reconcileActivities = createJiraReconciliationActivities({
+  config: { runField, stepField: 'customfield_10002', temporalUi: 'http://localhost:8233', authorization: 'Basic synthetic' },
+  store: {
+    ...reconcileStore,
+    listManagedProjects: async () => [{ projectKey, baseUrl, cloudId: null, ready: true, legacy: true }],
+  },
+  temporal,
+  schedulerStore: pgTaskSchedulerStore(maintenancePool),
+  // Reconciliation observes Ready, while the first Lead admission below models a
+  // stale in-flight read of Open. No real Jira requests leave the fixture.
+  async send(url) {
+    assert.equal(url.origin, baseUrl);
+    const key = url.pathname.endsWith('/search/jql')
+      ? / AND key = "([^"]+)"/.exec(url.searchParams.get('jql') ?? '')?.[1]
+      : decodeURIComponent(/issue\/([^/?]+)/.exec(url.pathname)?.[1] ?? '');
+    assert.ok(key, url.toString());
+    const issue = { key, fields: { project: { key: projectKey }, status: { name: 'Ready' }, labels: [], [runField]: 1 } };
+    return Response.json(url.pathname.endsWith('/search/jql') ? { issues: [issue], isLast: true } : issue);
+  },
+});
+const maintenanceWorker = await Worker.create({
+  connection: nativeConnection, taskQueue: maintenanceTaskQueue,
+  workflowsPath: '/app/dist/maintenance-workflows.js',
+  activities: { reconcileJiraWithTemporal: reconcileActivities.reconcileJiraWithTemporal },
+});
 let reads = 0;
 let projections = 0;
 const jiraActivities = createJiraActivities({
@@ -62,6 +93,7 @@ const api = spawn(process.execPath, ['/app/dist/api.js'], {
     DATABASE_URL: 'postgresql://control_writer:local-control-writer@postgres:5432/erwin',
     JIRA_WEBHOOK_SECRET: secret,
     JIRA_RUN_FIELD: runField,
+    SCHEDULER_POLL_MS: '1000',
     ERWIN_SERVICE_TOKENS: JSON.stringify([{
       id: 'race-test',
       name: 'race-test',
@@ -77,18 +109,22 @@ const url = 'http://127.0.0.1:3000';
 
 async function deliver(status, target = run) {
   const body = JSON.stringify({
-    webhookEvent: 'jira:issue_updated', issue: { key: target.jiraKey, fields: { [runField]: target.run, status: { name: status } } },
+    webhookEvent: 'jira:issue_updated', issue: { key: target.jiraKey, fields: { [runField]: target.run, status: { name: status }, labels: [] } },
   });
   const signature = 'sha256=' + createHmac('sha256', secret).update(body).digest('hex');
   const response = await fetch(url + '/webhooks/jira', {
     method: 'POST', body, headers: { 'content-type': 'application/json', 'x-hub-signature': signature },
     signal: AbortSignal.timeout(5_000),
   });
-  assert.equal(response.status, 202);
+  assert.equal(response.status, status === 'Ready' ? 202 : 204);
+  if (status === 'Ready') {
+    const result = await temporal.workflow.getHandle(`jira-intake/${target.jiraKey}`).result();
+    assert.equal(result.status, 'succeeded');
+  }
 }
 
 try {
-  await worker.runUntil(async () => {
+  await maintenanceWorker.runUntil(() => worker.runUntil(async () => {
     const deadline = Date.now() + 5_000;
     for (;;) {
       try {
@@ -101,6 +137,8 @@ try {
       await delay(50);
     }
     await deliver('Open');
+    assert.equal(reads, 0, 'Open must not dispatch new work');
+    await deliver('Ready');
     await Promise.race([firstRead.promise, delay(5_000, null, { ref: false }).then(() => assert.fail('No admission check'))]);
     try {
       await deliver('Ready');
@@ -154,8 +192,8 @@ try {
     assert.ok(cancellation?.cleanupCompletedAt, 'Jira intake cancellation cleanup did not complete');
     assert.equal(cancellation.actor, 'service:race-test');
     console.log('Ready delivery triggered a second admission check and one projection; intake cancellation and kill-switch blocking held');
-  });
+  }));
 } finally {
   api.kill();
-  await Promise.all([pool.end(), connection.close(), nativeConnection.close()]);
+  await Promise.all([pool.end(), maintenancePool.end(), connection.close(), nativeConnection.close()]);
 }

@@ -15,6 +15,10 @@ import { createProjectDeliveryResolver } from './dist/project-delivery.js';
 import { decisionStore } from './dist/decision-store.js';
 import { createJiraActivities } from './dist/jira-activities.js';
 import { jiraRunStore } from './dist/jira-runs.js';
+import { createJiraReconciliationActivities } from './dist/jira-reconciliation-activities.js';
+import { pgJiraReconciliationStore } from './dist/jira-reconciliation-store.js';
+import { pgTaskSchedulerStore } from './dist/task-scheduler-store.js';
+import { maintenanceTaskQueue } from './dist/maintenance.js';
 import { buildPilotDeliveryEvidence, renderPilotDeliveryReport } from './dist/pilot-delivery-evidence.js';
 import { createSlackActivities } from './dist/slack-decision.js';
 import { defaultStage1Bundle } from './dist/triage-rules.js';
@@ -433,9 +437,8 @@ const jiraServer = createServer(async (req, res) => {
   const body = bodyText ? JSON.parse(bodyText) : undefined;
   const issuePath = `/rest/api/3/issue/${encodeURIComponent(jiraKey)}`;
 
-  if (req.method === 'GET' && url.pathname === issuePath) {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({
+  if (req.method === 'GET' && (url.pathname === issuePath || url.pathname === '/rest/api/3/search/jql')) {
+    const issue = {
       key: jiraKey,
       fields: {
         project: { key: projectKey },
@@ -446,7 +449,14 @@ const jiraServer = createServer(async (req, res) => {
         [runField]: jiraState.run,
         [stepField]: jiraState.step,
       },
-    }));
+    };
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (url.pathname === '/rest/api/3/search/jql') {
+      assert.match(url.searchParams.get('jql') ?? '', new RegExp(`project = "${projectKey}" AND key = "${jiraKey}"`));
+      res.end(JSON.stringify({ issues: [issue], isLast: true }));
+    } else {
+      res.end(JSON.stringify(issue));
+    }
     return;
   }
   if (req.method === 'GET' && url.pathname === `${issuePath}/transitions`) {
@@ -826,6 +836,7 @@ const apiPort = 3000;
 const apiBaseUrl = `http://127.0.0.1:${apiPort}`;
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const maintenancePool = new Pool({ connectionString: 'postgresql://maintenance_writer:local-maintenance-writer@postgres:5432/erwin' });
 const address = process.env.TEMPORAL_ADDRESS;
 const nativeConnection = await NativeConnection.connect({ address });
 const connection = await Connection.connect({ address });
@@ -859,6 +870,7 @@ const apiProc = spawn(process.execPath, ['dist/api.js'], {
     HOST: '127.0.0.1',
     JIRA_WEBHOOK_SECRET: webhookSecret,
     JIRA_RUN_FIELD: runField,
+    SCHEDULER_POLL_MS: '1000',
     SLACK_SIGNING_SECRET: slackSigningSecret,
     SLACK_TEAM_ID: slackTeamId,
     SLACK_SUPERVISOR_ID: slackSupervisorId,
@@ -888,6 +900,8 @@ apiProc.stderr.on('data', (chunk) => { apiLogs += chunk.toString(); });
 
 let worker;
 let workerPromise;
+let maintenanceWorker;
+let maintenancePromise;
 try {
   await waitFor(async () => {
     const res = await fetch(`${apiBaseUrl}/health`);
@@ -1104,6 +1118,27 @@ try {
   });
   workerPromise = worker.run();
 
+  // Run the same maintenance allocation activity and scheduler used in production.
+  // The isolated test pilot has an explicitly numbered Task and no lifecycle row;
+  // no production Jira requests or credentials are involved.
+  const reconcileStore = pgJiraReconciliationStore(maintenancePool);
+  const reconcileActivities = createJiraReconciliationActivities({
+    config: { runField, stepField, temporalUi: 'http://localhost:8233', authorization: 'Basic synthetic-jira-token' },
+    store: {
+      ...reconcileStore,
+      listManagedProjects: async () => [{ projectKey, baseUrl: jiraBaseUrl, cloudId: null, ready: true, legacy: true }],
+    },
+    temporal,
+    schedulerStore: pgTaskSchedulerStore(maintenancePool),
+  });
+  maintenanceWorker = await Worker.create({
+    connection: nativeConnection,
+    taskQueue: maintenanceTaskQueue,
+    workflowsPath: '/app/dist/maintenance-workflows.js',
+    activities: { reconcileJiraWithTemporal: reconcileActivities.reconcileJiraWithTemporal },
+  });
+  maintenancePromise = maintenanceWorker.run();
+
   // 1. Send signed Jira webhook for Ready transition
   const jiraPayload = JSON.stringify({
     webhookEvent: 'jira:issue_updated',
@@ -1112,6 +1147,7 @@ try {
       fields: {
         project: { key: projectKey },
         status: { name: 'Ready' },
+        labels: jiraState.labels,
         [runField]: runNumber,
       },
     },
@@ -1135,6 +1171,10 @@ try {
     body: jiraPayload,
   });
   assert.equal(duplicateWebhook.status, 202, `duplicate Jira webhook failed: ${await duplicateWebhook.text()}`);
+  const allocation = await temporal.workflow.getHandle(`jira-intake/${jiraKey}`).result();
+  assert.equal(allocation.status, 'succeeded');
+  const scheduled = await pgTaskSchedulerStore(maintenancePool).listTasks();
+  assert.deepEqual(scheduled.filter(task => task.jiraKey === jiraKey).map(task => task.run), [runNumber]);
 
   // 3. Wait until the working pair queue shows the pending pr-approval decision AFTER correction & fresh review
   const dashboardHeaders = {
@@ -1282,6 +1322,9 @@ try {
     body: jiraPayload,
   });
   assert.equal(postCloseDuplicate.status, 202);
+  const terminalReconciliation = await temporal.workflow.getHandle(`jira-intake/${jiraKey}`).result();
+  assert.equal(terminalReconciliation.status, 'succeeded');
+  assert.equal(terminalReconciliation.summary.intakeStarted, 0, 'A stale Ready delivery cannot dispatch a closed Task');
 
   // 7. Verify final state across Jira, GitHub, PostgreSQL, and APIs
   assert.equal(jiraState.status, 'Done', `Expected Jira status Done, got ${jiraState.status}`);
@@ -1361,6 +1404,10 @@ try {
   console.error('API logs:\n' + apiLogs);
   throw error;
 } finally {
+  if (maintenanceWorker) {
+    maintenanceWorker.shutdown();
+    await maintenancePromise?.catch(() => undefined);
+  }
   if (worker) {
     worker.shutdown();
     await workerPromise?.catch(() => undefined);
@@ -1373,5 +1420,6 @@ try {
   await connection.close();
   await nativeConnection.close();
   await pool.end();
+  await maintenancePool.end();
   rmSync(root, { recursive: true, force: true });
 }

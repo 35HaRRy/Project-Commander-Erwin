@@ -15,6 +15,8 @@ async function startAgentsDashboard(t) {
     effective: structuredClone(initial.effective),
     changes: structuredClone(initial.changes),
     failReads: false,
+    failEffectiveProject: null,
+    holdEffectiveProject: null,
     staleTestConflict: false,
     holdNextPreview: false,
     heldPreviews: [],
@@ -85,6 +87,9 @@ async function startAgentsDashboard(t) {
   });
 
   app.get('/agent-assignments/effective', async (request, reply) => {
+    const project = request.query.projectKey ?? null;
+    if (state.holdEffectiveProject?.key === project) await state.holdEffectiveProject.promise;
+    if (state.failEffectiveProject && state.failEffectiveProject === project) return reply.code(503).send({ message: 'Effective assignments temporarily unavailable' });
     if (state.failReads) return reply.code(500).send({ message: 'Effective assignments unavailable' });
     return { ...state.effective, projectKey: request.query.projectKey ?? null };
   });
@@ -505,4 +510,37 @@ test('URL deep link, roving keyboard tabs and associated panel survive history o
   assert.equal(await page.evaluate(`document.activeElement.id.endsWith('-history')`), true);
   await page.evaluate('history.back()');
   await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-roles')`, 'history restored tab');
+});
+
+test('returning to a discarded Project snapshot shows Retry on transient failure', async (t) => {
+  const { state, page, baseUrl, sees, click, fill } = await startAgentsDashboard(t);
+  await page.navigate(`${baseUrl}settings/agents?project=ALPHA`);
+  await sees('claude-primary@example.test');
+  let releaseBeta;
+  state.holdEffectiveProject = {key: 'BETA', promise: new Promise(resolve => { releaseBeta = resolve; })};
+  try {
+    await fill('#agents-project-input', 'BETA');
+    await click('Load');
+    await sees('Loading agents and subscriptions');
+    assert.equal(await page.evaluate('new URLSearchParams(location.search).get("project")'), 'BETA');
+    state.failEffectiveProject = 'ALPHA';
+    await page.evaluate('history.back()');
+    await sees('Agents and subscriptions unavailable');
+    await sees('Effective assignments temporarily unavailable');
+    assert.equal(await page.evaluate('new URLSearchParams(location.search).get("project")'), 'ALPHA');
+    state.failEffectiveProject = null;
+    await click('Retry');
+    await sees('claude-primary@example.test');
+
+    // A same-scope transient failure really has a retained snapshot.
+    state.failEffectiveProject = 'ALPHA';
+    await click('Refresh agents and subscriptions');
+    await sees('Refresh failed');
+    await sees('claude-primary@example.test');
+    state.failEffectiveProject = null;
+    await click('Load current state');
+    await untilBrowser(page, '!document.body.innerText.includes("Refresh failed")', 'retained snapshot recovered');
+  } finally {
+    releaseBeta();
+  }
 });

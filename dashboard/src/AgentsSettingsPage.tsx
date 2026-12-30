@@ -744,6 +744,10 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
     }
     const requestScope = `${scopeType}:${activeProjectKey}`;
     if (loadedScopeRef.current !== requestScope) {
+      // A different scope discards the previous snapshot immediately. Back
+      // navigation must not mistake that discarded snapshot for retained data.
+      loadedScopeRef.current = null;
+      setStaleNotice(null);
       setState({ status: 'loading', data: null, error: null });
     }
     const effectiveKey = scopeType === 'project' ? activeProjectKey.trim().toUpperCase() : undefined;

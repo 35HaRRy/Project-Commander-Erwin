@@ -1,4 +1,4 @@
-import { queryValue, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
+import { type Navigate, queryValue, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
 import { useEffect, useMemo, useState } from 'react';
 import {
   PACE_DECISION_OPTIONS,
@@ -197,7 +197,7 @@ export function BudgetsQuotasPage({
   navigate,
 }: {
   query: URLSearchParams;
-  navigate: (path: string, query?: URLSearchParams) => void;
+  navigate: Navigate;
 }) {
   const fixture = readFixtureSelector(query);
   const project = query.get('project') || '';
@@ -293,9 +293,15 @@ export function BudgetsQuotasPage({
     const hasCurrent = data.providerQuotas.some((item) => item.provider === paceProvider);
     if (!hasCurrent) {
       const awaiting = data.providerQuotas.find((item) => item.paceStatus === 'awaiting-decision');
-      setPaceProvider(awaiting?.provider ?? data.providerQuotas[0]!.provider);
+      // Correct obsolete/default providers in the current URL, rather than
+      // adding a history entry that would re-trigger normalization on Back.
+      const replacement = awaiting?.provider ?? data.providerQuotas[0]!.provider;
+      const next = new URLSearchParams(window.location.search);
+      if (replacement === 'claude-code') next.delete('paceProvider');
+      else next.set('paceProvider', replacement);
+      navigate('/dashboard/budgets', next, true);
     }
-  }, [data, paceProvider]);
+  }, [data, paceProvider, navigate]);
 
   function selectProject(nextProject: string) {
     const next = new URLSearchParams(query);

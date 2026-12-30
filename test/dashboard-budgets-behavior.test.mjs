@@ -256,3 +256,17 @@ test('URL deep link, roving keyboard tabs and associated panel survive history o
   await page.evaluate('history.back()');
   await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-decisions')`, 'history restored tab');
 });
+
+test('obsolete pace provider normalization replaces history without trapping Back on budgets', async (t) => {
+  const { page, baseUrl, sees } = await startBudgetsDashboard(t);
+  await page.navigate(`${baseUrl}/dashboard/`);
+  await sees('Human queue');
+  const priorLength = await page.evaluate('history.length');
+  await page.navigate(`${baseUrl}/dashboard/budgets?view=decisions&decisions=pace&paceProvider=obsolete`);
+  await sees('Pending decisions & weekly pace');
+  await untilBrowser(page, `new URLSearchParams(location.search).get('paceProvider') !== 'obsolete'`, 'obsolete pace provider normalized');
+  assert.equal(await page.evaluate('history.length'), priorLength + 1, 'normalization must replace the current entry');
+  await page.evaluate('history.back()');
+  await untilBrowser(page, `location.pathname === '/dashboard/'`, 'Back navigates to previous page');
+  await sees('Human queue');
+});

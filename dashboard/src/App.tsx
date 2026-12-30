@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import {
   fixtureModeCopy,
   formatElapsed,
@@ -588,15 +588,28 @@ export default function App() {
     navigate(url.pathname, url.searchParams);
   };
   const lastFocusedPath = useRef(path);
-  useEffect(() => {
-    if (lastFocusedPath.current === path || (!fixture && !authChecked)) return;
-    const heading = document.querySelector<HTMLElement>('.page h1');
-    if (!heading) return;
+  useLayoutEffect(() => {
+    if (lastFocusedPath.current === path) return;
     lastFocusedPath.current = path;
-    heading.tabIndex = -1;
-    heading.focus();
+    // Loading states may not have a heading yet. Reset scroll immediately,
+    // then wait for the destination heading without relying on App re-renders.
     window.scrollTo(0, 0);
-  }, [path, authChecked, fixture]);
+    const focusHeading = () => {
+      const heading = document.querySelector<HTMLElement>('.page h1');
+      if (!heading) return false;
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+      return true;
+    };
+    if (focusHeading()) return;
+    const shell = document.querySelector('.app-shell');
+    if (!shell) return;
+    const observer = new MutationObserver(() => {
+      if (focusHeading()) observer.disconnect();
+    });
+    observer.observe(shell, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [path]);
   return (
     <div className={viewport} onClick={followDashboardLink}>
       <Shell queueHref={queueHref} navItems={navItems}>{content}</Shell>

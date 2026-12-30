@@ -478,3 +478,53 @@ test('migration 043 defines durable control_holds, paused_runs, paused_run_child
   assert.match(sql, /CREATE TABLE IF NOT EXISTS intake_hold_queue/);
   assert.match(sql, /'pause-intake', 'emergency-pause', 'emergency-stop', 'resume'/);
 });
+
+test('emergency status respects authenticated Project scope for holds, effective rows, paused runs, queue and audit events', async (t) => {
+  const { createInMemoryAuthStore } = await import('../dist/auth-store.js');
+  const { registerAuthGuard } = await import('../dist/auth-middleware.js');
+  const authStore = createInMemoryAuthStore();
+  const alpha = await authStore.createUser({ email: 'alpha-admin@example.test', displayName: 'Alpha', projectRoles: { ALPHA: 'admin' } });
+  const global = await authStore.createUser({ email: 'global-admin@example.test', displayName: 'Global', globalRole: 'admin' });
+  const alphaSession = await authStore.createSession({ userId: alpha.userId, provider: 'github' });
+  const globalSession = await authStore.createSession({ userId: global.userId, provider: 'github' });
+  const projectKeys = ['ALPHA', 'BETA'];
+  const holds = [makeHold(), ...projectKeys.map(scopeKey => makeHold({ scope: 'project', scopeKey, reason: `${scopeKey}-sensitive` }))];
+  const runs = projectKeys.map(projectKey => ({ projectKey, jiraKey: `${projectKey}-1`, run: 1 }));
+  const queued = projectKeys.map(projectKey => ({ projectKey, jiraKey: `${projectKey}-2`, run: 1 }));
+  const events = [{ scope: 'global', scopeKey: 'global', detail: { affectedRuns: ['ALPHA-1', 'BETA-1'] } }, ...projectKeys.map(scopeKey => ({ scope: 'project', scopeKey, detail: { sensitive: `${scopeKey}-audit` } }))];
+  const app = Fastify(); t.after(() => app.close());
+  await registerAuthGuard(app, { store: authStore });
+  await app.register(registerEmergencyControlsApi, {
+    pool: { query: async () => ({ rows: projectKeys.map(project_key => ({ project_key })) }) }, temporal: {}, cancellationStore: {},
+    emergencyControlsStore: {
+      listActiveHolds: async () => holds,
+      listPausedRuns: async (filter) => runs.filter(run => !filter.projectKey || filter.projectKey === run.projectKey),
+      listQueuedTasks: async (filter) => queued.filter(task => !filter.projectKey || filter.projectKey === task.projectKey),
+      listRecentEvents: async () => events,
+    },
+  });
+  const url = '/api/emergency-controls/status';
+  const get = (session, query = '') => app.inject({ method: 'GET', url: url + query, headers: { cookie: `erwin_session=${session.rawToken}` } });
+  assert.equal((await app.inject({ method: 'GET', url })).statusCode, 401);
+  assert.equal((await get(alphaSession, '?projectKey=BETA')).statusCode, 403);
+  for (const query of ['', '?projectKey=ALPHA']) {
+    const response = await get(alphaSession, query); assert.equal(response.statusCode, 200);
+    const json = response.json();
+    assert.equal(json.globalHold.scope, 'global');
+    assert.deepEqual(json.projectHolds.map(hold => hold.scopeKey), ['ALPHA']);
+    assert.deepEqual(json.effectiveProjects.map(project => project.projectKey), ['ALPHA']);
+    assert.deepEqual(json.pausedRuns.map(run => run.projectKey), ['ALPHA']);
+    assert.deepEqual(json.queuedTasks.map(task => task.projectKey), ['ALPHA']);
+    assert.deepEqual(json.recentEvents.map(event => event.scopeKey), ['ALPHA']);
+    assert.ok(!response.body.includes('BETA'), 'unauthorized Project data cannot leak through any response field');
+  }
+  const full = await get(globalSession); assert.equal(full.statusCode, 200);
+  const json = full.json();
+  assert.deepEqual(json.projectHolds.map(hold => hold.scopeKey), projectKeys);
+  assert.deepEqual(json.effectiveProjects.map(project => project.projectKey), projectKeys);
+  assert.deepEqual(json.pausedRuns.map(run => run.projectKey), projectKeys);
+  assert.deepEqual(json.queuedTasks.map(task => task.projectKey), projectKeys);
+  assert.deepEqual(json.recentEvents.map(event => event.scopeKey), ['global', ...projectKeys]);
+  const globalScoped = await get(globalSession, '?projectKey=ALPHA'); assert.equal(globalScoped.statusCode, 200);
+  assert.ok(!globalScoped.body.includes('BETA'), 'explicit Project filter limits the full status response');
+});

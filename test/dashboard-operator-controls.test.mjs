@@ -93,3 +93,77 @@ test('Active WIP shortcut selects only latest active runs instead of all deliver
   assert.equal(await page.evaluate(`document.querySelectorAll('table[aria-label="Delivery outcomes and Runs"] tbody tr').length`), expected.length);
 });
 
+
+for (const globalAdmin of [true, false]) {
+  test(`retained emergency status permits only an authorized Emergency Stop during transient refresh failure (${globalAdmin ? 'global' : 'project'} admin)`, async (t) => {
+    const app = Fastify();
+    let failure = 0;
+    let stopFailure = false;
+    const actions = [];
+    app.get('/api/auth/session', async () => ({ kind: 'user', sessionId: 'test', csrfToken: 'test-csrf', isFresh: true,
+      user: { userId: '1', email: actor, displayName: actor, globalRole: globalAdmin ? 'admin' : null, projectRoles: { ALPHA: 'admin' } } }));
+    app.get('/api/dashboard/config', async () => ({ supervisor: 'unverified@example.test', decisionToken: null }));
+    app.get('/api/emergency-controls/status', async (_request, reply) => failure ? reply.code(failure).send({ message: `Fixture status failed ${failure}` }) : ({
+      globalHold: null, projectHolds: [],
+      effectiveProjects: ['ALPHA', 'BETA'].map(projectKey => ({ projectKey, displayState: 'normal', projectHold: null, overriddenByGlobal: false })),
+      pausedRuns: [], queuedTasks: [{ jiraKey: 'ALPHA-11', run: 1, projectKey: 'ALPHA', priority: 'P1', source: 'jira-webhook', status: 'queued', enqueuedAt: '2026-12-29T10:00:00Z' }], recentEvents: [],
+    }));
+    app.post('/api/emergency-controls/emergency-stop', async (request, reply) => { if (stopFailure) return reply.code(403).send({ message: 'Stop authorization revoked' }); actions.push({ body: request.body, csrf: request.headers['x-csrf-token'] }); return { status: 'emergency-stop-requested' }; });
+    await registerDashboardStatic(app);
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    t.after(() => app.close());
+    const page = await launchChromePage(); t.after(() => page.close()); await page.setViewport(1440, 1000);
+    const base = `http://127.0.0.1:${app.server.address().port}/dashboard/controls`;
+    const clickRefresh = async () => {
+      await untilBrowser(page, `Array.from(document.querySelectorAll('button')).some(b=>b.textContent.trim()==='Refresh status'&&!b.disabled)`, 'refresh enabled');
+      await page.evaluate(`Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='Refresh status').click()`);
+    };
+    const buttons = (scope, label) => `Array.from(document.querySelectorAll(${JSON.stringify(scope + ' button')})).find(b=>b.textContent.trim()===${JSON.stringify(label)})`;
+    await page.navigate(base);
+    await untilBrowser(page, 'document.body.innerText.includes("Global Scope")', 'status loaded');
+    failure = 503; await clickRefresh();
+    await untilBrowser(page, 'document.body.innerText.includes("Fixture status failed")', 'retained status error');
+    const global = 'section[aria-label="Global emergency controls"]';
+    const alpha = 'section[aria-label="Project scoped controls"] tbody tr:first-child';
+    const beta = 'section[aria-label="Project scoped controls"] tbody tr:nth-child(2)';
+    assert.equal(await page.evaluate(`${buttons(global, 'Emergency Stop (Global)')}.disabled`), !globalAdmin);
+    assert.equal(await page.evaluate(`${buttons(alpha, 'Emergency Stop')}.disabled`), false);
+    assert.equal(await page.evaluate(`${buttons(beta, 'Emergency Stop')}.disabled`), !globalAdmin);
+    for (const [scope, label] of [[global, 'Pause Intake (Global)'], [global, 'Emergency Pause (Global)'], [global, 'Resume (Global)'], [alpha, 'Pause Intake'], [alpha, 'Emergency Pause'], [alpha, 'Resume'], ['section[aria-label="Queued intake during holds"]', 'Admit next batch (3)']]) {
+      assert.equal(await page.evaluate(`${buttons(scope, label)}.disabled`), true, label);
+    }
+    const scope = globalAdmin ? 'global' : 'project'; const key = globalAdmin ? 'global' : 'ALPHA';
+    await page.evaluate(`${buttons(globalAdmin ? global : alpha, globalAdmin ? 'Emergency Stop (Global)' : 'Emergency Stop')}.click()`);
+    await untilBrowser(page, '!!document.querySelector("[role=dialog]")', 'stop confirmation');
+    assert.equal(await page.evaluate('document.querySelector("[role=dialog] input").readOnly'), true);
+    await page.evaluate('document.querySelectorAll("[role=dialog] input")[1].focus()');
+    await page.insertText(`emergency-stop:${key}`);
+    await page.evaluate('document.querySelector("[role=dialog] button[type=submit]").click()');
+    await untilBrowser(page, 'document.body.innerText.includes("Emergency Stop applied")', 'stop response');
+    assert.deepEqual(actions, [{ body: { scope, ...(globalAdmin ? {} : { projectKey: key }), actor, confirmation: `emergency-stop:${key}` }, csrf: 'test-csrf' }]);
+    failure = 404; await clickRefresh();
+    await untilBrowser(page, 'document.body.innerText.includes("Fixture status failed 404")', 'non-transient failure locks global stop');
+    assert.equal(await page.evaluate(`${buttons(alpha, 'Emergency Stop')}.disabled`), true);
+    failure = 503; await clickRefresh();
+    await untilBrowser(page, `!${buttons(alpha, 'Emergency Stop')}.disabled`, 'transient failure enables verified scope');
+    stopFailure = true;
+    await page.evaluate(`${buttons(alpha, 'Emergency Stop')}.click()`);
+    await untilBrowser(page, '!!document.querySelector("[role=dialog]")', 'second confirmation');
+    await page.evaluate('document.querySelectorAll("[role=dialog] input")[1].focus()');
+    await page.insertText('emergency-stop:ALPHA');
+    await page.evaluate('document.querySelector("[role=dialog] button[type=submit]").click()');
+    await untilBrowser(page, 'document.body.innerText.includes("Could not load emergency controls") && document.body.innerText.includes("Stop authorization revoked")', 'mutation denial clears snapshot');
+    assert.equal(actions.length, 1);
+    failure = 0; await page.navigate(base);
+    await untilBrowser(page, 'document.body.innerText.includes("Global Scope")', 'status reloaded');
+    failure = 403; await clickRefresh();
+    await untilBrowser(page, 'document.body.innerText.includes("Could not load emergency controls")', 'permission denied evicts snapshot');
+    assert.equal(await page.evaluate(`!!document.querySelector(${JSON.stringify(global)})`), false);
+    failure = 401; await page.navigate(base);
+    await untilBrowser(page, 'document.body.innerText.includes("Could not load emergency controls")', 'initial missing auth');
+    assert.equal(await page.evaluate(`!!document.querySelector(${JSON.stringify(global)})`), false);
+    failure = 503; await page.navigate(`${base}?project=ALPHA`);
+    await untilBrowser(page, 'document.body.innerText.includes("Could not load emergency controls")', 'new scope without snapshot');
+    assert.equal(await page.evaluate(`!!document.querySelector(${JSON.stringify(global)})`), false);
+  });
+}

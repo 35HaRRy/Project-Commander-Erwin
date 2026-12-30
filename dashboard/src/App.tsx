@@ -595,7 +595,7 @@ export default function App() {
     // then wait for the destination heading without relying on App re-renders.
     window.scrollTo(0, 0);
     const focusHeading = () => {
-      const heading = document.querySelector<HTMLElement>('.page h1');
+      const heading = document.querySelector<HTMLElement>('.app-shell > main h1');
       if (!heading) return false;
       heading.tabIndex = -1;
       heading.focus({ preventScroll: true });

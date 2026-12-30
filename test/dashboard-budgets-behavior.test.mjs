@@ -270,3 +270,20 @@ test('obsolete pace provider normalization replaces history without trapping Bac
   await untilBrowser(page, `location.pathname === '/dashboard/'`, 'Back navigates to previous page');
   await sees('Human queue');
 });
+
+test('keyboard navigation focuses the asynchronous Budgets destination heading and resets scroll', async (t) => {
+  const { state, page, baseUrl, sees } = await startBudgetsDashboard(t);
+  await page.setViewport(700, 250);
+  await page.navigate(`${baseUrl}/dashboard/`);
+  await sees('Human queue');
+  state.delayMs = 700;
+  await page.evaluate(`(() => {
+    document.querySelector('nav a[href="/dashboard/budgets"]').focus();
+    window.scrollTo(0, 300);
+  })()`);
+  assert.ok(await page.evaluate('window.scrollY > 0'));
+  await page.pressEnter();
+  await untilBrowser(page, `location.pathname === '/dashboard/budgets' && !document.querySelector('.budgets-page h1')`, 'Budgets loading after keyboard activation');
+  assert.equal(await page.evaluate('window.scrollY'), 0, 'scroll resets before Budgets load');
+  await untilBrowser(page, `document.querySelector('.budgets-page h1') && document.activeElement === document.querySelector('.budgets-page h1')`, 'Budgets heading focused');
+});

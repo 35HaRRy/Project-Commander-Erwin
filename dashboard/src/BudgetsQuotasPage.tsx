@@ -646,7 +646,7 @@ export function BudgetsQuotasPage({
   ];
 
   return (
-    <div className="budgets-page" data-testid="budgets-quotas-page">
+    <main className="budgets-page" data-testid="budgets-quotas-page">
       <header className="budgets-hero">
         <div className="budgets-hero-copy">
           <div className="budgets-eyebrow">
@@ -1672,6 +1672,6 @@ export function BudgetsQuotasPage({
           </TabPanel>
         </>
       )}
-    </div>
+    </main>
   );
 }

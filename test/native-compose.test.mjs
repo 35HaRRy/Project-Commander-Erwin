@@ -7,25 +7,28 @@ import { test } from 'node:test';
 
 const escaped = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-test('native compose override runs unprivileged worker against a separate rootless build VM without host Docker socket', () => {
+test('native compose override runs unprivileged worker alongside its dedicated rootless daemon without privileged host Docker socket', () => {
   const dockerfile = readFileSync('Dockerfile', 'utf8');
   assert.match(dockerfile, /apt-get install -y --no-install-recommends git docker\.io openssh-client/);
-  assert.match(dockerfile, /\nUSER node\n?$/);
+  assert.match(dockerfile, /\r?\nUSER node(?:\r?\n)?$/);
   const config = execFileSync('docker', ['compose', '-f', 'compose.yaml', '-f', 'compose.native.yaml', 'config'], {
     encoding: 'utf8',
     env: {
       ...process.env,
       IMPLEMENTATION_REPOSITORY_HOST_PATH: process.cwd(),
       IMPLEMENTATION_WORKSPACE_HOST_PATH: join(process.cwd(), '.native-workspaces'),
-      PC_ERWIN_SANDBOX_DOCKER_HOST: 'ssh://sandbox-builder@10.200.0.10',
+      PC_ERWIN_ROOTLESS_SOCKET_HOST_PATH: '/run/user/1000/docker.sock',
+      PC_ERWIN_SANDBOX_REQUIRE_ROOTLESS: 'false',
     },
     timeout: 30_000,
   });
   assert.doesNotMatch(config, /user:\s*root/);
-  assert.doesNotMatch(config, /docker\.sock/);
+  assert.doesNotMatch(config, /(?:source|target): \/var\/run\/docker\.sock/);
+  assert.match(config, /source: \/run\/user\/1000\/docker\.sock/);
+  assert.match(config, /target: \/run\/erwin-rootless\/docker\.sock/);
   assert.doesNotMatch(config, /privileged:\s*true/);
   assert.match(config, /user:\s*"?1000:1000"?/);
-  assert.match(config, /DOCKER_HOST:\s*ssh:\/\/sandbox-builder@10\.200\.0\.10/);
+  assert.match(config, /DOCKER_HOST:\s*unix:\/\/\/run\/erwin-rootless\/docker\.sock/);
   assert.match(config, /PC_ERWIN_SANDBOX_REQUIRE_ROOTLESS:\s*"?true"?/);
   assert.match(config, new RegExp(`target: ${escaped(process.cwd())}\\n`));
   assert.match(config, new RegExp(`target: ${escaped(join(process.cwd(), '.native-workspaces'))}\\n`));
@@ -39,13 +42,13 @@ test('native compose override runs unprivileged worker against a separate rootle
   assert.match(config, new RegExp(`source: ${escaped(join(process.cwd(), 'db'))}\\n\\s+target: /app/db\\n`));
 });
 
-test('native compose override requires a dedicated rootless build VM endpoint', () => {
+test('native compose override requires the dedicated VM local rootless socket', () => {
   const env = {
     ...process.env,
     IMPLEMENTATION_REPOSITORY_HOST_PATH: process.cwd(),
     IMPLEMENTATION_WORKSPACE_HOST_PATH: join(process.cwd(), '.native-workspaces'),
   };
-  delete env.PC_ERWIN_SANDBOX_DOCKER_HOST;
+  delete env.PC_ERWIN_ROOTLESS_SOCKET_HOST_PATH;
   assert.throws(
     () => execFileSync('docker', ['compose', '-f', 'compose.yaml', '-f', 'compose.native.yaml', 'config'], {
       encoding: 'utf8',
@@ -53,6 +56,6 @@ test('native compose override requires a dedicated rootless build VM endpoint', 
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 30_000,
     }),
-    /PC_ERWIN_SANDBOX_DOCKER_HOST/,
+    /PC_ERWIN_ROOTLESS_SOCKET_HOST_PATH/,
   );
 });

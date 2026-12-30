@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
-import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, stat, statfs, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -947,6 +947,73 @@ export async function directoryBytes(rootPath: string): Promise<number> {
   return total;
 }
 
+const localRootlessSocket = '/run/erwin-rootless/docker.sock';
+const hardWorkspaceInodeLimit = 100_000;
+
+function mountPath(value: string): string {
+  return value.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+
+/** A complete, fixed-size ext4 filesystem, not a directory within a shared disk.
+ * ext4 block/inode allocation accounts for open-unlinked files in the kernel.
+ * The administrator must provision one dedicated, non-thin-backed volume per
+ * workspace before the worker starts; the worker never mounts or resizes it.
+ */
+export async function verifyBoundedWorkspaceFilesystem(base: string, maxBytes: number): Promise<void> {
+  const reject = () => new Error('A dedicated ext4 filesystem with a hard block and inode limit is required for this workspace.');
+  if (process.platform !== 'linux') throw reject();
+  try {
+    if (await realpath(base) !== base || await realpath(dirname(base)) !== dirname(base)) throw reject();
+    const [self, parent, fs, mountInfo] = await Promise.all([
+      stat(base), stat(dirname(base)), statfs(base, { bigint: true }), readFile('/proc/self/mountinfo', 'utf8'),
+    ]);
+    if (self.dev === parent.dev || fs.blocks <= 0n || fs.bsize <= 0n
+      || fs.blocks * fs.bsize > BigInt(maxBytes) || fs.files <= 0n || fs.files > BigInt(hardWorkspaceInodeLimit)) throw reject();
+    const mounts = mountInfo.trim().split('\n').map((line) => {
+      const [before, after] = line.split(' - ');
+      const fields = before.split(' ');
+      return { device: fields[2], root: mountPath(fields[3]), path: mountPath(fields[4]),
+        options: fields[5].split(','), type: after?.split(' ')[0], source: after?.split(' ')[1] };
+    });
+    const exact = mounts.filter((mount) => mount.path === base);
+    if (exact.length !== 1) throw reject();
+    const mount = exact[0];
+    if (mount.root !== '/' || mount.type !== 'ext4' || !mount.source?.startsWith('/dev/')
+      || !['rw', 'nosuid', 'nodev'].every((option) => mount.options.includes(option))
+      || mounts.some((other) => other !== mount && (other.device === mount.device || other.path.startsWith(base + sep)))) throw reject();
+  } catch {
+    throw reject();
+  }
+}
+
+interface LocalWorkerMount { Type?: string; Source?: string; Destination?: string; RW?: boolean }
+
+async function verifyLocalRootlessWorker(
+  dockerBinary: string, host: string | undefined, identity: SandboxIdentity,
+  repository: string, workspaceRoot: string, dockerEnv?: NodeJS.ProcessEnv,
+): Promise<void> {
+  const reject = () => new Error('Run the worker and daemon together on the dedicated rootless VM with their identical bind paths and fixed UID/GID.');
+  if (process.platform !== 'linux' || host !== `unix://${localRootlessSocket}`
+    || process.getuid?.() !== identity.uid || process.getgid?.() !== identity.gid
+    || !(await pathExists('/.dockerenv')) || !(await lstat(localRootlessSocket).catch(() => null))?.isSocket()) throw reject();
+  const name = process.env.HOSTNAME ?? '';
+  if (!/^[a-f0-9]{12}$/.test(name)) throw reject();
+  const inspected = await docker(dockerBinary, ['inspect', name], 15_000, dockerEnv);
+  if (inspected.code !== 0 || inspected.error) throw reject();
+  const [self] = JSON.parse(inspected.stdout) as {
+    Id?: string; Config?: { User?: string; Hostname?: string }; HostConfig?: { UsernsMode?: string; Privileged?: boolean };
+    Mounts?: LocalWorkerMount[];
+  }[];
+  if (!self?.Id?.startsWith(name) || self.Config?.Hostname !== name || self.Config.User !== `${identity.uid}:${identity.gid}`
+    || self.HostConfig?.UsernsMode || self.HostConfig?.Privileged || !self.Mounts) throw reject();
+  const localBind = (path: string) => self.Mounts!.some((mount) => mount.Type === 'bind' && mount.RW
+    && mount.Source === mount.Destination && mount.Destination
+    && (path === mount.Destination || path.startsWith(mount.Destination + sep)));
+  if (!self.Mounts.some((mount) => mount.Type === 'bind' && mount.Destination === localRootlessSocket
+    && /^\/run\/user\/[1-9]\d*\/docker\.sock$/.test(mount.Source ?? ''))
+    || !localBind(await realpath(repository)) || !localBind(await realpath(workspaceRoot))) throw reject();
+}
+
 function isDiskLimitError(result: ProcessResult): boolean {
   if (result.code === 153) return true;
   return /\b(?:EFBIG|ENOSPC|File too large|No space left on device)\b/i.test(`${result.stdout}\n${result.stderr}`);
@@ -972,19 +1039,23 @@ async function proxyNetworkBinding(
   gateway: string,
   dockerEnv?: NodeJS.ProcessEnv,
 ): Promise<ProxyNetworkBinding> {
-  const hostBinding = { host: gateway, disconnect: async () => undefined };
-  if (!(await pathExists('/.dockerenv'))) return hostBinding;
+  const strict = (dockerEnv?.DOCKER_HOST ?? process.env.DOCKER_HOST) === `unix://${localRootlessSocket}`;
+  const hostBinding = () => {
+    if (strict) throw new Error('Verified co-located worker is not reachable on the rootless daemon network.');
+    return { host: gateway, disconnect: async () => undefined };
+  };
+  if (!(await pathExists('/.dockerenv'))) return hostBinding();
   const containerName = process.env.HOSTNAME;
-  if (!containerName) return hostBinding;
+  if (!containerName) return hostBinding();
   const self = await docker(dockerBinary, ['inspect', containerName], 15_000, dockerEnv);
-  if (self.code !== 0) return hostBinding;
+  if (self.code !== 0) return hostBinding();
   let containerId: string | undefined;
   try {
     containerId = (JSON.parse(self.stdout) as { Id?: string }[])[0]?.Id;
   } catch {
-    return hostBinding;
+    return hostBinding();
   }
-  if (!containerId) return hostBinding;
+  if (!containerId) return hostBinding();
   const connected = await docker(dockerBinary, ['network', 'connect', networkName, containerId], 15_000, dockerEnv);
   if (connected.code !== 0) {
     throw new Error(`Docker could not connect the worker to the sandbox network: ${connected.stderr.trim() || connected.stdout.trim()}`);
@@ -1712,10 +1783,16 @@ export async function runIsolatedBuild(
   let lockClaim: string | false = false;
   let environment: ProjectEnvironment | null = null;
   const cleanupRequested = input.cleanup === true;
+  // Evidence must remain writable even when a sandbox fills its own filesystem.
+  if (requireRootless) {
+    paths.evidenceDirectory = join(paths.root, '.build-evidence', input.jiraKey, String(input.run), role);
+    paths.lock = join(paths.root, '.build-locks', input.jiraKey, String(input.run), role);
+  }
   const credentialSecrets: string[] = [];
 
   try {
     await mkdir(paths.base, { recursive: true });
+    if (requireRootless) await mkdir(dirname(paths.lock), { recursive: true });
     lockClaim = await acquireWorkspaceLock(paths.lock);
     if (!lockClaim) {
       report.prerequisites.push(prerequisite(
@@ -1771,7 +1848,16 @@ export async function runIsolatedBuild(
         report.prerequisites.push(prerequisite(
           'host-docker-socket-forbidden',
           'Privileged host Docker socket access is forbidden when rootless build isolation is required.',
-          'Remove /var/run/docker.sock from the worker and set DOCKER_HOST to a dedicated rootless build VM endpoint.',
+          'Remove /var/run/docker.sock from the worker and use the dedicated rootless VM local Unix socket.',
+        ));
+        await finalizeEvidence(report, paths.evidenceDirectory, null);
+        return report;
+      }
+      if (effectiveDockerHost !== `unix://${localRootlessSocket}`) {
+        report.prerequisites.push(prerequisite(
+          'rootless-local-topology-required',
+          'Remote or noncanonical Docker endpoints are not supported by the rootless native worker.',
+          'Use the dedicated VM local socket at /run/erwin-rootless/docker.sock.',
         ));
         await finalizeEvidence(report, paths.evidenceDirectory, null);
         return report;
@@ -1821,9 +1907,40 @@ export async function runIsolatedBuild(
       }
     }
 
+    if (requireRootless) {
+      try {
+        await verifyLocalRootlessWorker(dockerBinary, effectiveDockerHost, identity, resolve(input.repositoryPath), paths.root, dockerEnv);
+      } catch {
+        report.prerequisites.push(prerequisite(
+          'rootless-local-topology-required',
+          'The worker cannot verify its co-located rootless daemon, matching UID/GID and same-path mounts.',
+          'Run the native Compose worker on the dedicated rootless VM using its local rootless Unix socket and matching bind paths.',
+        ));
+        await finalizeEvidence(report, paths.evidenceDirectory, null);
+        return report;
+      }
+      try {
+        await verifyBoundedWorkspaceFilesystem(paths.base, diskLimits.workspaceBytes);
+      } catch (error) {
+        report.prerequisites.push(prerequisite(
+          'rootless-hard-workspace-quota-unavailable',
+          error instanceof Error ? error.message : String(error),
+          'Provision the exclusive bounded ext4 workspace filesystem before running this build; see docs/isolated-build.md.',
+        ));
+        await finalizeEvidence(report, paths.evidenceDirectory, null);
+        return report;
+      }
+    }
     let worktree: { reused: boolean; head: string; git: WorktreeGitMetadata };
     try {
+      if (requireRootless && await pathExists(paths.worktree)
+        && (await realpath(paths.worktree) !== paths.worktree || (await stat(paths.worktree)).dev !== (await stat(paths.base)).dev)) {
+        throw new Error('The existing worktree does not reside on its dedicated workspace filesystem.');
+      }
       worktree = await ensureWorktree(resolve(input.repositoryPath), paths.worktree, input.ref ?? 'HEAD', paths.gitMetadata);
+      if (requireRootless && (await realpath(paths.worktree) !== paths.worktree || (await stat(paths.worktree)).dev !== (await stat(paths.base)).dev)) {
+        throw new Error('The prepared worktree does not reside on its dedicated workspace filesystem.');
+      }
     } catch (error) {
       const mismatch = error instanceof WorkspaceRefMismatchError;
       report.prerequisites.push(prerequisite(
@@ -2023,13 +2140,21 @@ export async function runIsolatedBuild(
         }
       }
       if (cleanupErrors.length === 0) {
-        if (lockClaim) {
+        if (lockClaim && !requireRootless) {
           await releaseWorkspaceLock(paths.lock, lockClaim);
           lockClaim = false;
         }
         try {
-          await rm(paths.base, { recursive: true, force: true });
-          await removeEmptyParents(paths.root, paths.base);
+          if (requireRootless) {
+            // The dedicated filesystem is operator-owned and remains mounted.
+            // Never remove its mountpoint or unmount/reallocate it ourselves.
+            const remaining = (await readdir(paths.base)).filter((entry) => entry !== 'lost+found');
+            if (remaining.length) throw new Error('The bounded workspace filesystem still contains unexpected entries.');
+            await rm(paths.evidenceDirectory, { recursive: true, force: true });
+          } else {
+            await rm(paths.base, { recursive: true, force: true });
+            await removeEmptyParents(paths.root, paths.base);
+          }
         } catch (error) {
           cleanupErrors.push(error instanceof Error ? error.message : String(error));
         }

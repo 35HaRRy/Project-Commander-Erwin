@@ -806,6 +806,15 @@ test('blocks when rootless daemon is required and DOCKER_HOST is unset, points t
   assert.ok(hostSocket.prerequisites.some((item) => item.code === 'host-docker-socket-forbidden'));
   assert.equal(hostSocket.steps.length, 0);
 
+  const remoteHost = await runIsolatedBuild(inputFor(fixture, { run: 25 }), {
+    requireRootlessDaemon: true,
+    dockerBinary: 'nonexistent-docker-command',
+    dockerHost: 'ssh://sandbox-builder@10.200.0.10',
+  });
+  assert.equal(remoteHost.status, 'blocked');
+  assert.ok(remoteHost.prerequisites.some((item) => item.code === 'rootless-local-topology-required'));
+  assert.equal(remoteHost.steps.length, 0);
+
   const fakeNonRootless = join(fixture.root, 'fake-docker-non-rootless.sh');
   writeFileSync(fakeNonRootless, `#!/usr/bin/env sh
 if [ "$1" = "info" ]; then
@@ -818,7 +827,7 @@ exit 1
   const nonRootless = await runIsolatedBuild(inputFor(fixture, { run: 22 }), {
     dockerBinary: fakeNonRootless,
     requireRootlessDaemon: true,
-    dockerHost: 'ssh://sandbox-builder@10.200.0.10',
+    dockerHost: 'unix:///run/erwin-rootless/docker.sock',
   });
   assert.equal(nonRootless.status, 'blocked');
   assert.ok(nonRootless.prerequisites.some((item) => item.code === 'rootless-sandbox-required'));
@@ -839,7 +848,7 @@ exit 1
   const unsupportedCgroup = await runIsolatedBuild(inputFor(fixture, { run: 24 }), {
     dockerBinary: fakeUnsupportedCgroup,
     requireRootlessDaemon: true,
-    dockerHost: 'ssh://sandbox-builder@10.200.0.10',
+    dockerHost: 'unix:///run/erwin-rootless/docker.sock',
   });
   assert.equal(unsupportedCgroup.status, 'blocked');
   assert.ok(unsupportedCgroup.prerequisites.some((item) => item.code === 'rootless-resource-limits-unavailable'));
@@ -863,10 +872,10 @@ exit 1
   const rootlessChecked = await runIsolatedBuild(inputFor(fixture, { run: 23 }), {
     dockerBinary: fakeRootless,
     requireRootlessDaemon: true,
-    dockerHost: 'ssh://sandbox-builder@10.200.0.10',
+    dockerHost: 'unix:///run/erwin-rootless/docker.sock',
   });
   assert.equal(rootlessChecked.status, 'blocked');
-  assert.ok(rootlessChecked.prerequisites.some((item) => item.code === 'sandbox-image-unavailable'));
+  assert.ok(rootlessChecked.prerequisites.some((item) => item.code === 'rootless-local-topology-required'));
 });
 
 test('runs sandbox as a fixed non-root UID/GID, confines writes to workspace, and rejects root identity', async (t) => {
@@ -1105,4 +1114,9 @@ esac
       scan.mock.restore();
     }
   }
+});
+test('rootless workspace hard limit rejects a shared ordinary directory', async (t) => {
+  const fixture = fixtureProject(t);
+  const { verifyBoundedWorkspaceFilesystem } = await builder();
+  await assert.rejects(verifyBoundedWorkspaceFilesystem(fixture.root, 512 * 1024 * 1024), /dedicated ext4/);
 });

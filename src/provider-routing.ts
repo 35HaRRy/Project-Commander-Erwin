@@ -1,3 +1,6 @@
+import { combineModelPolicies, modelPolicyViolation, type ModelPolicy } from './provider-policy.js';
+import { consentApplies, type ReviewConsentGrant } from './review-consent.js';
+
 export const routingTiers = ['cheap', 'mid', 'top'] as const;
 export type RoutingTier = (typeof routingTiers)[number];
 
@@ -57,6 +60,7 @@ export type SkipReason =
   | 'provider-outage'
   | 'connection-lost'
   | 'provider-rate-limited'
+  | 'project-policy-missing'
   | 'candidate-excluded';
 
 export type RoutingSelectionKind =
@@ -120,6 +124,7 @@ export interface ProviderHealthSnapshot {
 }
 
 export interface RoutingProjectPolicy {
+  missing?: boolean;
   confidential?: boolean;
   permittedProviders?: readonly string[] | null;
 }
@@ -142,6 +147,9 @@ export interface ResolveStepRouteInput {
   securitySensitive?: boolean;
   billingChoice?: RoutingBillingChoice | null;
   implementerActualProvider?: string | null;
+  implementerModelKey?: string | null;
+  /** Active Project consent. It relaxes provider separation only. */
+  reviewConsent?: ReviewConsentGrant | null;
   project?: RoutingProjectPolicy | null;
   providerHealth?: Record<string, ProviderHealthSnapshot | undefined>;
   excludeProviders?: readonly string[];
@@ -160,6 +168,7 @@ export interface RoutedStepSelection {
   adapter: string;
   selection: RoutingSelectionKind;
   promotedFromTier: RoutingTier | null;
+  reviewConsentId?: string;
   skippedCandidates: SkippedRoutingCandidate[];
   reasons: string[];
 }
@@ -210,6 +219,8 @@ export interface SessionHandoffSummary {
 }
 
 export interface EscalationInput {
+  implementerModelKey?: string | null;
+  reviewConsent?: ReviewConsentGrant | null;
   catalog: readonly RoutingModelRecord[];
   trigger: EscalationTrigger;
   currentSession: ActiveRoutingSessionSnapshot;
@@ -657,10 +668,10 @@ function evaluateCandidateEligibility(
   candidate: RoutingModelRecord,
   context: {
     role: RoutingRole;
-    confidential: boolean;
-    allowlist: Set<string> | null;
+    policy: ModelPolicy;
     billingChoice: RoutingBillingChoice | null;
     implementerActualProvider: string | null;
+    sameProviderReviewPermitted?: boolean;
     providerHealth: Record<string, ProviderHealthSnapshot | undefined>;
     excludedProviders: Set<string>;
     excludedModelKeys: Set<string>;
@@ -693,23 +704,16 @@ function evaluateCandidateEligibility(
     };
   }
 
-  if (context.allowlist !== null && !context.allowlist.has(candidate.provider)) {
+  const violation = modelPolicyViolation(context.policy, candidate);
+  if (violation) {
     return {
       ok: false,
-      reason: 'provider-not-permitted',
-      detail: `Provider '${candidate.provider}' is not in the project's permitted providers allowlist.`,
+      reason: violation.code === 'confidential-free-model' ? 'confidential-free-model-disallowed' : violation.code,
+      detail: violation.detail,
     };
   }
 
-  if (context.confidential && candidate.free) {
-    return {
-      ok: false,
-      reason: 'confidential-free-model-disallowed',
-      detail: `Free model '${candidate.model}' (${candidate.provider}) is disallowed for confidential projects.`,
-    };
-  }
-
-  if (context.confidential && candidate.trainsOnCustomerData) {
+  if (context.policy.confidential && candidate.trainsOnCustomerData) {
     return {
       ok: false,
       reason: 'confidential-data-use-disallowed',
@@ -729,6 +733,7 @@ function evaluateCandidateEligibility(
     context.role === 'reviewer'
     && context.implementerActualProvider
     && candidate.provider === context.implementerActualProvider
+    && !context.sameProviderReviewPermitted
   ) {
     return {
       ok: false,
@@ -754,7 +759,28 @@ function evaluateCandidateEligibility(
   return { ok: true };
 }
 
+const interruptionReasons: readonly SkipReason[] = ['provider-outage', 'connection-lost', 'provider-rate-limited'];
+
 export function resolveStepRoute(input: ResolveStepRouteInput): StepRouteResult {
+  const separate = resolveCandidates(input, false);
+  if (separate.status === 'routed' || !input.reviewConsent || input.role !== 'reviewer') return separate;
+  const implementerProvider = input.implementerActualProvider && normalizeProviderId(input.implementerActualProvider);
+  const interrupted = separate.skippedCandidates.some((skipped) =>
+    interruptionReasons.includes(skipped.reason) && normalizeProviderId(skipped.provider) !== implementerProvider);
+  if (!consentApplies(input.reviewConsent, interrupted ? 'provider-outage' : 'no-second-provider')) return separate;
+  const otherModel = input.implementerModelKey
+    ? resolveCandidates({ ...input, excludeModelKeys: [...(input.excludeModelKeys ?? []), input.implementerModelKey] }, true)
+    : null;
+  const consented = otherModel?.status === 'routed' ? otherModel : resolveCandidates(input, true);
+  if (consented.status !== 'routed') return consented;
+  return {
+    ...consented,
+    reviewConsentId: input.reviewConsent.consentId,
+    reasons: [...consented.reasons, 'No separate provider is available. Project review consent permits a same-provider session.'],
+  };
+}
+
+function resolveCandidates(input: ResolveStepRouteInput, sameProviderReviewPermitted: boolean): StepRouteResult {
   const role = validateRoutingRole(input.role);
   const requestedTier = input.requestedTier
     ? validateRoutingTier(input.requestedTier)
@@ -764,10 +790,7 @@ export function resolveStepRoute(input: ResolveStepRouteInput): StepRouteResult 
   const billingChoice = input.billingChoice
     ? validateRoutingBillingChoice(input.billingChoice)
     : null;
-  const confidential = input.project?.confidential === true;
-  const allowlist = input.project?.permittedProviders
-    ? new Set(input.project.permittedProviders.map((p) => normalizeProviderId(p)))
-    : null;
+  const policy = combineModelPolicies([input.project]);
   const implementerActualProvider = input.implementerActualProvider
     ? normalizeProviderId(input.implementerActualProvider)
     : null;
@@ -802,10 +825,10 @@ export function resolveStepRoute(input: ResolveStepRouteInput): StepRouteResult 
     for (const [candidateIdx, candidate] of candidates.entries()) {
       const check = evaluateCandidateEligibility(candidate, {
         role,
-        confidential,
-        allowlist,
+        policy,
         billingChoice,
         implementerActualProvider,
+        sameProviderReviewPermitted,
         providerHealth,
         excludedProviders,
         excludedModelKeys,
@@ -839,7 +862,7 @@ export function resolveStepRoute(input: ResolveStepRouteInput): StepRouteResult 
         : tierStartingEffort;
 
       if (promoted) {
-        const confidentialFreeSkipped = confidential
+        const confidentialFreeSkipped = policy.confidential
           && skippedCandidates.some((s) => s.reason === 'confidential-free-model-disallowed');
         reasons.push(
           confidentialFreeSkipped
@@ -957,6 +980,8 @@ export function planEscalation(input: EscalationInput): EscalationPlanResult {
       securitySensitive: current.securitySensitive,
       billingChoice: current.billingChoice,
       implementerActualProvider: current.implementerActualProvider,
+      implementerModelKey: input.implementerModelKey,
+      reviewConsent: input.reviewConsent,
       project: input.project,
       providerHealth: effectiveHealth,
     });
@@ -1011,14 +1036,10 @@ export function planEscalation(input: EscalationInput): EscalationPlanResult {
     const elevatedEffort = nextEffort(current.effort);
     if (elevatedEffort) {
       const sameModel = input.catalog.find((entry) => entry.modelKey === current.modelKey);
-      const allowlist = input.project?.permittedProviders
-        ? new Set(input.project.permittedProviders.map((p) => normalizeProviderId(p)))
-        : null;
       const sameModelCheck = sameModel
         ? evaluateCandidateEligibility(sameModel, {
           role: current.role,
-          confidential: input.project?.confidential === true,
-          allowlist,
+          policy: combineModelPolicies([input.project]),
           billingChoice: current.billingChoice ?? null,
           implementerActualProvider: current.implementerActualProvider
             ? normalizeProviderId(current.implementerActualProvider)
@@ -1074,6 +1095,8 @@ export function planEscalation(input: EscalationInput): EscalationPlanResult {
         securitySensitive: current.securitySensitive,
         billingChoice: current.billingChoice,
         implementerActualProvider: current.implementerActualProvider,
+        implementerModelKey: input.implementerModelKey,
+        reviewConsent: input.reviewConsent,
         project: input.project,
         providerHealth: effectiveHealth,
       });
@@ -1138,6 +1161,8 @@ export function planEscalation(input: EscalationInput): EscalationPlanResult {
       securitySensitive: current.securitySensitive,
       billingChoice: current.billingChoice,
       implementerActualProvider: current.implementerActualProvider,
+      implementerModelKey: input.implementerModelKey,
+      reviewConsent: input.reviewConsent,
       project: input.project,
       providerHealth: effectiveHealth,
     });
@@ -1199,6 +1224,8 @@ export function planEscalation(input: EscalationInput): EscalationPlanResult {
     securitySensitive: current.securitySensitive,
     billingChoice: current.billingChoice,
     implementerActualProvider: current.implementerActualProvider,
+    implementerModelKey: input.implementerModelKey,
+    reviewConsent: input.reviewConsent,
     project: input.project,
     providerHealth: effectiveHealth,
   });

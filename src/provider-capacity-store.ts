@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { resolveRunPolicy } from './project-policy-store.js';
 import {
   agentWeeklyLimitTokens,
   allowedPaceTokens,
@@ -1132,12 +1133,16 @@ export function pgProviderCapacityStore(pool: Pool) {
             );
           }
 
+          const policy = await resolveRunPolicy(client, { jiraKey: input.jiraKey, run: input.run }, {
+            confidential: input.confidential,
+            permittedProviders: input.permittedProviders,
+          });
           const selection = selectPermittedFallback({
             primaryProvider,
             requestedBillingChoice,
             candidates,
-            permittedProviders: input.permittedProviders,
-            confidential: input.confidential,
+            permittedProviders: policy.missing ? undefined : policy.permittedProviders,
+            confidential: policy.confidential,
             role: input.role,
             implementerProvider: input.implementerProvider,
             isCandidateAvailable: (candidate) => {

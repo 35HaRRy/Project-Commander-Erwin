@@ -1,10 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { AgentProvider } from './acp-validation.js';
+import { pinRunPolicy, resolveProjectPolicy } from './project-policy-store.js';
+import { modelPolicyViolation, type ModelPolicy } from './provider-policy.js';
+import type { ReviewerSelection } from './review-consent.js';
+import { evaluateRunReviewer } from './review-consent-store.js';
 import {
   accountHasExecutableEvidence,
   accountKey,
   accountSupportsModel,
+  executableAssignmentKey,
   executableAssignmentKeySet,
   resolveEffectiveAssignments,
   validateEffectiveAssignments,
@@ -384,6 +389,7 @@ export function pgAgentAssignmentStore(pool: Pool) {
       const { rows } = await client.query<DecisionOptionRow>(
         `SELECT decision_key, role, agent, model, model_provider, tier, default_rank, execution
          FROM agent_assignment_decision_options
+         WHERE operator_selectable
          ORDER BY role, default_rank, decision_key`,
       );
       return rows.map(decisionOption);
@@ -552,30 +558,83 @@ function projectKeyForRun(run: RunKey): string {
   return run.jiraKey.split('-')[0];
 }
 
+export type RunReviewerHold = Extract<ReviewerSelection, { status: 'held' }>;
+
+// Reviewer problems that another eligible reviewer, or consent, can resolve.
+const reviewerAvailabilityIssues = new Set([
+  'provider-not-permitted', 'account-missing', 'account-unavailable', 'account-capability-unsupported',
+  'assignment-not-in-decision-table', 'reviewer-provider-not-independent',
+]);
+
 export async function validateRunAgentAssignments(
   pool: Pool,
   input: Simulation,
-): Promise<{ effective: EffectiveAssignmentMap; validation: AssignmentValidationResult }> {
+): Promise<{
+  effective: EffectiveAssignmentMap;
+  validation: AssignmentValidationResult;
+  policy: ModelPolicy;
+  hold: RunReviewerHold | null;
+}> {
   const store = pgAgentAssignmentStore(pool);
   const projectKey = projectKeyForRun(input);
-  const versions = await store.activeVersionSnapshots(projectKey);
   const { effective, executableDecisions } = await store.resolveExecutableEffective(projectKey);
+  const policy = await resolveProjectPolicy(pool, projectKey, input.task?.project);
+  // Without a policy only simulated steps can run: every model call checks the pinned policy and fails closed.
+  const enforced = policy.missing ? null : policy;
   const accounts = await store.accountsEvidence();
-  const validation = validateEffectiveAssignments(effective, accounts, {
-    project: input.task?.project ?? versions.project?.projectPolicy ?? undefined,
+  const options = {
+    project: enforced ?? undefined,
     executableAssignments: executableAssignmentKeySet(executableDecisions),
+  };
+  const configured = validateEffectiveAssignments(effective, accounts, options);
+  if (configured.issues.some((issue) => issue.role !== 'reviewer' || !reviewerAvailabilityIssues.has(issue.code))) {
+    return { effective, validation: configured, policy, hold: null };
+  }
+  const selection = await evaluateRunReviewer(pool, {
+    run: input,
+    implementer: effective.implementer,
+    preferred: effective.reviewer,
+    policy: enforced,
+    minimumTier: 'mid',
   });
-  return { effective, validation };
+  if (selection.status === 'held') return { effective, validation: configured, policy, hold: selection };
+  const { candidate, authorization } = selection;
+  const { agent, model, accountAlias } = effective.reviewer;
+  effective.reviewer = {
+    ...effective.reviewer,
+    configured: { agent, model, accountAlias },
+    agent: candidate.agent,
+    model: candidate.model,
+    modelProvider: candidate.modelProvider,
+    accountAlias: candidate.accountAlias,
+  };
+  const executableAssignments = new Set(options.executableAssignments);
+  executableAssignments.add(executableAssignmentKey('reviewer', candidate.agent, candidate.model, candidate.accountAlias));
+  const validation = validateEffectiveAssignments(effective, accounts, {
+    ...options, executableAssignments, reviewAuthorization: authorization,
+  });
+  return { effective, validation, policy, hold: null };
 }
 
 export async function pinRunAgentAssignments(
   pool: Pool,
   input: Simulation,
-): Promise<void> {
+  options: { requirePolicy?: boolean } = {},
+): Promise<{ status: 'pinned' } | { status: 'held'; hold: RunReviewerHold }> {
   const store = pgAgentAssignmentStore(pool);
-  const { effective, validation } = await validateRunAgentAssignments(pool, input);
+  if ((await store.readRunPins(input)).length) return { status: 'pinned' };
+  const { effective, validation, policy, hold } = await validateRunAgentAssignments(pool, input);
+  if (policy.missing && options.requirePolicy) {
+    throw new AgentAssignmentValidationError({
+      status: 'invalid',
+      issues: [modelPolicyViolation(policy, { provider: '', model: '', free: false })!],
+    });
+  }
+  if (hold) return { status: 'held', hold };
   if (validation.status === 'invalid') throw new AgentAssignmentValidationError(validation);
+  await pinRunPolicy(pool, input, policy);
   await store.pinRun(input, effective, validation);
+  return { status: 'pinned' };
 }
 
 export type AgentAssignmentStore = ReturnType<typeof pgAgentAssignmentStore>;

@@ -14,6 +14,7 @@ import {
   type RecoveryCommandResult,
 } from './run-recovery';
 import type { IndependentReviewEscalation } from './independent-review';
+import type { ReviewPolicyNotice } from './review-consent-store';
 
 const actionPrefix = 'decision:';
 const textCallbacks: Partial<Record<DecisionAction, string>> = {
@@ -163,6 +164,36 @@ export function createSlackActivities(config: { url: string; token: string }, se
         }),
       });
       if (!response.ok) throw new Error(`n8n Slack deployment intervention notification failed (HTTP ${response.status})`);
+    },
+    async notifyReviewPolicy({ notice, supervisor, evidenceBaseUrl }: {
+      notice: ReviewPolicyNotice;
+      supervisor: string;
+      evidenceBaseUrl?: string;
+    }) {
+      const text = `${notice.projectKey} review policy: ${notice.detail}`.slice(0, 2_500);
+      const settings = evidenceBaseUrl
+        ? new URL(`/dashboard/settings/agents?project=${encodeURIComponent(notice.projectKey)}`, evidenceBaseUrl).href
+        : null;
+      const response = await send(config.url, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${config.token}` },
+        body: JSON.stringify({
+          recipient: supervisor,
+          message: {
+            text: settings ? `${text} | Settings: ${settings}` : text,
+            mrkdwn: false,
+            unfurl_links: false,
+            unfurl_media: false,
+            blocks: [
+              { type: 'section', text: plain(text) },
+              ...(settings ? [{ type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [
+                { type: 'link', url: settings, text: 'Open review settings' },
+              ] }] }] : []),
+            ],
+          },
+        }),
+      });
+      if (!response.ok) throw new Error(`n8n Slack review policy notification failed (HTTP ${response.status})`);
     },
     async notifyIndependentReviewEscalation({ run, escalation, supervisor }: {
       run: { jiraKey: string; run: number };

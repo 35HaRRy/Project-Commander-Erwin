@@ -43,6 +43,7 @@ import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-
 import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import { registerAgentAssignments } from './agent-assignment-api';
+import { registerReviewConsentApi } from './review-consent-api';
 import { registerSimulatedRunRoutes } from './simulated-runs-api';
 import { loadSimulationPolicy } from './simulation-policy';
 import { pgPostMergeStore } from './post-merge-store';
@@ -129,6 +130,7 @@ async function main() {
     allowUnsignedJiraEdits: !JIRA_WEBHOOK_SECRET,
   });
   await app.register(registerAgentAssignments, { pool });
+  await app.register(registerReviewConsentApi, { pool, temporal });
   await app.register(registerPostMergeApi, { store: pgPostMergeStore(pool) });
   await app.register(registerDeploymentApi, { store: pgDeploymentStore(pool) });
   await app.register(registerRetroMemoryApi, { pool });

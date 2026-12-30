@@ -267,7 +267,7 @@ test('Test writer activity publishes ACP tests before running the test-writer is
     },
   }, inMemoryAcceptanceTestStore());
 
-  const record = await activities.writeAcceptanceTests(run, 5, produced);
+  const record = await activities.writeAcceptanceTests(run, 5, produced, { project: { confidential: true, permittedProviders: ['anthropic'] } });
   assert.equal(record.writerMode, 'acp');
   assert.equal(record.evidence.kind, 'isolated-build');
   assert.equal(record.evidence.testsFailed, 1);
@@ -325,7 +325,7 @@ test('Test writer registers its worktree artifact even when the ACP writer fails
 
   await assert.rejects(() => activities.writeAcceptanceTests({
     jiraKey, run: 3, workflowId: `lead/${jiraKey}/3`, executionId: 'exec-test-writer-artifact',
-  }, 5, produced), /Acceptance test writer failed/);
+  }, 5, produced, { project: { confidential: true, permittedProviders: ['anthropic'] } }), /Acceptance test writer failed/);
   assert.equal(artifacts.length, 1);
   assert.equal(artifacts[0].artifactType, 'worktree');
   assert.equal(artifacts[0].detail.role, 'test-writer');
@@ -423,7 +423,7 @@ test('isolated build infrastructure failures remain retryable', async () => {
 
   await assert.rejects(() => activities.writeAcceptanceTests({
     jiraKey, run: 5, workflowId: `lead/${jiraKey}/5`, executionId: 'exec-test-writer-retry',
-  }, 5, produced), /^Error: docker unavailable$/);
+  }, 5, produced, { project: { confidential: true, permittedProviders: ['anthropic'] } }), /^Error: docker unavailable$/);
 });
 
 test('Test writer worktree git commands use repository-safe directory configuration', async () => {
@@ -533,7 +533,7 @@ test('Test writer refuses Claude execution when the project excludes Anthropic',
     5,
     produced,
     { project: { permittedProviders: ['openai'] } },
-  ), /does not permit anthropic/i);
+  ), /does not permit 'anthropic'/i);
 });
 
 test('Compose passes independent Test writer settings to the worker', async () => {
@@ -598,7 +598,7 @@ test('acceptance evidence does not depend on a specific test reporter format', a
 
   const record = await activities.writeAcceptanceTests({
     jiraKey, run: 7, workflowId: `lead/${jiraKey}/7`, executionId: 'exec-unrelated-failure',
-  }, 5, produced);
+  }, 5, produced, { project: { confidential: true, permittedProviders: ['anthropic'] } });
   assert.equal(record.writerMode, 'acp');
   assert.equal((await store.readRun({ jiraKey, run: 7 }, planSha256)).planSha256, planSha256);
 });

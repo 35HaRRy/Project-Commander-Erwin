@@ -47,6 +47,9 @@ node dist/project-lifecycle-command.js budgets SECOND
 Each JSON line compares the registered monthly and per-Task limits with the current
 account, lists differing Task base ceilings and includes a revision. All amounts are
 integer micro-USD. A null current account means the Project has no account yet.
+An `invalid-registered` report contains original USD values and null micro-USD
+for unrepresentable legacy budgets. Correct the registration before applying
+limits; re-onboarding an existing Project does not provision a missing account.
 Legacy accounts have no stored Task default; the report shows the fallback for new Tasks.
 For each `review-required` Project, choose **one** action using that Project's revision:
 

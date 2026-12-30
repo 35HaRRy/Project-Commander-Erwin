@@ -6,10 +6,10 @@ import { DEFAULT_SHARED_BUFFER_PERCENT } from './shared-budget.js';
 
 type Budget = ProjectLifecycleSettings['budget'];
 
-function micros(usd: number) {
+function representableMicros(usd: number) {
   const value = Math.round(usd * 1_000_000);
   if (value <= 0 || value > 1_000_000_000_000_000 || value / 1_000_000 !== usd) {
-    throw new Error('Project budget must be representable in positive whole micro-USD.');
+    return null;
   }
   return value;
 }
@@ -18,13 +18,17 @@ export type BudgetDecision = { choice: 'keep' | 'registered'; revision: string }
 type Operation = { kind: 'onboard'; previous?: Budget } | { kind: 'review'; decision?: BudgetDecision };
 
 export async function syncProjectBudget(client: PoolClient, key: string, budget: Budget, operation: Operation) {
-  const monthly = micros(budget.monthlyUsd);
-  const perTask = micros(budget.perTaskUsd);
+  const monthly = representableMicros(budget.monthlyUsd);
+  const perTask = representableMicros(budget.perTaskUsd);
+  const invalid = monthly === null || perTask === null;
+  if (invalid && (operation.kind === 'onboard' || operation.decision)) {
+    throw new Error('Project budget must be representable in positive whole micro-USD; correct registration before applying limits.');
+  }
   const id = 'project:' + key;
   const defaults = defaultBudgetInput();
   const parent = defaults.globalAccountId;
   const decision = operation.kind === 'review' ? operation.decision : undefined;
-  if (operation.kind === 'onboard' || decision?.choice === 'registered') {
+  if ((operation.kind === 'onboard' && !operation.previous) || decision?.choice === 'registered') {
     await client.query(
       `INSERT INTO budget_accounts (account_id, scope, initial_ceiling_micros, ceiling_micros)
        VALUES ($1, 'global', $2, $2) ON CONFLICT DO NOTHING`,
@@ -51,7 +55,7 @@ export async function syncProjectBudget(client: PoolClient, key: string, budget:
   );
   const snapshot = {
     projectKey: key,
-    registered: { monthlyMicros: monthly, perTaskMicros: perTask },
+    registered: { monthlyMicros: monthly, perTaskMicros: perTask, ...(invalid ? { originalUsd: budget } : {}) },
     current: current ? {
       monthlyMicros: Number(current.ceiling_micros),
       perTaskMicros: Number(current.task_default_micros ?? defaults.taskCeilingMicros),
@@ -67,6 +71,7 @@ export async function syncProjectBudget(client: PoolClient, key: string, budget:
   )).rowCount;
   const revision = kept ? 'kept-' + fingerprint : fingerprint;
   const report = { ...snapshot, revision };
+  if (invalid) return { ...report, status: 'invalid-registered' };
   if (snapshot.current && !snapshot.current.legacy && snapshot.current.monthlyMicros === monthly
     && snapshot.current.perTaskMicros === perTask && !snapshot.differingTasks.length) {
     return { ...report, status: 'synchronized' };
@@ -86,11 +91,13 @@ export async function syncProjectBudget(client: PoolClient, key: string, budget:
       return { ...report, status: 'kept' };
     }
     if (decision.choice !== 'registered') throw new Error('Invalid Project budget choice.');
-  } else if (current) {
+  } else if (operation.previous || current) {
     const previous = operation.previous;
-    if (!previous || Number(current.ceiling_micros) !== micros(previous.monthlyUsd)
-      || Number(current.task_default_micros) !== micros(previous.perTaskUsd)
-      || tasks.rows.some(row => Number(row.ceiling_micros) !== micros(previous.perTaskUsd))) {
+    if (!current || !previous || representableMicros(previous.monthlyUsd) === null
+      || representableMicros(previous.perTaskUsd) === null
+      || Number(current.ceiling_micros) !== representableMicros(previous.monthlyUsd)
+      || Number(current.task_default_micros) !== representableMicros(previous.perTaskUsd)
+      || tasks.rows.some(row => Number(row.ceiling_micros) !== representableMicros(previous.perTaskUsd))) {
       return { ...report, status: 'review-required' };
     }
   }

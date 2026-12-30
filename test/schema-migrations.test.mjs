@@ -20,11 +20,13 @@ function docker(...args) {
 }
 
 /** Starts a throwaway PostgreSQL 18 cluster, optionally initialized the way Compose used to. */
-async function startPostgres(t, initFiles = []) {
+async function startPostgres(t, initFiles = [], beforeStop) {
   const mounts = initFiles.flatMap((name) => ['-v', `${resolve('db', name)}:/docker-entrypoint-initdb.d/${name}:ro`]);
   const id = docker('run', '-d', '--rm', '-e', 'POSTGRES_USER=erwin', '-e', 'POSTGRES_PASSWORD=local-postgres',
     '-e', 'POSTGRES_DB=erwin', '-p', '127.0.0.1::5432', ...mounts, 'postgres:18');
-  t.after(() => docker('rm', '-f', id));
+  t.after(async () => {
+    try { await beforeStop?.(); } finally { docker('rm', '-f', id); }
+  });
   const port = docker('port', id, '5432/tcp').split('\n')[0].split(':').pop();
   const url = `postgresql://erwin:local-postgres@127.0.0.1:${port}/erwin`;
   const deadline = Date.now() + 90_000;
@@ -222,10 +224,10 @@ test('misnamed files and explicit transaction control are rejected before anythi
 });
 
 test('registered Project ceilings govern Task creation and survive reconciliation races', async (t) => {
-  const url = await startPostgres(t);
+  let pool;
+  const url = await startPostgres(t, [], () => pool?.end());
   assertSucceeded(migrate(url));
-  const pool = new pg.Pool({ connectionString: url, options: '-c role=control_writer' });
-  t.after(() => pool.end());
+  pool = new pg.Pool({ connectionString: url, options: '-c role=control_writer' });
   const { pgProjectLifecycleStore } = await import('../dist/project-store.js');
   const { pgSharedBudgetStore } = await import('../dist/shared-budget-store.js');
   const projects = pgProjectLifecycleStore(pool);
@@ -351,6 +353,26 @@ test('budget CLI reviews legacy Projects individually before installing register
   const [one, two] = report.stdout.trim().split('\n').map(line => JSON.parse(line));
   assert.equal(one.current.monthlyMicros, 5_000_000);
   assert.equal(two.current, null);
+  const { pgProjectLifecycleStore } = await import('../dist/project-store.js');
+  const pool = new pg.Pool({ connectionString: url, options: '-c role=control_writer' });
+  try {
+    const projects = pgProjectLifecycleStore(pool);
+    const twoSettings = (await query(url, "SELECT settings FROM project_lifecycle WHERE project_key = 'TWO'"))[0].settings;
+    await projects.beginOnboarding(twoSettings);
+    assert.equal(JSON.parse(cli('TWO').stdout).current, null);
+    await query(url, "UPDATE project_lifecycle SET settings = jsonb_set(settings, '{budget,monthlyUsd}', '31.2500005') WHERE project_key = 'ONE'");
+    const legacy = cli();
+    assert.equal(legacy.status, 0, legacy.stderr);
+    const [invalid, remaining] = legacy.stdout.trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(invalid.status, 'invalid-registered');
+    assert.equal(invalid.registered.monthlyMicros, null);
+    assert.equal(invalid.registered.originalUsd.monthlyUsd, 31.2500005);
+    assert.equal(remaining.projectKey, 'TWO');
+    assert.equal(cli('ONE', 'registered', invalid.revision).status, 2);
+    const corrected = (await query(url, "SELECT settings FROM project_lifecycle WHERE project_key = 'ONE'"))[0].settings;
+    await projects.beginOnboarding({ ...corrected, budget: { monthlyUsd: 40, perTaskUsd: 3 } });
+    assert.equal(JSON.parse(cli('ONE').stdout).current.monthlyMicros, 5_000_000);
+  } finally { await pool.end(); }
   assert.equal(cli('ONE', 'registered').status, 2);
   assert.equal(cli('ONE', 'registered', two.revision).status, 2);
   assert.equal(cli('TWO', 'registered', two.revision).status, 0);

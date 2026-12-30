@@ -771,6 +771,20 @@ console.log(JSON.stringify({
   assert.doesNotMatch(readFileSync(reportPath, 'utf8'), /fixture-short-token/);
 });
 
+test('rootless cgroup preflight requires systemd v2 and every configured controller', async () => {
+  const { rootlessCgroupLimitsEnforced } = await builder();
+  const supported = ['2', 'systemd', true, true, true, true];
+  assert.equal(rootlessCgroupLimitsEnforced(JSON.stringify(supported)), true);
+  for (const [index, value] of [[0, '1'], [1, 'none'], [1, 'cgroupfs'], [2, false], [3, false], [4, false], [5, false]]) {
+    const unsupported = supported.slice();
+    unsupported[index] = value;
+    assert.equal(rootlessCgroupLimitsEnforced(JSON.stringify(unsupported)), false);
+  }
+  for (const invalid of ['', 'not JSON', '{}', '["2","systemd",true]', '["2","systemd","true",true,true,true]']) {
+    assert.equal(rootlessCgroupLimitsEnforced(invalid), false);
+  }
+});
+
 test('blocks when rootless daemon is required and DOCKER_HOST is unset, points to host docker.sock, or daemon is not rootless', async (t) => {
   const fixture = fixtureProject(t);
   const { runIsolatedBuild } = await builder();
@@ -809,10 +823,34 @@ exit 1
   assert.ok(nonRootless.prerequisites.some((item) => item.code === 'rootless-sandbox-required'));
   assert.equal(nonRootless.steps.length, 0);
 
+  const fakeUnsupportedCgroup = join(fixture.root, 'fake-docker-rootless-no-cgroup.sh');
+  writeFileSync(fakeUnsupportedCgroup, `#!/usr/bin/env sh
+if [ "$1" = "info" ]; then
+  case "$3" in
+    *CgroupVersion*) printf '["2","none",false,false,false,false]\\n' ;;
+    *) printf '29.10.0\\n["name=rootless"]\\n' ;;
+  esac
+  exit 0
+fi
+exit 1
+`);
+  chmodSync(fakeUnsupportedCgroup, 0o700);
+  const unsupportedCgroup = await runIsolatedBuild(inputFor(fixture, { run: 24 }), {
+    dockerBinary: fakeUnsupportedCgroup,
+    requireRootlessDaemon: true,
+    dockerHost: 'ssh://sandbox-builder@10.200.0.10',
+  });
+  assert.equal(unsupportedCgroup.status, 'blocked');
+  assert.ok(unsupportedCgroup.prerequisites.some((item) => item.code === 'rootless-resource-limits-unavailable'));
+  assert.equal(unsupportedCgroup.steps.length, 0);
+
   const fakeRootless = join(fixture.root, 'fake-docker-rootless.sh');
   writeFileSync(fakeRootless, `#!/usr/bin/env sh
 if [ "$1" = "info" ]; then
-  printf '29.10.0\\n["name=seccomp,profile=builtin","name=rootless"]\\n'
+  case "$3" in
+    *CgroupVersion*) printf '["2","systemd",true,true,true,true]\\n' ;;
+    *) printf '29.10.0\\n["name=seccomp,profile=builtin","name=rootless"]\\n' ;;
+  esac
   exit 0
 fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then

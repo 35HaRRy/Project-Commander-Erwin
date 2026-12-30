@@ -87,7 +87,7 @@ Every command runs in a fresh container with:
 - the project worktree mounted at `/workspace`, plus a read-only shallow copy of the requested revision's git metadata at `/pc-erwin-git` with repository-local config replaced by a minimal generated format-only config;
 - no inherited host environment variables; only minimal runtime values, declared command `env` values, proxy settings and validated short-lived credentials.
 
-When `PC_ERWIN_SANDBOX_REQUIRE_ROOTLESS=true` (the default in `compose.native.yaml`), PC Erwin refuses to run against a mounted host `/var/run/docker.sock` or a non-rootless Docker daemon; operators must point `DOCKER_HOST` at a separate rootless build VM.
+When `PC_ERWIN_SANDBOX_REQUIRE_ROOTLESS=true` (the default in `compose.native.yaml`), PC Erwin refuses to run against a mounted host `/var/run/docker.sock` or a non-rootless Docker daemon; operators must point `DOCKER_HOST` at a separate rootless build VM. The daemon must report cgroup v2, the systemd cgroup driver, and memory, CPU quota/period and PID limit support (delegated `cpu`, `memory` and `pids` controllers); otherwise execution is blocked with `rootless-resource-limits-unavailable` before creating the worktree.
 
 When `cleanup: true` is requested, PC Erwin removes the worktree, git metadata, state and workspace directory after a terminal result. If any cleanup step fails, `workspace.removed` stays `false`, the report records `cleanup.status = "failed"` and a `cleanup-failed` prerequisite, and the evidence file is retained on disk for recovery.
 

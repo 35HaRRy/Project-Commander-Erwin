@@ -845,6 +845,22 @@ function daemonIsRootless(infoOutput: string): boolean {
   }
 }
 
+// Rootless Docker ignores cgroup-related run flags without a v2 systemd
+// cgroup driver. Require daemon-reported memory, CPU quota/period and PID
+// controller support as well; delegation can omit individual controllers.
+export function rootlessCgroupLimitsEnforced(infoOutput: string): boolean {
+  try {
+    const capabilities: unknown = JSON.parse(infoOutput);
+    return Array.isArray(capabilities)
+      && capabilities.length === 6
+      && capabilities[0] === '2'
+      && capabilities[1] === 'systemd'
+      && capabilities.slice(2).every((supported) => supported === true);
+  } catch {
+    return false;
+  }
+}
+
 function resolveSandboxIdentity(input?: SandboxIdentity): SandboxIdentity {
   const uid = input?.uid ?? parseOptionalInt(process.env.PC_ERWIN_SANDBOX_UID, defaultSandboxUid);
   const gid = input?.gid ?? parseOptionalInt(process.env.PC_ERWIN_SANDBOX_GID, defaultSandboxGid);
@@ -1757,6 +1773,24 @@ export async function runIsolatedBuild(
       ));
       await finalizeEvidence(report, paths.evidenceDirectory, null);
       return report;
+    }
+
+    if (requireRootless) {
+      const cgroups = await docker(
+        dockerBinary,
+        ['info', '--format', '[{{json .CgroupVersion}},{{json .CgroupDriver}},{{json .MemoryLimit}},{{json .CPUCfsPeriod}},{{json .CPUCfsQuota}},{{json .PidsLimit}}]'],
+        15_000,
+        dockerEnv,
+      );
+      if (cgroups.code !== 0 || cgroups.error || !rootlessCgroupLimitsEnforced(cgroups.stdout)) {
+        report.prerequisites.push(prerequisite(
+          'rootless-resource-limits-unavailable',
+          'The rootless Docker daemon cannot verify enforcement of the CPU, memory and process-count resource limits.',
+          'Use cgroup v2 with the systemd cgroup driver and delegate the cpu, memory and pids controllers to the rootless daemon; verify Docker reports CPU quota/period, memory and PID limit support before retrying.',
+        ));
+        await finalizeEvidence(report, paths.evidenceDirectory, null);
+        return report;
+      }
     }
 
     let worktree: { reused: boolean; head: string; git: WorktreeGitMetadata };

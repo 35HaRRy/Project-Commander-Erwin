@@ -144,6 +144,7 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
     pathname === '/scheduler/config'
     || pathname.startsWith('/agent-assignments')
     || pathname.startsWith('/shared-budgets')
+    || pathname.startsWith('/reconciliation/jira/backlog/')
   ) {
     return {
       role: 'admin',

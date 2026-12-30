@@ -178,8 +178,7 @@ test('planIssueReconciliation respects project readiness, disengaged, cancellati
     admittedExecutionId: null,
     lastKnownDescriptionSha256: null,
   });
-  assert.equal(cancelled.action, 'status-corrected');
-  assert.equal(cancelled.toStatus, 'Cancelled');
+  assert.equal(cancelled.action, 'skipped-ineligible');
 
   const killSwitched = planIssueReconciliation({
     projectReady: true,
@@ -376,7 +375,7 @@ test('planIssueReconciliation corrects Jira status drift from Temporal even for 
   assert.equal(planned.targetStep, 'close');
 });
 
-async function reconciliationHarness() {
+async function reconciliationHarness({ allocation, schedulerStore } = {}) {
   const { createJiraReconciliationActivities } = await import('../dist/jira-reconciliation-activities.js');
   const { descriptionSha256 } = await import('../dist/jira-reconciliation.js');
   const jiraBase = 'https://pilot.atlassian.net';
@@ -410,7 +409,7 @@ async function reconciliationHarness() {
     recordedRuns: [],
     recordedActions: [],
     outageQueue: [], // array of '503' | '429' | 'econnrefused'
-    signalWithStartCalls: 0,
+    signalWithStartCalls: 0, runWrites: [],
     commentPosts: 0,
     commentPuts: 0,
     transitions: [],
@@ -541,6 +540,7 @@ async function reconciliationHarness() {
 
       if (!subpath && method === 'GET') return Response.json(issue);
       if (!subpath && method === 'PUT') {
+        if (Object.hasOwn(body.fields, 'customfield_10001')) state.runWrites.push([key, body.fields.customfield_10001]);
         Object.assign(issue.fields, body.fields);
         return new Response(null, { status: 204 });
       }
@@ -594,9 +594,10 @@ async function reconciliationHarness() {
       temporalUi: 'http://127.0.0.1:8233',
       authorization: 'Basic synthetic',
     },
-    store,
+    store: allocation ? { ...store, withAllocationLock: allocation } : store,
     temporal,
     send,
+    schedulerStore,
   });
 
   return { state, activities, temporal, descriptionSha256 };
@@ -778,4 +779,84 @@ test('reconcileJiraWithTemporal respects project readiness, disengaged, Jira can
   // Repeating reconciliation does NOT send duplicate description-edit signals.
   await activities.reconcileJiraWithTemporal({ trigger: 'scheduled-15m' });
   assert.equal(state.workflows.get('jira-lead/PILOT-24/1').signals.length, 1);
+});
+
+test('webhook-triggered and scheduled reconciliation races allocate only one Jira Run and queue one dispatch', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const schedulerStore = inMemoryTaskSchedulerStore();
+  const pending = new Map([['PILOT-102', { previousRun: 1, allocatedRun: 2 }]]);
+  let lock = Promise.resolve();
+  const allocation = async (jiraKey, run, work) => {
+    const previous = lock;
+    let unlock;
+    lock = new Promise(resolve => { unlock = resolve; });
+    await previous;
+    try {
+      return await work({
+        latestRun: pending.has(jiraKey) ? 1 : 0,
+        pendingReopen: pending.get(jiraKey) ?? null,
+        connectedAt: '2026-12-20T00:00:00Z', readyTransitionAt: null,
+        triggerLabel: jiraKey === 'PILOT-104' ? 'agent' : null,
+        projectReady: true,
+        existingNumberedWork: run !== null && run !== undefined && Boolean(await schedulerStore.readTask({ jiraKey, run })),
+      });
+    } finally { unlock(); }
+  };
+  const { state, activities } = await reconciliationHarness({ allocation, schedulerStore });
+  const task = (number, run, fields = {}) => ({
+    key: `PILOT-${number}`,
+    fields: { project: { key: 'PILOT' }, status: { name: 'Ready' }, labels: [],
+      created: '2026-12-21T00:00:00Z', description: 'Task', customfield_10001: run, ...fields },
+  });
+  state.issuesByProject.set('PILOT', [
+    task(101, null), task(102, 1), task(103, 'invalid'), task(104, null),
+    task(105, null, { created: '2026-12-19T00:00:00Z' }),
+    task(106, null, { labels: ['disengaged'] }),
+  ]);
+  await Promise.all([
+    activities.reconcileJiraWithTemporal({ trigger: 'jira-webhook', jiraKey: 'PILOT-101' }),
+    activities.reconcileJiraWithTemporal({ trigger: 'scheduled' }),
+  ]);
+  await activities.reconcileJiraWithTemporal({ trigger: 'scheduled' });
+  assert.deepEqual(state.runWrites.sort(), [['PILOT-101', 1], ['PILOT-102', 2]]);
+  assert.deepEqual((await schedulerStore.listTasks()).map(({ jiraKey, run }) => [jiraKey, run]).sort(),
+    [['PILOT-101', 1], ['PILOT-102', 2]]);
+  assert.equal(state.signalWithStartCalls, 0, 'allocation must use the scheduler rather than dispatch directly');
+});
+
+test('pending reopen blocks a stale status correction of the previous Run until it returns Ready', async () => {
+  const { state, activities } = await reconciliationHarness({
+    allocation: async (_jiraKey, _run, work) => work({
+      latestRun: 1, pendingReopen: { previousRun: 1, allocatedRun: 2 },
+      connectedAt: '2026-12-20T00:00:00Z', readyTransitionAt: null,
+      triggerLabel: null, projectReady: true, existingNumberedWork: true,
+    }),
+  });
+  const jiraKey = 'PILOT-107';
+  state.issuesByProject.set('PILOT', [{ key: jiraKey, fields: {
+    project: { key: 'PILOT' }, status: { name: 'Waiting' }, labels: [],
+    customfield_10001: 1, created: '2026-12-21T00:00:00Z',
+  } }]);
+  state.workflows.set(`jira-lead/${jiraKey}/1`, {
+    workflowId: `jira-lead/${jiraKey}/1`, executionId: 'done-exec', status: 'FAILED', signals: [],
+  });
+  await activities.reconcileJiraWithTemporal({ trigger: 'scheduled' });
+  assert.equal(state.issuesByProject.get('PILOT')[0].fields.status.name, 'Waiting');
+  assert.equal(state.transitions.length, 0);
+  assert.equal(state.runWrites.length, 0);
+});
+test('terminal numbered Ready task is not rolled back without verified reopen evidence', async () => {
+  const { planIssueReconciliation } = await import('../dist/jira-reconciliation.js');
+  const input = {
+    projectReady: true,
+    issue: { jiraKey: 'PILOT-500', projectKey: 'PILOT', statusName: 'Ready', labels: [], run: 1, step: null },
+    temporalState: null, cancelledInDb: true, killSwitchActive: false,
+    admittedExecutionId: 'old-exec', lastKnownDescriptionSha256: null,
+  };
+  assert.equal(planIssueReconciliation(input).action, 'skipped-ineligible');
+  assert.equal(planIssueReconciliation({
+    ...input, cancelledInDb: false,
+    temporalState: { exists: true, workflowId: 'lead/old', executionId: 'old-exec',
+      workflowStatus: 'COMPLETED', closedMerged: true, currentStep: null },
+  }).action, 'skipped-ineligible');
 });

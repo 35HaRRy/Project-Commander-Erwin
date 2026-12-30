@@ -4,10 +4,25 @@ import { projectKeyFromJiraKey } from './auth';
 import { steps, type RunIdentity, type RunKey, type Step } from './contracts';
 import { isValidJiraPilotBaseUrl } from './jira-task-input';
 import type { DeliveryEvidence } from './jira-reconciliation';
+import type { JiraAllocationEvidence } from './jira-run-allocation';
 import { deliveryJiraStatus, type PostMergeDeployment } from './post-merge';
 import type { CheckpointKind } from './run-recovery';
 
 const stepSet = new Set<string>(steps);
+
+export interface JiraBacklogCandidate {
+  actionId: string;
+  jiraKey: string;
+  run: number | null;
+  observedAt: string;
+}
+
+export interface JiraBacklogApproval {
+  actionId: string;
+  jiraKey: string;
+  approvedBy: string;
+  approvedAt: string;
+}
 
 export interface ManagedJiraProject {
   projectKey: string;
@@ -99,6 +114,9 @@ export interface RunWorkflowVersionRecord {
 
 export interface JiraReconciliationStore {
   listManagedProjects(): Promise<ManagedJiraProject[]>;
+  listBacklogCandidates(projectKey: string): Promise<JiraBacklogCandidate[]>;
+  approveBacklogCandidates(projectKey: string, actionIds: string[], actor: string): Promise<JiraBacklogApproval[]>;
+  withAllocationLock<T>(jiraKey: string, run: unknown, work: (evidence: JiraAllocationEvidence) => Promise<T>): Promise<T>;
   startRun(input: { scheduleId?: string | null; workflowId?: string | null; trigger: string }): Promise<string>;
   finishRun(
     reconciliationId: string,
@@ -235,6 +253,117 @@ export function pgJiraReconciliationStore(
   readLegacyPilot?: () => Promise<unknown>,
 ): JiraReconciliationStore {
   return {
+    async withAllocationLock(jiraKey, run, work) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        // Shared with the webhook reopen ledger; status correction must use this lock too.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`jira-reopen:${jiraKey}`]);
+        const { rows: [history] } = await client.query<{ latest_run: number; started_run: number; existing_work: boolean }>(
+          `SELECT GREATEST(
+             COALESCE((SELECT MAX(run) FROM jira_runs WHERE jira_key = $1), 0),
+             COALESCE((SELECT MAX(run) FROM lead_dispatches WHERE jira_key = $1), 0),
+             COALESCE((SELECT MAX(run) FROM lead_events_with_archive WHERE jira_key = $1), 0),
+             COALESCE((SELECT MAX(run) FROM task_scheduler_tasks WHERE jira_key = $1), 0)
+           )::integer AS latest_run,
+           GREATEST(
+             COALESCE((SELECT MAX(run) FROM jira_runs WHERE jira_key = $1), 0),
+             COALESCE((SELECT MAX(run) FROM lead_dispatches WHERE jira_key = $1), 0)
+           )::integer AS started_run,
+           EXISTS (SELECT 1 FROM jira_runs WHERE jira_key = $1 AND run = $2)
+           OR EXISTS (SELECT 1 FROM lead_dispatches WHERE jira_key = $1 AND run = $2)
+           OR EXISTS (SELECT 1 FROM task_scheduler_tasks WHERE jira_key = $1 AND run = $2)
+           OR EXISTS (SELECT 1 FROM lead_events_with_archive WHERE jira_key = $1 AND run = $2) AS existing_work`,
+          [jiraKey, typeof run === 'number' && Number.isInteger(run) && run >= 1 && run <= 2147483647 ? run : null],
+        );
+        const { rows: [reopen] } = await client.query<{ previous_run: number; allocated_run: number }>(
+          'SELECT previous_run, allocated_run FROM jira_task_reopens WHERE jira_key = $1 AND allocated_run > $2 ORDER BY allocated_run DESC LIMIT 1',
+          [jiraKey, history.started_run],
+        );
+        const { rows: [project] } = await client.query<{ created_at: Date; allowed: boolean; trigger_label: string | null }>(
+          `SELECT created_at, lifecycle_status = 'ready' AND intake_enabled
+             AND COALESCE(readiness->>'canAcceptWork','false') = 'true' AS allowed,
+             NULLIF(settings #>> '{jira,triggerLabel}', '') AS trigger_label
+           FROM project_lifecycle WHERE project_key = $1`,
+          [projectKeyFromJiraKey(jiraKey)],
+        );
+        const { rows: [transition] } = await client.query<{ ready_at: string | null }>(
+          `SELECT MAX(detail->>'occurredAt') AS ready_at FROM task_scheduler_events
+            WHERE event = 'jira-blocker-updated' AND detail->>'jiraKey' = $1
+              AND detail->>'transitionedTo' = 'ready' AND detail->>'actor' = 'jira-webhook'`,
+          [jiraKey],
+        );
+        const { rows: [approval] } = await client.query<{ approved: boolean }>(
+          `SELECT EXISTS (SELECT 1 FROM jira_backlog_approvals
+            WHERE project_key = $1 AND jira_key = $2 AND connected_at = $3
+              AND (observed_run IS NOT DISTINCT FROM $4::integer OR (observed_run IS NULL AND $4::integer = 1))) AS approved`,
+          [projectKeyFromJiraKey(jiraKey), jiraKey, project?.created_at ?? null,
+            typeof run === 'number' && Number.isInteger(run) && run >= 1 && run <= 2147483647 ? run : null],
+        );
+        const result = await work({
+          backlogApproved: approval.approved,
+          latestRun: history.latest_run,
+          pendingReopen: reopen ? { previousRun: reopen.previous_run, allocatedRun: reopen.allocated_run } : null,
+          connectedAt: project?.created_at?.toISOString() ?? null,
+          readyTransitionAt: transition?.ready_at ?? null,
+          triggerLabel: project?.trigger_label ?? null,
+          projectReady: project?.allowed ?? false,
+          existingNumberedWork: history.existing_work,
+        });
+        await client.query('COMMIT');
+        return result;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+    async listBacklogCandidates(projectKey) {
+      const { rows } = await pool.query<JiraBacklogCandidate>(
+        `SELECT candidate.action_id::text AS "actionId", candidate.jira_key AS "jiraKey",
+                candidate.run, candidate.occurred_at AS "observedAt"
+           FROM (
+             SELECT DISTINCT ON (jira_key) action_id, jira_key, run, occurred_at, action, detail
+             FROM jira_reconciliation_actions WHERE project_key = $1
+             ORDER BY jira_key, action_id DESC
+           ) candidate
+           JOIN project_lifecycle project ON project.project_key = $1
+           WHERE candidate.action = 'skipped-ineligible'
+             AND candidate.detail->>'reason' = 'Existing Ready backlog requires approval'
+             AND (candidate.detail->>'connectionCreatedAt')::timestamptz = project.created_at
+             AND NOT EXISTS (
+               SELECT 1 FROM jira_backlog_approvals approved
+               WHERE approved.project_key = $1 AND approved.jira_key = candidate.jira_key
+                 AND approved.connected_at = project.created_at)
+           ORDER BY candidate.jira_key LIMIT 500`, [projectKey],
+      );
+      return rows;
+    },
+
+    async approveBacklogCandidates(projectKey, actionIds, actor) {
+      const { rows } = await pool.query<JiraBacklogApproval>(
+        `WITH latest AS (
+           SELECT DISTINCT ON (jira_key) action_id, jira_key, run, occurred_at, action, detail
+           FROM jira_reconciliation_actions WHERE project_key = $1 ORDER BY jira_key, action_id DESC
+         ), inserted AS (
+           INSERT INTO jira_backlog_approvals (project_key, jira_key, connected_at, observed_run, observed_action_id, approved_by)
+           SELECT $1, latest.jira_key, project.created_at, latest.run, latest.action_id, $3
+           FROM latest JOIN project_lifecycle project ON project.project_key = $1
+           WHERE latest.action_id = ANY($2::bigint[]) AND latest.action = 'skipped-ineligible'
+             AND latest.detail->>'reason' = 'Existing Ready backlog requires approval'
+             AND (latest.detail->>'connectionCreatedAt')::timestamptz = project.created_at
+           ON CONFLICT DO NOTHING RETURNING *
+         )
+         SELECT observed_action_id::text AS "actionId", jira_key AS "jiraKey", approved_by AS "approvedBy", approved_at AS "approvedAt"
+         FROM inserted UNION ALL
+         SELECT observed_action_id::text, jira_key, approved_by, approved_at
+         FROM jira_backlog_approvals WHERE project_key = $1 AND observed_action_id = ANY($2::bigint[])
+           AND connected_at = (SELECT created_at FROM project_lifecycle WHERE project_key = $1)`,
+        [projectKey, actionIds, actor],
+      );
+      return rows;
+    },
     async listManagedProjects() {
       const projects: ManagedJiraProject[] = [];
       const seen = new Set<string>();

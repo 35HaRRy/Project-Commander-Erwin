@@ -190,6 +190,7 @@ async function runReconciliationTest() {
   const readyKey = `${projectKey}-1`;
   const driftedKey = `${projectKey}-2`;
   const disengagedKey = `${projectKey}-3`;
+  const backlogKey = `${projectKey}-4`;
   const testQueue = `pc-erwin-reconcile-${randomUUID().slice(0, 8)}`;
 
   let mockJira;
@@ -207,10 +208,12 @@ async function runReconciliationTest() {
             key: readyKey,
             fields: {
               summary: 'Missed Ready Task',
+              project: { key: projectKey },
+              created: new Date().toISOString(),
               description: 'Needs intake via reconciliation',
               status: { name: 'Ready' },
               labels: [],
-              [RUN_FIELD]: 1,
+              [RUN_FIELD]: null,
               [STEP_FIELD]: null,
             },
           },
@@ -222,6 +225,18 @@ async function runReconciliationTest() {
               status: { name: 'Ready' },
               labels: [],
               [RUN_FIELD]: 1,
+              [STEP_FIELD]: null,
+            },
+          },
+          {
+            key: backlogKey,
+            fields: {
+              summary: 'Existing Ready backlog',
+              project: { key: projectKey },
+              created: '2020-01-01T00:00:00Z',
+              status: { name: 'Ready' },
+              labels: [],
+              [RUN_FIELD]: null,
               [STEP_FIELD]: null,
             },
           },
@@ -262,8 +277,8 @@ async function runReconciliationTest() {
     await pool.query(
       `INSERT INTO project_lifecycle (
          project_key, repository, lifecycle_status, intake_enabled, settings,
-         workspace_root, credential_namespace, readiness
-       ) VALUES ($1, $2, 'ready', true, $3::jsonb, $4, $5, '{"canAcceptWork":true}'::jsonb)
+         workspace_root, credential_namespace, readiness, created_at
+       ) VALUES ($1, $2, 'ready', true, $3::jsonb, $4, $5, '{"canAcceptWork":true}'::jsonb, clock_timestamp() - interval '1 day')
        ON CONFLICT (project_key) DO UPDATE SET
          lifecycle_status = 'ready',
          intake_enabled = true,
@@ -333,11 +348,25 @@ async function runReconciliationTest() {
 
     assert.equal(first.status, 'succeeded');
     assert.equal(second.status, 'succeeded');
+    const allocatedIssue = mockJira.state.issuesByProject.get(projectKey).find(i => i.key === readyKey);
+    assert.equal(allocatedIssue.fields[RUN_FIELD], 1);
 
     const driftedIssue = mockJira.state.issuesByProject.get(projectKey).find((i) => i.key === driftedKey);
     assert.ok(['In Progress', 'Awaiting Human'].includes(driftedIssue.fields.status.name));
     assert.equal((mockJira.state.commentsByIssue.get(driftedKey) ?? []).length, 1);
 
+    const originalBacklog = mockJira.state.issuesByProject.get(projectKey).find(i => i.key === backlogKey);
+    assert.equal(originalBacklog.fields[RUN_FIELD], null, 'Unapproved existing backlog must stay unnumbered');
+    const backlog = await store.listBacklogCandidates(projectKey);
+    const candidate = backlog.find(entry => entry.jiraKey === backlogKey);
+    assert.ok(candidate, 'Observed backlog can be shown to the Project administrator');
+    const approved = await store.approveBacklogCandidates(projectKey, [candidate.actionId], 'admin@example.test');
+    assert.equal(approved.length, 1);
+    const repeated = await store.approveBacklogCandidates(projectKey, [candidate.actionId], 'other@example.test');
+    assert.equal(repeated[0].approvedBy, 'admin@example.test');
+    assert.deepEqual(await store.approveBacklogCandidates('OTHER', [candidate.actionId], 'admin@example.test'), []);
+    assert.equal(await store.withAllocationLock(backlogKey, null, evidence => Promise.resolve(evidence.backlogApproved)), true);
+    assert.equal(await store.withAllocationLock(backlogKey, 2, evidence => Promise.resolve(evidence.backlogApproved)), false);
     const disengagedIssue = mockJira.state.issuesByProject.get(projectKey).find((i) => i.key === disengagedKey);
     assert.equal(disengagedIssue.fields.status.name, 'Ready');
     assert.equal((mockJira.state.commentsByIssue.get(disengagedKey) ?? []).length, 0);

@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { Client } from '@temporalio/client';
-import { authorizedProjectSet } from './auth';
+import { authorizedProjectSet, hasProjectPermission } from './auth';
 import { allowedProjectsForRequest, verifiedActor } from './auth-middleware';
 import { workflowIdFor } from './contracts';
 import type { JiraReconciliationStore } from './jira-reconciliation-store';
@@ -14,6 +14,40 @@ export const registerJiraReconciliationRoutes: FastifyPluginAsync<{
   store: JiraReconciliationStore;
   temporal: Client;
 }> = async (app, { store, temporal }) => {
+  const backlogParams = {
+    type: 'object', required: ['projectKey'], additionalProperties: false,
+    properties: { projectKey: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}$' } },
+  } as const;
+  app.get<{ Params: { projectKey: string } }>('/reconciliation/jira/backlog/:projectKey', {
+    schema: { params: backlogParams },
+  }, async (request, reply) => {
+    if (!request.auth || !hasProjectPermission(request.auth, 'viewer', request.params.projectKey)) {
+      return reply.code(403).send({ message: 'Project viewer permission required' });
+    }
+    return { candidates: await store.listBacklogCandidates(request.params.projectKey) };
+  });
+  app.post<{ Params: { projectKey: string }; Body: { actionIds: string[] } }>('/reconciliation/jira/backlog/:projectKey/approve', {
+    schema: {
+      params: backlogParams,
+      body: {
+        type: 'object', required: ['actionIds'], additionalProperties: false,
+        properties: {
+          actionIds: { type: 'array', minItems: 1, maxItems: 500, uniqueItems: true,
+            items: { type: 'string', pattern: '^[1-9][0-9]{0,17}$' } },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const { projectKey } = request.params;
+    if (request.auth?.kind !== 'user' || !hasProjectPermission(request.auth, 'admin', projectKey)) {
+      return reply.code(403).send({ message: 'Signed-in Project administrator approval required' });
+    }
+    const approved = await store.approveBacklogCandidates(projectKey, request.body.actionIds, verifiedActor(request));
+    const approvedIds = new Set(approved.map(candidate => candidate.actionId));
+    return reply.code(approved.length ? 200 : 409).send({
+      approved, notApproved: request.body.actionIds.filter(id => !approvedIds.has(id)),
+    });
+  });
   app.get<{ Querystring: { limit?: string } }>('/reconciliation/jira/runs', async (request) => {
     const parsed = request.query.limit ? Number(request.query.limit) : 20;
     const limit = Number.isInteger(parsed) && parsed > 0 ? parsed : 20;

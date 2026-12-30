@@ -3,6 +3,8 @@ import type { AgentProvider } from './acp-validation';
 import type { Pool } from 'pg';
 import type { DescriptionRecheckResult } from './jira-activities';
 import type { RunIdentity, SimulatedPlanInput, SimulatedTaskInput, Simulation, SimulationBudget, Step } from './contracts';
+import { projectKeyFromJiraKey } from './auth';
+import { claimReviewNotices, markReviewNoticeSent, recordReviewHold, releaseReviewHold, type ReviewPolicyNotice } from './review-consent-store';
 import { recordCancellationOutcome, recordOutcome, recordStart, recordUnstartedFailure } from './events';
 import type { DecisionOutcome, DecisionRequest } from './human-decision';
 import { BudgetInputError, costForStep, reservationCostForStep } from './budget';
@@ -11,7 +13,7 @@ import { TriageRoutingError } from './triage';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import { createTriageRunner, pgTriageStore } from './triage-store';
 import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment } from './readiness';
-import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, claudePlannerPermitted, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
+import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
 import { pgCancellationStore } from './cancellation-store';
 import { descriptionSha256 } from './jira-reconciliation';
@@ -148,10 +150,25 @@ export function createActivities(
     }),
     ...createVerificationActivities(pool, scopedImplementationConfig),
     ...mergeQueueActivities,
-    async pinRunAssignments(run: RunIdentity, task?: SimulatedTaskInput) {
+    async pinRunAssignments(
+      run: RunIdentity,
+      task?: SimulatedTaskInput,
+      options: { holdSupported?: boolean; requirePolicy?: boolean } = {},
+    ): Promise<{ status: 'pinned' | 'held'; notices: ReviewPolicyNotice[] }> {
       try {
-        await pinRunAgentAssignments(pool, { jiraKey: run.jiraKey, run: run.run, task });
-        await memoryConsolidationActivities.pinRunMemoryContext(run);
+        const pinned = await pinRunAgentAssignments(pool, { jiraKey: run.jiraKey, run: run.run, task }, {
+          requirePolicy: options.requirePolicy === true || Boolean(plannerConfig.command || implementationConfig.command),
+        });
+        if (pinned.status === 'held') {
+          if (!options.holdSupported) {
+            throw ApplicationFailure.nonRetryable('No eligible independent reviewer is available for this Run', 'AgentAssignmentInvalid');
+          }
+          await recordReviewHold(pool, run, 'intake', pinned.hold);
+        } else {
+          await releaseReviewHold(pool, run);
+          await memoryConsolidationActivities.pinRunMemoryContext(run);
+        }
+        return { status: pinned.status, notices: await claimReviewNotices(pool, projectKeyFromJiraKey(run.jiraKey)) };
       } catch (error) {
         if (error instanceof AgentAssignmentValidationError) {
           throw ApplicationFailure.nonRetryable(error.message, 'AgentAssignmentInvalid');
@@ -198,6 +215,7 @@ export function createActivities(
       scenario: 'success' | 'fail' | 'retry' = 'success',
     ) {
       const record = await cancellationStore.completeCancellation(run);
+      await releaseReviewHold(pool, run);
       const mergeQueueCancellation = await mergeQueueActivities.cancelNativeMergeQueue(run);
       const existingSubagentExecution = await subagentExecutionStore.readRun(run);
       const cancelledSubagentExecution = existingSubagentExecution?.status === 'running'
@@ -232,7 +250,14 @@ export function createActivities(
       await recordCancellationOutcome(pool, run, index, step, detail);
       return record;
     },
+    async claimPendingReviewNotices(run: RunIdentity) {
+      return claimReviewNotices(pool, projectKeyFromJiraKey(run.jiraKey));
+    },
+    async confirmReviewNotice(noticeId: string) {
+      await markReviewNoticeSent(pool, noticeId);
+    },
     async cleanupFailedRunArtifacts(run: RunIdentity) {
+      await releaseReviewHold(pool, run);
       return cancellationStore.cleanupFailedRun(run);
     },
     async evaluateClarity(run: RunIdentity, index: number, task?: SimulatedTaskInput) {
@@ -267,6 +292,7 @@ export function createActivities(
       clarity: { assessment: ReadinessAssessment; decision?: DecisionOutcome },
       requiredFiles?: string[],
       forceReplan = false,
+      planRejectionReasons?: string[],
     ) {
       await recordStart(pool, run, index, 'plan');
       const activity = currentActivityContext();
@@ -282,18 +308,13 @@ export function createActivities(
       let plannerAgent: AgentProvider = 'claude-code';
       if (plannerConfig.command) {
         try {
-          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner');
+          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner', { ...process.env, ...plannerConfig.env }, task);
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           await recordOutcome(pool, run, index, 'failed', detail);
           throw ApplicationFailure.nonRetryable(detail, 'PlannerAssignmentInvalid');
         }
         plannerAgent = pinnedPlanner.agent;
-        if (!claudePlannerPermitted(task, pinnedPlanner.modelProvider)) {
-          const detail = `The project does not permit ${pinnedPlanner.modelProvider} for pinned planning`;
-          await recordOutcome(pool, run, index, 'failed', detail);
-          throw ApplicationFailure.nonRetryable(detail, 'PlannerProviderNotPermitted');
-        }
       }
       const pinnedMemory = await memoryConsolidationActivities.readRunMemoryContextPin(run);
       const memoryInstructions = pinnedMemory && pinnedMemory.effectiveEntries.length > 0
@@ -315,7 +336,15 @@ export function createActivities(
         const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: stored.plan.subtasks });
         return { record: stored, reassessment } satisfies ProducedTaskPlan;
       }
-      const input = { jiraKey: run.jiraKey, task, standards, clarity: resolution, planFixture, requiredFiles };
+      const input = {
+        jiraKey: run.jiraKey,
+        task,
+        standards,
+        clarity: resolution,
+        planFixture,
+        requiredFiles,
+        ...(planRejectionReasons?.length ? { planRejectionReasons } : {}),
+      };
       let plan;
       let plannerMode: 'acp' | 'simulated' = 'simulated';
       try {
@@ -336,6 +365,7 @@ export function createActivities(
               model: pinnedPlanner.model,
               modelConfigId: pinnedPlanner.modelConfigId,
               modelSelectionMode: pinnedPlanner.agent === 'codex' ? 'exact' : 'family',
+              authorize: pinnedPlanner.authorize,
               cancellationSignal,
             })).output;
           } finally {
@@ -413,7 +443,7 @@ export function createActivities(
       if (!repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
       let pinnedImplementer: PinnedAgentExecution;
       try {
-        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer');
+        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         await recordStart(pool, run, index, 'implement', false);
@@ -456,6 +486,7 @@ export function createActivities(
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
             modelProvider: pinnedImplementer.modelProvider,
+            authorize: pinnedImplementer.authorize,
           },
           repositoryPath,
           workspaceRoot,
@@ -615,6 +646,16 @@ export function createActivities(
       const task = await store.readTask(run);
       if (task?.status === 'running' && task.executionId === run.executionId && task.leaseToken === leaseToken) return;
       throw ApplicationFailure.nonRetryable('Scheduled Task lease is stale or missing', 'SchedulerLeaseStale');
+    },
+    async claimScheduledPlanFiles(run: RunIdentity, leaseToken: string, plannedFiles: string[], planRevision: string) {
+      try {
+        return await pgTaskSchedulerStore(pool).claimPlanFiles(run, leaseToken, { plannedFiles, planRevision });
+      } catch (error) {
+        if (error instanceof Error && /lease is stale or missing/i.test(error.message)) {
+          throw ApplicationFailure.nonRetryable(error.message, 'SchedulerLeaseStale');
+        }
+        throw error;
+      }
     },
     async finishScheduledRun(run: RunIdentity, leaseToken: string, outcome: SchedulerTerminalOutcome, reason?: string) {
       await pgTaskSchedulerStore(pool).finishLease(run, leaseToken, outcome, reason);

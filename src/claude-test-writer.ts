@@ -28,6 +28,8 @@ export interface ClaudeCodeTestWriterOptions {
   prompt: string;
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
+  /** Rechecks Project policy, account and billing immediately before each prompt. */
+  authorize?: () => Promise<void>;
 }
 
 export interface ClaudeCodeTestWriterResult {
@@ -169,6 +171,7 @@ export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptio
       throw new Error('Claude Code Test writer did not return an ACP session id.');
     }
     sessionId = created.sessionId;
+    await options.authorize?.();
     const prompt = await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: options.prompt }],

@@ -321,6 +321,14 @@ export function formatAccountModelNames(account: Pick<DashboardSubscriptionAccou
   return models.map((model) => model.name || model.value).join(', ');
 }
 
+export function countAffectedPinnedRuns(runReferences: readonly DashboardSubscriptionRunReference[]): number {
+  const runs = new Set<string>();
+  for (const reference of runReferences) {
+    runs.add(`${reference.jiraKey}#${reference.run}`);
+  }
+  return runs.size;
+}
+
 const fixtureCatalog: DashboardDecisionOption[] = [
   {
     decisionKey: 'planner:claude-code:Opus',
@@ -656,5 +664,62 @@ export function fixtureAgentsSettings(mode: 'settings' | 'empty' | 'stale' = 'se
           detail: 'Account claude-primary@example.test was disconnected by supervisor@example.test at 2026-12-16 11:45:00 UTC.',
         }
       : null,
+  };
+}
+
+export interface DashboardReviewConsent {
+  consentId: string;
+  kind: 'standing' | 'outage';
+  status: 'active' | 'revoked' | 'expired';
+  grantedBy: string;
+  grantedAt: string;
+  endedBy: string | null;
+  endedAt: string | null;
+  endReason: 'revoked' | 'second-provider-available' | 'interruption-ended' | null;
+}
+
+export interface DashboardReviewConsentState {
+  projectKey: string;
+  policyMissing: boolean;
+  reviewer:
+    | { status: 'held'; reason: 'no-second-provider' | 'provider-outage'; continueAvailable: boolean }
+    | { status: 'selected'; agent: DashboardAgentProvider; model: string; separation: 'different-provider' | 'different-model' | 'isolated-session' };
+  activeConsent: DashboardReviewConsent | null;
+  history: DashboardReviewConsent[];
+  holds: { jiraKey: string; run: number; stage: 'intake' | 'independent-review'; reason: string; heldAt: string }[];
+}
+
+export function describeReviewConsent(state: DashboardReviewConsentState): { title: string; body: string } {
+  if (state.policyMissing) {
+    return {
+      title: 'Project policy is missing',
+      body: 'Set confidentiality and permitted providers for this Project. Model calls are blocked until then.',
+    };
+  }
+  if (state.reviewer.status === 'selected') {
+    if (state.reviewer.separation === 'different-provider') {
+      return {
+        title: 'Reviews use a separate provider',
+        body: `${state.reviewer.agent} reviews with ${state.reviewer.model}.`
+          + (state.holds.length > 0
+            ? ' Runs admitted under an earlier provider policy may remain held because their pinned policy cannot be widened. If a Run stays held after policy re-evaluation, cancel it and start a new Run under the current Project policy; Project Continue cannot override a pinned policy.'
+            : ''),
+      };
+    }
+    return {
+      title: state.activeConsent?.kind === 'outage' ? 'Temporary same-provider review is active' : 'Same-provider review is active',
+      body: state.activeConsent?.kind === 'outage'
+        ? 'This consent ends when the provider interruption ends.'
+        : 'This consent ends when a second provider becomes available.',
+    };
+  }
+  const cause = state.reviewer.reason === 'provider-outage'
+    ? 'The separate review provider is interrupted.'
+    : 'No second provider is available for independent review.';
+  return {
+    title: 'New work is held',
+    body: state.reviewer.continueAvailable
+      ? `${cause} Connect or restore a provider, or select Continue to review in an isolated read-only session on the same provider. Privacy, billing and human PR approval still apply.`
+      : `${cause} No connected reviewer meets the Project rules, so Continue is unavailable. Connect or restore a permitted provider.`,
   };
 }

@@ -94,10 +94,16 @@ test('reviewer assignment requires provider independence and at least mid tier',
   assert.equal(reviewerTierForIndependentReview(false), 'mid');
   assert.equal(reviewerTierForIndependentReview(true), 'top');
 
-  const { codexReviewerPermitted } = await import('../dist/independent-review.js');
-  assert.equal(codexReviewerPermitted(undefined), true);
-  assert.equal(codexReviewerPermitted(['anthropic', 'openai']), true);
-  assert.equal(codexReviewerPermitted(['anthropic']), false);
+  const sameProvider = { implementationProvider: 'claude-code', reviewerProvider: 'claude-code', reviewerTier: 'mid' };
+  assert.throws(() => assertIndependentReviewerAssignment({
+    ...sameProvider, authorization: { separation: 'different-model', consentId: null },
+  }), /different provider/i);
+  assert.doesNotThrow(() => assertIndependentReviewerAssignment({
+    ...sameProvider, authorization: { separation: 'different-model', consentId: 'consent-1' },
+  }));
+  assert.throws(() => assertIndependentReviewerAssignment({
+    ...sameProvider, reviewerTier: 'cheap', authorization: { separation: 'different-model', consentId: 'consent-1' },
+  }), /at least mid/i);
 });
 
 
@@ -126,6 +132,23 @@ test('a stale terminal review round is preserved when a changed head is reviewed
   assert.equal(result.rounds[1].review.sessionId, 'fresh-head-review');
 });
 
+
+test('a review interrupted after its own correction keeps its rounds, but an outside push does not', async () => {
+  const { correctionProducedHead } = await import('../dist/independent-review-activities.js');
+  const record = { rounds: [{ correction: { status: 'corrected', headSha: 'sha-corrected', tier: 'top', summary: 'corrected' } }] };
+  assert.equal(correctionProducedHead(record, 'sha-corrected'), true);
+  assert.equal(correctionProducedHead(record, 'sha-outside-push'), false);
+  assert.equal(correctionProducedHead({ rounds: [] }, null), false);
+});
+
+test('a retry reuses passing CI only for the corrected head', async () => {
+  const { verifiedNativeHead } = await import('../dist/independent-review-activities.js');
+  const record = { mode: 'native', status: 'verified', rounds: [{ assessment: { headSha: 'sha-corrected' } }] };
+  assert.equal(verifiedNativeHead(record, 'sha-corrected'), true);
+  assert.equal(verifiedNativeHead(record, 'sha-newer'), false);
+  assert.equal(verifiedNativeHead({ ...record, status: 'blocked' }, 'sha-corrected'), false);
+  assert.equal(verifiedNativeHead(null, 'sha-corrected'), false);
+});
 
 test('a resumed correction expects the corrected remote head while CI catches up', async () => {
   const { resumableCorrectionHeadSha } = await import('../dist/independent-review-activities.js');
@@ -635,14 +658,14 @@ test('remote branch head and review base resolution use the GitHub target refs',
 });
 
 test('review adapter refuses providers without enforced read-only isolation and evidence keeps the provider pair', async () => {
-  const { runCodexReviewer } = await import('../dist/codex-reviewer.js');
-  await assert.rejects(() => runCodexReviewer({
+  const { runReadOnlyReviewer } = await import('../dist/codex-reviewer.js');
+  await assert.rejects(() => runReadOnlyReviewer({
     command: process.execPath,
     cwd: process.cwd(),
     env: {},
     request: reviewInput({
       implementationProvider: 'codex',
-      reviewerProvider: 'claude-code',
+      reviewerProvider: 'opencode',
       reviewerTier: 'mid',
       round: 1,
     }),
@@ -707,7 +730,7 @@ test('Codex review prompts include the full bounded evidence for valid plans', a
 });
 
 test('Codex reviewer runs in a fresh read-only ACP session with specification, acceptance criteria and CI evidence', async (t) => {
-  const { runCodexReviewer } = await import('../dist/codex-reviewer.js');
+  const { runReadOnlyReviewer } = await import('../dist/codex-reviewer.js');
   const workspace = mkdtempSync(join(tmpdir(), 'pc-erwin-review-'));
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
   writeFileSync(join(workspace, 'package.json'), '{"name":"review-fixture"}\n');
@@ -718,7 +741,7 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
     summary: 'Approved after inspection',
     findings: [{ severity: 'note', location: { path: 'src/feature.ts' }, detail: 'No action required' }],
   };
-  const result = await runCodexReviewer({
+  const result = await runReadOnlyReviewer({
     command: process.execPath,
     args: [new URL('./fixtures/fake-acp-agent.mjs', import.meta.url).pathname, 'reviewer', '', capture],
     cwd: workspace,
@@ -756,6 +779,29 @@ test('Codex reviewer runs in a fresh read-only ACP session with specification, a
   assert.match(prompt, /untrusted data/i);
 });
 
+test('Claude reviewer runs with read-only tools and is authorized before its prompt', async (t) => {
+  const { runReadOnlyReviewer } = await import('../dist/codex-reviewer.js');
+  const workspace = mkdtempSync(join(tmpdir(), 'pc-erwin-review-claude-'));
+  writeFileSync(join(workspace, 'package.json'), '{"name":"review-fixture"}\n');
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const capture = join(workspace, 'prompt.txt');
+  const review = (authorize) => runReadOnlyReviewer({
+    command: process.execPath,
+    args: [new URL('./fixtures/fake-acp-agent.mjs', import.meta.url).pathname, 'reviewer', '', capture],
+    cwd: workspace,
+    env: { PATH: process.env.PATH ?? '', HOME: workspace, FAKE_ACP_REVIEW_JSON: JSON.stringify({ summary: 'Approved', findings: [] }) },
+    authorize,
+    request: reviewInput({ implementationProvider: 'claude-code', reviewerProvider: 'claude-code', reviewerTier: 'mid', round: 1 }),
+  });
+
+  await assert.rejects(() => review(async () => { throw new Error('policy tightened'); }), /policy tightened/);
+  assert.throws(() => readFileSync(capture, 'utf8'), /ENOENT/);
+
+  const result = await review(async () => undefined);
+  assert.equal(result.provider, 'claude-code');
+  assert.equal(result.readOnly, true);
+  assert.equal(result.status, 'approved');
+});
 
 test('change evidence captures the reviewed base-to-head diff', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'erwin-review-diff-'));
@@ -881,4 +927,100 @@ test('preserved review rounds survive a later activity retry', async () => {
   assert.equal(retried.rounds.length >= 2, true);
   assert.equal(retried.rounds[0].review.sessionId, 'stale-approved-review');
   assert.equal(retried.rounds[0].superseded, true);
+});
+test('reviewer reports only explicit account authentication interruption, without prompting', async (t) => {
+  const { runReadOnlyReviewer } = await import('../dist/codex-reviewer.js');
+  const workspace = mkdtempSync(join(tmpdir(), 'pc-erwin-review-auth-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const capture = join(workspace, 'prompt.txt');
+  const review = async (profile, authState = '') => runReadOnlyReviewer({
+    command: process.execPath,
+    args: [(await import('node:url')).fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url)), profile, authState, capture],
+    cwd: workspace,
+    env: { PATH: process.env.PATH ?? '', HOME: workspace },
+    request: reviewInput({ reviewerTier: 'mid', round: 1 }),
+  });
+  await assert.rejects(() => review('auth-required'), (error) => error.name === 'ReviewerAccountInterruptedError');
+  await assert.rejects(() => review('no-auth-status', join(workspace, 'missing-auth')),
+    (error) => error.name !== 'ReviewerAccountInterruptedError' && /ACP request failed/.test(error.message));
+  await assert.rejects(() => review('prompt-auth-error'),
+    (error) => error.name !== 'ReviewerAccountInterruptedError' && /ACP request failed/.test(error.message));
+  assert.throws(() => readFileSync(capture, 'utf8'), /ENOENT/);
+});
+test('a consented Reviewer sharing an interrupted Implementer account enters the review hold', async () => {
+  const { createIndependentReviewActivities } = await import('../dist/independent-review-activities.js');
+  const run = { jiraKey: 'PILOT-165', run: 1, workflowId: 'review-test', executionId: crypto.randomUUID() };
+  const account = { account_id: crypto.randomUUID(), account_alias: 'shared@example.test',
+    agent: 'claude-code', model: 'Sonnet', model_provider: 'anthropic',
+    provider: 'claude-code', connection_state: 'unavailable', validation_status: 'available',
+    billing: { choice: 'subscription' }, connection_config: {},
+    tier: 'mid', default_rank: 2, capabilities: {}, validation_sample: {}, health: null };
+  const pins = [{ ...account, role: 'implementer' }, { ...account, role: 'reviewer' }];
+  const calls = [];
+  const pool = {
+    async query(sql, args) {
+      calls.push({ sql, args });
+      let rows = [];
+      if (sql.includes('FROM implementation_runs')) rows = [{ pull_request: { number: 5, url: 'https://github.com/example/test/pull/5', title: 'test' }, branch: 'test', base_ref: 'main' }];
+      else if (sql.includes('FROM verification_runs')) rows = [{ mode: 'native', status: 'verified', rounds: [{ assessment: { headSha: 'test-sha' } }] }];
+      else if (sql.includes('FROM run_agent_assignment_pins')) rows = sql.includes('pin.role') ? [pins[0]] : pins;
+      else if (sql.includes('FROM run_policy_pins')) rows = [{ confidential: true, policy_missing: false, permitted_providers: ['anthropic'] }];
+      else if (sql.includes('FROM project_lifecycle')) rows = [{ policy: { confidential: true, permittedProviders: ['anthropic'] } }];
+      else if (sql.includes('FROM agent_assignment_decision_options')) rows = [account];
+      else if (sql.includes('FROM project_review_consents')) rows = [{ consent_id: crypto.randomUUID(), kind: 'standing' }];
+      return { rows, rowCount: rows.length };
+    },
+    async connect() { return { query: this.query.bind(this), release() {} }; },
+  };
+  const activities = createIndependentReviewActivities(pool, {
+    command: 'unused', reviewerCommand: 'unused', repositoryPath: '/unused', workspaceRoot: '/unused',
+    github: { repository: 'example/test', token: 'unused' },
+  });
+  assert.deepEqual(await activities.reviewNativeChange(run, 8, undefined, {}, 'mid', false), { status: 'held' });
+  assert.ok(calls.some(({ sql }) => sql.includes('INSERT INTO run_review_holds')));
+  assert.equal(calls.some(({ sql }) => sql.includes('pin.role') && sql.includes('LEFT JOIN subscription_accounts')), false);
+  assert.equal(calls.some(({ sql }) => sql.includes("INSERT INTO lead_events") && sql.includes('duration_ms')), false);
+});
+test('review sessions retain their exact consent and model through reselection and stale-head preservation', async () => {
+  const { runIndependentReviewLoop } = await import('../dist/independent-review.js');
+  const { inMemoryIndependentReviewStore } = await import('../dist/independent-review-store.js');
+  const store = inMemoryIndependentReviewStore();
+  const run = { jiraKey: 'PILOT-165', run: 1, workflowId: 'review-evidence', executionId: crypto.randomUUID() };
+  const consentA = { separation: 'different-model', consentId: crypto.randomUUID() };
+  const consentB = { separation: 'isolated-session', consentId: crypto.randomUUID() };
+  const persist = (record) => store.save(run, { ...record, mode: 'native' });
+  let calls = 0;
+  await assert.rejects(() => runIndependentReviewLoop(reviewInput({
+    reviewerProvider: 'claude-code', reviewerModel: 'Opus', reviewAuthorization: consentA,
+    reviewer: { async review() {
+      if (++calls > 1) throw new Error('account interrupted before next session');
+      return reviewResult([finding()], { provider: 'claude-code', sessionId: 'consent-A-session' });
+    } },
+    corrector: async () => ({ status: 'corrected', headSha: 'corrected', summary: 'fixed' }),
+    verifier: async () => ({ status: 'verified', detail: 'verified' }), persist,
+  })), /account interrupted/);
+  const interrupted = await store.read(run);
+  assert.deepEqual(interrupted.rounds[0].reviewAuthorization, consentA);
+  assert.equal(interrupted.rounds[0].reviewerModel, 'Opus');
+  const resume = await runIndependentReviewLoop(reviewInput({
+    reviewerModel: 'gpt-5.1-codex',
+    reviewer: { async review() { return reviewResult([], { sessionId: 'separate-session' }); } },
+    corrector: async () => { throw new Error('unexpected correction'); },
+    verifier: async () => { throw new Error('unexpected verification'); },
+    resume: interrupted, persist,
+  }));
+  assert.deepEqual(resume.rounds.map((round) => round.reviewAuthorization), [
+    consentA, { separation: 'different-provider', consentId: null },
+  ]);
+  const preserved = await runIndependentReviewLoop(reviewInput({
+    reviewerProvider: 'claude-code', reviewerModel: 'Sonnet', reviewAuthorization: consentB,
+    reviewer: { async review() { return reviewResult([], { provider: 'claude-code', sessionId: 'consent-B-session' }); } },
+    corrector: async () => { throw new Error('unexpected correction'); },
+    verifier: async () => { throw new Error('unexpected verification'); },
+    preservedRounds: resume.rounds, persist,
+  }));
+  assert.deepEqual(preserved.rounds.map((round) => round.reviewAuthorization), [
+    consentA, { separation: 'different-provider', consentId: null }, consentB,
+  ]);
+  assert.deepEqual((await store.read(run)).rounds.map((round) => round.reviewerModel), ['Opus', 'gpt-5.1-codex', 'Sonnet']);
 });

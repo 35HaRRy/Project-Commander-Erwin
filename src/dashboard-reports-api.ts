@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { mapWithConcurrency } from './db-pool';
 import { pgAgentAssignmentStore } from './agent-assignment-store';
 import {
   computeReportsSummary,
@@ -74,7 +75,7 @@ export async function readDashboardReports(options: ReadDashboardReportsOptions)
     ? authorizedRunKeys.filter((key) => projectKeyFromJira(key.jiraKey) === selectedProject)
     : authorizedRunKeys;
 
-  const evidences = await Promise.all(filteredRunKeys.map((key) => reportStore.readRunEvidence(key)));
+  const evidences = await mapWithConcurrency(filteredRunKeys, 3, (key) => reportStore.readRunEvidence(key));
   const rawReports = evidences
     .filter((item): item is RunEvidenceInput => item !== null)
     .map(buildRunReport);

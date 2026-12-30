@@ -5,14 +5,15 @@ include:
 services:
   postgres:
     image: postgres:18
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: erwin
-      POSTGRES_PASSWORD: local-postgres
-      POSTGRES_DB: erwin
+      POSTGRES_USER: ${POSTGRES_USER:-erwin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-erwin}
     volumes:
       - postgres-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "erwin", "-d", "erwin"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -20,10 +21,20 @@ services:
   migrate:
     build: .
     image: erwin-simulation:local
+    restart: "no"
     command: ["node", "dist/migrate.js"]
     environment:
-      MIGRATION_DATABASE_URL: postgresql://erwin:local-postgres@postgres:5432/erwin
+      MIGRATION_DATABASE_URL: postgresql://${POSTGRES_USER:-erwin}:${POSTGRES_PASSWORD:-local-postgres}@postgres:5432/${POSTGRES_DB:-erwin}
+      MIGRATION_PREVIOUS_DATABASE_URL: ${MIGRATION_PREVIOUS_DATABASE_URL:-}
       MIGRATIONS_DIRECTORY: /app/db
+      DB_CONNECTION_TIMEOUT_MS: ${DB_CONNECTION_TIMEOUT_MS:-}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-}
+      DB_MIGRATION_STATEMENT_TIMEOUT_MS: ${DB_MIGRATION_STATEMENT_TIMEOUT_MS:-}
+      EVENT_WRITER_PASSWORD: ${EVENT_WRITER_PASSWORD:-local-event-writer}
+      EVENT_READER_PASSWORD: ${EVENT_READER_PASSWORD:-local-event-reader}
+      CONTROL_WRITER_PASSWORD: ${CONTROL_WRITER_PASSWORD:-local-control-writer}
+      MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:-local-maintenance-writer}
+      MAINTENANCE_READER_PASSWORD: ${MAINTENANCE_READER_PASSWORD:-local-maintenance-reader}
     volumes:
       - ./db:/app/db:ro
     depends_on:
@@ -32,11 +43,12 @@ services:
 
   temporal:
     image: temporalio/auto-setup:1.29.1
+    restart: unless-stopped
     environment:
       DB: postgres12
       DB_PORT: "5432"
-      POSTGRES_USER: erwin
-      POSTGRES_PWD: local-postgres
+      POSTGRES_USER: ${POSTGRES_USER:-erwin}
+      POSTGRES_PWD: ${POSTGRES_PASSWORD:-local-postgres}
       POSTGRES_SEEDS: postgres
     depends_on:
       postgres:
@@ -54,8 +66,15 @@ services:
     command: ["node", "dist/worker.js"]
     environment:
       TEMPORAL_ADDRESS: temporal:7233
-      DATABASE_URL: postgresql://event_writer:local-event-writer@postgres:5432/erwin
+      DATABASE_URL: postgresql://event_writer:${EVENT_WRITER_PASSWORD:-local-event-writer}@postgres:5432/${POSTGRES_DB:-erwin}
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-http://127.0.0.1:3000}
+      PC_ERWIN_CLAUDE_ACP_COMMAND: ${PC_ERWIN_CLAUDE_ACP_COMMAND:-}
+      PC_ERWIN_CODEX_ACP_COMMAND: ${PC_ERWIN_CODEX_ACP_COMMAND:-}
+      PC_ERWIN_ALLOWED_ADAPTER_DIRS: ${PC_ERWIN_ALLOWED_ADAPTER_DIRS:-/usr/local/bin:/usr/bin:/tmp}
+      PC_ERWIN_ALLOWED_WORKSPACES: ${PC_ERWIN_ALLOWED_WORKSPACES:-/tmp}
+      PC_ERWIN_ALLOWED_CONFIG_HOMES: ${PC_ERWIN_ALLOWED_CONFIG_HOMES:-/tmp}
+      PC_ERWIN_ALLOWED_ADAPTER_ARGS: ${PC_ERWIN_ALLOWED_ADAPTER_ARGS:-}
+      PC_ERWIN_ALLOW_CI_FIXTURE_ARGS: ${PC_ERWIN_ALLOW_CI_FIXTURE_ARGS:-true}
       CLAUDE_CODE_ACP_COMMAND: ${CLAUDE_CODE_ACP_COMMAND:-}
       CLAUDE_CODE_ACP_ARGS: ${CLAUDE_CODE_ACP_ARGS:-}
       CLAUDE_CODE_ACP_WORKSPACE: ${CLAUDE_CODE_ACP_WORKSPACE:-}
@@ -107,6 +126,11 @@ services:
       WORKER_BUILD_ID: ${WORKER_BUILD_ID:-}
       WORKER_DEPLOYMENT_NAME: ${WORKER_DEPLOYMENT_NAME:-}
       WORKER_VERSIONING_BEHAVIOR: ${WORKER_VERSIONING_BEHAVIOR:-}
+      DB_POOL_MAX: ${DB_POOL_MAX:-}
+      DB_CONNECTION_TIMEOUT_MS: ${DB_CONNECTION_TIMEOUT_MS:-}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-}
+      DB_QUERY_TIMEOUT_MS: ${DB_QUERY_TIMEOUT_MS:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -137,8 +161,16 @@ services:
       - "127.0.0.1:3000:3000"
     environment:
       TEMPORAL_ADDRESS: temporal:7233
-      DATABASE_URL: postgresql://control_writer:local-control-writer@postgres:5432/erwin
+      DATABASE_URL: postgresql://control_writer:${CONTROL_WRITER_PASSWORD:-local-control-writer}@postgres:5432/${POSTGRES_DB:-erwin}
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-http://127.0.0.1:3000}
+      PC_ERWIN_CLAUDE_ACP_COMMAND: ${PC_ERWIN_CLAUDE_ACP_COMMAND:-}
+      PC_ERWIN_CODEX_ACP_COMMAND: ${PC_ERWIN_CODEX_ACP_COMMAND:-}
+      PC_ERWIN_ALLOWED_ADAPTER_DIRS: ${PC_ERWIN_ALLOWED_ADAPTER_DIRS:-/usr/local/bin:/usr/bin:/tmp}
+      PC_ERWIN_ALLOWED_WORKSPACES: ${PC_ERWIN_ALLOWED_WORKSPACES:-/tmp}
+      PC_ERWIN_ALLOWED_CONFIG_HOMES: ${PC_ERWIN_ALLOWED_CONFIG_HOMES:-/tmp}
+      PC_ERWIN_ALLOWED_ADAPTER_ARGS: ${PC_ERWIN_ALLOWED_ADAPTER_ARGS:-}
+      PC_ERWIN_ALLOW_CI_FIXTURE_ARGS: ${PC_ERWIN_ALLOW_CI_FIXTURE_ARGS:-true}
+      PC_ERWIN_ALLOW_SIMULATIONS: ${PC_ERWIN_ALLOW_SIMULATIONS:-true}
       ERWIN_SERVICE_TOKENS: ${ERWIN_SERVICE_TOKENS:-[{"id":"local-dev","name":"local-dev-cli","token":"local-erwin-service-token","role":"owner","scopes":["api:read","api:write","maintenance:read","maintenance:write","control:kill-switch","auth:admin"],"projectKeys":null}]}
       ERWIN_PREAUTHORIZED_USERS: ${ERWIN_PREAUTHORIZED_USERS:-}
       GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:-}
@@ -164,6 +196,16 @@ services:
       STUCK_WORK_REPEAT_SUPPRESSION_MS: ${STUCK_WORK_REPEAT_SUPPRESSION_MS:-}
       STUCK_WORK_CHECK_INTERVAL_MS: ${STUCK_WORK_CHECK_INTERVAL_MS:-}
       STUCK_WORK_SUPERVISOR_ID: ${STUCK_WORK_SUPERVISOR_ID:-}
+      HEALTH_CHECK_TIMEOUT_MS: ${HEALTH_CHECK_TIMEOUT_MS:-}
+      DB_POOL_MAX: ${DB_POOL_MAX:-}
+      DB_CONNECTION_TIMEOUT_MS: ${DB_CONNECTION_TIMEOUT_MS:-}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-}
+      DB_QUERY_TIMEOUT_MS: ${DB_QUERY_TIMEOUT_MS:-}
+      DB_REPORT_POOL_MAX: ${DB_REPORT_POOL_MAX:-}
+      DB_REPORT_CONNECTION_TIMEOUT_MS: ${DB_REPORT_CONNECTION_TIMEOUT_MS:-}
+      DB_REPORT_STATEMENT_TIMEOUT_MS: ${DB_REPORT_STATEMENT_TIMEOUT_MS:-}
+      DB_REPORT_QUERY_TIMEOUT_MS: ${DB_REPORT_QUERY_TIMEOUT_MS:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -172,13 +214,14 @@ services:
       github-stub:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 3s
       timeout: 5s
       retries: 20
 
   n8n:
     image: ghcr.io/n8n-io/n8n:2.50.11
+    restart: unless-stopped
     ports:
       - "127.0.0.1:5678:5678"
     environment:

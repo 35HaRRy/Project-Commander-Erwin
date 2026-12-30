@@ -548,3 +548,39 @@ test('resolveStepRoute rejects invalid inputs with ProviderRoutingInputError', (
     ProviderRoutingInputError,
   );
 });
+
+test('routing fails closed without a policy or with empty permissions', () => {
+  for (const [project, reason] of [
+    [undefined, 'project-policy-missing'],
+    [{ confidential: false }, 'project-policy-missing'],
+    [{ confidential: false, permittedProviders: [] }, 'provider-not-permitted'],
+  ]) {
+    const result = resolveStepRoute({ catalog: defaultRoutingModelCatalog(), role: 'implementer', requestedTier: 'mid', project });
+    assert.equal(result.status, 'human-intervention-required');
+    assert.ok(result.skippedCandidates.some((candidate) => candidate.reason === reason), reason);
+  }
+});
+
+test('review consent routes to another model on the same provider without relaxing policy', () => {
+  const base = {
+    catalog: defaultRoutingModelCatalog(),
+    role: 'reviewer',
+    requestedTier: 'mid',
+    implementerActualProvider: 'anthropic',
+    implementerModelKey: 'anthropic:Sonnet',
+    project: { confidential: true, permittedProviders: ['anthropic'] },
+  };
+  const standing = { consentId: 'consent-1', kind: 'standing' };
+  assert.equal(resolveStepRoute(base).status, 'human-intervention-required');
+
+  const consented = resolveStepRoute({ ...base, reviewConsent: standing });
+  assert.equal(consented.modelKey, 'anthropic:Opus');
+  assert.equal(consented.reviewConsentId, 'consent-1');
+
+  const restored = resolveStepRoute({ ...base, reviewConsent: standing, project: { confidential: true, permittedProviders: ['anthropic', 'openai'] } });
+  assert.equal(restored.provider, 'openai');
+  assert.equal(restored.reviewConsentId, undefined);
+
+  assert.equal(resolveStepRoute({ ...base, reviewConsent: { consentId: 'consent-2', kind: 'outage' } }).status, 'human-intervention-required');
+  assert.equal(resolveStepRoute({ ...base, reviewConsent: standing, project: { permittedProviders: [] } }).status, 'human-intervention-required');
+});

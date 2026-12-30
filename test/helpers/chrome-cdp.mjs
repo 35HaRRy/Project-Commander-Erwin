@@ -60,9 +60,21 @@ export async function launchChromePage() {
     throw new Error(`Chrome did not expose a DevTools port${stderr ? `: ${stderr.trim()}` : ''}`);
   }
 
-  const targets = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5_000) }).then((response) => response.json());
-  const target = targets.find((candidate) => candidate.type === 'page');
-  assert.ok(target, 'Chrome did not expose a page target');
+  // DevToolsActivePort can be available before Chrome creates its first page.
+  // Wait for the page itself so successive headless browser tests are reliable.
+  let target;
+  const targetDeadline = Date.now() + 5_000;
+  do {
+    const targets = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1_000) })
+      .then((response) => response.json()).catch(() => []);
+    target = Array.isArray(targets) ? targets.find((candidate) => candidate.type === 'page') : undefined;
+    if (!target) await delay(50);
+  } while (!target && Date.now() < targetDeadline);
+  if (!target) {
+    child.kill('SIGTERM');
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined);
+    assert.fail('Chrome did not expose a page target');
+  }
   const socket = await openSocket(target.webSocketDebuggerUrl);
   let nextId = 1;
   const pending = new Map();
@@ -121,7 +133,17 @@ export async function launchChromePage() {
     await send('Network.setCookie', cookie);
   }
 
-  return { navigate, evaluate, setViewport, setCookie, close };
+  async function pressEnter() {
+    const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+    await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: '\r', unmodifiedText: '\r' });
+    await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
+  }
+
+  async function insertText(text) {
+    await send('Input.insertText', { text });
+  }
+
+  return { navigate, evaluate, setViewport, setCookie, pressEnter, insertText, close };
 }
 
 export async function untilBrowser(page, expression, description, timeoutMs = 10_000) {

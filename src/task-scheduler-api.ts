@@ -3,6 +3,7 @@ import type { TaskSchedulerStore } from './task-scheduler-store';
 import {
   jiraPriorities, planFilesCoverPayload, SchedulerPermanentDispatchError, schedulerTerminalOutcomes, type SchedulerTask,
 } from './task-scheduler';
+import { SIMULATED_WRITES_DISABLED_MESSAGE } from './simulation-policy';
 
 export type SchedulerDispatchResult = string | { executionId: string };
 export type SchedulerDispatcher = (task: SchedulerTask) => Promise<SchedulerDispatchResult>;
@@ -14,6 +15,7 @@ export interface TaskSchedulerRoutesOptions {
   dispatch: SchedulerDispatcher;
   defaultLeaseMs?: number;
   executionProbe?: SchedulerExecutionProbe;
+  allowSimulatedWrites?: boolean;
 }
 
 const jiraKeySchema = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
@@ -30,7 +32,7 @@ const schedulerPayloadSchema = {
       required: ['type', 'input'],
       additionalProperties: false,
       properties: {
-        type: { type: 'string', enum: ['simulated'] },
+        type: { type: 'string', enum: ['simulated', 'jira'] },
         input: {
           type: 'object',
           required: ['jiraKey', 'run'],
@@ -52,7 +54,7 @@ const enqueueSchema = {
     priority: { type: 'string', enum: [...jiraPriorities, ...jiraPriorities.map((priority) => priority.toUpperCase())] },
     readyAt: { type: 'string', minLength: 1, maxLength: 100 },
     blockedBy: { type: 'array', maxItems: 100, uniqueItems: true, items: jiraKeySchema },
-    plannedFiles: { type: 'array', minItems: 1, maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
+    plannedFiles: { type: 'array', minItems: 0, maxItems: 200, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 500 } },
     planRevision: { type: 'string', minLength: 1, maxLength: 200 },
     payload: schedulerPayloadSchema,
   },
@@ -61,6 +63,7 @@ const enqueueSchema = {
 export interface SchedulerEvaluationOptions {
   batchSize?: number;
   leaseMs?: number;
+  now?: Date;
 }
 
 export interface SchedulerEvaluationResult {
@@ -125,11 +128,17 @@ function dispatchMatchesRun(body: { jiraKey: string; run: number; payload?: Reco
   return input.jiraKey === body.jiraKey && input.run === body.run;
 }
 
+function isSimulatedPayload(payload: Record<string, unknown> | undefined): boolean {
+  const dispatch = payload?.dispatch;
+  return typeof dispatch === 'object' && dispatch !== null && !Array.isArray(dispatch)
+    && (dispatch as Record<string, unknown>).type === 'simulated';
+}
+
 export async function registerTaskScheduler(
   app: FastifyInstance,
   options: TaskSchedulerRoutesOptions,
 ): Promise<void> {
-  const { store } = options;
+  const { store, allowSimulatedWrites = false } = options;
   app.setErrorHandler((error, request, reply) => {
     const err = error as { statusCode?: number; message?: string };
     const statusCode = err.statusCode && err.statusCode >= 400 ? err.statusCode : 400;
@@ -147,7 +156,7 @@ export async function registerTaskScheduler(
         properties: {
           scope: { type: 'string', enum: ['global', 'project', 'module'] },
           key: { type: 'string', minLength: 1, maxLength: 200 },
-          limit: { type: 'integer', minimum: 1, maximum: 1000 },
+          limit: { type: 'integer', minimum: 0, maximum: 1000 },
           actor: actorSchema,
         },
       },
@@ -160,6 +169,9 @@ export async function registerTaskScheduler(
   app.post<{ Body: Parameters<TaskSchedulerStore['enqueue']>[0] }>('/scheduler/tasks', {
     schema: { body: enqueueSchema },
   }, async (request, reply) => {
+    if (!allowSimulatedWrites && isSimulatedPayload(request.body.payload)) {
+      return reply.code(403).send({ message: SIMULATED_WRITES_DISABLED_MESSAGE });
+    }
     if (!dispatchMatchesRun(request.body)) {
       return reply.code(400).send({ message: 'Scheduled dispatch input must match the queued Task Run' });
     }
@@ -209,6 +221,9 @@ export async function registerTaskScheduler(
       }
       const replacement = request.body.payload;
       if (replacement) {
+        if (!allowSimulatedWrites && isSimulatedPayload(replacement)) {
+          return reply.code(403).send({ message: SIMULATED_WRITES_DISABLED_MESSAGE });
+        }
         if (!dispatchMatchesRun({ ...key, payload: replacement })) {
           return reply.code(400).send({ message: 'Scheduled dispatch input must match the queued Task Run' });
         }

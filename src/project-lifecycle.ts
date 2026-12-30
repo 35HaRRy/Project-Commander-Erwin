@@ -13,6 +13,7 @@ export interface ProjectOperationsSettings {
 }
 
 export interface ProjectLifecycleSettings extends PilotProject {
+  jira: PilotProject['jira'] & { triggerLabel?: string };
   standardsOverrides?: PlanningStandardOverrides;
   operations: ProjectOperationsSettings;
 }
@@ -142,6 +143,8 @@ export function parseProjectLifecycleSettings(input: unknown): ProjectLifecycleS
     throw new Error('jira.baseUrl must be an HTTPS Atlassian Cloud site.');
   }
   const projectKey = nonempty(jira.projectKey, 'jira.projectKey', 40);
+  const triggerLabel = jira.triggerLabel === undefined ? undefined : nonempty(jira.triggerLabel, 'jira.triggerLabel', 255);
+  if (triggerLabel && /\s/.test(triggerLabel)) throw new Error('jira.triggerLabel cannot contain whitespace.');
   if (!/^[A-Z][A-Z0-9_]+$/.test(projectKey)) throw new Error('jira.projectKey must be an uppercase Jira project key.');
   if (typeof root.confidential !== 'boolean') throw new Error('confidential must be boolean.');
   if (!Array.isArray(root.permittedProviders) || !root.permittedProviders.length
@@ -210,7 +213,7 @@ export function parseProjectLifecycleSettings(input: unknown): ProjectLifecycleS
   };
   return {
     repository,
-    jira: { baseUrl: new URL(baseUrl).origin, projectKey },
+    jira: { baseUrl: new URL(baseUrl).origin, projectKey, ...(triggerLabel ? { triggerLabel } : {}) },
     confidential: root.confidential,
     permittedProviders: root.permittedProviders.map((provider) => String(provider).trim()),
     budget: { monthlyUsd, perTaskUsd },

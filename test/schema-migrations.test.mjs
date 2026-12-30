@@ -20,11 +20,13 @@ function docker(...args) {
 }
 
 /** Starts a throwaway PostgreSQL 18 cluster, optionally initialized the way Compose used to. */
-async function startPostgres(t, initFiles = []) {
+async function startPostgres(t, initFiles = [], beforeStop) {
   const mounts = initFiles.flatMap((name) => ['-v', `${resolve('db', name)}:/docker-entrypoint-initdb.d/${name}:ro`]);
   const id = docker('run', '-d', '--rm', '-e', 'POSTGRES_USER=erwin', '-e', 'POSTGRES_PASSWORD=local-postgres',
     '-e', 'POSTGRES_DB=erwin', '-p', '127.0.0.1::5432', ...mounts, 'postgres:18');
-  t.after(() => docker('rm', '-f', id));
+  t.after(async () => {
+    try { await beforeStop?.(); } finally { docker('rm', '-f', id); }
+  });
   const port = docker('port', id, '5432/tcp').split('\n')[0].split(':').pop();
   const url = `postgresql://erwin:local-postgres@127.0.0.1:${port}/erwin`;
   const deadline = Date.now() + 90_000;
@@ -120,7 +122,8 @@ for (const [label, initFiles] of [
   ['only the migrations the previous default Compose file mounted',
     without('010-maintenance-backup-retention.sql', '018-acceptance-tests.sql')],
   ['no overlay, run recovery or Jira reconciliation migrations', without('013-project-lifecycle.sql',
-    '016-task-scheduling.sql', '018-acceptance-tests.sql', '025-run-recovery-jira-edits.sql', '037-jira-reconciliation.sql')],
+    '016-task-scheduling.sql', '018-acceptance-tests.sql', '025-run-recovery-jira-edits.sql',
+    '037-jira-reconciliation.sql')],
   // The maintenance worker applied 010 to existing volumes at startup, including ones that never got 005.
   ['the maintenance migration but not the duration migration',
     migrationFiles.filter((name) => name < '011' && name !== '005-lead-event-duration.sql')],
@@ -218,4 +221,207 @@ test('misnamed files and explicit transaction control are rejected before anythi
     assert.match(result.stderr, message);
     assert.equal((await query(url, "SELECT to_regclass('public.schema_migrations') AS present"))[0].present, null);
   }
+});
+
+test('registered Project ceilings govern Task creation and survive reconciliation races', async (t) => {
+  let pool;
+  const url = await startPostgres(t, [], () => pool?.end());
+  assertSucceeded(migrate(url));
+  pool = new pg.Pool({ connectionString: url, options: '-c role=control_writer' });
+  const { pgProjectLifecycleStore } = await import('../dist/project-store.js');
+  const { pgSharedBudgetStore } = await import('../dist/shared-budget-store.js');
+  const { pgBudgetStore } = await import('../dist/budget-store.js');
+  const projects = pgProjectLifecycleStore(pool);
+  const budgets = pgSharedBudgetStore(pool);
+  const settings = {
+    repository: 'example/budget',
+    jira: { baseUrl: 'https://example.atlassian.net', projectKey: 'LIMIT' },
+    confidential: true, permittedProviders: ['anthropic'],
+    budget: { monthlyUsd: 31.25, perTaskUsd: 2 },
+    deploy: { enabled: false, target: null },
+    operations: { workspaceRoot: '/tmp/limit', credentialNamespace: 'limit' },
+  };
+  const globalAccountId = 'global:simulation';
+  const projectAccountId = 'project:LIMIT';
+  const reserve = (n, estimatedCostMicros) => budgets.reserveStep({
+    jiraKey: 'LIMIT-' + n, run: 1, stepNumber: 1, step: 'intake',
+    globalAccountId, projectAccountId, estimatedCostMicros,
+  });
+  const accounts = () => query(url, 'SELECT * FROM budget_accounts ORDER BY account_id');
+  await budgets.configureAccount({ accountId: globalAccountId, scope: 'global', ceilingMicros: 140_000_000 });
+  await projects.beginOnboarding(settings);
+  assert.equal((await accounts())[1]?.ceiling_micros, '31250000');
+  assert.equal((await reserve(1, 2_000_001)).status, 'approval-required');
+
+  const spent = await reserve(2, 500_000);
+  await budgets.settleReservation({ reservationId: spent.reservation.reservationId, actualCostMicros: 400_000 });
+  const active = await reserve(3, 1_500_000);
+  await projects.beginOnboarding({ ...settings, budget: { monthlyUsd: 20, perTaskUsd: 1 } });
+  assert.equal((await accounts())[1].ceiling_micros, '20000000');
+  assert.equal((await accounts())[4].ceiling_micros, '1000000');
+
+  // Recreate an unreviewed installation with a manual monthly limit and Task override.
+  await query(url, "UPDATE budget_accounts SET task_default_micros = NULL, ceiling_micros = 8000000 WHERE scope = 'project'");
+  await query(url, "UPDATE budget_accounts SET ceiling_micros = 700000 WHERE account_id = 'task:LIMIT-2'");
+  const before = await accounts();
+  assertSucceeded(migrate(url));
+  await projects.beginOnboarding({ ...settings, budget: { monthlyUsd: 20, perTaskUsd: 1 } });
+  const { reconcileProjectBudget } = await import('../dist/project-store.js');
+  const review = (decision) => reconcileProjectBudget(pool, 'LIMIT', decision);
+  const report = await review();
+  assert.equal(report.current.monthlyMicros, 8_000_000);
+  assert.equal(report.current.perTaskMicros, 10_000_000);
+  assert.deepEqual(report.differingTasks, [{ accountId: 'task:LIMIT-2', ceilingMicros: 700_000 }]);
+  const keep = { choice: 'keep', revision: report.revision };
+  await review(keep);
+  await review(keep);
+  assert.deepEqual(await accounts(), before);
+  const kept = await review();
+  assert.equal(kept.status, 'kept');
+  assert.notEqual(kept.revision, report.revision);
+
+  const manual = await pool.connect();
+  try {
+    await manual.query('BEGIN');
+    await manual.query("UPDATE budget_accounts SET ceiling_micros = 9000000 WHERE scope = 'project'");
+    const pending = review({ choice: 'registered', revision: kept.revision });
+    await manual.query('COMMIT');
+    await assert.rejects(pending, /stale/i);
+  } finally {
+    manual.release();
+  }
+  const decision = { choice: 'registered', revision: (await review()).revision };
+  await Promise.all([review(decision), review(decision)]);
+  const after = await accounts();
+  assert.deepEqual(after[0], before[0]);
+  for (const [i, row] of after.entries()) {
+    if (!i) continue;
+    assert.deepEqual(row, {
+      ...before[i],
+      ceiling_micros: i === 1 ? '20000000' : '1000000',
+      task_default_micros: i === 1 ? '1000000' : null,
+    });
+  }
+  assert.equal((await reserve(4, 1_000_001)).status, 'approval-required');
+  await budgets.settleReservation({ reservationId: active.reservation.reservationId, actualCostMicros: 1_200_000 });
+  assert.equal((await accounts())[1].spent_micros, '1600000');
+  assert.equal((await accounts())[1].reserved_micros, '0');
+
+  const [, concurrent] = await Promise.all([
+    projects.beginOnboarding({ ...settings, budget: { monthlyUsd: 25, perTaskUsd: 0.5 } }),
+    reserve(5, 200_000),
+  ]);
+  assert.equal(concurrent.status, 'reserved');
+  const latest = await accounts();
+  assert.equal(latest.find(row => row.account_id === 'task:LIMIT-5').ceiling_micros, '500000');
+  assert.equal(latest[1].reserved_micros, '200000');
+  assert.equal((await reserve(6, 500_001)).status, 'approval-required');
+  const step = (stepNumber, estimatedCostMicros) => budgets.reserveStep({
+    jiraKey: 'LIMIT-7', run: 1, stepNumber, step: 'intake', taskCeilingMicros: 500_000,
+    globalAccountId, projectAccountId, estimatedCostMicros,
+  });
+  assert.equal((await step(1, 100_000)).status, 'reserved');
+  await projects.beginOnboarding(settings);
+  assert.equal((await step(1, 100_000)).duplicate, true);
+  assert.equal((await step(2, 100_000)).status, 'reserved');
+  // The explicit Task ceiling is a creation input, not another Run budget.
+  // The operator approved a new live base of 2M; stale Run inputs cannot create
+  // an extra approval on top of the live limit, and higher inputs cannot raise it.
+  assert.equal((await step(3, 300_001)).status, 'reserved');
+  const budgetStore = pgBudgetStore(pool);
+  const snapshot = () => budgetStore.readTaskBudget('LIMIT-7');
+  assert.equal((await snapshot()).task.effectiveCeilingMicros, 2_000_000);
+  const approval = await step(4, 1_700_000);
+  assert.equal(approval.status, 'approval-required');
+  assert.equal(approval.requiredIncreaseMicros, 200_001);
+  await budgetStore.recordTaskBudgetDecision({ jiraKey: 'LIMIT-7', run: 1, stepNumber: 4,
+    actor: 'operator', action: 'approve-increase', increaseMicros: approval.requiredIncreaseMicros,
+    budget: { globalAccountId, projectAccountId, taskCeilingMicros: 500_000 },
+  });
+  assert.equal((await snapshot()).task.effectiveCeilingMicros, 2_200_001);
+  assert.equal((await step(4, 1_700_000)).status, 'reserved');
+  await projects.beginOnboarding({ ...settings, budget: { monthlyUsd: 20, perTaskUsd: 1 } });
+  const largerInput = await budgets.reserveStep({ jiraKey: 'LIMIT-7', run: 2, stepNumber: 1,
+    step: 'intake', taskCeilingMicros: 9_000_000, globalAccountId, projectAccountId, estimatedCostMicros: 1 });
+  assert.equal(largerInput.status, 'approval-required');
+  assert.equal(largerInput.requiredIncreaseMicros, 1_000_001);
+  assert.equal((await snapshot()).task.effectiveCeilingMicros, 1_200_001);
+  const newTask = await budgets.reserveStep({ jiraKey: 'LIMIT-8', run: 1, stepNumber: 1,
+    step: 'intake', taskCeilingMicros: 100_000, globalAccountId, projectAccountId, estimatedCostMicros: 100_001 });
+  assert.equal(newTask.status, 'approval-required');
+  assert.equal(newTask.requiredIncreaseMicros, 1);
+  const guarded = (stepNumber, budget, estimatedCostMicros) => budgetStore.reserveStep({
+    run: { jiraKey: 'LIMIT-7', run: 3, workflowId: 'lead/LIMIT-7/3', executionId: 'test' },
+    step: 'intake', stepNumber, estimatedCostMicros, budget: { globalAccountId, projectAccountId, ...budget },
+  });
+  const parentGuard = await guarded(1, { projectCeilingMicros: 1 }, 0);
+  assert.equal(parentGuard.status, 'blocked');
+  assert.equal(parentGuard.blockedScope, 'project');
+  const stepGuard = await guarded(2, { stepCeilingMicros: 1 }, 2);
+  assert.equal(stepGuard.status, 'blocked');
+  assert.equal(stepGuard.blockedScope, 'step');
+
+});
+
+test('budget CLI reviews legacy Projects individually before installing registered limits', async (t) => {
+  const url = await startPostgres(t);
+  const directory = await migrationCopy(t);
+  await rm(join(directory, '045-project-budget-limits.sql'));
+  assertSucceeded(migrate(url, directory));
+  for (const key of ['ONE', 'TWO']) {
+    const settings = {
+      repository: 'example/' + key,
+      jira: { baseUrl: 'https://example.atlassian.net', projectKey: key },
+      confidential: true, permittedProviders: ['anthropic'],
+      budget: { monthlyUsd: 40, perTaskUsd: 3 },
+      deploy: { enabled: false, target: null },
+      operations: { workspaceRoot: '/tmp/' + key, credentialNamespace: key.toLowerCase() },
+    };
+    await query(url, `INSERT INTO project_lifecycle
+      (project_key, repository, lifecycle_status, intake_enabled, settings, workspace_root, credential_namespace)
+      VALUES ($1, $2, 'ready', true, $3, $4, $5)`,
+    [key, settings.repository, settings, settings.operations.workspaceRoot, settings.operations.credentialNamespace]);
+  }
+  await query(url, `INSERT INTO budget_accounts
+    (account_id, scope, parent_account_id, initial_ceiling_micros, ceiling_micros)
+    VALUES ('global:simulation', 'global', NULL, 90000000, 90000000),
+           ('project:ONE', 'project', 'global:simulation', 80000000, 5000000)`);
+  assertSucceeded(migrate(url));
+  assertSucceeded(migrate(url));
+  function cli(...args) {
+    return spawnSync(process.execPath, ['dist/project-lifecycle-command.js', 'budgets', ...args], {
+      encoding: 'utf8', timeout: 20_000,
+      env: { ...process.env, PROJECT_LIFECYCLE_DATABASE_URL: url, PGOPTIONS: '-c role=control_writer' },
+    });
+  }
+  const report = cli();
+  assert.equal(report.status, 0, report.stderr);
+  const [one, two] = report.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(one.current.monthlyMicros, 5_000_000);
+  assert.equal(two.current, null);
+  const { pgProjectLifecycleStore } = await import('../dist/project-store.js');
+  const pool = new pg.Pool({ connectionString: url, options: '-c role=control_writer' });
+  try {
+    const projects = pgProjectLifecycleStore(pool);
+    const twoSettings = (await query(url, "SELECT settings FROM project_lifecycle WHERE project_key = 'TWO'"))[0].settings;
+    await projects.beginOnboarding(twoSettings);
+    assert.equal(JSON.parse(cli('TWO').stdout).current, null);
+    await query(url, "UPDATE project_lifecycle SET settings = jsonb_set(settings, '{budget,monthlyUsd}', '31.2500005') WHERE project_key = 'ONE'");
+    const legacy = cli();
+    assert.equal(legacy.status, 0, legacy.stderr);
+    const [invalid, remaining] = legacy.stdout.trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(invalid.status, 'invalid-registered');
+    assert.equal(invalid.registered.monthlyMicros, null);
+    assert.equal(invalid.registered.originalUsd.monthlyUsd, 31.2500005);
+    assert.equal(remaining.projectKey, 'TWO');
+    assert.equal(cli('ONE', 'registered', invalid.revision).status, 2);
+    const corrected = (await query(url, "SELECT settings FROM project_lifecycle WHERE project_key = 'ONE'"))[0].settings;
+    await projects.beginOnboarding({ ...corrected, budget: { monthlyUsd: 40, perTaskUsd: 3 } });
+    assert.equal(JSON.parse(cli('ONE').stdout).current.monthlyMicros, 5_000_000);
+  } finally { await pool.end(); }
+  assert.equal(cli('ONE', 'registered').status, 2);
+  assert.equal(cli('ONE', 'registered', two.revision).status, 2);
+  assert.equal(cli('TWO', 'registered', two.revision).status, 0);
+  assert.equal(JSON.parse(cli('TWO').stdout).status, 'synchronized');
+  assert.equal(JSON.parse(cli('ONE').stdout).current.monthlyMicros, 5_000_000);
 });

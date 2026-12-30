@@ -1,4 +1,6 @@
 import type { AgentProvider } from './acp-validation.js';
+import { combineModelPolicies, modelPolicyViolations } from './provider-policy.js';
+import type { ReviewAuthorization } from './review-consent.js';
 
 export const assignmentRoles = ['planner', 'implementer', 'reviewer'] as const;
 export type AssignmentRole = (typeof assignmentRoles)[number];
@@ -25,11 +27,14 @@ export interface EffectiveRoleAssignment extends RoleAssignment {
   source: AssignmentSource;
   sourceVersionId: string | null;
   modelProvider: string;
+  /** The assigned Reviewer, when intake had to pin a substitute. */
+  configured?: RoleAssignment;
 }
 
 export type EffectiveAssignmentMap = Record<AssignmentRole, EffectiveRoleAssignment>;
 
 export interface ProjectPolicy {
+  missing?: boolean;
   confidential?: boolean;
   permittedProviders?: string[];
 }
@@ -178,7 +183,7 @@ function cloneAssignment(assignment: RoleAssignment): RoleAssignment {
   return { ...assignment };
 }
 
-function catalogEntry(model: string): ModelCatalogEntry | undefined {
+export function catalogEntry(model: string): ModelCatalogEntry | undefined {
   return modelCatalog.find((entry) => entry.model === model);
 }
 
@@ -235,11 +240,6 @@ function nestedStatus(value: unknown, path: string[]): unknown {
     current = current[key];
   }
   return current;
-}
-
-function permittedProviders(project?: ProjectPolicy): string[] | null {
-  if (!project?.permittedProviders?.length) return null;
-  return [...new Set(project.permittedProviders.map((provider) => provider.trim().toLowerCase()))];
 }
 
 export function accountHasExecutableEvidence(account: AssignmentAccountEvidence): boolean {
@@ -306,10 +306,11 @@ export function validateEffectiveAssignments(
     project?: ProjectPolicy;
     implementerActualProvider?: string;
     executableAssignments?: ReadonlySet<string>;
+    reviewAuthorization?: ReviewAuthorization;
   } = {},
 ): AssignmentValidationResult {
   const issues: AssignmentValidationIssue[] = [];
-  const allowlist = permittedProviders(options.project);
+  const policy = options.project ? combineModelPolicies([options.project]) : null;
   for (const role of assignmentRoles) {
     const assignment = assignments[role];
     const catalog = catalogEntry(assignment.model);
@@ -335,19 +336,9 @@ export function validateEffectiveAssignments(
       });
     }
     const provider = catalog?.provider ?? agentModelProviders[assignment.agent];
-    if (allowlist && !allowlist.includes(provider.toLowerCase())) {
-      issues.push({
-        code: 'provider-not-permitted',
-        role,
-        detail: `Project provider allowlist does not permit '${provider}' for ${role}.`,
-      });
-    }
-    if (options.project?.confidential === true && catalog?.free === true) {
-      issues.push({
-        code: 'confidential-free-model',
-        role,
-        detail: `Confidential projects cannot use free model '${assignment.model}'.`,
-      });
+    if (policy) {
+      const candidate = { provider, model: assignment.model, free: catalog?.free ?? true };
+      issues.push(...modelPolicyViolations(policy, candidate).map((violation) => ({ ...violation, role })));
     }
 
     if (!assignment.accountAlias) {
@@ -389,7 +380,7 @@ export function validateEffectiveAssignments(
 
   const actualImplementerProvider = (options.implementerActualProvider ?? assignments.implementer.modelProvider).trim().toLowerCase();
   const reviewerProvider = assignments.reviewer.modelProvider.trim().toLowerCase();
-  if (actualImplementerProvider === reviewerProvider) {
+  if (actualImplementerProvider === reviewerProvider && !options.reviewAuthorization?.consentId) {
     issues.push({
       code: 'reviewer-provider-not-independent',
       role: 'reviewer',

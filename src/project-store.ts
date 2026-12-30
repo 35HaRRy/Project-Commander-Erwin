@@ -1,3 +1,4 @@
+import { syncProjectBudget, type BudgetDecision } from './project-budget.js';
 import type { Pool, PoolClient } from 'pg';
 import {
   assertProjectIsolation,
@@ -93,6 +94,7 @@ export function pgProjectLifecycleStore(pool: Pool): ProjectLifecycleStore {
           throw error;
         }
         assertProjectIsolation(await allRecords(client), parsed);
+        await syncProjectBudget(client, projectKey, parsed.budget, { kind: 'onboard', previous: existing?.settings.budget });
         const values = [
           projectKey,
           parsed.repository,
@@ -189,4 +191,12 @@ export function pgProjectLifecycleStore(pool: Pool): ProjectLifecycleStore {
       return record(rows[0]);
     },
   };
+}
+
+export function reconcileProjectBudget(pool: Pool, key: string, decision?: BudgetDecision) {
+  return transact(pool, async (client) => {
+    const project = await readForUpdate(client, key);
+    if (!project) throw new Error(`Project ${key} is not registered.`);
+    return syncProjectBudget(client, key, project.settings.budget, { kind: 'review', decision });
+  });
 }

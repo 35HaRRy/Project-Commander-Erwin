@@ -1,16 +1,27 @@
+import { ApplicationFailure } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import {
   providerChildEnvironment,
-  providerProfiles,
   type AgentProvider,
 } from './acp-validation.js';
+import {
+  AdapterLaunchPolicyError,
+  adapterLaunchPolicyFromEnv,
+  resolveAdapterLaunch,
+} from './adapter-launch-policy.js';
 import {
   accountHasExecutableEvidence,
   accountModelSelectionValue,
   accountSupportsModel,
   type AssignmentRole,
+  type RoleAssignment,
 } from './agent-assignments.js';
-import type { RunKey } from './contracts.js';
+import { catalogEntry } from './agent-assignments.js';
+import type { RunKey, SimulatedTaskInput } from './contracts.js';
+import { resolveRunPolicy } from './project-policy-store.js';
+import { combineModelPolicies, modelPolicyViolation } from './provider-policy.js';
+import type { ReviewAuthorization, ReviewerCandidate, ReviewerSelection } from './review-consent.js';
+import { evaluateRunReviewer } from './review-consent-store.js';
 
 export interface PinnedAgentExecution {
   role: AssignmentRole;
@@ -23,7 +34,14 @@ export interface PinnedAgentExecution {
   command: string;
   args: string[];
   env: NodeJS.ProcessEnv;
+  /** Rechecks account, billing and Project policy. Runners call it before every model prompt. */
+  authorize: () => Promise<void>;
+  recordVerifiedAccountInterruption?: () => Promise<boolean>;
 }
+
+export type ReviewerExecution =
+  | { status: 'ready'; execution: PinnedAgentExecution; authorization: ReviewAuthorization; implementationAgent: AgentProvider }
+  | { status: 'held'; hold: Extract<ReviewerSelection, { status: 'held' }> };
 
 export class AgentExecutionError extends Error {
   constructor(
@@ -42,6 +60,8 @@ interface ExecutionRow {
   account_alias: string | null;
   model_provider: string;
   account_id: string | null;
+  connection_revision: string | null;
+  validation_id: string | null;
   provider: AgentProvider | null;
   connection_state: 'available' | 'unavailable' | 'disconnected' | null;
   validation_status: 'available' | 'unavailable' | null;
@@ -68,20 +88,9 @@ function fail(code: string, message: string): never {
   throw new AgentExecutionError(message, code);
 }
 
-export async function resolvePinnedAgentExecution(
-  pool: Pool,
-  run: RunKey,
-  role: AssignmentRole,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<PinnedAgentExecution> {
-  const { rows } = await pool.query<ExecutionRow>(
-    `SELECT
-       pin.role,
-       pin.agent,
-       pin.model,
-       pin.account_alias,
-       pin.model_provider,
-       account.account_id,
+const executionColumns = `account.account_id,
+       account.connection_revision,
+       account.validation_id,
        account.provider,
        account.connection_state,
        account.validation_status,
@@ -91,7 +100,54 @@ export async function resolvePinnedAgentExecution(
        account.validation_sample,
        decision.decision_key,
        decision.tier,
-       decision.execution
+       decision.execution`;
+
+function nonRetryableAuthorization(check: () => Promise<unknown>): () => Promise<void> {
+  return async () => {
+    try {
+      await check();
+    } catch (error) {
+      if (error instanceof AgentExecutionError) {
+        throw ApplicationFailure.nonRetryable(error.message, 'ModelCallNotAuthorized', { code: error.code });
+      }
+      throw error;
+    }
+  };
+}
+
+async function assertRunPolicy(pool: Pool, run: RunKey, row: ExecutionRow, task?: SimulatedTaskInput): Promise<void> {
+  const violation = modelPolicyViolation(await resolveRunPolicy(pool, run, task?.project), {
+    provider: row.model_provider,
+    model: row.model,
+    free: catalogEntry(row.model)?.free ?? true,
+  });
+  if (violation) fail(violation.code, `The pinned ${row.role} model call is not permitted. ${violation.detail}`);
+}
+
+/** Authorizes a call that uses the worker's configured Claude Code adapter instead of a pinned account. */
+export function configuredClaudeAuthorization(pool: Pool | null, run: RunKey, task?: SimulatedTaskInput): () => Promise<void> {
+  return nonRetryableAuthorization(async () => {
+    const policy = pool ? await resolveRunPolicy(pool, run, task?.project) : combineModelPolicies([task?.project]);
+    const violation = modelPolicyViolation(policy, { provider: 'anthropic', model: 'Claude Code', free: false });
+    if (violation) fail(violation.code, violation.detail);
+  });
+}
+
+export async function resolvePinnedAgentExecution(
+  pool: Pool,
+  run: RunKey,
+  role: AssignmentRole,
+  env: NodeJS.ProcessEnv = process.env,
+  task?: SimulatedTaskInput,
+): Promise<PinnedAgentExecution> {
+  const { rows } = await pool.query<ExecutionRow>(
+    `SELECT
+       pin.role,
+       pin.agent,
+       pin.model,
+       pin.account_alias,
+       pin.model_provider,
+       ${executionColumns}
      FROM run_agent_assignment_pins pin
      LEFT JOIN subscription_accounts account
        ON account.provider = pin.agent AND account.account_alias = pin.account_alias
@@ -102,12 +158,100 @@ export async function resolvePinnedAgentExecution(
   );
   const row = rows[0];
   if (!row) fail('assignment-pin-missing', `No ${role} assignment pin exists for ${run.jiraKey} Run ${run.run}.`);
+  const execution = await executionFromRow(row, env);
+  await assertRunPolicy(pool, run, row, task);
+  return {
+    ...execution,
+    authorize: nonRetryableAuthorization(() => resolvePinnedAgentExecution(pool, run, role, env, task)),
+  };
+}
+
+/** Selects the Reviewer for the next session under current health, policy and consent. */
+export async function resolveReviewerExecution(
+  pool: Pool,
+  run: RunKey,
+  minimumTier: 'mid' | 'top',
+  env: NodeJS.ProcessEnv = process.env,
+  task?: SimulatedTaskInput,
+): Promise<ReviewerExecution> {
+  const { rows: pins } = await pool.query<{ role: AssignmentRole; agent: AgentProvider; model: string; account_alias: string | null; model_provider: string; configured: RoleAssignment | null }>(
+    `SELECT role, agent, model, account_alias, model_provider, assignment -> 'configured' AS configured FROM run_agent_assignment_pins
+      WHERE jira_key = $1 AND run = $2 AND role IN ('implementer', 'reviewer')`,
+    [run.jiraKey, run.run],
+  );
+  const implementer = pins.find((pin) => pin.role === 'implementer');
+  const reviewer = pins.find((pin) => pin.role === 'reviewer');
+  if (!implementer || !reviewer) {
+    fail('assignment-pin-missing', `Independent review needs Implementer and Reviewer pins for ${run.jiraKey} Run ${run.run}.`);
+  }
+  const selection = await evaluateRunReviewer(pool, {
+    run,
+    implementer: {
+      agent: implementer.agent, model: implementer.model,
+      modelProvider: implementer.model_provider, accountAlias: implementer.account_alias,
+    },
+    preferred: reviewer.configured ?? { agent: reviewer.agent, model: reviewer.model, accountAlias: reviewer.account_alias },
+    policy: await resolveRunPolicy(pool, run, task?.project),
+    minimumTier,
+  });
+  if (selection.status === 'held') return { status: 'held', hold: selection };
+  const resolve = () => resolveReviewerCandidate(pool, run, selection.candidate, env, task);
+  return {
+    status: 'ready',
+    execution: { ...await resolve(), authorize: nonRetryableAuthorization(resolve) },
+    authorization: selection.authorization,
+    implementationAgent: implementer.agent,
+  };
+}
+
+async function resolveReviewerCandidate(
+  pool: Pool,
+  run: RunKey,
+  candidate: ReviewerCandidate,
+  env: NodeJS.ProcessEnv,
+  task?: SimulatedTaskInput,
+): Promise<Omit<PinnedAgentExecution, 'authorize'>> {
+  const { rows } = await pool.query<ExecutionRow>(
+    `SELECT
+       decision.role,
+       decision.agent,
+       decision.model,
+       account.account_alias,
+       decision.model_provider,
+       ${executionColumns}
+     FROM agent_assignment_decision_options decision
+     JOIN subscription_accounts account ON account.provider = decision.agent
+     WHERE decision.role = 'reviewer' AND decision.agent = $1 AND decision.model = $2 AND account.account_alias = $3`,
+    [candidate.agent, candidate.model, candidate.accountAlias],
+  );
+  if (!rows[0]) fail('assignment-account-missing', `The reviewer account alias '${candidate.accountAlias}' is not connected.`);
+  const execution = await executionFromRow(rows[0], env);
+  await assertRunPolicy(pool, run, rows[0], task);
+  const row = rows[0];
+  return {
+    ...execution,
+    recordVerifiedAccountInterruption: async () => {
+      if (!row.account_id || !row.connection_revision || !row.validation_id) return false;
+      const { rows: result } = await pool.query<{ interrupted: boolean }>(
+        'SELECT mark_reviewer_account_interrupted($1, $2, $3) AS interrupted',
+        [row.account_id, row.connection_revision, row.validation_id],
+      );
+      return result[0]?.interrupted === true;
+    },
+  };
+}
+
+async function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv): Promise<Omit<PinnedAgentExecution, 'authorize'>> {
+  const { role } = row;
   if (!row.account_alias) fail('assignment-account-missing', `The pinned ${role} assignment has no connected account alias.`);
   if (!row.account_id || !row.provider || !row.billing || !row.connection_config) {
     fail('assignment-account-missing', `The pinned ${role} account alias '${row.account_alias}' is not connected.`);
   }
   if (row.provider !== row.agent) {
     fail('assignment-provider-mismatch', `The pinned ${role} account provider '${row.provider}' does not match agent '${row.agent}'.`);
+  }
+  if (row.billing.choice === 'paid-api' && row.billing.paidApiOptIn !== true) {
+    fail('assignment-billing-not-permitted', `The pinned ${role} account alias '${row.account_alias}' has no paid API opt-in.`);
   }
   if (row.connection_state !== 'available' || row.validation_status !== 'available') {
     fail('assignment-account-unavailable', `The pinned ${role} account alias '${row.account_alias}' is not available.`);
@@ -132,8 +276,25 @@ export async function resolvePinnedAgentExecution(
   if (!row.decision_key || !row.tier || row.execution?.protocol !== 'acp' || typeof modelConfigId !== 'string' || !modelConfigId.trim()) {
     fail('assignment-not-in-decision-table', `The pinned ${role} assignment is not executable from the assignment decision table.`);
   }
-  const command = row.connection_config.command ?? providerProfiles[row.agent].defaultCommand;
-  const args = Array.isArray(row.connection_config.args) ? [...row.connection_config.args] : [];
+  const launchPolicy = adapterLaunchPolicyFromEnv(env);
+  let validatedLaunch;
+  try {
+    validatedLaunch = await resolveAdapterLaunch(
+      {
+        provider: row.agent,
+        command: row.connection_config.command,
+        args: Array.isArray(row.connection_config.args) ? row.connection_config.args : [],
+        configHome: row.connection_config.configHome,
+      },
+      launchPolicy,
+      { requireWorkspace: false },
+    );
+  } catch (error) {
+    if (error instanceof AdapterLaunchPolicyError) {
+      fail(error.code, error.message);
+    }
+    throw error;
+  }
   return {
     role,
     agent: row.agent,
@@ -142,8 +303,8 @@ export async function resolvePinnedAgentExecution(
     modelProvider: row.model_provider,
     tier: row.tier,
     modelConfigId: modelConfigId.trim(),
-    command,
-    args,
-    env: providerChildEnvironment(row.agent, row.billing, env, row.connection_config.configHome),
+    command: validatedLaunch.command,
+    args: validatedLaunch.args,
+    env: providerChildEnvironment(row.agent, row.billing, env, validatedLaunch.configHome),
   };
 }

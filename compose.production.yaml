@@ -1,0 +1,306 @@
+name: pc-erwin-production
+
+include:
+  - compose.acceptance-tests.yaml
+
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: erwin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the PostgreSQL database owner}
+      POSTGRES_DB: erwin
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    build: .
+    image: ${ERWIN_IMAGE:-erwin-production:local}
+    restart: "no"
+    command: ["node", "dist/migrate.js"]
+    environment:
+      ERWIN_DEPLOYMENT_MODE: production
+      MIGRATION_DATABASE_URL: postgresql://erwin@postgres:5432/erwin
+      MIGRATION_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the PostgreSQL database owner}
+      MIGRATION_PREVIOUS_DATABASE_URL: ${MIGRATION_PREVIOUS_DATABASE_URL:-}
+      MIGRATION_PREVIOUS_DATABASE_PASSWORD: ${MIGRATION_PREVIOUS_DATABASE_PASSWORD:-}
+      MIGRATIONS_DIRECTORY: /app/db
+      EVENT_WRITER_PASSWORD: ${EVENT_WRITER_PASSWORD:?Set EVENT_WRITER_PASSWORD for the event_writer role}
+      EVENT_READER_PASSWORD: ${EVENT_READER_PASSWORD:?Set EVENT_READER_PASSWORD for the event_reader role}
+      CONTROL_WRITER_PASSWORD: ${CONTROL_WRITER_PASSWORD:?Set CONTROL_WRITER_PASSWORD for the control_writer role}
+      MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:?Set MAINTENANCE_WRITER_PASSWORD for the maintenance_writer role}
+      MAINTENANCE_READER_PASSWORD: ${MAINTENANCE_READER_PASSWORD:?Set MAINTENANCE_READER_PASSWORD for the maintenance_reader role}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  temporal-schema-setup:
+    image: temporalio/auto-setup:1.29.1
+    restart: "no"
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        export SQL_PASSWORD="$$POSTGRES_PWD"
+        temporal-sql-tool --plugin postgres12 --ep postgres -p 5432 -u "$$POSTGRES_USER" --db "$$DBNAME" create || true
+        temporal-sql-tool --plugin postgres12 --ep postgres -p 5432 -u "$$POSTGRES_USER" --db "$$DBNAME" setup-schema -v 0.0
+        temporal-sql-tool --plugin postgres12 --ep postgres -p 5432 -u "$$POSTGRES_USER" --db "$$DBNAME" update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned
+        temporal-sql-tool --plugin postgres12 --ep postgres -p 5432 -u "$$POSTGRES_USER" --db "$$VISIBILITY_DBNAME" create || true
+        temporal-sql-tool --plugin postgres12 --ep postgres -p 5432 -u "$$POSTGRES_USER" --db "$$VISIBILITY_DBNAME" setup-schema -v 0.0
+        temporal-sql-tool --plugin postgres12 --ep postgres -p 5432 -u "$$POSTGRES_USER" --db "$$VISIBILITY_DBNAME" update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
+    environment:
+      POSTGRES_USER: erwin
+      POSTGRES_PWD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the PostgreSQL database owner}
+      DBNAME: ${TEMPORAL_DB_NAME:-temporal}
+      VISIBILITY_DBNAME: ${TEMPORAL_VISIBILITY_DB_NAME:-temporal_visibility}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  temporal:
+    image: temporalio/server:1.29.1
+    restart: unless-stopped
+    environment:
+      DB: postgres12
+      DB_PORT: "5432"
+      POSTGRES_USER: erwin
+      POSTGRES_PWD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the PostgreSQL database owner}
+      POSTGRES_SEEDS: postgres
+      DBNAME: ${TEMPORAL_DB_NAME:-temporal}
+      VISIBILITY_DBNAME: ${TEMPORAL_VISIBILITY_DB_NAME:-temporal_visibility}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal-schema-setup:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "temporal:7233"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+  temporal-namespace-setup:
+    image: temporalio/server:1.29.1
+    restart: "no"
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        if ! temporal operator namespace describe --namespace default --address temporal:7233 >/dev/null 2>&1; then
+          temporal operator namespace create --namespace default --retention "$$TEMPORAL_NAMESPACE_RETENTION" --address temporal:7233
+        fi
+    environment:
+      TEMPORAL_NAMESPACE_RETENTION: ${TEMPORAL_NAMESPACE_RETENTION:-168h}
+    depends_on:
+      temporal:
+        condition: service_healthy
+
+  worker:
+    build: .
+    image: ${ERWIN_IMAGE:-erwin-production:local}
+    restart: unless-stopped
+    command: ["node", "dist/worker.js"]
+    environment:
+      ERWIN_DEPLOYMENT_MODE: production
+      TEMPORAL_ADDRESS: temporal:7233
+      DATABASE_URL: postgresql://event_writer@postgres:5432/erwin
+      DATABASE_PASSWORD: ${EVENT_WRITER_PASSWORD:?Set EVENT_WRITER_PASSWORD for the event_writer role}
+      PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:?Set PC_ERWIN_PUBLIC_API_URL to the production API URL}
+      CLAUDE_CODE_ACP_COMMAND: ${CLAUDE_CODE_ACP_COMMAND:-}
+      CLAUDE_CODE_ACP_ARGS: ${CLAUDE_CODE_ACP_ARGS:-}
+      CLAUDE_CODE_ACP_WORKSPACE: ${CLAUDE_CODE_ACP_WORKSPACE:-}
+      CLAUDE_CODE_ACP_ENV: ${CLAUDE_CODE_ACP_ENV:-}
+      CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND: ${CLAUDE_CODE_IMPLEMENTER_ACP_COMMAND:-}
+      CLAUDE_CODE_IMPLEMENTER_ACP_ARGS: ${CLAUDE_CODE_IMPLEMENTER_ACP_ARGS:-}
+      CLAUDE_CODE_IMPLEMENTER_ACP_ENV: ${CLAUDE_CODE_IMPLEMENTER_ACP_ENV:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CODEX_REVIEWER_ACP_COMMAND: ${CODEX_REVIEWER_ACP_COMMAND:-}
+      CODEX_REVIEWER_ACP_ARGS: ${CODEX_REVIEWER_ACP_ARGS:-}
+      CODEX_REVIEWER_ACP_ENV: ${CODEX_REVIEWER_ACP_ENV:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      CODEX_HOME: ${CODEX_HOME:-}
+      IMPLEMENTATION_REPOSITORY_PATH: ${IMPLEMENTATION_REPOSITORY_PATH:-}
+      IMPLEMENTATION_WORKSPACE_ROOT: ${IMPLEMENTATION_WORKSPACE_ROOT:-}
+      IMPLEMENTATION_REF: ${IMPLEMENTATION_REF:-}
+      IMPLEMENTATION_ENVIRONMENT_FILE: ${IMPLEMENTATION_ENVIRONMENT_FILE:-}
+      IMPLEMENTATION_PROTECTED_BRANCHES: ${IMPLEMENTATION_PROTECTED_BRANCHES:-}
+      IMPLEMENTATION_GITHUB_REPOSITORY: ${IMPLEMENTATION_GITHUB_REPOSITORY:-}
+      IMPLEMENTATION_GITHUB_BASE_BRANCH: ${IMPLEMENTATION_GITHUB_BASE_BRANCH:-}
+      IMPLEMENTATION_GITHUB_API_URL: ${IMPLEMENTATION_GITHUB_API_URL:-https://api.github.com}
+      IMPLEMENTATION_GITHUB_PUSH_REMOTE: ${IMPLEMENTATION_GITHUB_PUSH_REMOTE:-}
+      PC_ERWIN_CREDENTIAL_BROKER_COMMAND: ${PC_ERWIN_CREDENTIAL_BROKER_COMMAND:-}
+      PC_ERWIN_PROJECT_REPOSITORIES: ${PC_ERWIN_PROJECT_REPOSITORIES:-}
+      VERIFICATION_REQUIRED_CHECKS: ${VERIFICATION_REQUIRED_CHECKS:-}
+      AGENT_TASK_PROPOSALS_ENABLED: ${AGENT_TASK_PROPOSALS_ENABLED:-}
+      JIRA_BASE_URL: ${JIRA_BASE_URL:-}
+      JIRA_PROPOSAL_PROJECT_KEY: ${JIRA_PROPOSAL_PROJECT_KEY:-}
+      JIRA_EMAIL: ${JIRA_EMAIL:-}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
+      JIRA_CLOUD_ID: ${JIRA_CLOUD_ID:-}
+      JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:-}
+      N8N_DECISION_URL: ${N8N_DECISION_URL:-}
+      N8N_DECISION_TOKEN: ${N8N_DECISION_TOKEN:-}
+      GH_TOKEN: ${GH_TOKEN:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      DEPLOY_PROVIDER_URL: ${DEPLOY_PROVIDER_URL:-}
+      DEPLOY_SMOKE_URL: ${DEPLOY_SMOKE_URL:-}
+      DEPLOY_ROLLBACK_URL: ${DEPLOY_ROLLBACK_URL:-}
+      DEPLOY_PROVIDER_TOKEN: ${DEPLOY_PROVIDER_TOKEN:-}
+      WORKER_BUILD_ID: ${WORKER_BUILD_ID:-}
+      WORKER_DEPLOYMENT_NAME: ${WORKER_DEPLOYMENT_NAME:-}
+      WORKER_VERSIONING_BEHAVIOR: ${WORKER_VERSIONING_BEHAVIOR:-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      temporal:
+        condition: service_healthy
+      temporal-namespace-setup:
+        condition: service_completed_successfully
+
+  api:
+    build: .
+    image: ${ERWIN_IMAGE:-erwin-production:local}
+    restart: unless-stopped
+    command: ["node", "dist/api.js"]
+    ports:
+      - "${ERWIN_API_BIND:-127.0.0.1:3000}:3000"
+    environment:
+      ERWIN_DEPLOYMENT_MODE: production
+      TEMPORAL_ADDRESS: temporal:7233
+      DATABASE_URL: postgresql://control_writer@postgres:5432/erwin
+      DATABASE_PASSWORD: ${CONTROL_WRITER_PASSWORD:?Set CONTROL_WRITER_PASSWORD for the control_writer role}
+      PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:?Set PC_ERWIN_PUBLIC_API_URL to the production API URL}
+      ERWIN_SERVICE_TOKENS: ${ERWIN_SERVICE_TOKENS:?Set ERWIN_SERVICE_TOKENS to a JSON array of production service tokens}
+      ERWIN_PREAUTHORIZED_USERS: ${ERWIN_PREAUTHORIZED_USERS:-}
+      GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:-}
+      GITHUB_OAUTH_CLIENT_SECRET: ${GITHUB_OAUTH_CLIENT_SECRET:-}
+      GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
+      GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:-}
+      AGENT_ASSIGNMENT_GITHUB_API_URL: ${AGENT_ASSIGNMENT_GITHUB_API_URL:-https://api.github.com}
+      AGENT_ASSIGNMENT_GITHUB_TOKEN: ${AGENT_ASSIGNMENT_GITHUB_TOKEN:?Set AGENT_ASSIGNMENT_GITHUB_TOKEN for real GitHub API access}
+      AGENT_ASSIGNMENT_GITHUB_REPOSITORY: ${AGENT_ASSIGNMENT_GITHUB_REPOSITORY:?Set AGENT_ASSIGNMENT_GITHUB_REPOSITORY (owner/repo)}
+      JIRA_BASE_URL: ${JIRA_BASE_URL:-}
+      JIRA_PROPOSAL_PROJECT_KEY: ${JIRA_PROPOSAL_PROJECT_KEY:-}
+      JIRA_EMAIL: ${JIRA_EMAIL:-}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
+      JIRA_CLOUD_ID: ${JIRA_CLOUD_ID:-}
+      JIRA_INCIDENT_RUN_FIELD: ${JIRA_INCIDENT_RUN_FIELD:-}
+      N8N_DECISION_URL: ${N8N_DECISION_URL:-}
+      N8N_DECISION_TOKEN: ${N8N_DECISION_TOKEN:-}
+      INCIDENT_SLACK_SUPERVISOR_ID: ${INCIDENT_SLACK_SUPERVISOR_ID:-}
+      TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:-}
+      STUCK_WORK_DASHBOARD_URL: ${STUCK_WORK_DASHBOARD_URL:-}
+      STUCK_WORK_HEARTBEAT_THRESHOLD_MS: ${STUCK_WORK_HEARTBEAT_THRESHOLD_MS:-}
+      STUCK_WORK_ELAPSED_THRESHOLD_MS: ${STUCK_WORK_ELAPSED_THRESHOLD_MS:-}
+      STUCK_WORK_REPEAT_SUPPRESSION_MS: ${STUCK_WORK_REPEAT_SUPPRESSION_MS:-}
+      STUCK_WORK_CHECK_INTERVAL_MS: ${STUCK_WORK_CHECK_INTERVAL_MS:-}
+      STUCK_WORK_SUPERVISOR_ID: ${STUCK_WORK_SUPERVISOR_ID:-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      temporal:
+        condition: service_healthy
+      temporal-namespace-setup:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  maintenance-worker:
+    build: .
+    image: ${ERWIN_IMAGE:-erwin-production:local}
+    restart: unless-stopped
+    command: ["node", "dist/maintenance-worker.js"]
+    environment:
+      ERWIN_DEPLOYMENT_MODE: production
+      TEMPORAL_ADDRESS: temporal:7233
+      MAINTENANCE_DATABASE_HOST: postgres
+      MAINTENANCE_DATABASE_NAME: erwin
+      MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:?Set MAINTENANCE_WRITER_PASSWORD for the maintenance_writer role}
+      MAINTENANCE_READER_PASSWORD: ${MAINTENANCE_READER_PASSWORD:?Set MAINTENANCE_READER_PASSWORD for the maintenance_reader role}
+      MAINTENANCE_BACKUP_ROOT: /backups
+      MAINTENANCE_MEMORY_REPOSITORIES: ${MAINTENANCE_MEMORY_REPOSITORIES:-[]}
+      JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:-}
+      JIRA_STEP_FIELD: ${JIRA_STEP_FIELD:-}
+      JIRA_EMAIL: ${JIRA_EMAIL:-}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
+      JIRA_CLOUD_ID: ${JIRA_CLOUD_ID:-}
+      TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:-}
+      JIRA_PILOT_RECORD: ${JIRA_PILOT_RECORD:-}
+      SLACK_SUPERVISOR_ID: ${SLACK_SUPERVISOR_ID:-}
+      PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:?Set PC_ERWIN_PUBLIC_API_URL to the production API URL}
+    volumes:
+      - maintenance-backups:/backups
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      temporal:
+        condition: service_healthy
+      temporal-namespace-setup:
+        condition: service_completed_successfully
+
+  maintenance-api:
+    build: .
+    image: ${ERWIN_IMAGE:-erwin-production:local}
+    restart: unless-stopped
+    command: ["node", "dist/maintenance-api.js"]
+    ports:
+      - "${ERWIN_MAINTENANCE_API_BIND:-127.0.0.1:3001}:3001"
+    environment:
+      ERWIN_DEPLOYMENT_MODE: production
+      TEMPORAL_ADDRESS: temporal:7233
+      MAINTENANCE_DATABASE_HOST: postgres
+      MAINTENANCE_DATABASE_NAME: erwin
+      MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:?Set MAINTENANCE_WRITER_PASSWORD for the maintenance_writer role}
+      MAINTENANCE_BACKUP_ROOT: /backups
+      MAINTENANCE_API_TOKEN: ${MAINTENANCE_API_TOKEN:?Set MAINTENANCE_API_TOKEN for maintenance API authentication}
+      ERWIN_SERVICE_TOKENS: ${ERWIN_SERVICE_TOKENS:?Set ERWIN_SERVICE_TOKENS to a JSON array of production service tokens}
+    volumes:
+      - maintenance-backups:/backups:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      temporal:
+        condition: service_healthy
+      temporal-namespace-setup:
+        condition: service_completed_successfully
+      maintenance-worker:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/maintenance/health', { headers: { authorization: 'Bearer ' + process.env.MAINTENANCE_API_TOKEN } }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+  n8n:
+    image: ghcr.io/n8n-io/n8n:2.50.11
+    restart: unless-stopped
+    ports:
+      - "${ERWIN_N8N_BIND:-127.0.0.1:5678}:5678"
+    environment:
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_TEMPLATES_ENABLED: "false"
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-}
+    volumes:
+      - n8n-data:/home/node/.n8n
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5678/healthz/readiness').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  postgres-data:
+  n8n-data:
+  maintenance-backups:

@@ -634,3 +634,14 @@ test('an invalid lifecycle record does not fall back to the legacy pilot', async
   assert.equal(await createProjectAdmissionReader(pool, async () => legacy)({ jiraKey: 'SECOND-9' }), null);
   assert.equal(await createProjectRoutingReader(pool, async () => legacy)({ jiraKey: 'SECOND-9' }), null);
 });
+
+test('Project onboarding preserves an optional Jira trigger label without making it mandatory', async () => {
+  const { parseProjectLifecycleSettings } = await lifecycle();
+  assert.equal(parseProjectLifecycleSettings(baseSettings).jira.triggerLabel, undefined);
+  assert.equal(parseProjectLifecycleSettings({
+    ...baseSettings, jira: { ...baseSettings.jira, triggerLabel: 'agent-ready' },
+  }).jira.triggerLabel, 'agent-ready');
+  assert.throws(() => parseProjectLifecycleSettings({
+    ...baseSettings, jira: { ...baseSettings.jira, triggerLabel: 'two labels' },
+  }), /whitespace/);
+});

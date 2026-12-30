@@ -15,7 +15,11 @@ async function startAgentsDashboard(t) {
     effective: structuredClone(initial.effective),
     changes: structuredClone(initial.changes),
     failReads: false,
+    failEffectiveProject: null,
+    holdEffectiveProject: null,
     staleTestConflict: false,
+    holdNextPreview: false,
+    heldPreviews: [],
     connectedPayloads: [],
     testedIds: [],
     disconnectedPayloads: [],
@@ -83,13 +87,40 @@ async function startAgentsDashboard(t) {
   });
 
   app.get('/agent-assignments/effective', async (request, reply) => {
+    const project = request.query.projectKey ?? null;
+    if (state.holdEffectiveProject?.key === project) await state.holdEffectiveProject.promise;
+    if (state.failEffectiveProject && state.failEffectiveProject === project) return reply.code(503).send({ message: 'Effective assignments temporarily unavailable' });
     if (state.failReads) return reply.code(500).send({ message: 'Effective assignments unavailable' });
     return { ...state.effective, projectKey: request.query.projectKey ?? null };
   });
 
+  const reviewConsent = (active) => ({
+    projectKey: 'PILOT',
+    policyMissing: false,
+    reviewer: active
+      ? { status: 'selected', agent: 'claude-code', model: 'Opus', separation: 'different-model' }
+      : { status: 'held', reason: 'no-second-provider', continueAvailable: true },
+    activeConsent: active,
+    history: active ? [active] : [],
+    holds: active ? [] : [{ jiraKey: 'PILOT-7', run: 1, stage: 'intake', reason: 'no-second-provider', heldAt: '2026-12-16T12:00:00.000Z' }],
+  });
+  const consent = {
+    consentId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', kind: 'standing', status: 'active',
+    grantedBy: 'supervisor@example.test', grantedAt: '2026-12-16T12:00:00.000Z', endedBy: null, endedAt: null, endReason: null,
+  };
+  app.get('/agent-assignments/review-consent/:projectKey', async () => reviewConsent(null));
+  app.post('/agent-assignments/review-consent/:projectKey', async () => reviewConsent(consent));
+  app.delete('/agent-assignments/review-consent/:projectKey', async () => reviewConsent(null));
+
   app.post('/agent-assignments/preview', async (request) => {
     const body = request.body;
     state.previewPayloads.push(body);
+    if (state.holdNextPreview) {
+      state.holdNextPreview = false;
+      await new Promise((resolve) => {
+        state.heldPreviews.push(resolve);
+      });
+    }
     const defaults = {
       planner: { role: 'planner', agent: 'claude-code', model: 'Opus', accountAlias: 'claude-primary@example.test', modelProvider: 'anthropic', source: 'default', sourceVersionId: null },
       implementer: { role: 'implementer', agent: 'claude-code', model: 'Sonnet', accountAlias: 'claude-primary@example.test', modelProvider: 'anthropic', source: 'default', sourceVersionId: null },
@@ -264,8 +295,12 @@ test('operator navigates to Agents & Subscriptions, connects, tests, and disconn
   await sees('Tested claude-second@example.test: available');
   assert.equal(state.testedIds.includes('44444444-4444-4444-8444-444444444444'), true);
 
-  // Disconnect the newly connected account
+  // Disconnect the newly connected account (must confirm in dialog)
   await click('Disconnect claude-second@example.test');
+  await untilBrowser(page, `Boolean(document.querySelector('[role="dialog"]'))`, 'disconnect confirmation dialog');
+  await sees('0 affected pinned Runs');
+  assert.equal(state.disconnectedPayloads.length, 0);
+  await click('Confirm disconnect');
   await sees('Disconnected claude-second@example.test. Access was removed immediately.');
   assert.equal(state.disconnectedPayloads.length, 1);
   assert.equal(state.disconnectedPayloads[0].body.actor, 'supervisor@example.test');
@@ -369,4 +404,181 @@ test('settings screen handles error retry and 409 stale conflict recovery', asyn
   state.staleTestConflict = false;
   await click('Load current state');
   await untilBrowser(page, `!document.querySelector('input[name="operatorActor"]').disabled`, 'unlocked controls after reload');
+});
+
+test('operator continues held work with same-provider review and revokes the consent', async (t) => {
+  const { state, page, baseUrl, sees, click } = await startAgentsDashboard(t);
+  await page.navigate(`${baseUrl}settings/agents?view=roles`);
+  await sees('New work is held');
+  await sees('PILOT-7 Run 1');
+  state.failReads = true;
+  await click('Refresh');
+  await sees('Refresh failed');
+  await sees('New work is held');
+  assert.equal(await page.evaluate(`document.querySelector('[aria-label="Review consent"] button').disabled`), true);
+  state.failReads = false;
+  await click('Load current state');
+  await untilBrowser(page, `document.querySelector('[aria-label="Review consent"] button')?.disabled === false`, 'review consent unlocked after refresh');
+  await click('Continue');
+  await sees('Same-provider review is active');
+  await sees('Granted by supervisor@example.test');
+  await click('Revoke consent');
+  await sees('New work is held');
+});
+
+test('disconnect requires confirmation with current affected pinned Run count and cancellation leaves account intact', async (t) => {
+  const { state, page, baseUrl, sees, click } = await startAgentsDashboard(t);
+  await page.navigate(`${baseUrl}settings/agents`);
+  await untilBrowser(page, `document.querySelector('input[name="operatorActor"]')?.value === 'supervisor@example.test'`, 'prefilled actor');
+  await sees('claude-primary@example.test');
+
+  // Simulate new pinned Run references arriving after initial page load (including a second role on BETA-42#2 and a new Run GAMMA-7#1)
+  const primary = state.accounts.find((account) => account.accountAlias === 'claude-primary@example.test');
+  primary.runReferences.push(
+    { jiraKey: 'BETA-42', run: 2, role: 'planner', pinnedAt: '2026-12-16T11:30:00.000Z' },
+    { jiraKey: 'GAMMA-7', run: 1, role: 'implementer', pinnedAt: '2026-12-16T11:45:00.000Z' },
+  );
+
+  // Clicking Disconnect opens a confirmation dialog showing the current affected pinned Run count (2 distinct Runs)
+  await click('Disconnect claude-primary@example.test');
+  await untilBrowser(page, `Boolean(document.querySelector('[role="dialog"]'))`, 'disconnect confirmation dialog');
+  await sees('2 affected pinned Runs');
+  assert.equal(state.disconnectedPayloads.length, 0, 'opening confirmation must not disconnect immediately');
+
+  // Cancelling closes the dialog and leaves the account intact
+  await click('Cancel');
+  await untilBrowser(page, `!document.querySelector('[role="dialog"]')`, 'closed disconnect dialog after cancel');
+  assert.equal(state.disconnectedPayloads.length, 0, 'cancellation must leave account intact');
+  assert.equal(primary.connectionState, 'available');
+
+  // Reopening and confirming disconnects the account
+  await click('Disconnect claude-primary@example.test');
+  await untilBrowser(page, `Boolean(document.querySelector('[role="dialog"]'))`, 'reopened disconnect dialog');
+  await sees('2 affected pinned Runs');
+  await click('Confirm disconnect');
+  await sees('Disconnected claude-primary@example.test. Access was removed immediately.');
+  assert.equal(state.disconnectedPayloads.length, 1);
+  assert.equal(primary.connectionState, 'disconnected');
+});
+
+test('editing a role draft clears obsolete validation success, disables submit, and ignores a late validation response after a newer edit', async (t) => {
+  const { state, page, baseUrl, sees, click, select } = await startAgentsDashboard(t);
+  await page.navigate(`${baseUrl}settings/agents`);
+  await untilBrowser(page, `document.querySelector('input[name="operatorActor"]')?.value === 'supervisor@example.test'`, 'prefilled actor');
+
+  await page.evaluate(`
+    [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent.includes('Role assignments'))?.click()
+  `);
+  await sees('Assignment validation passed');
+
+  const isSubmitDisabled = () => page.evaluate(`
+    [...document.querySelectorAll('button[type="submit"]')].find((b) => b.textContent.trim() === 'Submit routing PR change')?.disabled
+  `);
+  assert.equal(await isSubmitDisabled(), false, 'submit starts enabled for initially valid loaded assignments');
+
+  // Edit Implementer model -> must immediately clear validation success and disable submission
+  await select('select[name="model-implementer"]', 'Sonnet');
+  await sees('Preview required before submitting');
+  assert.equal(
+    await page.evaluate(`document.body.innerText.includes('Assignment validation passed')`),
+    false,
+    'obsolete validation success must be cleared on draft edit',
+  );
+  assert.equal(await isSubmitDisabled(), true, 'submit must be disabled until a new preview passes');
+
+  // Start a preview that stays in flight while the operator makes a newer edit
+  state.holdNextPreview = true;
+  await click('Preview override');
+  await untilBrowser(page, `true`, 'yield');
+  while (state.heldPreviews.length === 0) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  // While the first (valid) preview is still in flight, edit Reviewer to an invalid same-provider agent
+  await page.evaluate(`document.querySelector('input[name="override-reviewer"]').click()`);
+  await select('select[name="agent-reviewer"]', 'claude-code');
+
+  // Now release the late valid response from the older edit
+  state.heldPreviews.shift()();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  // Late response must be ignored: validation success stays cleared, submit stays disabled, and newer draft stays intact
+  assert.equal(
+    await page.evaluate(`document.body.innerText.includes('Assignment validation passed')`),
+    false,
+    'late validation response for older edit must not restore validation success',
+  );
+  assert.equal(await isSubmitDisabled(), true, 'late validation response must not re-enable submit');
+  assert.equal(
+    await page.evaluate(`document.querySelector('select[name="agent-reviewer"]')?.value`),
+    'claude-code',
+    'late validation response must not overwrite newer draft edits',
+  );
+
+  // Previewing the newer edit reports its actual invalid state
+  await click('Preview override');
+  await sees('reviewer-provider-not-independent');
+  assert.equal(await isSubmitDisabled(), true);
+
+  // Restoring Reviewer inheritance triggers a fresh valid preview and re-enables submit
+  await click('Restore inheritance for Reviewer');
+  await sees('Assignment validation passed');
+  assert.equal(await isSubmitDisabled(), false);
+});
+
+test('URL deep link, roving keyboard tabs and associated panel survive history on Agents and subscriptions views', async (t) => {
+  const { page, baseUrl } = await startAgentsDashboard(t);
+  await page.navigate(`${baseUrl}settings/agents?view=roles`);
+  const group = '[role="tablist"][aria-label="Agents and subscriptions views"]';
+  const selected = group + ' [aria-selected="true"]';
+  await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-roles')`, 'deep linked selected tab');
+  assert.equal(await page.evaluate(`(() => {
+    const tab = document.querySelector(${JSON.stringify(selected)});
+    const panel = document.getElementById(tab.getAttribute('aria-controls'));
+    return panel?.getAttribute('role') === 'tabpanel' && panel.getAttribute('aria-labelledby') === tab.id &&
+      tab.tabIndex === 0 && [...document.querySelectorAll(${JSON.stringify(group + ' [role="tab"]')})].filter(t => t.tabIndex === 0).length === 1;
+  })()`), true);
+  await page.evaluate(`(() => {
+    const tab = document.querySelector(${JSON.stringify(selected)});
+    tab.focus();
+    tab.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));
+  })()`);
+  await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-history')`, 'keyboard selected next tab');
+  assert.equal(await page.evaluate(`new URLSearchParams(location.search).get('view')`), 'history');
+  assert.equal(await page.evaluate(`document.activeElement.id.endsWith('-history')`), true);
+  await page.evaluate('history.back()');
+  await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-roles')`, 'history restored tab');
+});
+
+test('returning to a discarded Project snapshot shows Retry on transient failure', async (t) => {
+  const { state, page, baseUrl, sees, click, fill } = await startAgentsDashboard(t);
+  await page.navigate(`${baseUrl}settings/agents?project=ALPHA`);
+  await sees('claude-primary@example.test');
+  let releaseBeta;
+  state.holdEffectiveProject = {key: 'BETA', promise: new Promise(resolve => { releaseBeta = resolve; })};
+  try {
+    await fill('#agents-project-input', 'BETA');
+    await click('Load');
+    await sees('Loading agents and subscriptions');
+    assert.equal(await page.evaluate('new URLSearchParams(location.search).get("project")'), 'BETA');
+    state.failEffectiveProject = 'ALPHA';
+    await page.evaluate('history.back()');
+    await sees('Agents and subscriptions unavailable');
+    await sees('Effective assignments temporarily unavailable');
+    assert.equal(await page.evaluate('new URLSearchParams(location.search).get("project")'), 'ALPHA');
+    state.failEffectiveProject = null;
+    await click('Retry');
+    await sees('claude-primary@example.test');
+
+    // A same-scope transient failure really has a retained snapshot.
+    state.failEffectiveProject = 'ALPHA';
+    await click('Refresh agents and subscriptions');
+    await sees('Refresh failed');
+    await sees('claude-primary@example.test');
+    state.failEffectiveProject = null;
+    await click('Load current state');
+    await untilBrowser(page, '!document.body.innerText.includes("Refresh failed")', 'retained snapshot recovered');
+  } finally {
+    releaseBeta();
+  }
 });

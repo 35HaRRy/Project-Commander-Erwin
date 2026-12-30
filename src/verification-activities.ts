@@ -109,6 +109,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       task: SimulatedTaskInput | undefined,
       produced: VerificationProducedTaskPlan,
       baseEffort: Effort,
+      forceRefresh = false,
     ): Promise<VerificationLoopRecord | { status: 'unavailable' }> {
       const command = implementationConfig.command;
       const implementation = await implementationStore.read(run);
@@ -166,14 +167,14 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
           supervisorEscalation: record.supervisorEscalation,
         });
       };
-      let pinnedImplementer: PinnedAgentExecution;
-      try {
-        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer');
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        await recordOutcome(pool, run, index, 'failed', detail, false);
-        throw ApplicationFailure.nonRetryable(detail, 'ImplementerAssignmentInvalid');
-      }
+      const resolveCorrectionImplementer = async (): Promise<PinnedAgentExecution> => {
+        try {
+          return await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw ApplicationFailure.nonRetryable(detail, 'ImplementerAssignmentInvalid');
+        }
+      };
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('CI verification loop'), 1_000);
       heartbeats.unref();
@@ -206,14 +207,14 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
         const previousHeadSha = verificationHeadSha(previous);
         const currentHeadSha = previousHeadSha ? await provider.getCurrentHeadSha(target) : null;
         const previousMatchesCurrentHead = Boolean(previousHeadSha && currentHeadSha === previousHeadSha);
-        if (previous?.mode === 'native' && (previous.status === 'verified' || previous.status === 'blocked') && previousMatchesCurrentHead) {
+        if (previous?.mode === 'native' && (previous.status === 'verified' || (previous.status === 'blocked' && !forceRefresh)) && previousMatchesCurrentHead) {
           await recordOutcome(pool, run, index, previous.status === 'verified' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
         }
         const resume = previous?.mode === 'native' && previous.status === 'in-progress' ? previous : null;
         const preservedRounds = previous?.mode === 'native'
           && (previous.status === 'verified' || previous.status === 'blocked')
-          && !previousMatchesCurrentHead
+          && (!previousMatchesCurrentHead || forceRefresh)
           ? previous.rounds
           : [];
         const result = await runVerificationLoop({
@@ -222,7 +223,9 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
           requiredChecks,
           provider,
           preservedRounds,
+          allowExtraRound: forceRefresh,
           corrector: async (request) => {
+            const pinnedImplementer = await resolveCorrectionImplementer();
             const latest = await implementationStore.read(run);
             if (!latest?.pullRequest || !latest.branch) {
               return { status: 'not-corrected', headSha: null, summary: 'native implementation state is missing its branch or PR' };
@@ -248,6 +251,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
                 modelConfigId: pinnedImplementer.modelConfigId,
                 modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
                 modelProvider: pinnedImplementer.modelProvider,
+                authorize: pinnedImplementer.authorize,
               },
               repositoryPath,
               workspaceRoot,

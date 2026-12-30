@@ -1,22 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import {
-  Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy, WorkflowNotFoundError,
-} from '@temporalio/client';
+import { Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError } from '@temporalio/client';
 import Fastify from 'fastify';
 import { createApiPool } from './api-pool';
+import { createHealthChecks, registerHealthRoutes } from './health';
 import { hasProjectPermission, parseEnvServiceTokenEntries, type UserPrincipal } from './auth';
 import { registerAuthApi } from './auth-api';
 import { registerAuthGuard } from './auth-middleware';
 import { oauthConfigFromEnv } from './auth-oauth';
 import { bootstrapPreauthorizedUsers, pgAuthStore } from './auth-store';
-import { jiraDeliverySignal, scenarios, steps as stepNames, taskQueue, verificationScenarios, workflowIdFor, type Simulation } from './contracts';
+import { jiraDeliverySignal, workflowIdFor } from './contracts';
+import { maintenanceTaskQueue } from './maintenance';
 import { decisionStore } from './decision-store';
-import { findRecordedExecution, readTimeline } from './events';
-import { decisionActions, decisionUpdateName, type DecisionReply, type DecisionResult } from './human-decision';
+import { assertProductionRuntimeConfig, resolveDatabaseConnectionString } from './deployment-security';
+import { decisionUpdateName, type DecisionReply, type DecisionResult } from './human-decision';
 import { findJiraExecution } from './jira-runs';
+import { enqueueJiraRun } from './jira-scheduler-intake';
 import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
-import { evidenceLink, gateId, registerSlackDecision, revisionId, slackTeamId, slackUserId } from './slack-decision';
+import { evidenceLink, registerSlackDecision, slackTeamId, slackUserId } from './slack-decision';
 import { pgBudgetStore } from './budget-store';
 import { registerSharedBudgetApi } from './shared-budget-api';
 import { registerProviderCapacityApi } from './provider-capacity-api';
@@ -26,6 +27,8 @@ import { pgMergeQueueStore } from './merge-queue-store';
 import { pgTriageStore } from './triage-store';
 import { pgTaskPlanStore } from './planner-store';
 import { pgCancellationStore, type RunCancellation } from './cancellation-store';
+import { pgEmergencyControlsStore } from './emergency-controls-store';
+import { registerEmergencyControlsApi } from './emergency-controls-api';
 import { createRunRecoveryController, registerRunRecoveryRoutes } from './run-recovery-api';
 import { pgImplementationStore } from './implementation-store';
 import { registerSubscriptionAccounts } from './subscription-accounts';
@@ -40,7 +43,9 @@ import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-
 import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import { registerAgentAssignments } from './agent-assignment-api';
-import { validateRunAgentAssignments } from './agent-assignment-store';
+import { registerReviewConsentApi } from './review-consent-api';
+import { registerSimulatedRunRoutes } from './simulated-runs-api';
+import { loadSimulationPolicy } from './simulation-policy';
 import { pgPostMergeStore } from './post-merge-store';
 import { registerPostMergeApi } from './post-merge-api';
 import { pgDeploymentStore } from './deployment-store';
@@ -56,22 +61,10 @@ import { registerRoleScorecardApi } from './role-scorecard-api';
 import { registerTaskPrReportApi } from './task-pr-report-api';
 import { pgJiraReconciliationStore } from './jira-reconciliation-store';
 import { registerJiraReconciliationRoutes } from './jira-reconciliation-api';
-import type { jiraLead, lead } from './workflows';
 
 const jiraKey = { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$' };
 const run = { type: 'integer', minimum: 1, maximum: 2_147_483_647 };
-const decisionSchema = {
-  type: 'object',
-  required: ['gate', 'revision', 'reason', 'evidenceUrl', 'actions'],
-  additionalProperties: false,
-  properties: {
-    gate: { type: 'string', pattern: gateId.source },
-    revision: { type: 'string', pattern: revisionId.source },
-    reason: { type: 'string', minLength: 1, maxLength: 500 },
-    evidenceUrl: { type: 'string', minLength: 1, maxLength: 2000 },
-    actions: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', enum: decisionActions } },
-  },
-};
+
 function publicApiBaseUrl(value: string | undefined): string {
   if (!value) return '';
   const url = evidenceLink(value, true);
@@ -81,150 +74,22 @@ function publicApiBaseUrl(value: string | undefined): string {
   return url.href.replace(/\/+$/, '');
 }
 
-const taskSchema = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    title: { type: 'string', minLength: 1, maxLength: 500 },
-    description: { type: 'string', maxLength: 10_000 },
-    acceptanceCriteria: { type: 'array', maxItems: 100, items: { type: 'string', minLength: 1, maxLength: 1000 } },
-    labels: { type: 'array', maxItems: 50, items: { type: 'string', minLength: 1, maxLength: 100 } },
-    workType: { type: 'string', minLength: 1, maxLength: 100 },
-    affectedPaths: { type: 'array', maxItems: 200, items: { type: 'string', minLength: 1, maxLength: 500 } },
-    estimatedFileCount: { type: 'integer', minimum: 0, maximum: 100_000 },
-    project: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        confidential: { type: 'boolean' },
-        permittedProviders: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 100 } },
-        standardsOverrides: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            requireAcceptanceCriteria: { type: 'boolean' },
-            requireAffectedPaths: { type: 'boolean' },
-            additionalSpecificationSections: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 100 } },
-            additionalPlannerInstructions: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 300 } },
-          },
-        },
-      },
-    },
-  },
-};
-
-
-const agentTaskProposalSchema = {
-  type: 'array',
-  maxItems: 50,
-  items: {
-    type: 'object',
-    required: ['kind', 'title', 'summary'],
-    additionalProperties: false,
-    properties: {
-      kind: {
-        type: 'string',
-        enum: ['rejection', 'in-scope-work', 'budget-extension'],
-      },
-      title: { type: 'string', minLength: 1, maxLength: 255 },
-      summary: { type: 'string', minLength: 1, maxLength: 4_000 },
-      evidenceUrl: { type: 'string', minLength: 1, maxLength: 2_000, pattern: '^https://' },
-    },
-  },
-};
-
-const microUsd = { type: 'integer', minimum: 0, maximum: 1_000_000_000_000_000 };
-const tokenCount = { type: 'integer', minimum: 0, maximum: 1_000_000_000_000 };
-const budgetAccountId = { type: 'string', pattern: '^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127}$' };
-const budgetSchema = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    globalAccountId: budgetAccountId,
-    globalCeilingMicros: microUsd,
-    projectAccountId: budgetAccountId,
-    projectCeilingMicros: microUsd,
-    taskCeilingMicros: microUsd,
-    stepCeilingMicros: microUsd,
-    bufferPercent: { type: 'integer', minimum: 10, maximum: 15 },
-    billingMode: { type: 'string', enum: ['subscription', 'api'] },
-    price: {
-      type: 'object',
-      required: ['inputMicrosPerMillionTokens', 'outputMicrosPerMillionTokens'],
-      additionalProperties: false,
-      properties: {
-        inputMicrosPerMillionTokens: microUsd,
-        outputMicrosPerMillionTokens: microUsd,
-      },
-    },
-    steps: {
-      type: 'array',
-      maxItems: stepNames.length,
-      items: {
-        type: 'object',
-        required: ['step', 'estimatedInputTokens', 'estimatedOutputTokens'],
-        additionalProperties: false,
-        properties: {
-          step: { type: 'string', enum: stepNames },
-          estimatedInputTokens: tokenCount,
-          estimatedOutputTokens: tokenCount,
-          actualInputTokens: tokenCount,
-          actualOutputTokens: tokenCount,
-          billingMode: { type: 'string', enum: ['subscription', 'api'] },
-        },
-      },
-    },
-    approvalEvidenceUrl: { type: 'string', minLength: 1, maxLength: 2000 },
-    approvalIncreaseMicros: { type: 'integer', minimum: 1, maximum: 1_000_000_000_000_000 },
-  },
-};
-
-const subagentSchema = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    transientFailureSubtaskId: { type: 'string', minLength: 1, maxLength: 100 },
-  },
-};
-
-const verificationSchema = {
-  type: 'object',
-  required: ['scenario'],
-  additionalProperties: false,
-  properties: {
-    scenario: { type: 'string', enum: verificationScenarios },
-  },
-};
-
-const planSchema = {
-  type: 'object',
-  required: ['subtasks'],
-  additionalProperties: false,
-  properties: {
-    subtasks: {
-      type: 'array',
-      maxItems: 100,
-      items: {
-        type: 'object',
-        required: ['id'],
-        additionalProperties: false,
-        properties: {
-          id: { type: 'string', minLength: 1, maxLength: 100 },
-          files: { type: 'array', maxItems: 100, items: { type: 'string', minLength: 1, maxLength: 500 } },
-          module: { type: 'string', minLength: 1, maxLength: 100 },
-          dependsOn: { type: 'array', maxItems: 50, items: { type: 'string', minLength: 1, maxLength: 100 } },
-          needsSeparateContext: { type: 'boolean' },
-        },
-      },
-    },
-  },
-};
-
 async function main() {
+  assertProductionRuntimeConfig('api', process.env);
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
   const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
-  const pool = createApiPool(process.env.DATABASE_URL, (err) => app.log.error({ err }, 'Idle PostgreSQL connection lost'));
+  const databaseUrl = resolveDatabaseConnectionString(process.env.DATABASE_URL, process.env.DATABASE_PASSWORD);
+  const pool = createApiPool(
+    databaseUrl,
+    (err) => app.log.error({ err }, 'Idle PostgreSQL connection lost'),
+    'api',
+  );
+  const reportPool = createApiPool(
+    databaseUrl,
+    (err) => app.log.error({ err }, 'Idle PostgreSQL report connection lost'),
+    'api-report',
+  );
 
   const authStore = pgAuthStore(pool);
   await bootstrapPreauthorizedUsers(authStore, process.env.ERWIN_PREAUTHORIZED_USERS);
@@ -256,6 +121,7 @@ async function main() {
     pool,
     client: temporal,
     cancellationStore,
+    taskSchedulerStore,
     jiraSupervisors,
     requireJiraSupervisor: Boolean(JIRA_WEBHOOK_SECRET || jiraSupervisors.length > 0),
   });
@@ -264,6 +130,7 @@ async function main() {
     allowUnsignedJiraEdits: !JIRA_WEBHOOK_SECRET,
   });
   await app.register(registerAgentAssignments, { pool });
+  await app.register(registerReviewConsentApi, { pool, temporal });
   await app.register(registerPostMergeApi, { store: pgPostMergeStore(pool) });
   await app.register(registerDeploymentApi, { store: pgDeploymentStore(pool) });
   await app.register(registerRetroMemoryApi, { pool });
@@ -303,8 +170,8 @@ async function main() {
       .finally(() => { stuckWorkPollRunning = false; });
   }, stuckWorkConfig.checkIntervalMs);
   app.addHook('onClose', async () => clearInterval(stuckWorkTimer));
-  await app.register(registerTaskPrReportApi, { pool });
-  await app.register(registerRoleScorecardApi, { pool });
+  await app.register(registerTaskPrReportApi, { pool: reportPool });
+  await app.register(registerRoleScorecardApi, { pool, evidencePool: reportPool });
   await app.register(registerJiraReconciliationRoutes, {
     store: pgJiraReconciliationStore(pool),
     temporal,
@@ -312,6 +179,17 @@ async function main() {
 
   const { SLACK_SIGNING_SECRET, SLACK_TEAM_ID, SLACK_SUPERVISOR_ID } = process.env;
   const decisionEvidenceBaseUrl = publicApiBaseUrl(process.env.PC_ERWIN_PUBLIC_API_URL);
+  const simulationPolicy = loadSimulationPolicy(process.env);
+  const emergencyControlsStore = pgEmergencyControlsStore(pool);
+  await app.register(registerEmergencyControlsApi, {
+    pool,
+    temporal,
+    cancellationStore,
+    emergencyControlsStore,
+    allowSimulatedWrites: simulationPolicy.allowSimulatedWrites,
+    supervisor: SLACK_SUPERVISOR_ID,
+    decisionEvidenceBaseUrl,
+  });
 
   if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
     if (!JIRA_WEBHOOK_SECRET || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
@@ -326,24 +204,56 @@ async function main() {
       async handleEdit(edit) {
         await recoveryController.handleJiraEdit(edit);
       },
-      async routeRun(input) {
-        if (await findJiraExecution(pool, input)) return;
-        if (await cancellationStore.readCancellation(input)) return;
-        if (await cancellationStore.unrecoveredKillSwitchForTask(input.jiraKey)) return;
-        const workflowId = `jira-lead/${input.jiraKey}/${input.run}`;
-        await cancellationStore.registerLeadDispatch({ jiraKey: input.jiraKey, run: input.run, workflowId });
+      async routeAllocation(jiraKey) {
         try {
-          await temporal.workflow.signalWithStart<typeof jiraLead>('jiraLead', {
-            args: SLACK_SUPERVISOR_ID || decisionEvidenceBaseUrl
-              ? [input, SLACK_SUPERVISOR_ID, decisionEvidenceBaseUrl]
-              : [input],
-            taskQueue,
-            workflowId,
-            workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
-            signal: jiraDeliverySignal,
+          await temporal.workflow.start('jiraReconciliationWorkflow', {
+            taskQueue: maintenanceTaskQueue,
+            workflowId: `jira-intake/${jiraKey}`,
+            args: [{ trigger: 'jira-webhook', jiraKey }],
           });
         } catch (error) {
           if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+          // A running reconciliation or the next periodic pass handles subsequent Ready events.
+        }
+      },
+      async routeRun(input, metadata) {
+        if (await findJiraExecution(pool, input)) return;
+        if (await cancellationStore.readCancellation(input)) return;
+        if (await cancellationStore.unrecoveredKillSwitchForTask(input.jiraKey)) return;
+        const effective = await emergencyControlsStore.effectiveControlForTask(input.jiraKey);
+        if (!effective.intakeOpen) {
+          await emergencyControlsStore.enqueueHeldTask({
+            jiraKey: input.jiraKey,
+            run: input.run,
+            ...(metadata?.priority ? { priority: metadata.priority } : {}),
+            ...(metadata?.blockedBy ? { blockedBy: metadata.blockedBy } : {}),
+            source: 'jira-webhook',
+            holdReason: effective.visibleReason ?? 'Intake is paused by an active control hold',
+            payload: { input, ...(metadata ? { metadata } : {}) },
+          });
+          return;
+        }
+        const { task, created } = await enqueueJiraRun(taskSchedulerStore, {
+          ...input,
+          ...(metadata ? {
+            projectKey: metadata.projectKey,
+            priority: metadata.priority,
+            readyAt: metadata.readyAt,
+            blockedBy: metadata.blockedBy,
+            blockerStatuses: metadata.blockerStatuses,
+          } : {}),
+          actor: 'jira-webhook',
+        });
+        if (!created && (task.status === 'leased' || task.status === 'running')) {
+          try {
+            await temporal.workflow.getHandle(`jira-lead/${input.jiraKey}/${input.run}`).signal(jiraDeliverySignal);
+          } catch (error) {
+            if (!(error instanceof WorkflowNotFoundError)) throw error;
+          }
+          return;
+        }
+        if (task.status === 'queued') {
+          triggerSchedulerEvaluation();
         }
       },
     });
@@ -351,6 +261,8 @@ async function main() {
   const taskSchedulerDispatch = createTaskSchedulerDispatcher({
     temporal,
     cancellationStore,
+    allowSimulatedWrites: simulationPolicy.allowSimulatedWrites,
+    emergencyControlsStore,
     supervisor: SLACK_SUPERVISOR_ID,
     decisionEvidenceBaseUrl,
   });
@@ -358,21 +270,33 @@ async function main() {
     store: taskSchedulerStore,
     dispatch: taskSchedulerDispatch,
     executionProbe: createTaskSchedulerExecutionProbe({ temporal }),
+    allowSimulatedWrites: simulationPolicy.allowSimulatedWrites,
   });
   const schedulerPollMs = Number(process.env.SCHEDULER_POLL_MS ?? '5000');
   if (!Number.isInteger(schedulerPollMs) || schedulerPollMs < 1000 || schedulerPollMs > 60_000) {
     throw new Error('SCHEDULER_POLL_MS must be an integer between 1000 and 60000.');
   }
   let schedulerEvaluationRunning = false;
-  const schedulerTimer = setInterval(() => {
-    if (schedulerEvaluationRunning) return;
+  let schedulerEvaluationPending = false;
+  const triggerSchedulerEvaluation = () => {
+    if (schedulerEvaluationRunning) {
+      schedulerEvaluationPending = true;
+      return;
+    }
     schedulerEvaluationRunning = true;
     void evaluateSchedulerTasks(taskSchedulerStore, taskSchedulerDispatch)
       .catch((error: unknown) => {
         app.log.error({ err: error }, 'Scheduled Task evaluation failed');
       })
-      .finally(() => { schedulerEvaluationRunning = false; });
-  }, schedulerPollMs);
+      .finally(() => {
+        schedulerEvaluationRunning = false;
+        if (schedulerEvaluationPending) {
+          schedulerEvaluationPending = false;
+          triggerSchedulerEvaluation();
+        }
+      });
+  };
+  const schedulerTimer = setInterval(triggerSchedulerEvaluation, schedulerPollMs);
   app.addHook('onClose', async () => clearInterval(schedulerTimer));
   const { readHumanDecision } = decisionStore(pool);
   const submitLeadDecision = async (input: DecisionReply): Promise<DecisionResult> => {
@@ -406,6 +330,7 @@ async function main() {
   };
   await registerDashboardApi(app, {
     pool,
+    reportPool,
     submitDecision: (reply) => submitLeadDecision({ ...reply, verifiedByServer: true }),
     ...(SLACK_SUPERVISOR_ID ? { supervisor: SLACK_SUPERVISOR_ID } : {}),
   });
@@ -449,64 +374,73 @@ async function main() {
     });
   }
 
-  app.get('/health', async () => {
-    await Promise.all([
-      pool.query('SELECT 1 FROM lead_events LIMIT 0'),
-      pool.query('SELECT 1 FROM auth_users LIMIT 0'),
-      pool.query('SELECT 1 FROM auth_sessions LIMIT 0'),
-      pool.query('SELECT 1 FROM auth_service_tokens LIMIT 0'),
-      pool.query('SELECT 1 FROM run_pinned_versions LIMIT 0'),
-      pool.query('SELECT 1 FROM triage_decisions LIMIT 0'),
-      pool.query('SELECT 1 FROM task_plans LIMIT 0'),
-      pool.query('SELECT 1 FROM budget_accounts LIMIT 0'),
-      pool.query('SELECT 1 FROM budget_monthly_resets LIMIT 0'),
-      pool.query('SELECT 1 FROM budget_period_usage_snapshots LIMIT 0'),
-      pool.query('SELECT 1 FROM provider_capacity_policies LIMIT 0'),
-      pool.query('SELECT 1 FROM provider_capacity_steps LIMIT 0'),
-      pool.query('SELECT 1 FROM provider_capacity_notifications LIMIT 0'),
-      pool.query('SELECT 1 FROM provider_pace_resets LIMIT 0'),
-      pool.query('SELECT 1 FROM run_cancellations LIMIT 0'),
-      pool.query('SELECT 1 FROM run_artifacts LIMIT 0'),
-      pool.query('SELECT 1 FROM lead_dispatches LIMIT 0'),
-      pool.query('SELECT 1 FROM control_actions LIMIT 0'),
-      pool.query('SELECT 1 FROM pr_approval_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM merge_queue_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM serialized_merge_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM post_merge_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM deployment_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM retro_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_proposal_events LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_consolidation_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_entries LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_entry_revisions LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_consolidation_pr_batches LIMIT 0'),
-      pool.query('SELECT 1 FROM memory_consolidation_conflicts LIMIT 0'),
-      pool.query('SELECT 1 FROM run_memory_context_pins LIMIT 0'),
-      pool.query('SELECT 1 FROM incident_triage_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM skill_invocation_events LIMIT 0'),
-      pool.query('SELECT 1 FROM human_decision_requests LIMIT 0'),
-      pool.query('SELECT 1 FROM step_budget_reservations LIMIT 0'),
-      pool.query('SELECT 1 FROM implementation_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM subscription_accounts LIMIT 0'),
-      pool.query('SELECT 1 FROM independent_review_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM verification_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM acceptance_test_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM subagent_execution_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM agent_task_proposals LIMIT 0'),
-      pool.query('SELECT 1 FROM subagent_child_runs LIMIT 0'),
-      pool.query('SELECT 1 FROM task_scheduler_tasks LIMIT 0'),
-      pool.query('SELECT 1 FROM task_scheduler_config LIMIT 0'),
-      pool.query('SELECT 1 FROM task_scheduler_jira_blockers LIMIT 0'),
-      pool.query('SELECT 1 FROM task_scheduler_events LIMIT 0'),
-      pool.query('SELECT 1 FROM agent_assignment_versions LIMIT 0'),
-      pool.query('SELECT 1 FROM agent_assignment_decision_options LIMIT 0'),
-      pool.query('SELECT 1 FROM run_agent_assignment_pins LIMIT 0'),
-      pool.query('SELECT 1 FROM stuck_work_incidents LIMIT 0'),
-      connection.workflowService.getSystemInfo({}),
-      ...(JIRA_WEBHOOK_SECRET ? [pool.query('SELECT 1 FROM jira_runs LIMIT 0')] : []),
-      ...(SLACK_SIGNING_SECRET ? [pool.query('SELECT 1 FROM human_decisions LIMIT 0')] : []),
-    ]);
-    return { status: 'ok' };
+  const requiredHealthTables = [
+    'lead_events',
+    'auth_users',
+    'auth_sessions',
+    'auth_service_tokens',
+    'run_pinned_versions',
+    'triage_decisions',
+    'task_plans',
+    'budget_accounts',
+    'budget_monthly_resets',
+    'budget_period_usage_snapshots',
+    'provider_capacity_policies',
+    'provider_capacity_steps',
+    'provider_capacity_notifications',
+    'provider_pace_resets',
+    'run_cancellations',
+    'run_artifacts',
+    'lead_dispatches',
+    'control_actions',
+    'pr_approval_runs',
+    'merge_queue_runs',
+    'serialized_merge_runs',
+    'post_merge_runs',
+    'deployment_runs',
+    'retro_runs',
+    'memory_proposal_events',
+    'memory_consolidation_runs',
+    'memory_entries',
+    'memory_entry_revisions',
+    'memory_consolidation_pr_batches',
+    'memory_consolidation_conflicts',
+    'run_memory_context_pins',
+    'incident_triage_runs',
+    'skill_invocation_events',
+    'human_decision_requests',
+    'step_budget_reservations',
+    'implementation_runs',
+    'subscription_accounts',
+    'independent_review_runs',
+    'verification_runs',
+    'acceptance_test_runs',
+    'subagent_execution_runs',
+    'agent_task_proposals',
+    'subagent_child_runs',
+    'task_scheduler_tasks',
+    'task_scheduler_config',
+    'task_scheduler_jira_blockers',
+    'task_scheduler_events',
+    'agent_assignment_versions',
+    'agent_assignment_decision_options',
+    'run_agent_assignment_pins',
+    'stuck_work_incidents',
+    'control_holds',
+    'paused_runs',
+    'intake_hold_queue',
+    ...(JIRA_WEBHOOK_SECRET ? ['jira_runs'] : []),
+    ...(SLACK_SIGNING_SECRET ? ['human_decisions'] : []),
+  ];
+  registerHealthRoutes(app, {
+    checks: createHealthChecks({
+      pool,
+      checkTemporal: (timeoutMs) => connection.withDeadline(
+        Date.now() + timeoutMs,
+        () => connection.workflowService.getSystemInfo({}),
+      ),
+      requiredTables: requiredHealthTables,
+    }),
   });
 
   const runParamsSchema = {
@@ -705,109 +639,14 @@ async function main() {
     return { status: 'recovered', jiraKey: request.params.jiraKey, recoveredRuns };
   });
 
-  app.post<{ Body: Simulation }>('/simulated-runs', {
-    schema: {
-      body: {
-        type: 'object',
-        required: ['jiraKey', 'run'],
-        additionalProperties: false,
-        properties: {
-          jiraKey,
-          run,
-          scenario: { type: 'string', enum: scenarios },
-          task: taskSchema,
-          plan: planSchema,
-          decision: decisionSchema,
-          verification: verificationSchema,
-          budget: budgetSchema,
-          subagent: subagentSchema,
-          agentTaskProposals: agentTaskProposalSchema,
-          supervisor: { type: 'string', minLength: 1, maxLength: 200 },
-          recovery: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              enabled: { type: 'boolean' },
-              budgetBlockViaRecovery: { type: 'boolean' },
-              pauseOnFailure: { type: 'boolean' },
-              pauseAtStep: { type: 'string', enum: stepNames },
-            },
-          },
-        },
-      },
-    },
-  }, async (request, reply) => {
-    const input = request.body;
-    const supervisor = input.supervisor ?? SLACK_SUPERVISOR_ID;
-    const exactCancellation = await cancellationStore.readCancellation(input);
-    if (exactCancellation) {
-      return reply.code(202).send({
-        jiraKey: input.jiraKey, run: input.run,
-        workflowId: exactCancellation.workflowId, executionId: exactCancellation.executionId,
-      });
-    }
-    const unrecoveredKillSwitch = await cancellationStore.unrecoveredKillSwitchForTask(input.jiraKey);
-    if (unrecoveredKillSwitch) {
-      return reply.code(409).send({
-        message: 'Task has a kill-switch cancellation; deliberate per-Task recovery is required before dispatching a new Run',
-      });
-    }
-    if (input.decision && !supervisor) return reply.code(503).send({ message: 'Slack decisions are disabled' });
-    if (input.decision && (!input.decision.reason.trim() || !evidenceLink(input.decision.evidenceUrl))) {
-      return reply.code(400).send({ message: 'A decision requires a reason and an HTTPS evidence link' });
-    }
-    if (input.budget?.approvalEvidenceUrl && !evidenceLink(input.budget.approvalEvidenceUrl)) {
-      return reply.code(400).send({ message: 'Budget approval evidence must be an HTTPS link' });
-    }
-    const workflowId = workflowIdFor(input);
-    let executionId = await findRecordedExecution(pool, input, workflowId);
-    if (!executionId) {
-      const assignmentPreflight = await validateRunAgentAssignments(pool, input);
-      if (assignmentPreflight.validation.status === 'invalid') {
-        return reply.code(422).send({
-          message: 'Agent assignments are not executable from the assignment decision table',
-          setup: { action: 'connect-subscription-accounts' },
-          validation: assignmentPreflight.validation,
-        });
-      }
-      await cancellationStore.registerLeadDispatch({ jiraKey: input.jiraKey, run: input.run, workflowId });
-      let handle;
-      try {
-        handle = await temporal.workflow.start<typeof lead>('lead', {
-          args: supervisor ? [input, supervisor, decisionEvidenceBaseUrl] : [input],
-          taskQueue,
-          workflowId,
-          workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
-        });
-        executionId = handle.firstExecutionRunId;
-      } catch (error) {
-        if (!(error instanceof WorkflowExecutionAlreadyStartedError)) {
-          await cancellationStore.deleteLeadDispatch(input);
-          throw error;
-        }
-        handle = temporal.workflow.getHandle(workflowId);
-        executionId = (await handle.describe()).runId;
-      }
-      const racingCancellation = await cancellationStore.readCancellation(input);
-      if (racingCancellation) {
-        await cancellationStore.attachCancellationExecution(input, executionId);
-        try {
-          await handle.cancel();
-        } catch (error) {
-          if (!(error instanceof WorkflowNotFoundError)) throw error;
-        }
-      }
-    }
-    request.log.info({ jiraKey: input.jiraKey, workflowId, executionId }, 'Simulated Run accepted');
-    return reply.code(202).send({ jiraKey: input.jiraKey, run: input.run, workflowId, executionId });
-  });
-
-  app.get<{ Params: { jiraKey: string; run: string } }>('/simulated-runs/:jiraKey/:run/events', {
-    schema: { params: { type: 'object', properties: { jiraKey, run: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } } } },
-  }, async (request, reply) => {
-    const runNumber = Number(request.params.run);
-    if (runNumber > run.maximum) return reply.code(400).send({ message: 'Run number is out of range' });
-    return readTimeline(pool, { jiraKey: request.params.jiraKey, run: runNumber });
+  await app.register(registerSimulatedRunRoutes, {
+    pool,
+    temporal,
+    cancellationStore,
+    emergencyControlsStore,
+    allowSimulatedWrites: simulationPolicy.allowSimulatedWrites,
+    defaultSupervisor: SLACK_SUPERVISOR_ID,
+    decisionEvidenceBaseUrl,
   });
 
   app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/triage', {
@@ -921,7 +760,7 @@ async function main() {
     return record;
   });
 
-  app.addHook('onClose', async () => { await Promise.all([pool.end(), connection.close()]); });
+  app.addHook('onClose', async () => { await Promise.all([pool.end(), reportPool.end(), connection.close()]); });
   await app.listen({ host: '0.0.0.0', port: 3000 });
   process.once('SIGTERM', () => { void app.close(); });
 }

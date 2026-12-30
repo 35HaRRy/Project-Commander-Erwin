@@ -1,10 +1,12 @@
+import { useRetainedSnapshot } from './retained-snapshot';
+import { useVerifiedSession, projectChoices, projectFilterForSession } from './operator-session';
+import { queryValue, useQueryText, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
 import { useEffect, useState } from 'react';
 import { TASK_STATUSES, type TaskStatus } from '../../src/dashboard-baseline';
 import {
   computeHealthRunsSubTabCounts,
   computeHealthVerdict,
   filterDeliveryOutcomes,
-  fixtureProjectHealth,
   formatRatePercent,
   healthFixtureModeCopy,
   isHealthSnapshotStale,
@@ -21,7 +23,12 @@ import {
   type HealthRunsSubTab,
   type HealthViewTab,
 } from '../../src/dashboard-health-contract';
-import { fixtureNow, formatElapsed } from '../../src/dashboard-ui-contract';
+import { formatElapsed } from '../../src/dashboard-ui-contract';
+import {
+  fixtureNow,
+  fixtureProjectHealth,
+  readFixtureSelector,
+} from './fixtures';
 import {
   Badge,
   DataTable,
@@ -36,18 +43,11 @@ import {
 } from './components';
 import { readProjectHealth } from './health-api';
 
-type LoadState<T> =
-  | { status: 'loading'; data: null; error: null }
-  | { status: 'ready'; data: T; error: null }
-  | { status: 'error'; data: null; error: string };
 
-function loadingState<T>(): LoadState<T> {
-  return { status: 'loading', data: null, error: null };
-}
 
 function buildTaskHref(taskHref: string, query: URLSearchParams): string {
   const next = new URLSearchParams();
-  if (query.get('fixture')) next.set('fixture', 'task');
+  if (readFixtureSelector(query)) next.set('fixture', 'task');
   if (query.get('viewport')) next.set('viewport', query.get('viewport')!);
   const suffix = next.toString() ? `?${next.toString()}` : '';
   return `${taskHref}${suffix}`;
@@ -191,43 +191,30 @@ export function ProjectHealthPage({
   query: URLSearchParams;
   navigate: (path: string, query?: URLSearchParams) => void;
 }) {
-  const project = query.get('project') ?? '';
-  const fixture = query.get('fixture');
-  const [state, setState] = useState<LoadState<DashboardProjectHealth>>(() => loadingState());
+  const session = useVerifiedSession();
+  const project = projectFilterForSession(session, query.get('project') ?? '');
+  const fixture = readFixtureSelector(query);
   const [reloadIndex, setReloadIndex] = useState(0);
   const [clockMs, setClockMs] = useState(() => Date.now());
 
-  const [activeView, setActiveView] = useState<HealthViewTab>('overview');
-  const [attentionSubTab, setAttentionSubTab] = useState<HealthAttentionSubTab>('all');
-  const [projectsSubTab, setProjectsSubTab] = useState<HealthProjectsSubTab>('cards');
-  const [runsSubTab, setRunsSubTab] = useState<HealthRunsSubTab>('all');
-  const [runsStatusFilter, setRunsStatusFilter] = useState<TaskStatus | 'ALL'>('ALL');
-  const [runsLatestOnly, setRunsLatestOnly] = useState(false);
-  const [runsSearchQuery, setRunsSearchQuery] = useState('');
-  const [runsSortKey, setRunsSortKey] = useState<HealthRunsSortKey>('updated');
+  const updateUrl = useQueryUpdater('/dashboard/health', navigate);
+  const [activeView, setActiveView] = queryValue<HealthViewTab>(query, 'view', 'overview', updateUrl, ['overview', 'attention', 'projects', 'runs']);
+  const [attentionSubTab, setAttentionSubTab] = queryValue<HealthAttentionSubTab>(query, 'attention', 'all', updateUrl, ['all', 'decisions', 'stalls']);
+  const [projectsSubTab, setProjectsSubTab] = queryValue<HealthProjectsSubTab>(query, 'projects', 'cards', updateUrl, ['cards', 'compare']);
+  const [runsSubTab, setRunsSubTab] = queryValue<HealthRunsSubTab>(query, 'runs', 'all', updateUrl, ['all', 'wip', 'attention', 'completed']);
+  const [runsStatusFilter, setRunsStatusFilter] = queryValue<TaskStatus | 'ALL'>(query, 'status', 'ALL', updateUrl, ['ALL', ...TASK_STATUSES]);
+  const runsLatestOnly = query.get('latest') === '1';
+  const setRunsLatestOnly = (value: boolean) => updateUrl('latest', value ? '1' : null);
+  const [runsSearchQuery, setRunsSearchQuery] = useQueryText(query, 'runsSearch', updateUrl);
+  const [runsSortKey, setRunsSortKey] = queryValue<HealthRunsSortKey>(query, 'sort', 'updated', updateUrl, ['updated', 'jiraKey', 'escalations', 'status']);
   const [hoveredStatus, setHoveredStatus] = useState<TaskStatus | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    if (fixture === 'loading') {
-      setState(loadingState());
-      return () => { cancelled = true; };
-    }
-    if (fixture === 'error') {
-      setState({ status: 'error', data: null, error: healthFixtureModeCopy.error.body });
-      return () => { cancelled = true; };
-    }
-    if (fixture) {
-      const mode = fixture === 'empty' ? 'empty' : fixture === 'stale' ? 'stale' : 'health';
-      setState({ status: 'ready', data: fixtureProjectHealth(mode, project || undefined), error: null });
-      return () => { cancelled = true; };
-    }
-    setState(loadingState());
-    readProjectHealth(project || undefined)
-      .then((data) => { if (!cancelled) setState({ status: 'ready', data, error: null }); })
-      .catch((error: Error) => { if (!cancelled) setState({ status: 'error', data: null, error: error.message }); });
-    return () => { cancelled = true; };
-  }, [fixture, project, reloadIndex]);
+  const { state, refreshError } = useRetainedSnapshot<DashboardProjectHealth>(JSON.stringify([fixture, project]), reloadIndex, () => {
+    if (fixture === 'loading') return null;
+    if (fixture === 'error') throw new Error(healthFixtureModeCopy.error.body);
+    if (fixture) return fixtureProjectHealth(fixture === 'empty' ? 'empty' : fixture === 'stale' ? 'stale' : 'health', project || undefined);
+    return readProjectHealth(project || undefined);
+  }, fixture ? 0 : 30_000);
 
   const updateProject = (nextProject: string) => {
     const next = new URLSearchParams(query);
@@ -251,7 +238,7 @@ export function ProjectHealthPage({
     return () => window.clearTimeout(timer);
   }, [fixture, data]);
 
-  const projects = [...new Set([...(data?.projects ?? []), ...(project ? [project] : [])])].sort();
+  const projects = projectChoices(session, data?.projects ?? []);
   const referenceNowMs = fixture ? Date.parse(fixtureNow) : Math.max(clockMs, Date.now());
   const stale = data
     ? fixture === 'stale' || isHealthSnapshotStale(data.generatedAt, referenceNowMs, data.staleThresholdMs)
@@ -265,6 +252,7 @@ export function ProjectHealthPage({
   );
   const showProjectsComparison = Boolean(data && activeView === 'projects' && data.projectSummaries.length > 0);
   const showEmptyState = isEmpty && !showProjectsComparison;
+  const showTabs = !showEmptyState && (state.status === 'ready' || (state.status === 'loading' && !fixture));
   const overdueDecisions = data ? data.waitingDecisions.filter((item) => item.overdue) : [];
   const verdict = data ? computeHealthVerdict(data) : null;
   const attentionTotal = data ? data.waitingDecisions.length + data.stalledRuns.length : 0;
@@ -489,7 +477,7 @@ export function ProjectHealthPage({
       subtext: `${data.taskCounts.totalTasks} Tasks across ${data.taskCounts.totalRuns} Runs`,
       alert: false,
       subTone: 'muted' as const,
-      onClick: () => jumpToRunsByStatus('ALL'),
+      onClick: () => jumpToRuns({ subTab: 'wip', status: 'ALL', latestRunOnly: true }),
     },
     {
       label: 'Waiting decisions',
@@ -602,6 +590,7 @@ export function ProjectHealthPage({
           <button
             type="button"
             className="secondary-button action-button-sm"
+            aria-label="Refresh project health"
             onClick={() => setReloadIndex((value) => value + 1)}
           >
             <Icon name="retry" />Refresh
@@ -609,17 +598,17 @@ export function ProjectHealthPage({
         </div>
       </header>
 
-      {state.status === 'ready' && data && !showEmptyState && (
+      {refreshError && <p className="notice notice-error" role="alert">Refresh failed: {refreshError}. Showing last successful snapshot.</p>}
+      {showTabs && (
         <div className="health-view-bar">
-          <div className="health-tablist" role="tablist" aria-label="Project health views">
+          <div className="health-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Project health views">
             {viewTabs.map((tab) => {
               const selected = activeView === tab.id;
               return (
                 <button
                   key={tab.id}
                   type="button"
-                  role="tab"
-                  aria-selected={selected}
+                  {...tabProps('health-view', tab.id, selected)}
                   className={`health-tab${selected ? ' is-active' : ''}`}
                   onClick={() => setActiveView(tab.id)}
                 >
@@ -643,7 +632,7 @@ export function ProjectHealthPage({
                 Open Attention queue<Icon name="chevron" />
               </button>
             )}
-            {activeView !== 'projects' && data.projectSummaries.length > 1 && (
+            {activeView !== 'projects' && data && data.projectSummaries.length > 1 && (
               <button
                 type="button"
                 className="secondary-button action-button-sm"
@@ -656,6 +645,7 @@ export function ProjectHealthPage({
         </div>
       )}
 
+      <TabPanel group="health-view" tab={activeView} enabled={showTabs}>
       {state.status === 'loading' && (
         <StateView kind="loading" title={healthFixtureModeCopy.loading.title} body={healthFixtureModeCopy.loading.body} />
       )}
@@ -685,6 +675,7 @@ export function ProjectHealthPage({
           <button
             type="button"
             className="secondary-button action-button-sm"
+            aria-label="Refresh project health"
             onClick={() => setReloadIndex((value) => value + 1)}
           >
             <Icon name="retry" />Refresh
@@ -707,7 +698,7 @@ export function ProjectHealthPage({
 
       {state.status === 'ready' && data && !isEmpty && activeView === 'overview' && (
         <>
-          <section className="health-kpi-strip" aria-label="Project health summary">
+          <section className="health-kpi-strip" role="group" aria-label="Project health summary">
             {kpiItems.map((item) => (
               <button
                 key={item.label}
@@ -746,7 +737,7 @@ export function ProjectHealthPage({
 
             <div
               className="health-status-bar"
-              role="img"
+              role="group"
               aria-label={TASK_STATUSES.map((s) => `${s}: ${data.taskCounts.byStatus[s]}`).join(', ')}
             >
               {TASK_STATUSES.map((status) => {
@@ -772,7 +763,7 @@ export function ProjectHealthPage({
               })}
             </div>
 
-            <div className="health-status-index">
+            <div className="health-status-index" role="group" aria-label="Task status filters">
               {TASK_STATUSES.map((status) => {
                 const count = data.taskCounts.byStatus[status];
                 return (
@@ -915,7 +906,7 @@ export function ProjectHealthPage({
               <h2>Attention queue</h2>
               <p>Human approvals awaiting decision (overdue &ge; 24h) and stalled heartbeat incidents.</p>
             </div>
-            <div className="health-tablist" role="tablist" aria-label="Attention queue categories">
+            <div className="health-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Attention queue categories">
               {(
                 [
                   { id: 'all', label: 'All items', count: attentionTotal, urgent: overdueDecisions.length > 0 || data.stalledRuns.length > 0 },
@@ -926,8 +917,7 @@ export function ProjectHealthPage({
                 <button
                   key={tab.id}
                   type="button"
-                  role="tab"
-                  aria-selected={attentionSubTab === tab.id}
+                  {...tabProps('health-attention', tab.id, attentionSubTab === tab.id)}
                   className={`health-tab${attentionSubTab === tab.id ? ' is-active' : ''}`}
                   onClick={() => setAttentionSubTab(tab.id)}
                 >
@@ -938,6 +928,7 @@ export function ProjectHealthPage({
             </div>
           </div>
 
+          <TabPanel group="health-attention" tab={attentionSubTab}>
           {(attentionSubTab === 'all' || attentionSubTab === 'decisions') && (
             <EvidenceCard
               icon="clock"
@@ -990,6 +981,7 @@ export function ProjectHealthPage({
               )}
             </EvidenceCard>
           )}
+          </TabPanel>
         </section>
       )}
 
@@ -1010,11 +1002,10 @@ export function ProjectHealthPage({
                   Show all
                 </button>
               )}
-              <div className="health-tablist" role="tablist" aria-label="Projects view mode">
+              <div className="health-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Projects view mode">
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={projectsSubTab === 'cards'}
+                  {...tabProps('health-projects', 'cards', projectsSubTab === 'cards')}
                   className={`health-tab${projectsSubTab === 'cards' ? ' is-active' : ''}`}
                   onClick={() => setProjectsSubTab('cards')}
                 >
@@ -1022,8 +1013,7 @@ export function ProjectHealthPage({
                 </button>
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={projectsSubTab === 'compare'}
+                  {...tabProps('health-projects', 'compare', projectsSubTab === 'compare')}
                   className={`health-tab${projectsSubTab === 'compare' ? ' is-active' : ''}`}
                   onClick={() => setProjectsSubTab('compare')}
                 >
@@ -1033,6 +1023,7 @@ export function ProjectHealthPage({
             </div>
           </div>
 
+          <TabPanel group="health-projects" tab={projectsSubTab}>
           {projectsSubTab === 'cards' ? (
             <div className="health-projects-grid">
               {data.projectSummaries.map((row) => {
@@ -1119,6 +1110,7 @@ export function ProjectHealthPage({
               />
             </EvidenceCard>
           )}
+          </TabPanel>
         </section>
       )}
 
@@ -1129,7 +1121,7 @@ export function ProjectHealthPage({
               <h2>Delivery outcomes &amp; Runs</h2>
               <p>Task execution statuses, CI pass posture, pull requests, and escalation counts.</p>
             </div>
-            <div className="health-tablist" role="tablist" aria-label="Run view filter">
+            <div className="health-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Run view filter">
               {(
                 [
                   { id: 'all', label: 'All', count: runsSubTabCounts.all },
@@ -1141,8 +1133,7 @@ export function ProjectHealthPage({
                 <button
                   key={tab.id}
                   type="button"
-                  role="tab"
-                  aria-selected={runsSubTab === tab.id}
+                  {...tabProps('health-runs', tab.id, runsSubTab === tab.id)}
                   className={`health-tab${runsSubTab === tab.id ? ' is-active' : ''}`}
                   onClick={() => {
                     setRunsSubTab(tab.id);
@@ -1157,6 +1148,7 @@ export function ProjectHealthPage({
             </div>
           </div>
 
+          <TabPanel group="health-runs" tab={runsSubTab}>
           <div className="health-runs-toolbar">
             <input
               type="search"
@@ -1225,8 +1217,10 @@ export function ProjectHealthPage({
               emptyBody="Adjust your search, status filter, or project scope to see delivery records."
             />
           </EvidenceCard>
+          </TabPanel>
         </section>
       )}
+      </TabPanel>
     </main>
   );
 }

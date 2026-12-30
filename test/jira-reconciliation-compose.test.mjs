@@ -43,3 +43,10 @@ test('compose: workflow version upgrade keeps active v1 Run pinned while new Run
   const output = await runInWorker('upgrade');
   assert.match(output, /WORKFLOW_UPGRADE_COMPOSE_OK/);
 });
+
+test('compose: a changed backlog Run requires fresh scoped approval while retaining immutable receipts', async () => {
+  const fixture = await readFile(new URL('./fixtures/jira-backlog-reapproval.mjs', import.meta.url));
+  const output = execFileSync('docker', ['compose', 'exec', '-T', 'worker', 'node', '--input-type=module', '-'],
+    { input: fixture, encoding: 'utf8', timeout: 60_000 });
+  assert.match(output, /JIRA_BACKLOG_REAPPROVAL_OK/);
+});

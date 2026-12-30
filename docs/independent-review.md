@@ -38,3 +38,26 @@ curl -fsS http://127.0.0.1:3000/runs/DEMO-123/1/independent-review
 The endpoint returns HTTP 404 until a native independent review record exists. Activity retries resume incomplete correction and CI verification work before dispatching the next fresh reviewer session. Simulated runs continue to simulate the lifecycle step because no real Claude Code PR exists to review.
 
 Compose applies `015-independent-review.sql` automatically through the `migrate` service.
+
+## Review without a second provider
+
+When no separate provider can review, the Run is held and the supervisor is told in Slack. A Project admin can connect or restore a provider, or select **Continue** in *Settings > Agents & Subscriptions > Role assignments*. The same card revokes the consent and shows its history. [ADR-0013](architecture/0013-single-provider-review.md) defines the rules.
+
+| Endpoint | Role | Effect |
+| --- | --- | --- |
+| `GET /agent-assignments/review-consent/{projectKey}` | viewer | Current reviewer, holds and consent history |
+| `POST /agent-assignments/review-consent/{projectKey}` | admin, fresh sign-in | Continue |
+| `DELETE /agent-assignments/review-consent/{projectKey}` | admin, fresh sign-in | Revoke |
+
+Continue resumes held Runs at once. A restored provider is found by a check that runs at most every 15 minutes.
+
+### Held Runs admitted before a provider policy expansion
+
+The admitted Run policy remains pinned; widening the Project policy does not grant that
+Run access to the newly permitted provider. A Project-wide Continue cannot override
+the pinned policy or be granted when a separate reviewer is now available to the Project.
+If an older Run remains held after the next policy re-evaluation, cancel it and start a
+new Run under the expanded policy. For Jira-backed work, cancel the old Run first to
+release its scheduler slot, advance the Jira Run number and return the issue to Ready.
+For other paused Runs, Emergency controls offers Restart from beginning to create the
+next Run. Restart from plan is not a way to widen the admitted policy.

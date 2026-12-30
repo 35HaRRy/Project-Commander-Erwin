@@ -1,11 +1,12 @@
 import { accessSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { buildFixtureDashboard, startFixtureDashboardServer } from './build-dashboard-fixtures.mjs';
 
 const committedReferenceDir = resolve('docs/dashboard/reference');
-const baseUrl = process.env.DASHBOARD_URL ?? 'http://127.0.0.1:3000/dashboard/';
+const explicitBaseUrl = process.env.DASHBOARD_URL?.trim() || null;
 const outputDir = resolve(process.env.DASHBOARD_CAPTURE_DIR ?? committedReferenceDir);
 const args = process.argv.slice(2);
 const hasApproveFlag = args.includes('--approve-baseline-update') || process.env.APPROVE_BASELINE_UPDATE === '1';
@@ -79,33 +80,60 @@ const captures = [
 
 mkdirSync(outputDir, { recursive: true });
 const capturedScreens = [];
+let fixtureBuildDir = null;
+let fixtureServer = null;
+let baseUrl = explicitBaseUrl;
 
-for (const [name, route, width, height] of captures) {
-  const target = join(outputDir, name);
-  const profile = mkdtempSync(join(tmpdir(), 'dashboard-capture-'));
-  try {
-    const result = spawnSync(chrome, [
-      '--headless=new',
-      '--no-sandbox',
-      '--disable-gpu',
-      '--hide-scrollbars',
-      '--force-prefers-reduced-motion',
-      '--disable-partial-raster',
-      '--force-device-scale-factor=1',
-      '--virtual-time-budget=3000',
-      `--user-data-dir=${profile}`,
-      `--window-size=${width},${height}`,
-      `--screenshot=${target}`,
-      new URL(route, baseUrl).toString(),
-    ], { encoding: 'utf8' });
-    if (result.status !== 0) throw new Error(`Chrome capture failed for ${name}: ${result.stderr || result.stdout}`);
-    if (!statSync(target).size) throw new Error(`Chrome wrote an empty capture for ${name}`);
-    const sha256 = createHash('sha256').update(readFileSync(target)).digest('hex');
-    capturedScreens.push({ file: name, route, width, height, sha256 });
-    console.log(`${name}: ${width}x${height}`);
-  } finally {
-    rmSync(profile, { recursive: true, force: true });
+if (!baseUrl) {
+  fixtureBuildDir = mkdtempSync(join(tmpdir(), 'dashboard-fixtures-dist-'));
+  buildFixtureDashboard(fixtureBuildDir);
+  fixtureServer = await startFixtureDashboardServer(fixtureBuildDir);
+  baseUrl = fixtureServer.url;
+}
+
+function runChromeCapture(argsList) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(chrome, argsList, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    child.once('error', rejectPromise);
+    child.once('close', (status) => resolvePromise({ status, stdout, stderr }));
+  });
+}
+
+try {
+  for (const [name, route, width, height] of captures) {
+    const target = join(outputDir, name);
+    const profile = mkdtempSync(join(tmpdir(), 'dashboard-capture-'));
+    try {
+      const result = await runChromeCapture([
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--hide-scrollbars',
+        '--force-prefers-reduced-motion',
+        '--disable-partial-raster',
+        '--force-device-scale-factor=1',
+        '--virtual-time-budget=3000',
+        `--user-data-dir=${profile}`,
+        `--window-size=${width},${height}`,
+        `--screenshot=${target}`,
+        new URL(route, baseUrl).toString(),
+      ]);
+      if (result.status !== 0) throw new Error(`Chrome capture failed for ${name}: ${result.stderr || result.stdout}`);
+      if (!statSync(target).size) throw new Error(`Chrome wrote an empty capture for ${name}`);
+      const sha256 = createHash('sha256').update(readFileSync(target)).digest('hex');
+      capturedScreens.push({ file: name, route, width, height, sha256 });
+      console.log(`${name}: ${width}x${height}`);
+    } finally {
+      rmSync(profile, { recursive: true, force: true });
+    }
   }
+} finally {
+  if (fixtureServer) await fixtureServer.close();
+  if (fixtureBuildDir) rmSync(fixtureBuildDir, { recursive: true, force: true });
 }
 
 if (outputDir === committedReferenceDir) {

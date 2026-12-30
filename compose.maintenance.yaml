@@ -6,14 +6,12 @@ services:
     command: ["node", "dist/maintenance-worker.js"]
     environment:
       TEMPORAL_ADDRESS: temporal:7233
-      MAINTENANCE_MIGRATION_DATABASE_URL: postgresql://erwin:local-postgres@postgres:5432/erwin
       MAINTENANCE_DATABASE_HOST: postgres
-      MAINTENANCE_DATABASE_NAME: erwin
+      MAINTENANCE_DATABASE_NAME: ${POSTGRES_DB:-erwin}
       MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:-local-maintenance-writer}
       MAINTENANCE_READER_PASSWORD: ${MAINTENANCE_READER_PASSWORD:-local-maintenance-reader}
       MAINTENANCE_BACKUP_ROOT: /backups
       MAINTENANCE_MEMORY_REPOSITORIES: '[{"name":"orchestrator-docs","path":"/memory-repos/orchestrator"}]'
-      MAINTENANCE_MIGRATION_PATH: /app/db/010-maintenance-backup-retention.sql
       JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:-}
       JIRA_STEP_FIELD: ${JIRA_STEP_FIELD:-}
       JIRA_EMAIL: ${JIRA_EMAIL:-}
@@ -23,10 +21,20 @@ services:
       JIRA_PILOT_RECORD: ${JIRA_PILOT_RECORD:-}
       SLACK_SUPERVISOR_ID: ${SLACK_SUPERVISOR_ID:-}
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:-}
+      DB_CONNECTION_TIMEOUT_MS: ${DB_CONNECTION_TIMEOUT_MS:-}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-}
+      DB_MIGRATION_STATEMENT_TIMEOUT_MS: ${DB_MIGRATION_STATEMENT_TIMEOUT_MS:-}
+      DB_MAINTENANCE_WRITER_POOL_MAX: ${DB_MAINTENANCE_WRITER_POOL_MAX:-}
+      DB_MAINTENANCE_WRITER_STATEMENT_TIMEOUT_MS: ${DB_MAINTENANCE_WRITER_STATEMENT_TIMEOUT_MS:-}
+      DB_MAINTENANCE_WRITER_QUERY_TIMEOUT_MS: ${DB_MAINTENANCE_WRITER_QUERY_TIMEOUT_MS:-}
+      DB_EXPORT_POOL_MAX: ${DB_EXPORT_POOL_MAX:-}
+      DB_EXPORT_CONNECTION_TIMEOUT_MS: ${DB_EXPORT_CONNECTION_TIMEOUT_MS:-}
+      DB_EXPORT_STATEMENT_TIMEOUT_MS: ${DB_EXPORT_STATEMENT_TIMEOUT_MS:-}
+      DB_EXPORT_QUERY_TIMEOUT_MS: ${DB_EXPORT_QUERY_TIMEOUT_MS:-}
+      DB_EXPORT_IDLE_IN_TX_TIMEOUT_MS: ${DB_EXPORT_IDLE_IN_TX_TIMEOUT_MS:-}
     volumes:
       - maintenance-backups:/backups
       - ./docs:/memory-repos/orchestrator:ro
-      - ./db/010-maintenance-backup-retention.sql:/app/db/010-maintenance-backup-retention.sql:ro
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -48,6 +56,12 @@ services:
       MAINTENANCE_BACKUP_ROOT: /backups
       MAINTENANCE_API_TOKEN: ${MAINTENANCE_API_TOKEN:-local-maintenance-token}
       ERWIN_SERVICE_TOKENS: ${ERWIN_SERVICE_TOKENS:-[{"id":"local-dev","name":"local-dev-cli","token":"local-erwin-service-token","role":"owner","scopes":["api:read","api:write","maintenance:read","maintenance:write","control:kill-switch","auth:admin"],"projectKeys":null}]}
+      HEALTH_CHECK_TIMEOUT_MS: ${HEALTH_CHECK_TIMEOUT_MS:-}
+      DB_POOL_MAX: ${DB_POOL_MAX:-}
+      DB_CONNECTION_TIMEOUT_MS: ${DB_CONNECTION_TIMEOUT_MS:-}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-}
+      DB_QUERY_TIMEOUT_MS: ${DB_QUERY_TIMEOUT_MS:-}
     volumes:
       - maintenance-backups:/backups:ro
     depends_on:
@@ -58,7 +72,7 @@ services:
       maintenance-worker:
         condition: service_started
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/maintenance/health', { headers: { authorization: 'Bearer ' + process.env.MAINTENANCE_API_TOKEN } }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/maintenance/health/ready', { headers: { authorization: 'Bearer ' + process.env.MAINTENANCE_API_TOKEN } }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 3s
       timeout: 5s
       retries: 40

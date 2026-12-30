@@ -398,9 +398,18 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   app.post('/kill-switch', async (request) => ({ recordedActor: request.body.actor }));
   app.put('/scheduler/config', async (request) => ({ recordedActor: request.body.actor }));
   app.get('/subscription-accounts', async () => ({ accounts: [] }));
+  app.post('/agent-assignments/review-consent/:projectKey', async (request) => ({ actor: verifiedActor(request) }));
 
   // Unauthenticated request -> 401
   assert.equal((await app.inject({ method: 'GET', url: '/runs/ALPHA-1/1/plan' })).statusCode, 401);
+
+  // Review consent needs Project admin; naming another Project in the query does not help.
+  const consentAs = (rawToken, url) => app.inject({
+    method: 'POST', url, headers: { cookie: `erwin_session=${rawToken}`, 'x-csrf-token': rawToken === adminSession.rawToken ? adminSession.session.csrfToken : alphaSession.session.csrfToken },
+  });
+  assert.equal((await consentAs(alphaSession.rawToken, '/agent-assignments/review-consent/ALPHA')).statusCode, 403);
+  assert.equal((await consentAs(alphaSession.rawToken, '/agent-assignments/review-consent/BETA?projectKey=ALPHA')).statusCode, 403);
+  assert.equal((await consentAs(adminSession.rawToken, '/agent-assignments/review-consent/ALPHA')).statusCode, 200);
 
   // Authorized viewer on BETA -> 200
   const betaRead = await app.inject({
@@ -755,4 +764,48 @@ test('Jira reconciliation repair routes enforce auth, Project isolation, operato
   assert.equal(validApprove.json().approved[0].approvedBy, 'alpha-operator@example.com');
 
   await app.close();
+});
+
+test('backlog approval requires a fresh human Project admin, CSRF, exact action IDs and verified actor', async (t) => {
+  const { registerJiraReconciliationRoutes } = await import('../dist/jira-reconciliation-api.js');
+  let now = Date.now();
+  const store = createInMemoryAuthStore(() => new Date(now));
+  const user = await store.createUser({ email: 'admin@example.test', displayName: 'Admin', projectRoles: { ALPHA: 'admin' } });
+  const operator = await store.createUser({ email: 'operator@example.test', displayName: 'Operator', projectRoles: { ALPHA: 'operator' } });
+  const adminSession = await store.createSession({ userId: user.userId, provider: 'github' });
+  const opSession = await store.createSession({ userId: operator.userId, provider: 'github' });
+  const calls = [];
+  const app = Fastify();
+  t.after(() => app.close());
+  await registerAuthGuard(app, {
+    store, now: () => new Date(now), envServiceTokens: parseEnvServiceTokenEntries(JSON.stringify([
+      { id: 'service-backlog', name: 'service-backlog', token: 'service-backlog-secret-token', role: 'admin', scopes: ['api:write', 'api:read'], projectKeys: ['ALPHA'] },
+    ])),
+  });
+  await app.register(registerJiraReconciliationRoutes, {
+    temporal: {},
+    store: {
+      listBacklogCandidates: async (projectKey) => [{ actionId: '1', jiraKey: `${projectKey}-1` }],
+      approveBacklogCandidates: async (projectKey, ids, actor) => {
+        calls.push({ projectKey, ids, actor });
+        return [{ actionId: '1', jiraKey: 'ALPHA-1', approvedBy: actor }];
+      },
+    },
+  });
+  const headers = (session, csrf = true) => ({
+    cookie: `erwin_session=${session.rawToken}`,
+    ...(csrf ? { 'x-csrf-token': session.session.csrfToken } : {}),
+  });
+  const approve = (project = 'ALPHA', h = {}, payload = { actionIds: ['1'] }) =>
+    app.inject({ method: 'POST', url: `/reconciliation/jira/backlog/${project}/approve`, headers: h, payload });
+  assert.equal((await approve()).statusCode, 401);
+  assert.equal((await approve('ALPHA', headers(opSession))).statusCode, 403);
+  assert.equal((await approve('ALPHA', headers(adminSession, false))).statusCode, 403);
+  assert.equal((await approve('BETA', headers(adminSession))).statusCode, 403);
+  assert.equal((await approve('ALPHA', { authorization: 'Bearer service-backlog-secret-token' })).statusCode, 403);
+  assert.equal((await approve('ALPHA', headers(adminSession), { actionIds: [] })).statusCode, 400);
+  assert.equal((await approve('ALPHA', headers(adminSession), { actionIds: ['1'], actor: 'fake' })).statusCode, 200);
+  assert.deepEqual(calls, [{ projectKey: 'ALPHA', ids: ['1'], actor: 'admin@example.test' }]);
+  now += 20 * 60 * 1000;
+  assert.equal((await approve('ALPHA', headers(adminSession))).statusCode, 403);
 });

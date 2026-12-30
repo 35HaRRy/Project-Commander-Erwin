@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { Client, Connection, WorkflowNotFoundError } from '@temporalio/client';
-import { Pool } from 'pg';
+import { createBoundedPool } from './db-pool.js';
 import { pgCancellationStore } from './cancellation-store.js';
 import { splitCommandLine } from './credential-broker.js';
 import { createGitHubScaffoldingClient } from './github-scaffolding.js';
@@ -14,12 +14,13 @@ import {
   type OffboardingMode,
   type ProjectLifecycleSettings,
 } from './project-lifecycle.js';
-import { pgProjectLifecycleStore } from './project-store.js';
+import { pgProjectLifecycleStore, reconcileProjectBudget } from './project-store.js';
 
 function usage(): never {
   throw new Error([
     'Usage:',
     '  node dist/project-lifecycle-command.js migrate',
+    '  node dist/project-lifecycle-command.js budgets [project-key [keep|registered revision]]',
     '  node dist/project-lifecycle-command.js onboard <settings.json>',
     '  node dist/project-lifecycle-command.js offboard <project-key> <drain|cancel> <actor>',
   ].join('\n'));
@@ -72,7 +73,12 @@ async function invokeRevocation(commandLine: string, project: ProjectLifecycleSe
 async function migrate(env: NodeJS.ProcessEnv): Promise<void> {
   const path = env.PROJECT_LIFECYCLE_MIGRATION_PATH ?? 'db/013-project-lifecycle.sql';
   const sql = await readFile(path, 'utf8');
-  const pool = new Pool({ connectionString: databaseUrl(env), max: 1 });
+  const pool = createBoundedPool(
+    'migration',
+    { connectionString: databaseUrl(env) },
+    (error: Error) => console.error('Idle project-lifecycle migration connection lost', error),
+    env,
+  );
   try {
     await pool.query(sql);
     console.log(JSON.stringify({ migration: path, applied: true }));
@@ -92,7 +98,12 @@ async function onboard(settingsPath: string, env: NodeJS.ProcessEnv): Promise<nu
   }
   const project = parseProjectLifecycleSettings(raw);
   const githubApiUrl = env.PROJECT_LIFECYCLE_GITHUB_API_URL ?? env.GITHUB_API_URL;
-  const pool = new Pool({ connectionString: databaseUrl(env), max: 2 });
+  const pool = createBoundedPool(
+    'cli',
+    { connectionString: databaseUrl(env), max: 2 },
+    (error: Error) => console.error('Idle project-lifecycle onboard connection lost', error),
+    env,
+  );
   try {
     const result = await onboardProject(project, {
       store: pgProjectLifecycleStore(pool),
@@ -103,7 +114,8 @@ async function onboard(settingsPath: string, env: NodeJS.ProcessEnv): Promise<nu
       }),
       inspect: (input) => inspectPilot(input, { ...env, ...(githubApiUrl && { GITHUB_API_URL: githubApiUrl }) }),
     });
-    console.log(JSON.stringify({ action: 'onboard', result }));
+    const budget = await reconcileProjectBudget(pool, project.jira.projectKey);
+    console.log(JSON.stringify({ action: 'onboard', result, budget }));
     return result.status === 'ready' ? 0 : 1;
   } finally {
     await pool.end();
@@ -111,7 +123,12 @@ async function onboard(settingsPath: string, env: NodeJS.ProcessEnv): Promise<nu
 }
 
 async function offboard(projectKey: string, mode: OffboardingMode, actor: string, env: NodeJS.ProcessEnv): Promise<number> {
-  const pool = new Pool({ connectionString: databaseUrl(env), max: 3 });
+  const pool = createBoundedPool(
+    'cli',
+    { connectionString: databaseUrl(env), max: 3 },
+    (error: Error) => console.error('Idle project-lifecycle offboard connection lost', error),
+    env,
+  );
   let temporal: Client | undefined;
   let connection: Connection | undefined;
   try {
@@ -198,6 +215,28 @@ async function offboard(projectKey: string, mode: OffboardingMode, actor: string
 
 async function main(): Promise<number> {
   const [command, ...args] = process.argv.slice(2);
+  if (command === 'budgets') {
+    const [key, choice, revision] = args;
+    if (args.length > 1 && (args.length !== 3 || !revision || (choice !== 'keep' && choice !== 'registered'))) usage();
+    const pool = createBoundedPool(
+      'cli',
+      { connectionString: databaseUrl(process.env), max: 1 },
+      (error: Error) => console.error('Idle project-lifecycle budgets connection lost', error),
+    );
+    try {
+      const keys: string[] = key ? [key] : (await pool.query<{ project_key: string }>(
+        'SELECT project_key FROM project_lifecycle ORDER BY project_key',
+      )).rows.map(row => row.project_key);
+      for (const projectKey of keys) {
+        const report = await reconcileProjectBudget(pool, projectKey,
+          choice === 'keep' || choice === 'registered' ? { choice, revision } : undefined);
+        console.log(JSON.stringify(report));
+      }
+      return 0;
+    } finally {
+      await pool.end();
+    }
+  }
   if (command === 'migrate' && args.length === 0) {
     await migrate(process.env);
     return 0;

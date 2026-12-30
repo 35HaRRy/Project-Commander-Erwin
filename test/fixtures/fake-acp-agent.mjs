@@ -188,9 +188,13 @@ function handle(message) {
     if (profile === 'reviewer') {
       const codex = message.params?._meta?.codex;
       if (process.env.FAKE_ACP_SESSION_CAPTURE) writeFileSync(process.env.FAKE_ACP_SESSION_CAPTURE, JSON.stringify(codex));
-      if (codex?.sandbox !== 'read-only'
+      const claude = message.params?._meta?.claudeCode?.options;
+      const claudeReadOnly = JSON.stringify(claude?.tools) === '["Read","Glob","Grep"]'
+        && ['Bash', 'Edit', 'Write'].every((tool) => claude.disallowedTools.includes(tool))
+        && claude.settingSources.length === 0;
+      if (!claudeReadOnly && (codex?.sandbox !== 'read-only'
         || codex?.approvalPolicy !== 'never'
-        || codex?.ephemeral !== true) {
+        || codex?.ephemeral !== true)) {
         rpcError(message.id, -32000, 'reviewer session is not isolated read-only');
         return;
       }

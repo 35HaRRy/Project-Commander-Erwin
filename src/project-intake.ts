@@ -4,7 +4,7 @@ import type { RunIdentity } from './contracts';
 type PilotRecord = {
   version: number;
   project: {
-    jira: { baseUrl: string; projectKey: string; cloudId?: string | null };
+    jira: { baseUrl: string; projectKey: string; cloudId?: string | null; triggerLabel?: string };
     deploy?: { enabled: boolean; target: string | null };
   };
   readiness: { canAcceptWork: boolean };
@@ -12,7 +12,7 @@ type PilotRecord = {
 
 interface ProjectSettingsRow {
   settings: {
-    jira?: { baseUrl?: string; projectKey?: string };
+    jira?: { baseUrl?: string; projectKey?: string; triggerLabel?: string };
     deploy?: { enabled?: boolean; target?: string | null };
   };
   lifecycle_status?: string;
@@ -50,7 +50,7 @@ async function lifecycleLookup(pool: Pick<Pool, 'query'>, projectKey?: string): 
     record: {
       version: 1,
       project: {
-        jira: { baseUrl: jira.baseUrl, projectKey, cloudId },
+        jira: { baseUrl: jira.baseUrl, projectKey, cloudId, ...(jira.triggerLabel ? { triggerLabel: jira.triggerLabel } : {}) },
         ...(row.settings?.deploy && typeof row.settings.deploy.enabled === 'boolean'
           ? { deploy: { enabled: row.settings.deploy.enabled, target: row.settings.deploy.target ?? null } }
           : {}),

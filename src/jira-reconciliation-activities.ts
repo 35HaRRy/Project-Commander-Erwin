@@ -389,7 +389,10 @@ export function createJiraReconciliationActivities(deps: {
     });
   }
   async function prepareJiraIntake(project: ManagedJiraProject, config: JiraReconciliationConfig, issue: ReconciliationIssueSnapshot) {
-    if (!deps.store.withAllocationLock || issue.statusName !== 'Ready') return { issue, reason: null as string | null };
+    // Preserve the planner's explicit disengaged exclusion and audit outcome.
+    if (!deps.store.withAllocationLock || issue.statusName !== 'Ready' || issue.labels.includes('disengaged')) {
+      return { issue, reason: null as string | null };
+    }
     return deps.store.withAllocationLock(issue.jiraKey, issue.run, async evidence => {
       // Legacy explicitly configured pilots retain numbered intake, but never auto-allocate blank Runs.
       if (isRunNumber(issue.run) && !evidence.pendingReopen

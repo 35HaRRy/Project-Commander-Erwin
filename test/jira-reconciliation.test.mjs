@@ -1004,3 +1004,18 @@ test('forbidden reopen history fails closed for that Task and later Tasks still 
   state.changelogErrors.set('PILOT-401', 429);
   await assert.rejects(() => activities.reconcileJiraWithTemporal({ trigger: 'scheduled' }), /429/);
 });
+test('disengaged Ready Tasks are audited as excluded without taking an allocation lock', async () => {
+  const { state, activities } = await reconciliationHarness({
+    allocation: async () => assert.fail('Disengaged Task must never enter Run allocation'),
+  });
+  state.issuesByProject.set('PILOT', [{ key: 'PILOT-501', fields: {
+    project: { key: 'PILOT' }, status: { name: 'Ready' },
+    labels: ['disengaged'], customfield_10001: null,
+  } }]);
+  const result = await activities.reconcileJiraWithTemporal({ trigger: 'scheduled' });
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.summary.skipped, 1);
+  assert.equal(state.recordedActions[0].action, 'skipped-disengaged');
+  assert.deepEqual(state.runWrites, []);
+  assert.equal(state.workflows.size, 0);
+});

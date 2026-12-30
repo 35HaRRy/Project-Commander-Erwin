@@ -27,6 +27,9 @@ services:
       MIGRATION_DATABASE_URL: postgresql://${POSTGRES_USER:-erwin}:${POSTGRES_PASSWORD:-local-postgres}@postgres:5432/${POSTGRES_DB:-erwin}
       MIGRATION_PREVIOUS_DATABASE_URL: ${MIGRATION_PREVIOUS_DATABASE_URL:-}
       MIGRATIONS_DIRECTORY: /app/db
+      DB_CONNECTION_TIMEOUT_MS: ${DB_CONNECTION_TIMEOUT_MS:-}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-}
+      DB_MIGRATION_STATEMENT_TIMEOUT_MS: ${DB_MIGRATION_STATEMENT_TIMEOUT_MS:-}
       EVENT_WRITER_PASSWORD: ${EVENT_WRITER_PASSWORD:-local-event-writer}
       EVENT_READER_PASSWORD: ${EVENT_READER_PASSWORD:-local-event-reader}
       CONTROL_WRITER_PASSWORD: ${CONTROL_WRITER_PASSWORD:-local-control-writer}
@@ -119,6 +122,11 @@ services:
       WORKER_BUILD_ID: ${WORKER_BUILD_ID:-}
       WORKER_DEPLOYMENT_NAME: ${WORKER_DEPLOYMENT_NAME:-}
       WORKER_VERSIONING_BEHAVIOR: ${WORKER_VERSIONING_BEHAVIOR:-}
+      DB_POOL_MAX: ${DB_POOL_MAX:-}
+      DB_CONNECTION_TIMEOUT_MS: ${DB_CONNECTION_TIMEOUT_MS:-}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-}
+      DB_QUERY_TIMEOUT_MS: ${DB_QUERY_TIMEOUT_MS:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -184,6 +192,16 @@ services:
       STUCK_WORK_REPEAT_SUPPRESSION_MS: ${STUCK_WORK_REPEAT_SUPPRESSION_MS:-}
       STUCK_WORK_CHECK_INTERVAL_MS: ${STUCK_WORK_CHECK_INTERVAL_MS:-}
       STUCK_WORK_SUPERVISOR_ID: ${STUCK_WORK_SUPERVISOR_ID:-}
+      HEALTH_CHECK_TIMEOUT_MS: ${HEALTH_CHECK_TIMEOUT_MS:-}
+      DB_POOL_MAX: ${DB_POOL_MAX:-}
+      DB_CONNECTION_TIMEOUT_MS: ${DB_CONNECTION_TIMEOUT_MS:-}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-}
+      DB_QUERY_TIMEOUT_MS: ${DB_QUERY_TIMEOUT_MS:-}
+      DB_REPORT_POOL_MAX: ${DB_REPORT_POOL_MAX:-}
+      DB_REPORT_CONNECTION_TIMEOUT_MS: ${DB_REPORT_CONNECTION_TIMEOUT_MS:-}
+      DB_REPORT_STATEMENT_TIMEOUT_MS: ${DB_REPORT_STATEMENT_TIMEOUT_MS:-}
+      DB_REPORT_QUERY_TIMEOUT_MS: ${DB_REPORT_QUERY_TIMEOUT_MS:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -192,7 +210,7 @@ services:
       github-stub:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 3s
       timeout: 5s
       retries: 20

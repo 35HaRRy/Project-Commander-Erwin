@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { NativeConnection, Worker } from '@temporalio/worker';
-import { Pool } from 'pg';
+import type { Pool } from 'pg';
+import { createBoundedPool } from './db-pool';
 import { createActivities, type ImplementationActivityConfig, type PlannerActivityConfig } from './activities';
 import { taskQueue } from './contracts';
 import { decisionStore } from './decision-store';
@@ -245,10 +246,16 @@ async function main() {
   const telemetry = telemetryFromEnv(process.env);
   const connection = await NativeConnection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const databaseUrl = resolveDatabaseConnectionString(process.env.DATABASE_URL, process.env.DATABASE_PASSWORD);
-  const pool = new Pool({ connectionString: databaseUrl });
-  pool.on('error', (error: Error) => console.error('Idle PostgreSQL connection lost', error));
-  const postMergeFencePool = new Pool({ connectionString: databaseUrl, max: 2 });
-  postMergeFencePool.on('error', (error: Error) => console.error('Idle PostgreSQL post-merge fence connection lost', error));
+  const pool = createBoundedPool(
+    'worker',
+    { connectionString: databaseUrl },
+    (error: Error) => console.error('Idle PostgreSQL connection lost', error),
+  );
+  const postMergeFencePool = createBoundedPool(
+    'worker-fence',
+    { connectionString: databaseUrl, max: 2 },
+    (error: Error) => console.error('Idle PostgreSQL post-merge fence connection lost', error),
+  );
   const nativeTelemetry = telemetry.enabled && process.env.PC_ERWIN_NATIVE_CLAUDE_TELEMETRY === 'true'
     ? new ClaudeTelemetryBridge() : undefined;
   try {

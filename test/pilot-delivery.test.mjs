@@ -169,7 +169,7 @@ test('repeatable end-to-end pilot delivery runs from Jira intake through correct
   timeout: 180_000,
 }, async () => {
   const fixture = await readFile(new URL('./fixtures/pilot-delivery-e2e.mjs', import.meta.url));
-  execFileSync('docker', ['compose', 'stop', 'worker'], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
+  execFileSync('docker', ['compose', 'stop', 'worker', 'maintenance-worker'], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
   try {
     const output = execFileSync(
       'docker',
@@ -192,7 +192,7 @@ test('repeatable end-to-end pilot delivery runs from Jira intake through correct
     assert.ok(evidence.timings.ciRounds >= 2);
     assert.ok(evidence.cost.spendMicros > 0);
   } finally {
-    execFileSync('docker', ['compose', 'start', 'worker'], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
+    execFileSync('docker', ['compose', 'start', 'worker', 'maintenance-worker'], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
   }
 });
 
@@ -201,7 +201,7 @@ test('a substantive description edit after PR approval replans and needs a new a
   timeout: 240_000,
 }, async () => {
   const fixture = await readFile(new URL('./fixtures/pilot-delivery-e2e.mjs', import.meta.url));
-  execFileSync('docker', ['compose', 'stop', 'worker'], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
+  execFileSync('docker', ['compose', 'stop', 'worker', 'maintenance-worker'], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
   try {
     const output = execFileSync(
       'docker',
@@ -210,6 +210,6 @@ test('a substantive description edit after PR approval replans and needs a new a
     );
     assert.match(output, /PRE_MERGE_DESCRIPTION_EDIT_OK/);
   } finally {
-    execFileSync('docker', ['compose', 'start', 'worker'], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
+    execFileSync('docker', ['compose', 'start', 'worker', 'maintenance-worker'], { stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
   }
 });

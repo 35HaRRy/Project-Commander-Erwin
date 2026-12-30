@@ -1,4 +1,5 @@
 import { Pool, type PoolClient } from 'pg';
+import { resolvePoolConfig, type PoolProfileName } from './db-pool';
 
 type ConnectCallback = Parameters<Pool['connect']>[0];
 
@@ -40,8 +41,13 @@ class CheckedPool extends Pool {
   }
 }
 
-export function createApiPool(connectionString: string | undefined, onIdleError: (error: Error) => void): Pool {
-  const pool = new CheckedPool({ connectionString });
+export function createApiPool(
+  connectionString: string | undefined,
+  onIdleError: (error: Error) => void,
+  profile: PoolProfileName = 'api',
+  env: NodeJS.ProcessEnv = process.env,
+): Pool {
+  const pool = new CheckedPool(resolvePoolConfig(profile, { connectionString }, env));
   pool.on('error', onIdleError);
   return pool;
 }

@@ -27,10 +27,13 @@ function publicScorecard(stored: StoredRoleScorecard) {
   };
 }
 
-export const registerRoleScorecardApi: FastifyPluginAsync<{ pool: Pool }> = async (app, { pool }) => {
+export const registerRoleScorecardApi: FastifyPluginAsync<{ pool: Pool; evidencePool?: Pool }> = async (
+  app,
+  { pool, evidencePool },
+) => {
   const store = pgRoleScorecardStore(pool);
   const assignmentStore = pgAgentAssignmentStore(pool);
-  const { generateRoleScorecard } = createRoleScorecardActivities({ evidencePool: pool, writerPool: pool });
+  const { generateRoleScorecard } = createRoleScorecardActivities({ evidencePool: evidencePool ?? pool, writerPool: pool });
 
   app.get('/role-scorecards', async () => ({ scorecards: await store.listMonths() }));
 

@@ -1025,8 +1025,8 @@ test('simulated fallback does not mark post-merge or close timeline events as re
 test('post-merge tables are covered by health checks and existing-volume migration instructions', async () => {
   const { readFile } = await import('node:fs/promises');
   const api = await readFile('src/api.ts', 'utf8');
-  assert.match(api, /SELECT 1 FROM post_merge_runs LIMIT 0/);
-  assert.match(api, /SELECT 1 FROM human_decision_requests LIMIT 0/);
+  assert.match(api, /requiredHealthTables[\s\S]*'post_merge_runs'/);
+  assert.match(api, /requiredHealthTables[\s\S]*'human_decision_requests'/);
   const documentation = await readFile('docs/post-merge-close.md', 'utf8');
   assert.match(documentation, /db\/024-post-merge\.sql/);
   assert.match(documentation, /existing (?:local )?(?:PostgreSQL|Compose) volume/i);

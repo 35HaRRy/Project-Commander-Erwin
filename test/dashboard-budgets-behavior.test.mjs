@@ -216,6 +216,22 @@ test('renders Budgets & Quotas with zero horizontal overflow at 390px mobile acr
   assert.ok(await page.evaluate(`parseFloat(getComputedStyle(document.querySelector('.kpi-value')).fontSize)
     > parseFloat(getComputedStyle(document.querySelector('.kpi-label')).fontSize)`));
 
+  for (const mode of ['budgets', 'empty', 'stale']) {
+    state.mode = mode;
+    await page.navigate(`${baseUrl}/dashboard/budgets`);
+    await sees(mode === 'empty' ? 'No budget or provider quota data yet' : mode === 'stale' ? 'Budget and quota snapshot may be stale' : '$36.20');
+    assert.ok(await page.evaluate(`(() => {
+      const main = document.querySelector('main');
+      const group = document.querySelector('.budgets-tablist');
+      return main.getBoundingClientRect().right <= innerWidth &&
+        (!group || [...group.querySelectorAll('[role="tab"]')].every(tab =>
+          tab.getBoundingClientRect().right <= group.getBoundingClientRect().right));
+    })()`), `All ${mode} mobile Budget tabs must fit without clipping`);
+  }
+  state.mode = 'budgets';
+  await page.navigate(`${baseUrl}/dashboard/budgets`);
+  await sees('$36.20');
+
   for (const tabLabel of ['Overview', 'Quotas & Pace', 'Decisions', 'Blocked Waits', 'Budgets']) {
     await clickTab(tabLabel);
     await new Promise((resolve) => setTimeout(resolve, 100));

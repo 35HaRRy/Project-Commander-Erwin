@@ -708,6 +708,7 @@ legend { margin-bottom: .25rem; padding: 0; color: var(--muted); font-size: var(
   .budgets-attention-row { flex-direction: column; }
   .budgets-attention-action { width: 100%; }
   .budgets-attention-action a, .budgets-attention-action button { width: 100%; justify-content: center; }
+  .budgets-page .budgets-tablist { flex-wrap: wrap; overflow-x: visible; }
   .budgets-stale-banner { flex-wrap: wrap; }
   .kv-list > div { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .health-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }

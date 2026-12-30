@@ -4,16 +4,33 @@ import { projectKeyFromJiraKey } from './auth';
 import { steps, type RunIdentity, type RunKey, type Step } from './contracts';
 import { isValidJiraPilotBaseUrl } from './jira-task-input';
 import type { DeliveryEvidence } from './jira-reconciliation';
+import type { JiraAllocationEvidence } from './jira-run-allocation';
+import type { RecoveredReopenEvidence } from './jira-reopen-changelog';
 import { deliveryJiraStatus, type PostMergeDeployment } from './post-merge';
 import type { CheckpointKind } from './run-recovery';
 
 const stepSet = new Set<string>(steps);
+
+export interface JiraBacklogCandidate {
+  actionId: string;
+  jiraKey: string;
+  run: number | null;
+  observedAt: string;
+}
+
+export interface JiraBacklogApproval {
+  actionId: string;
+  jiraKey: string;
+  approvedBy: string;
+  approvedAt: string;
+}
 
 export interface ManagedJiraProject {
   projectKey: string;
   baseUrl: string;
   cloudId: string | null;
   ready: boolean;
+  legacy?: boolean;
 }
 
 export interface JiraStatusRepair {
@@ -97,8 +114,14 @@ export interface RunWorkflowVersionRecord {
   recordedAt: string;
 }
 
+export type JiraCorrectionStore = Pick<JiraReconciliationStore, 'recordCorrection' | 'reserveComment' | 'releaseComment'>;
+
 export interface JiraReconciliationStore {
   listManagedProjects(): Promise<ManagedJiraProject[]>;
+  listBacklogCandidates(projectKey: string): Promise<JiraBacklogCandidate[]>;
+  approveBacklogCandidates(projectKey: string, actionIds: string[], actor: string): Promise<JiraBacklogApproval[]>;
+  withAllocationLock<T>(jiraKey: string, run: unknown, work: (evidence: JiraAllocationEvidence, reserveRecoveredReopen?: (candidate: RecoveredReopenEvidence) => Promise<boolean>) => Promise<T>): Promise<T>;
+  withCorrectionLock<T>(jiraKey: string, work: (pendingRun: number | null, store: JiraCorrectionStore) => Promise<T>): Promise<T>;
   startRun(input: { scheduleId?: string | null; workflowId?: string | null; trigger: string }): Promise<string>;
   finishRun(
     reconciliationId: string,
@@ -170,6 +193,7 @@ function parseLegacyPilot(value: unknown): ManagedJiraProject | null {
     baseUrl: jira.baseUrl,
     cloudId,
     ready: record.readiness?.canAcceptWork === true,
+    legacy: true,
   };
 }
 
@@ -230,11 +254,235 @@ export function deliveryEvidence(row: DeliveryRow | undefined): DeliveryEvidence
   return { ...evidence, deployRequired: true, deployment };
 }
 
+function jiraCorrectionStore(connection: Pick<Pool, 'query'>): JiraCorrectionStore {
+  return {
+    async reserveComment(run) {
+      if (!run.workflowId.startsWith('jira-lead/')) {
+        await connection.query(
+          `INSERT INTO jira_runs (jira_key, run, execution_id)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (jira_key, run) DO NOTHING`,
+          [run.jiraKey, run.run, run.executionId],
+        );
+      }
+      const { rowCount } = await connection.query(
+        `UPDATE jira_runs SET comment_reserved = true
+         WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND NOT comment_reserved`,
+        [run.jiraKey, run.run, run.executionId],
+      );
+      return rowCount === 1;
+    },
+
+    async releaseComment(run) {
+      await connection.query(
+        `UPDATE jira_runs SET comment_reserved = false
+         WHERE jira_key = $1 AND run = $2 AND execution_id = $3`,
+        [run.jiraKey, run.run, run.executionId],
+      );
+    },
+
+    async recordCorrection({ jiraKey, run, fromStatus, toStatus }) {
+      await connection.query(
+        'INSERT INTO jira_status_corrections (jira_key, run, from_status, to_status) VALUES ($1, $2, $3, $4)',
+        [jiraKey, run, fromStatus, toStatus],
+      );
+    },
+
+  };
+}
+
 export function pgJiraReconciliationStore(
   pool: Pool,
   readLegacyPilot?: () => Promise<unknown>,
 ): JiraReconciliationStore {
   return {
+    ...jiraCorrectionStore(pool),
+    async withCorrectionLock(jiraKey, work) {
+      const client = await pool.connect();
+      const key = `jira-reopen:${jiraKey}`;
+      let locked = false;
+      try {
+        // Session lock shares the key with the transaction-scoped allocation lock.
+        // Each correction/reservation write autocommits before the external Jira call,
+        // so the webhook can see the marker and a lost response cannot roll it back.
+        await client.query('SELECT pg_advisory_lock(hashtext($1))', [key]);
+        locked = true;
+        const { rows: [pending] } = await client.query<{ allocated_run: number }>(
+          `SELECT allocated_run FROM jira_task_reopens WHERE jira_key = $1
+             AND allocated_run > GREATEST(
+               COALESCE((SELECT MAX(run) FROM jira_runs WHERE jira_key = $1), 0),
+               COALESCE((SELECT MAX(run) FROM lead_dispatches WHERE jira_key = $1), 0))
+             ORDER BY allocated_run DESC LIMIT 1`,
+          [jiraKey],
+        );
+        return await work(pending?.allocated_run ?? null, jiraCorrectionStore(client));
+      } finally {
+        // Never return a connection with an uncertain session lock to the pool.
+        let discard = !locked;
+        if (locked) {
+          try {
+            const { rows: [result] } = await client.query<{ unlocked: boolean }>(
+              'SELECT pg_advisory_unlock(hashtext($1)) AS unlocked', [key],
+            );
+            discard = result?.unlocked !== true;
+          } catch {
+            discard = true;
+          }
+        }
+        client.release(discard);
+      }
+    },
+    async withAllocationLock(jiraKey, run, work) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        // Shared with the webhook reopen ledger; status correction must use this lock too.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`jira-reopen:${jiraKey}`]);
+        const { rows: [history] } = await client.query<{ latest_run: number; started_run: number; existing_work: boolean }>(
+          `SELECT GREATEST(
+             COALESCE((SELECT MAX(run) FROM jira_runs WHERE jira_key = $1), 0),
+             COALESCE((SELECT MAX(run) FROM lead_dispatches WHERE jira_key = $1), 0),
+             COALESCE((SELECT MAX(run) FROM lead_events_with_archive WHERE jira_key = $1), 0),
+             COALESCE((SELECT MAX(run) FROM task_scheduler_tasks WHERE jira_key = $1), 0)
+           )::integer AS latest_run,
+           GREATEST(
+             COALESCE((SELECT MAX(run) FROM jira_runs WHERE jira_key = $1), 0),
+             COALESCE((SELECT MAX(run) FROM lead_dispatches WHERE jira_key = $1), 0)
+           )::integer AS started_run,
+           EXISTS (SELECT 1 FROM jira_runs WHERE jira_key = $1 AND run = $2)
+           OR EXISTS (SELECT 1 FROM lead_dispatches WHERE jira_key = $1 AND run = $2)
+           OR EXISTS (SELECT 1 FROM task_scheduler_tasks WHERE jira_key = $1 AND run = $2)
+           OR EXISTS (SELECT 1 FROM lead_events_with_archive WHERE jira_key = $1 AND run = $2) AS existing_work`,
+          [jiraKey, typeof run === 'number' && Number.isInteger(run) && run >= 1 && run <= 2147483647 ? run : null],
+        );
+        const { rows: [reopen] } = await client.query<{ previous_run: number; allocated_run: number }>(
+          'SELECT previous_run, allocated_run FROM jira_task_reopens WHERE jira_key = $1 AND allocated_run > $2 ORDER BY allocated_run DESC LIMIT 1',
+          [jiraKey, history.started_run],
+        );
+        const { rows: [project] } = await client.query<{ created_at: Date; allowed: boolean; trigger_label: string | null }>(
+          `SELECT created_at, lifecycle_status = 'ready' AND intake_enabled
+             AND COALESCE(readiness->>'canAcceptWork','false') = 'true' AS allowed,
+             NULLIF(settings #>> '{jira,triggerLabel}', '') AS trigger_label
+           FROM project_lifecycle WHERE project_key = $1`,
+          [projectKeyFromJiraKey(jiraKey)],
+        );
+        const { rows: [transition] } = await client.query<{ ready_at: string | null }>(
+          `SELECT MAX(detail->>'occurredAt') AS ready_at FROM task_scheduler_events
+            WHERE event = 'jira-blocker-updated' AND detail->>'jiraKey' = $1
+              AND detail->>'transitionedTo' = 'ready' AND detail->>'actor' = 'jira-webhook'`,
+          [jiraKey],
+        );
+        const { rows: [approval] } = await client.query<{ approved: boolean }>(
+          `SELECT COALESCE((
+            SELECT observed_run IS NOT DISTINCT FROM $4::integer OR (observed_run IS NULL AND $4::integer IS NOT DISTINCT FROM 1)
+            FROM jira_backlog_approvals
+            WHERE project_key = $1 AND jira_key = $2 AND connected_at = $3
+            ORDER BY observed_action_id DESC LIMIT 1
+          ), false) AS approved`,
+          [projectKeyFromJiraKey(jiraKey), jiraKey, project?.created_at ?? null,
+            typeof run === 'number' && Number.isInteger(run) && run >= 1 && run <= 2147483647 ? run : null],
+        );
+        const result = await work({
+          backlogApproved: approval.approved,
+          latestRun: history.latest_run,
+          pendingReopen: reopen ? { previousRun: reopen.previous_run, allocatedRun: reopen.allocated_run } : null,
+          connectedAt: project?.created_at?.toISOString() ?? null,
+          readyTransitionAt: transition?.ready_at ?? null,
+          triggerLabel: project?.trigger_label ?? null,
+          projectReady: project?.allowed ?? false,
+          existingNumberedWork: history.existing_work,
+        }, async candidate => {
+          // Same transaction and advisory lock as webhook recovery.
+          if (!project?.allowed || reopen || !history.existing_work || run !== history.latest_run
+              || run !== history.started_run || typeof run !== 'number' || run >= 2147483647
+              || Date.parse(candidate.occurredAt) <= project.created_at.getTime()) return false;
+          const { rows: [correction] } = await client.query<{ blocked: boolean }>(
+            'SELECT EXISTS (SELECT 1 FROM jira_status_corrections WHERE jira_key = $1 AND run = $2 AND (webhook_event_id = $3 OR (lower(from_status) = lower($4) AND lower(to_status) = lower($5)))) AS blocked',
+            [jiraKey, run, candidate.eventId, candidate.fromStatus, candidate.toStatus],
+          );
+          if (correction.blocked) return false;
+          const inserted = await client.query(
+            'INSERT INTO jira_task_reopens (reopen_event_id, jira_key, previous_run, allocated_run, from_status, to_status, actor) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING allocated_run',
+            [candidate.eventId, jiraKey, run, run + 1, candidate.fromStatus, candidate.toStatus, candidate.actor],
+          );
+          if (inserted.rowCount !== 1) return false;
+          await client.query(
+            "INSERT INTO run_recovery_events (jira_key, run, event_type, actor, channel, detail) VALUES ($1, $2, 'jira-reopen-allocated', $3, 'jira', $4::jsonb)",
+            [jiraKey, run + 1, candidate.actor, JSON.stringify({ reopenEventId: candidate.eventId, previousRun: run, allocatedRun: run + 1, fromStatus: candidate.fromStatus, toStatus: candidate.toStatus, recoveredFrom: 'jira-changelog', occurredAt: candidate.occurredAt })],
+          );
+          return true;
+        });
+        await client.query('COMMIT');
+        return result;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+    async listBacklogCandidates(projectKey) {
+      const { rows } = await pool.query<JiraBacklogCandidate>(
+        `SELECT candidate.action_id::text AS "actionId", candidate.jira_key AS "jiraKey",
+                candidate.run, candidate.occurred_at AS "observedAt"
+           FROM (
+             SELECT DISTINCT ON (jira_key) action_id, jira_key, run, occurred_at, action, detail
+             FROM jira_reconciliation_actions WHERE project_key = $1
+             ORDER BY jira_key, action_id DESC
+           ) candidate
+           JOIN project_lifecycle project ON project.project_key = $1
+           LEFT JOIN LATERAL (
+             SELECT observed_action_id, observed_run FROM jira_backlog_approvals
+             WHERE project_key = $1 AND jira_key = candidate.jira_key AND connected_at = project.created_at
+             ORDER BY observed_action_id DESC LIMIT 1
+           ) approved ON true
+           WHERE candidate.action = 'skipped-ineligible'
+             AND candidate.detail->>'reason' = 'Existing Ready backlog requires approval'
+             AND (candidate.detail->>'connectionCreatedAt')::timestamptz = project.created_at
+             AND (approved.observed_action_id IS NULL OR NOT (
+               approved.observed_run IS NOT DISTINCT FROM candidate.run
+               OR (approved.observed_run IS NULL AND candidate.run IS NOT DISTINCT FROM 1)))
+           ORDER BY candidate.jira_key LIMIT 500`, [projectKey],
+      );
+      return rows;
+    },
+
+    async approveBacklogCandidates(projectKey, actionIds, actor) {
+      const { rows } = await pool.query<JiraBacklogApproval>(
+        `WITH latest AS (
+           SELECT DISTINCT ON (jira_key) action_id, jira_key, run, occurred_at, action, detail
+           FROM jira_reconciliation_actions WHERE project_key = $1 ORDER BY jira_key, action_id DESC
+         ), inserted AS (
+           INSERT INTO jira_backlog_approvals (project_key, jira_key, connected_at, observed_run, observed_action_id, approved_by)
+           SELECT $1, latest.jira_key, project.created_at, latest.run, latest.action_id, $3
+           FROM latest JOIN project_lifecycle project ON project.project_key = $1
+           WHERE latest.action_id = ANY($2::bigint[]) AND latest.action = 'skipped-ineligible'
+             AND latest.detail->>'reason' = 'Existing Ready backlog requires approval'
+             AND (latest.detail->>'connectionCreatedAt')::timestamptz = project.created_at
+           ON CONFLICT DO NOTHING RETURNING *
+         )
+         SELECT observed_action_id::text AS "actionId", jira_key AS "jiraKey", approved_by AS "approvedBy", approved_at AS "approvedAt"
+         FROM inserted UNION ALL
+         SELECT approved.observed_action_id::text, approved.jira_key, approved.approved_by, approved.approved_at
+         FROM jira_backlog_approvals approved WHERE approved.project_key = $1 AND approved.observed_action_id = ANY($2::bigint[])
+           AND approved.connected_at = (SELECT created_at FROM project_lifecycle WHERE project_key = $1)
+           AND NOT EXISTS (
+             SELECT 1 FROM jira_backlog_approvals newer
+             WHERE newer.project_key = approved.project_key AND newer.jira_key = approved.jira_key
+               AND newer.connected_at = approved.connected_at AND newer.observed_action_id > approved.observed_action_id)
+           AND NOT EXISTS (
+             SELECT 1 FROM inserted newer
+             WHERE newer.jira_key = approved.jira_key AND newer.observed_action_id > approved.observed_action_id)
+           AND NOT EXISTS (
+             SELECT 1 FROM latest
+             WHERE latest.jira_key = approved.jira_key AND latest.action = 'skipped-ineligible'
+               AND latest.detail->>'reason' = 'Existing Ready backlog requires approval'
+               AND NOT (approved.observed_run IS NOT DISTINCT FROM latest.run
+                 OR (approved.observed_run IS NULL AND latest.run IS NOT DISTINCT FROM 1)))`,
+        [projectKey, actionIds, actor],
+      );
+      return rows;
+    },
     async listManagedProjects() {
       const projects: ManagedJiraProject[] = [];
       const seen = new Set<string>();
@@ -483,31 +731,6 @@ export function pgJiraReconciliationStore(
       );
     },
 
-    async reserveComment(run) {
-      if (!run.workflowId.startsWith('jira-lead/')) {
-        await pool.query(
-          `INSERT INTO jira_runs (jira_key, run, execution_id)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (jira_key, run) DO NOTHING`,
-          [run.jiraKey, run.run, run.executionId],
-        );
-      }
-      const { rowCount } = await pool.query(
-        `UPDATE jira_runs SET comment_reserved = true
-         WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND NOT comment_reserved`,
-        [run.jiraKey, run.run, run.executionId],
-      );
-      return rowCount === 1;
-    },
-
-    async releaseComment(run) {
-      await pool.query(
-        `UPDATE jira_runs SET comment_reserved = false
-         WHERE jira_key = $1 AND run = $2 AND execution_id = $3`,
-        [run.jiraKey, run.run, run.executionId],
-      );
-    },
-
     async previewRepair({ projectKey, jiraKey, run, fromStatus, toStatus, evidence }) {
       await pool.query(
         `UPDATE jira_status_repairs SET status = 'superseded', settled_at = clock_timestamp()
@@ -530,13 +753,6 @@ export function pgJiraReconciliationStore(
         `UPDATE jira_status_repairs SET status = $2, settled_at = clock_timestamp()
          WHERE repair_id = $1 AND status IN ('pending', 'approved')`,
         [repairId, status],
-      );
-    },
-
-    async recordCorrection({ jiraKey, run, fromStatus, toStatus }) {
-      await pool.query(
-        'INSERT INTO jira_status_corrections (jira_key, run, from_status, to_status) VALUES ($1, $2, $3, $4)',
-        [jiraKey, run, fromStatus, toStatus],
       );
     },
 

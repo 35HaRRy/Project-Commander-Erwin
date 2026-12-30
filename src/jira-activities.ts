@@ -19,6 +19,7 @@ interface JiraPilot {
   baseUrl: string;
   projectKey: string;
   cloudId?: string | null;
+  triggerLabel?: string;
   task?: SimulatedTaskInput;
 }
 
@@ -193,7 +194,8 @@ export function createJiraActivities(
           ? issue.fields.labels.filter((label): label is string => typeof label === 'string')
           : [];
         if (!belongsToRun(issue, pilot, run, config.runField)
-          || !agentTaskIntakeEligible({ status: issue?.fields?.status?.name ?? '', labels })) {
+          || !agentTaskIntakeEligible({ status: issue?.fields?.status?.name ?? '', labels })
+          || (pilot.triggerLabel && !labels.includes(pilot.triggerLabel))) {
           return null;
         }
         const task = extractJiraTaskInput(issue);

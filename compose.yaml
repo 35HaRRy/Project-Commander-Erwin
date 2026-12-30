@@ -154,6 +154,7 @@ services:
       PC_ERWIN_ALLOWED_CONFIG_HOMES: ${PC_ERWIN_ALLOWED_CONFIG_HOMES:-/tmp}
       PC_ERWIN_ALLOWED_ADAPTER_ARGS: ${PC_ERWIN_ALLOWED_ADAPTER_ARGS:-}
       PC_ERWIN_ALLOW_CI_FIXTURE_ARGS: ${PC_ERWIN_ALLOW_CI_FIXTURE_ARGS:-true}
+      PC_ERWIN_ALLOW_SIMULATIONS: ${PC_ERWIN_ALLOW_SIMULATIONS:-true}
       ERWIN_SERVICE_TOKENS: ${ERWIN_SERVICE_TOKENS:-[{"id":"local-dev","name":"local-dev-cli","token":"local-erwin-service-token","role":"owner","scopes":["api:read","api:write","maintenance:read","maintenance:write","control:kill-switch","auth:admin"],"projectKeys":null}]}
       ERWIN_PREAUTHORIZED_USERS: ${ERWIN_PREAUTHORIZED_USERS:-}
       GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:-}

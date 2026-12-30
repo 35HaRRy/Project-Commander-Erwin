@@ -6,11 +6,13 @@ import type { pgCancellationStore } from './cancellation-store';
 import type { EmergencyControlsStore } from './emergency-controls-store';
 import type { SchedulerDispatcher, SchedulerExecutionProbe } from './task-scheduler-api';
 import { isJiraDispatchPayload, SchedulerPermanentDispatchError, type SchedulerTask } from './task-scheduler';
+import { SIMULATED_WRITES_DISABLED_MESSAGE } from './simulation-policy';
 import type { JiraLeadInput, jiraLead, lead } from './workflows';
 
 export interface TaskSchedulerDispatcherOptions {
   temporal: Client;
   cancellationStore: ReturnType<typeof pgCancellationStore>;
+  allowSimulatedWrites?: boolean;
   emergencyControlsStore?: EmergencyControlsStore;
   supervisor?: string;
   decisionEvidenceBaseUrl?: string;
@@ -89,8 +91,12 @@ export function createTaskSchedulerExecutionProbe(
 }
 
 export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOptions): SchedulerDispatcher {
+  const allowSimulatedWrites = options.allowSimulatedWrites ?? false;
   return async (task) => {
     const dispatch = dispatchFor(task);
+    if (!allowSimulatedWrites && dispatch.type === 'simulated') {
+      throw new Error(SIMULATED_WRITES_DISABLED_MESSAGE);
+    }
     if (await options.cancellationStore.readCancellation(task)) {
       throw new Error('Scheduled Task already has a cancellation record');
     }

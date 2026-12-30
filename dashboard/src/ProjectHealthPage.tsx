@@ -4,7 +4,6 @@ import {
   computeHealthRunsSubTabCounts,
   computeHealthVerdict,
   filterDeliveryOutcomes,
-  fixtureProjectHealth,
   formatRatePercent,
   healthFixtureModeCopy,
   isHealthSnapshotStale,
@@ -21,7 +20,12 @@ import {
   type HealthRunsSubTab,
   type HealthViewTab,
 } from '../../src/dashboard-health-contract';
-import { fixtureNow, formatElapsed } from '../../src/dashboard-ui-contract';
+import { formatElapsed } from '../../src/dashboard-ui-contract';
+import {
+  fixtureNow,
+  fixtureProjectHealth,
+  readFixtureSelector,
+} from './fixtures';
 import {
   Badge,
   DataTable,
@@ -47,7 +51,7 @@ function loadingState<T>(): LoadState<T> {
 
 function buildTaskHref(taskHref: string, query: URLSearchParams): string {
   const next = new URLSearchParams();
-  if (query.get('fixture')) next.set('fixture', 'task');
+  if (readFixtureSelector(query)) next.set('fixture', 'task');
   if (query.get('viewport')) next.set('viewport', query.get('viewport')!);
   const suffix = next.toString() ? `?${next.toString()}` : '';
   return `${taskHref}${suffix}`;
@@ -192,7 +196,7 @@ export function ProjectHealthPage({
   navigate: (path: string, query?: URLSearchParams) => void;
 }) {
   const project = query.get('project') ?? '';
-  const fixture = query.get('fixture');
+  const fixture = readFixtureSelector(query);
   const [state, setState] = useState<LoadState<DashboardProjectHealth>>(() => loadingState());
   const [reloadIndex, setReloadIndex] = useState(0);
   const [clockMs, setClockMs] = useState(() => Date.now());

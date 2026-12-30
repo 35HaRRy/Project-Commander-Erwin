@@ -366,11 +366,22 @@ export function createJiraReconciliationActivities(deps: {
         && !value.fields.labels.includes('disengaged');
       if (!matches(live) || typeof live?.fields?.updated !== 'string') return 'Unverified live Task snapshot during reopen recovery';
       const candidate = await findVerifiedReopen(
-        startAt => request(`${path}/changelog?startAt=${startAt}&maxResults=50`, 'GET', undefined, true),
+        async startAt => {
+          try {
+            return await request(`${path}/changelog?startAt=${startAt}&maxResults=50`, 'GET', undefined, true);
+          } catch (error) {
+            // Jira can expose the Task while denying its changelog. Treat that
+            // Task's history as unverified, without aborting unrelated Tasks.
+            // Authentication, transient outages, and rate limits still propagate.
+            if (error instanceof JiraHttpError && error.status === 403) return null;
+            throw error;
+          }
+        },
         closedAt, terminal, issue.statusName,
       );
+      if (!candidate) return 'Ready or Waiting after terminal Run requires verified reopen history';
       const confirmed = await snapshot();
-      if (!candidate || !matches(confirmed) || confirmed?.fields?.updated !== live.fields.updated) {
+      if (!matches(confirmed) || confirmed?.fields?.updated !== live.fields.updated) {
         return 'Ready or Waiting after terminal Run requires verified reopen history';
       }
       if (!await reserve(candidate)) return 'Reopen history conflicts with the existing Run or a reconciler correction';

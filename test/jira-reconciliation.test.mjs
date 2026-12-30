@@ -409,7 +409,7 @@ async function reconciliationHarness({ allocation, schedulerStore } = {}) {
     recordedRuns: [],
     recordedActions: [],
     outageQueue: [], // array of '503' | '429' | 'econnrefused'
-    signalWithStartCalls: 0, runWrites: [], changelogs: new Map(),
+    signalWithStartCalls: 0, runWrites: [], changelogs: new Map(), changelogErrors: new Map(),
     commentPosts: 0,
     commentPuts: 0,
     transitions: [],
@@ -541,6 +541,8 @@ async function reconciliationHarness({ allocation, schedulerStore } = {}) {
 
       if (!subpath && method === 'GET') return Response.json(issue);
       if (subpath === '/changelog' && method === 'GET') {
+        const error = state.changelogErrors.get(key);
+        if (error) return new Response(null, { status: error });
         const values = state.changelogs.get(key) ?? [];
         return Response.json({ values, total: values.length, startAt: 0, isLast: true });
       }
@@ -960,4 +962,45 @@ test('Ready reconciliation signals the exact already-running unadmitted executio
   state.admittedRuns.set(`${key}:1`, 'pending-exec');
   await activities.reconcileJiraWithTemporal({ trigger: 'jira-webhook', jiraKey: key });
   assert.equal(signaledExecutions.length, 1);
+});
+
+test('forbidden reopen history fails closed for that Task and later Tasks still reconcile', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const schedulerStore = inMemoryTaskSchedulerStore();
+  const pending = new Map();
+  const { state, activities } = await reconciliationHarness({ schedulerStore,
+    allocation: async (jiraKey, _run, work) => work({
+      latestRun: 1, pendingReopen: pending.get(jiraKey) ?? null,
+      connectedAt: '2026-12-20T00:00:00Z', readyTransitionAt: null, triggerLabel: null,
+      projectReady: true, existingNumberedWork: true,
+    }, async () => {
+      pending.set(jiraKey, { previousRun: 1, allocatedRun: 2 });
+      return true;
+    }),
+  });
+  for (const jiraKey of ['PILOT-401', 'PILOT-402']) {
+    state.issuesByProject.get('PILOT').push({ key: jiraKey, fields: {
+      project: { key: 'PILOT' }, status: { name: 'Ready' }, labels: [],
+      customfield_10001: 1, updated: '2026-12-22T00:02:00Z',
+    } });
+    state.admittedRuns.set(`${jiraKey}:1`, 'old-exec');
+    state.workflows.set(`jira-lead/${jiraKey}/1`, {
+      workflowId: `jira-lead/${jiraKey}/1`, executionId: 'old-exec', status: 'FAILED',
+      closeTime: new Date('2026-12-22T00:00:00Z'), signals: [],
+    });
+  }
+  state.changelogErrors.set('PILOT-401', 403);
+  state.changelogs.set('PILOT-402', [{ id: '2000', created: '2026-12-22T00:01:00Z',
+    author: { accountId: 'operator' }, items: [{ field: 'status', fromString: 'Failed', toString: 'Ready' }] }]);
+  const result = await activities.reconcileJiraWithTemporal({ trigger: 'scheduled' });
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.summary.skipped, 1);
+  assert.equal(state.recordedActions.find(action => action.jiraKey === 'PILOT-401').action, 'skipped-ineligible');
+  assert.deepEqual([...pending.keys()], ['PILOT-402']);
+  assert.deepEqual(state.runWrites, [['PILOT-402', 2]]);
+  assert.deepEqual((await schedulerStore.listTasks()).map(({ jiraKey, run }) => [jiraKey, run]), [['PILOT-402', 2]]);
+  assert.deepEqual(state.transitions, []);
+  // Retryable rate limiting still propagates so the maintenance worker can retry.
+  state.changelogErrors.set('PILOT-401', 429);
+  await assert.rejects(() => activities.reconcileJiraWithTemporal({ trigger: 'scheduled' }), /429/);
 });

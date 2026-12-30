@@ -139,7 +139,11 @@ export async function launchChromePage() {
     await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
   }
 
-  return { navigate, evaluate, setViewport, setCookie, pressEnter, close };
+  async function insertText(text) {
+    await send('Input.insertText', { text });
+  }
+
+  return { navigate, evaluate, setViewport, setCookie, pressEnter, insertText, close };
 }
 
 export async function untilBrowser(page, expression, description, timeoutMs = 10_000) {

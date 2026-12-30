@@ -1,4 +1,4 @@
-import { queryValue, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
+import { queryValue, useQueryText, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
 import { useEffect, useState } from 'react';
 import { TASK_STATUSES, type TaskStatus } from '../../src/dashboard-baseline';
 import {
@@ -210,7 +210,7 @@ export function ProjectHealthPage({
   const [runsStatusFilter, setRunsStatusFilter] = queryValue<TaskStatus | 'ALL'>(query, 'status', 'ALL', updateUrl, ['ALL', ...TASK_STATUSES]);
   const runsLatestOnly = query.get('latest') === '1';
   const setRunsLatestOnly = (value: boolean) => updateUrl('latest', value ? '1' : null);
-  const [runsSearchQuery, setRunsSearchQuery] = queryValue<string>(query, 'runsSearch', '', updateUrl);
+  const [runsSearchQuery, setRunsSearchQuery] = useQueryText(query, 'runsSearch', updateUrl);
   const [runsSortKey, setRunsSortKey] = queryValue<HealthRunsSortKey>(query, 'sort', 'updated', updateUrl, ['updated', 'jiraKey', 'escalations', 'status']);
   const [hoveredStatus, setHoveredStatus] = useState<TaskStatus | null>(null);
 

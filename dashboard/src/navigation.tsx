@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 
 export type Navigate = (path: string, query?: URLSearchParams, replace?: boolean) => void;
 type QueryUpdate = (key: string, value: string | null) => void;
@@ -26,12 +26,30 @@ export function useQueryUpdater(path: string, navigate: Navigate): QueryUpdate {
   }, [path, navigate]);
 }
 
+// For discrete controls (tabs, buttons and selects). Use useQueryText for controlled text inputs.
 export function queryValue<T extends string>(
   query: URLSearchParams, key: string, fallback: T, update: QueryUpdate, allowed?: readonly T[],
 ): [T, (value: T) => void] {
   const raw = query.get(key);
   const value = raw !== null && (!allowed || allowed.includes(raw as T)) ? raw as T : fallback;
   return [value, (next) => update(key, next === fallback ? null : next)];
+}
+
+// React must receive text edits synchronously to preserve the browser's caret.
+// Only URL/history updates are coalesced; Back, Forward and deep links still
+// remain the source of truth for URL changes from outside this input.
+export function useQueryText(
+  query: URLSearchParams, key: string, update: QueryUpdate, fallback = '',
+): [string, (value: string) => void] {
+  const urlValue = query.get(key) ?? fallback;
+  const [value, setValue] = useState(urlValue);
+  useLayoutEffect(() => {
+    setValue(urlValue);
+  }, [urlValue]);
+  return [value, (next) => {
+    setValue(next);
+    update(key, next === fallback ? null : next);
+  }];
 }
 
 export function tabProps(group: string, tab: string, selected: boolean) {

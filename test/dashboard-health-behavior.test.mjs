@@ -215,3 +215,30 @@ test('deep-linked health filters, keyboard tabs, history and unknown routes rema
   await sees('Project health & WIP');
   assert.equal(await page.evaluate(`document.activeElement.tagName`), 'H1');
 });
+
+test('middle-of-text Runs search typing preserves caret and restores URL state through Back and Forward', async (t) => {
+  const { page, baseUrl, sees } = await startHealthDashboard(t);
+  await page.navigate(`${baseUrl}/dashboard/health?view=runs&runsSearch=ABCD`);
+  await sees('Delivery outcomes & Runs');
+  const field = `document.querySelector('[aria-label="Filter delivery runs"]')`;
+  await page.evaluate(`(() => {
+    const input = ${field};
+    input.focus();
+    input.setSelectionRange(2, 2);
+  })()`);
+  await page.insertText('X');
+  await untilBrowser(page, `new URLSearchParams(location.search).get('runsSearch') === 'ABXCD'`, 'first in-place search edit reflected in URL');
+  assert.equal(await page.evaluate(`${field}.selectionStart`), 3, 'caret stays just after inserted character');
+  await page.insertText('Y');
+  await untilBrowser(page, `new URLSearchParams(location.search).get('runsSearch') === 'ABXYCD'`, 'second character inserted next to first');
+  assert.equal(await page.evaluate(`${field}.value`), 'ABXYCD');
+  assert.equal(await page.evaluate(`${field}.selectionStart`), 4);
+  await page.evaluate('history.back()');
+  await untilBrowser(page, `${field}.value === 'ABXCD'`, 'Back restores first edit');
+  await page.evaluate('history.back()');
+  await untilBrowser(page, `${field}.value === 'ABCD'`, 'Back restores deep link');
+  await page.evaluate('history.forward()');
+  await untilBrowser(page, `${field}.value === 'ABXCD'`, 'Forward restores first edit');
+  await page.evaluate('history.forward()');
+  await untilBrowser(page, `${field}.value === 'ABXYCD'`, 'Forward restores second edit');
+});

@@ -1,3 +1,5 @@
+import { useVerifiedActor, useVerifiedSession, projectChoices } from './operator-session';
+import { readProjectHealth } from './health-api';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   agentsEffectiveTimingCopy,
@@ -607,11 +609,14 @@ function DisconnectAccountDialog({
 }
 
 export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSearchParams; defaultProjectKey?: string }) {
+  const session = useVerifiedSession();
+  const verifiedActor = useVerifiedActor();
+  const [serverProjects, setServerProjects] = useState<string[] | null>(null);
+  const scopedProjects = session ? projectChoices(session, serverProjects ?? []) : null;
   const fixture = readFixtureSelector(query);
   const queryView = query.get('view');
-  const resolvedInitialProject = query.get('project')?.trim()
-    ? initialProjectKey(query)
-    : (defaultProjectKey || initialProjectKey(query));
+  const requestedProject = query.get('project')?.trim() ? initialProjectKey(query) : (defaultProjectKey || initialProjectKey(query));
+  const resolvedInitialProject = scopedProjects ? (scopedProjects.includes(requestedProject) ? requestedProject : scopedProjects[0] ?? '') : requestedProject;
   const [activeTab, setActiveTab] = useState<DashboardAgentsViewTab>(() => parseAgentsViewTab(queryView));
   const [connectDrawerOpen, setConnectDrawerOpen] = useState(false);
 
@@ -619,14 +624,18 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
   const [scopeType, setScopeType] = useState<'global' | 'project'>('project');
   const [projectKey, setProjectKey] = useState(() => resolvedInitialProject);
   const [activeProjectKey, setActiveProjectKey] = useState(() => resolvedInitialProject);
+  const activeProjectRef = useRef(activeProjectKey);
+  activeProjectRef.current = activeProjectKey;
   const [projectKeyError, setProjectKeyError] = useState<string | null>(null);
+  const loadedScopeRef = useRef<string | null>(null);
   const [state, setState] = useState<LoadState<DashboardAgentsSettingsSnapshot>>({
     status: 'loading',
     data: null,
     error: null,
   });
 
-  const [actor, setActor] = useState(() => (fixture ? FIXTURE_PREVIEW_ACTOR : ''));
+  const [enteredActor, setActor] = useState(() => (fixture ? FIXTURE_PREVIEW_ACTOR : ''));
+  const actor = verifiedActor ?? enteredActor;
   const [staleNotice, setStaleNotice] = useState<DashboardStaleNotice | null>(null);
 
   // Connect subscription drawer form state
@@ -673,13 +682,30 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
   const [createdChange, setCreatedChange] = useState<DashboardAssignmentChange | null>(null);
 
   useEffect(() => {
+    if (!session?.user.globalRole || serverProjects !== null) return;
+    let cancelled = false;
+    readProjectHealth().then(data => {
+      if (cancelled) return;
+      const options = projectChoices(session, data.projects);
+      setServerProjects(options);
+      const selected = options.includes(activeProjectRef.current) ? activeProjectRef.current : options.includes(requestedProject) ? requestedProject : options[0] ?? '';
+      setProjectKey(selected);
+      setActiveProjectKey(selected);
+      if (!selected) setScopeType('global');
+    }).catch(error => {
+      if (!cancelled) setState({ status: 'error', data: null, error: error instanceof Error ? error.message : 'Unable to load authorized Projects.' });
+    });
+    return () => { cancelled = true; };
+  }, [session, requestedProject, reloadIndex, serverProjects]);
+
+  useEffect(() => {
     if (queryView) {
       setActiveTab(parseAgentsViewTab(queryView));
     }
   }, [queryView]);
 
   useEffect(() => {
-    if (fixture) return;
+    if (fixture || verifiedActor) return;
     let cancelled = false;
     readConfig()
       .then((config) => {
@@ -687,7 +713,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
       })
       .catch(() => undefined);
     return () => { cancelled = true; };
-  }, [fixture]);
+  }, [fixture, verifiedActor]);
 
   useEffect(() => {
     let cancelled = false;
@@ -713,7 +739,13 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
       return () => { cancelled = true; };
     }
 
-    if (reloadIndex === 0) {
+    if (session?.user.globalRole && serverProjects === null) return;
+    if (session && !session.user.globalRole && !activeProjectKey) {
+      setState({ status: 'error', data: null, error: 'No authorized Projects are assigned to this session.' });
+      return;
+    }
+    const requestScope = `${scopeType}:${activeProjectKey}`;
+    if (loadedScopeRef.current !== requestScope) {
       setState({ status: 'loading', data: null, error: null });
     }
     const effectiveKey = scopeType === 'project' ? activeProjectKey.trim().toUpperCase() : undefined;
@@ -738,6 +770,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
           changes,
           staleNotice: null,
         };
+        loadedScopeRef.current = requestScope;
         setState({ status: 'ready', data: snapshot, error: null });
         setStaleNotice(null);
         draftRevisionRef.current += 1;
@@ -755,18 +788,19 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        setState({
-          status: 'error',
-          data: null,
-          error: error instanceof Error ? error.message : agentsSettingsModeCopy.error.body,
-        });
+        const message = error instanceof Error ? error.message : agentsSettingsModeCopy.error.body;
+        if (loadedScopeRef.current === requestScope && !(error instanceof AgentsApiError && [401, 403].includes(error.status))) {
+          setStaleNotice({ title: 'Refresh failed', body: 'Showing the last successful snapshot. Reload before making changes.', detail: message });
+        } else {
+          loadedScopeRef.current = null;
+          setState({ status: 'error', data: null, error: message });
+        }
       });
 
     return () => { cancelled = true; };
-  }, [fixture, reloadIndex, scopeType, activeProjectKey]);
+  }, [fixture, reloadIndex, scopeType, activeProjectKey, session, serverProjects]);
 
   const reloadAll = useCallback(() => {
-    setStaleNotice(null);
     setAccountNotice(null);
     setPreviewError(null);
     setChangeError(null);
@@ -783,6 +817,10 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
 
   const handleLoadProject = useCallback(() => {
     const normalized = projectKey.trim().toUpperCase();
+    if (scopedProjects && !scopedProjects.includes(normalized)) {
+      setProjectKeyError('Select an authorized Project.');
+      return;
+    }
     if (!PROJECT_KEY_PATTERN.test(normalized)) {
       setProjectKeyError('Project key must be 2–20 uppercase letters, digits, or underscores starting with a letter (e.g. PILOT).');
       return;
@@ -790,7 +828,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     setProjectKeyError(null);
     setScopeType('project');
     setActiveProjectKey(normalized);
-  }, [projectKey]);
+  }, [projectKey, scopedProjects]);
 
   const noPermittedProviders = scopeType === 'project' && !permittedAnthropic && !permittedOpenai;
   const projectKeyUnloaded = scopeType === 'project' && projectKey.trim().toUpperCase() !== activeProjectKey.trim().toUpperCase();
@@ -1177,7 +1215,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
     }
   };
 
-  if (state.status === 'loading') {
+  if (state.status === 'loading' || (!fixture && state.status === 'ready' && loadedScopeRef.current !== `${scopeType}:${activeProjectKey}`)) {
     return (
       <main className="page settings-page agents-page">
         <header className="page-heading">
@@ -1420,7 +1458,10 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         <div className="agents-header-controls">
           <div className="agents-project-box">
             <label htmlFor="agents-project-input" className="mono muted">Project:</label>
-            <input
+            {scopedProjects ? <select id="agents-project-input" aria-label="Project scope Jira key" value={scopedProjects.includes(projectKey) ? projectKey : ''} disabled={controlsLocked} onChange={event => { setProjectKey(event.target.value); setProjectKeyError(null); }}>
+              <option value="" disabled>Select authorized Project</option>
+              {scopedProjects.map(key => <option key={key} value={key}>{key}</option>)}
+            </select> : <input
               id="agents-project-input"
               name="projectKey"
               value={projectKey}
@@ -1431,11 +1472,11 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
               placeholder="PILOT"
               aria-label="Project scope Jira key"
               disabled={controlsLocked}
-            />
+            />}
             <button
               type="button"
               className="secondary-button action-button-sm"
-              disabled={controlsLocked || !projectKey.trim()}
+              disabled={controlsLocked || !projectKey.trim() || Boolean(scopedProjects && !scopedProjects.includes(projectKey))}
               onClick={handleLoadProject}
             >
               Load
@@ -1492,9 +1533,10 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
         </div>
 
         <label className="agents-actor-control">
-          <span className="muted">Operator actor</span>
+          <span className="muted">{verifiedActor ? "Verified operator" : "Operator actor"}</span>
           <input
             name="operatorActor"
+            readOnly={verifiedActor !== null}
             value={actor}
             onChange={(event) => setActor(event.target.value)}
             placeholder="operator@example.test"
@@ -1640,7 +1682,7 @@ export function AgentsSettingsPage({ query, defaultProjectKey }: { query: URLSea
                   disabled={controlsLocked}
                 >
                   <option value="project">Project override</option>
-                  <option value="global">Global defaults</option>
+                  <option value="global" disabled={Boolean(session && !session.user.globalRole)}>Global defaults</option>
                 </select>
               </label>
               {scopeType === 'project' && hasProjectOverride && (

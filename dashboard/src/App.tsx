@@ -11,6 +11,8 @@ import {
 } from '../../src/dashboard-ui-contract';
 import { readConfig, readQueue, readTask, submitDecision, type DecisionOutcome } from './api';
 import { probeAuthSession, readAuthProviders, type DashboardAuthProvider, type DashboardAuthSession } from './auth-api';
+import { VerifiedSessionContext, useVerifiedActor, useVerifiedSession, projectChoices, projectFilterForSession } from './operator-session';
+import { useRetainedSnapshot } from './retained-snapshot';
 import { AgentsSettingsPage } from './AgentsSettingsPage';
 import { BudgetsQuotasPage } from './BudgetsQuotasPage';
 import { ProjectHealthPage } from './ProjectHealthPage';
@@ -41,15 +43,6 @@ import {
   StatusLabel,
   type NavItem,
 } from './components';
-
-type LoadState<T> =
-  | { status: 'loading'; data: null; error: null }
-  | { status: 'ready'; data: T; error: null }
-  | { status: 'error'; data: null; error: string };
-
-function loadingState<T>(): LoadState<T> {
-  return { status: 'loading', data: null, error: null };
-}
 
 function displayTime(value: string): string {
   return formatDisplayTime(value);
@@ -106,31 +99,17 @@ function QueueCard({ item, oldest, query }: { item: DashboardQueueItem; oldest: 
 }
 
 function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (path: string, query?: URLSearchParams) => void }) {
-  const project = query.get('project') ?? '';
+  const session = useVerifiedSession();
+  const project = projectFilterForSession(session, query.get('project') ?? '');
   const fixture = readFixtureSelector(query);
-  const [state, setState] = useState<LoadState<DashboardQueue>>(() => loadingState<DashboardQueue>());
   const [reloadIndex, setReloadIndex] = useState(0);
 
-  useEffect(() => {
-    let cancelled = false;
-    if (fixture === 'loading') {
-      setState(loadingState());
-      return () => { cancelled = true; };
-    }
-    if (fixture === 'error') {
-      setState({ status: 'error', data: null, error: fixtureModeCopy.error.body });
-      return () => { cancelled = true; };
-    }
-    if (fixture) {
-      setState({ status: 'ready', data: fixtureQueue(fixture === 'empty' ? 'empty' : 'queue', project || undefined), error: null });
-      return () => { cancelled = true; };
-    }
-    setState(loadingState());
-    readQueue(project || undefined)
-      .then((data) => { if (!cancelled) setState({ status: 'ready', data, error: null }); })
-      .catch((error: Error) => { if (!cancelled) setState({ status: 'error', data: null, error: error.message }); });
-    return () => { cancelled = true; };
-  }, [fixture, project, reloadIndex]);
+  const { state, refreshError } = useRetainedSnapshot<DashboardQueue>(JSON.stringify([fixture, project]), reloadIndex, () => {
+    if (fixture === 'loading') return null;
+    if (fixture === 'error') throw new Error(fixtureModeCopy.error.body);
+    if (fixture) return fixtureQueue(fixture === 'empty' ? 'empty' : 'queue', project || undefined);
+    return readQueue(project || undefined);
+  }, fixture ? 0 : 30_000);
 
   const updateProject = (nextProject: string) => {
     const next = new URLSearchParams(query);
@@ -139,7 +118,7 @@ function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (pat
     navigate('/dashboard/', next);
   };
 
-  const projects = [...new Set([...(state.data?.projects ?? []), ...(project ? [project] : [])])].sort();
+  const projects = projectChoices(session, state.data?.projects ?? []);
 
   return (
     <main className="page">
@@ -155,8 +134,10 @@ function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (pat
           {['', ...projects].map((key) => (
             <button key={key} type="button" aria-pressed={project === key} onClick={() => updateProject(key)}>{key || 'All'}</button>
           ))}
+          {!fixture && <button type="button" aria-label="Refresh decisions" onClick={() => setReloadIndex(value => value + 1)}><Icon name="retry" />Refresh</button>}
         </div>
       </header>
+      {refreshError && <p className="notice notice-error" role="alert">Refresh failed: {refreshError}. Showing last successful snapshot.</p>}
       {state.status === 'loading' && <StateView kind="loading" title={fixtureModeCopy.loading.title} body={fixtureModeCopy.loading.body} />}
       {state.status === 'error' && (
         <StateView
@@ -262,9 +243,11 @@ function EvidenceSection({ detail }: { detail: DashboardTaskDetail }) {
   );
 }
 
-function DecisionPanel({ detail, fixture, query, onReload }: { detail: DashboardTaskDetail; fixture: string | null; query: URLSearchParams; onReload: () => void }) {
+function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: DashboardTaskDetail; fixture: string | null; query: URLSearchParams; onReload: () => void; stale: boolean }) {
   const pending = detail.pendingDecision;
-  const [actor, setActor] = useState('');
+  const verifiedActor = useVerifiedActor();
+  const [enteredActor, setActor] = useState('');
+  const actor = verifiedActor ?? enteredActor;
   const [action, setAction] = useState<DashboardAction>('approve');
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -283,13 +266,13 @@ function DecisionPanel({ detail, fixture, query, onReload }: { detail: Dashboard
   }, [bindingKey]);
 
   useEffect(() => {
-    if (fixture) return;
+    if (fixture || verifiedActor) return;
     let cancelled = false;
     readConfig()
       .then((config) => { if (!cancelled && config.supervisor) setActor(config.supervisor); })
       .catch(() => undefined);
     return () => { cancelled = true; };
-  }, [fixture]);
+  }, [fixture, verifiedActor]);
 
   if (!pending) {
     return (
@@ -303,6 +286,7 @@ function DecisionPanel({ detail, fixture, query, onReload }: { detail: Dashboard
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    if (stale) return;
     const validation = validateDecisionInput({ action, reason });
     if (validation) {
       setError(validation);
@@ -344,6 +328,8 @@ function DecisionPanel({ detail, fixture, query, onReload }: { detail: Dashboard
       description={pending.reason}
       actor={actor}
       onActorChange={setActor}
+      verifiedActor={verifiedActor !== null}
+      disabled={stale}
       action={action}
       onActionChange={chooseAction}
       reason={reason}
@@ -361,28 +347,12 @@ function DecisionPanel({ detail, fixture, query, onReload }: { detail: Dashboard
 function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number; query: URLSearchParams }) {
   const fixture = readFixtureSelector(query);
   const [reloadIndex, setReloadIndex] = useState(0);
-  const [state, setState] = useState<LoadState<DashboardTaskDetail>>(() => loadingState<DashboardTaskDetail>());
-
-  useEffect(() => {
-    let cancelled = false;
-    if (fixture === 'loading') {
-      setState(loadingState());
-      return () => { cancelled = true; };
-    }
-    if (fixture === 'error') {
-      setState({ status: 'error', data: null, error: fixtureModeCopy.error.body });
-      return () => { cancelled = true; };
-    }
-    if (fixture) {
-      setState({ status: 'ready', data: fixtureTaskDetail(jiraKey, run), error: null });
-      return () => { cancelled = true; };
-    }
-    if (reloadIndex === 0) setState(loadingState());
-    readTask(jiraKey, run)
-      .then((data) => { if (!cancelled) setState({ status: 'ready', data, error: null }); })
-      .catch((error: Error) => { if (!cancelled) setState({ status: 'error', data: null, error: error.message }); });
-    return () => { cancelled = true; };
-  }, [fixture, jiraKey, run, reloadIndex]);
+  const { state, refreshError } = useRetainedSnapshot<DashboardTaskDetail>(JSON.stringify([fixture, jiraKey, run]), reloadIndex, () => {
+    if (fixture === 'loading') return null;
+    if (fixture === 'error') throw new Error(fixtureModeCopy.error.body);
+    if (fixture) return fixtureTaskDetail(jiraKey, run);
+    return readTask(jiraKey, run);
+  }, fixture ? 0 : 30_000);
 
   const reload = () => setReloadIndex((value) => value + 1);
   const backLink = <a className="secondary-button back-link" href={withFixture(query, '/dashboard/')}><Icon name="back" />Return to queue</a>;
@@ -397,6 +367,7 @@ function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number;
   return (
     <main className="page detail-page">
       {backLink}
+      {refreshError && <p className="notice notice-error" role="alert">Refresh failed: {refreshError}. Showing last successful snapshot. <button type="button" className="secondary-button" onClick={reload}>Retry refresh</button></p>}
       <header className="card task-header">
         <p className="visually-hidden">Task detail</p>
         <div className="badge-row">
@@ -414,7 +385,7 @@ function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number;
           </dl>
         )}
       </header>
-      <DecisionPanel detail={detail} fixture={fixture} query={query} onReload={reload} />
+      <DecisionPanel key={`${jiraKey}/${run}`} detail={detail} fixture={fixture} query={query} onReload={reload} stale={refreshError !== null} />
       <EvidenceSection detail={detail} />
     </main>
   );
@@ -562,7 +533,7 @@ export default function App() {
                     : <QueuePage query={query} navigate={navigate} />;
   return (
     <div className={viewport}>
-      <Shell queueHref={queueHref} navItems={navItems}>{content}</Shell>
+      <VerifiedSessionContext.Provider value={fixture ? null : authSession}><Shell queueHref={queueHref} navItems={navItems}>{content}</Shell></VerifiedSessionContext.Provider>
     </div>
   );
 }

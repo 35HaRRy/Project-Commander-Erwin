@@ -5,7 +5,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
   const body = await response.json().catch(() => ({ message: response.statusText }));
   if (!response.ok) {
-    throw new Error(typeof body?.message === 'string' ? body.message : `Request failed (${response.status})`);
+    throw Object.assign(new Error(typeof body?.message === 'string' ? body.message : `Request failed (${response.status})`), { status: response.status });
   }
   return body as T;
 }

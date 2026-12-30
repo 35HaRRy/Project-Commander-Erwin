@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import Fastify from 'fastify';
+import { registerDashboardStatic } from '../dist/dashboard-static.js';
+import { fixtureQueue, fixtureTaskDetail } from '../dist/dashboard-ui-contract.js';
+import { fixtureAgentsSettings } from '../dist/dashboard-agents-contract.js';
+import { fixtureProjectHealth, ACTIVE_WIP_STATUSES } from '../dist/dashboard-health-contract.js';
+import { launchChromePage, untilBrowser } from './helpers/chrome-cdp.mjs';
+
+const actor = `${'long-verified-identity-'.repeat(6)}@example.test`;
+
+test('verified operator identity, authorized Project controls and inline refresh failures', async (t) => {
+  const app = Fastify();
+  let failureCode = 0;
+  const submissions = [];
+  const requested = [];
+  const agentRequests = [];
+  const agentSettings = fixtureAgentsSettings('settings');
+  app.get('/api/auth/session', async () => ({ kind: 'user', sessionId: 'test', csrfToken: 'test-csrf',
+    user: { userId: '1', email: actor, displayName: actor, globalRole: null, projectRoles: { ALPHA: 'operator' } } }));
+  app.get('/api/dashboard/config', async () => ({ supervisor: 'unverified@example.test', decisionToken: null }));
+  app.get('/api/dashboard/queue', async (request, reply) => {
+    requested.push(request.query.project ?? '');
+    if (failureCode) return reply.code(failureCode).send({ message: 'Fixture refresh failed' });
+    return { ...fixtureQueue('queue', 'ALPHA'), projects: ['ALPHA'] };
+  });
+  app.get('/subscription-accounts', async () => ({ accounts: agentSettings.accounts }));
+  app.get('/agent-assignment-decision-table', async () => agentSettings.decisionTable);
+  app.get('/agent-assignment-models', async () => ({ models: agentSettings.models }));
+  app.get('/agent-assignments/effective', async (request) => { agentRequests.push(request.query.projectKey); return { ...agentSettings.effective, projectKey: request.query.projectKey }; });
+  app.get('/agent-assignment-changes', async () => ({ changes: agentSettings.changes }));
+  app.get('/api/dashboard/tasks/:jiraKey/:run', async (request) => fixtureTaskDetail(request.params.jiraKey, Number(request.params.run)));
+  app.post('/api/dashboard/decisions', async (request) => { submissions.push(request.body); return { status: 'accepted' }; });
+  await registerDashboardStatic(app);
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => app.close());
+  const page = await launchChromePage();
+  t.after(() => page.close());
+  const base = `http://127.0.0.1:${app.server.address().port}/dashboard/`;
+  await page.setViewport(390, 844);
+  await page.navigate(base + '?project=FORGED');
+  await untilBrowser(page, 'document.body.innerText.includes("1 pending")', 'queue ready');
+  assert.equal(await page.evaluate('Array.from(document.querySelectorAll(".project-filter button")).some(x=>x.innerText==="FORGED")'), false);
+  assert.equal(requested.includes('FORGED'), false);
+  assert.equal(await page.evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+  await page.evaluate(`document.querySelector('.project-filter button').focus()`);
+  if (page.pressEnter) await page.pressEnter(); else await page.evaluate('document.activeElement.click()');
+  await untilBrowser(page, '!window.location.search.includes("project=")', 'All Project control keyboard activation');
+  await untilBrowser(page, 'document.body.innerText.includes("1 pending")', 'queue ready after scope change');
+  failureCode = 503;
+  await page.evaluate(`Array.from(document.querySelectorAll('button')).find(x=>x.getAttribute('aria-label')==='Refresh decisions').click()`);
+  await untilBrowser(page, 'document.body.innerText.includes("Fixture refresh failed")', 'inline refresh error');
+  assert.equal(await page.evaluate(`document.body.innerText.includes('ALPHA-101')`), true);
+  failureCode = 403;
+  await page.evaluate(`Array.from(document.querySelectorAll('button')).find(x=>x.getAttribute('aria-label')==='Refresh decisions').click()`);
+  await untilBrowser(page, 'document.body.innerText.includes(\"Fixture refresh failed\") && !document.body.innerText.includes(\"ALPHA-101\")', 'permission revocation discards prior snapshot');
+  failureCode = 0;
+  await page.navigate(base + 'tasks/ALPHA-101/1');
+  await untilBrowser(page, `document.querySelector('input[name="actor"]')?.value === ${JSON.stringify(actor)}`, 'verified actor');
+  assert.equal(await page.evaluate(`document.querySelector('input[name="actor"]').readOnly`), true);
+  assert.equal(await page.evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+  await page.evaluate(`Array.from(document.querySelectorAll('button')).find(x=>x.innerText.includes('Submit approval')).click()`);
+  await untilBrowser(page, 'document.body.innerText.includes("Decision recorded")', 'decision completion');
+  assert.equal(submissions[0].actor, actor);
+  await page.navigate(base + 'settings/agents?project=FORGED');
+  await untilBrowser(page, `document.querySelector('input[name="operatorActor"]')?.value === ${JSON.stringify(actor)}`, 'verified Agents operator');
+  assert.equal(await page.evaluate(`document.querySelector('input[name="operatorActor"]').readOnly`), true);
+  assert.deepEqual(await page.evaluate(`Array.from(document.querySelectorAll('#agents-project-input option:not([disabled])')).map(o => o.value)`), ['ALPHA']);
+  assert.deepEqual(agentRequests, ['ALPHA']);
+});
+
+test('Active WIP shortcut selects only latest active runs instead of all deliveries', async (t) => {
+  const app = Fastify();
+  const payload = fixtureProjectHealth('health');
+  const active = payload.deliveryOutcomes.find(row => row.jiraKey === 'BETA-42');
+  const completed = payload.deliveryOutcomes.find(row => row.jiraKey === 'BETA-39');
+  payload.deliveryOutcomes.push({ ...active, run: 1 }, { ...completed, run: 2, status: 'Done' });
+  completed.status = 'In Progress';
+  app.get('/api/dashboard/health', async () => payload);
+  await registerDashboardStatic(app);
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => app.close());
+  const page = await launchChromePage();
+  t.after(() => page.close());
+  await page.setViewport(1440, 1000);
+  await page.navigate(`http://127.0.0.1:${app.server.address().port}/dashboard/health`);
+  await untilBrowser(page, 'document.body.innerText.toLowerCase().includes("active wip")', 'health loaded');
+  await page.evaluate(`Array.from(document.querySelectorAll('button')).find(x=>x.textContent.includes('Active WIP')).click()`);
+  await untilBrowser(page, `Array.from(document.querySelectorAll('[aria-selected="true"]')).some(x=>x.textContent.includes('Active WIP'))`, 'WIP tab selected');
+  const latest = new Map();
+  for (const row of payload.deliveryOutcomes) if (!latest.has(row.jiraKey) || latest.get(row.jiraKey).run < row.run) latest.set(row.jiraKey, row);
+  const expected = Array.from(latest.values()).filter(row => ACTIVE_WIP_STATUSES.includes(row.status));
+  assert.equal(await page.evaluate(`document.querySelectorAll('table[aria-label="Delivery outcomes and Runs"] tbody tr').length`), expected.length);
+});
+

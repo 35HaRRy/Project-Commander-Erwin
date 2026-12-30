@@ -727,3 +727,14 @@ legend { margin-bottom: .25rem; padding: 0; color: var(--muted); font-size: var(
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation: none; }
 }
+
+/* Verified identity is a live-session label, not an editable actor control. */
+.verified-identity { display: grid; min-width: 0; max-width: min(18rem, 100%); overflow-wrap: anywhere; font-size: var(--text-xs); color: var(--muted); }
+.verified-identity strong { color: var(--text); overflow-wrap: anywhere; }
+.verified-identity:focus-visible { outline-offset: 3px; }
+@media (max-width: 640px) {
+  .verified-identity { max-width: 100%; flex-basis: 100%; grid-template-columns: minmax(0, 1fr); }
+  .topbar:has(.verified-identity) .main-nav { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; }
+  .topbar:has(.verified-identity) .nav-link { flex-shrink: 0; }
+  .agents-project-box select { min-width: 0; max-width: 100%; }
+}

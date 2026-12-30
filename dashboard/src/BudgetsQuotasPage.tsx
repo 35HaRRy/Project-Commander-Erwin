@@ -1,3 +1,5 @@
+import { useRetainedSnapshot } from './retained-snapshot';
+import { useVerifiedSession, projectChoices, projectFilterForSession, useVerifiedActor } from './operator-session';
 import { useEffect, useMemo, useState } from 'react';
 import {
   PACE_DECISION_OPTIONS,
@@ -45,10 +47,6 @@ import {
 type BudgetsViewTab = 'overview' | 'quotas' | 'decisions' | 'waits' | 'budgets';
 type DecisionsSubTab = 'queue' | 'pace';
 
-type LoadState<T> =
-  | { status: 'loading'; data: null; error: null }
-  | { status: 'ready'; data: T; error: null }
-  | { status: 'error'; data: null; error: string };
 
 interface PaceFormState {
   decision: WeeklyPaceDecision;
@@ -58,9 +56,6 @@ interface PaceFormState {
   notice: { tone: 'success' | 'danger'; title: string; message: string } | null;
 }
 
-function loadingState<T>(): LoadState<T> {
-  return { status: 'loading', data: null, error: null };
-}
 
 function buildTaskHref(taskHref: string, query: URLSearchParams): string {
   const next = new URLSearchParams();
@@ -199,9 +194,10 @@ export function BudgetsQuotasPage({
   navigate: (path: string, query?: URLSearchParams) => void;
 }) {
   const fixture = readFixtureSelector(query);
-  const project = query.get('project') || '';
+  const verifiedActor = useVerifiedActor();
+  const session = useVerifiedSession();
+  const project = projectFilterForSession(session, query.get('project') || '');
   const [reloadTick, setReloadTick] = useState(0);
-  const [state, setState] = useState<LoadState<DashboardBudgetsQuotas>>(loadingState);
   const [config, setConfig] = useState<{ supervisor: string | null; decisionToken: string | null }>({
     supervisor: null,
     decisionToken: null,
@@ -224,52 +220,16 @@ export function BudgetsQuotasPage({
   }, [fixture]);
 
   useEffect(() => {
-    if (fixture) return;
+    if (fixture || verifiedActor) return;
     readConfig().then(setConfig).catch(() => {});
-  }, [fixture]);
+  }, [fixture, verifiedActor]);
 
-  useEffect(() => {
-    let cancelled = false;
-    if (fixture) {
-      if (fixture === 'loading' || fixture === 'budgets-loading') {
-        setState(loadingState());
-        return;
-      }
-      if (fixture === 'error' || fixture === 'budgets-error') {
-        setState({
-          status: 'error',
-          data: null,
-          error: 'Budget and provider quota API returned 503 Service Unavailable.',
-        });
-        return;
-      }
-      const mode =
-        fixture === 'empty' || fixture === 'budgets-empty'
-          ? 'empty'
-          : fixture === 'stale' || fixture === 'budgets-stale'
-            ? 'stale'
-            : 'budgets';
-      setState({
-        status: 'ready',
-        data: fixtureBudgetsQuotas(mode, project || undefined),
-        error: null,
-      });
-      return;
-    }
-
-    setState(loadingState());
-    readBudgetsQuotas(project || undefined)
-      .then((data) => {
-        if (!cancelled) setState({ status: 'ready', data, error: null });
-      })
-      .catch((error: Error) => {
-        if (!cancelled) setState({ status: 'error', data: null, error: error.message });
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [fixture, project, reloadTick]);
+  const { state, refreshError, setState } = useRetainedSnapshot<DashboardBudgetsQuotas>(JSON.stringify([fixture, project]), reloadTick, () => {
+    if (fixture === 'loading' || fixture === 'budgets-loading') return null;
+    if (fixture === 'error' || fixture === 'budgets-error') throw new Error('Budget and provider quota API returned 503 Service Unavailable.');
+    if (fixture) return fixtureBudgetsQuotas(fixture === 'empty' || fixture === 'budgets-empty' ? 'empty' : fixture === 'stale' || fixture === 'budgets-stale' ? 'stale' : 'budgets', project || undefined);
+    return readBudgetsQuotas(project || undefined);
+  }, fixture ? 0 : 30_000);
 
   const data = state.status === 'ready' ? state.data : null;
 
@@ -303,7 +263,7 @@ export function BudgetsQuotasPage({
   }
 
   function getPaceForm(provider: DashboardProviderQuota): PaceFormState {
-    return (
+    const form = (
       paceForms[provider.provider] ?? {
         decision: provider.activePaceDecision ?? 'move-to-fallback',
         actor: provider.paceDecisionActor ?? config.supervisor ?? '',
@@ -312,6 +272,7 @@ export function BudgetsQuotasPage({
         notice: null,
       }
     );
+    return verifiedActor ? { ...form, actor: verifiedActor } : form;
   }
 
   function updatePaceForm(providerName: string, patch: Partial<PaceFormState>) {
@@ -344,6 +305,7 @@ export function BudgetsQuotasPage({
   }
 
   async function handlePaceSubmit(providerName: string) {
+    if (refreshError) return;
     const provider = data?.providerQuotas.find((item) => item.provider === providerName);
     if (!provider) return;
     const form = getPaceForm(provider);
@@ -463,7 +425,7 @@ export function BudgetsQuotasPage({
     data.blockedReservations.length === 0 &&
     data.pendingDecisions.length === 0;
 
-  const availableProjects = data.projects;
+  const availableProjects = projectChoices(session, data.projects);
   const awaitingPaceProviders = data.providerQuotas.filter((p) => p.paceStatus === 'awaiting-decision');
   const measuredCount = data.providerQuotas.filter((p) => p.quotaSource === 'provider-reading').length;
   const estimatedCount = data.providerQuotas.length - measuredCount;
@@ -687,6 +649,7 @@ export function BudgetsQuotasPage({
         </div>
       </header>
 
+      {refreshError && <p className="notice notice-error" role="alert">Refresh failed: {refreshError}. Showing last successful snapshot.</p>}
       {stale && (
         <div className="notice warning budgets-stale-banner" role="status" data-testid="budgets-stale-banner">
           <Icon name="clock" />
@@ -1345,12 +1308,13 @@ export function BudgetsQuotasPage({
 
                             <div className="form-grid">
                               <label className="field">
-                                <span>Supervisor</span>
+                                <span>{verifiedActor ? "Verified operator" : "Supervisor"}</span>
                                 <input
                                   type="text"
                                   aria-label={`Supervisor for ${activePaceTarget.provider} pace decision`}
                                   placeholder="e.g. lead-dev"
                                   value={form.actor}
+                                  readOnly={verifiedActor !== null}
                                   onChange={(e) =>
                                     updatePaceForm(activePaceTarget.provider, {
                                       actor: e.target.value,
@@ -1380,7 +1344,7 @@ export function BudgetsQuotasPage({
                               <button
                                 type="button"
                                 className="primary-button"
-                                disabled={form.submitting}
+                                disabled={form.submitting || Boolean(refreshError)}
                                 onClick={() => handlePaceSubmit(activePaceTarget.provider)}
                               >
                                 {form.submitting ? 'Saving...' : 'Record pace decision'}

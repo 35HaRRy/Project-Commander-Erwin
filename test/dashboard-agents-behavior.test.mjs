@@ -407,10 +407,18 @@ test('settings screen handles error retry and 409 stale conflict recovery', asyn
 });
 
 test('operator continues held work with same-provider review and revokes the consent', async (t) => {
-  const { page, baseUrl, sees, click } = await startAgentsDashboard(t);
+  const { state, page, baseUrl, sees, click } = await startAgentsDashboard(t);
   await page.navigate(`${baseUrl}settings/agents?view=roles`);
   await sees('New work is held');
   await sees('PILOT-7 Run 1');
+  state.failReads = true;
+  await click('Refresh');
+  await sees('Refresh failed');
+  await sees('New work is held');
+  assert.equal(await page.evaluate(`document.querySelector('[aria-label="Review consent"] button').disabled`), true);
+  state.failReads = false;
+  await click('Load current state');
+  await untilBrowser(page, `document.querySelector('[aria-label="Review consent"] button')?.disabled === false`, 'review consent unlocked after refresh');
   await click('Continue');
   await sees('Same-provider review is active');
   await sees('Granted by supervisor@example.test');

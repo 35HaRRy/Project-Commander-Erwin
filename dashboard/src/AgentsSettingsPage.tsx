@@ -1702,7 +1702,7 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
           </div>
 
           {scopeType === 'project' && !fixture && (
-            <ReviewConsentCard projectKey={activeProjectKey} reloadIndex={reloadIndex} />
+            <ReviewConsentCard projectKey={activeProjectKey} reloadIndex={reloadIndex} disabled={controlsLocked} />
           )}
 
           {previewStatus === 'dirty' ? (

@@ -1,4 +1,4 @@
-import { Pool } from 'pg';
+import { createBoundedPool } from './db-pool.js';
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -60,7 +60,13 @@ async function main() {
     throw new Error('Could not read the isolated build request as JSON.');
   }
   const brokerCommand = process.env.PC_ERWIN_CREDENTIAL_BROKER_COMMAND;
-  const artifactPool = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL }) : null;
+  const artifactPool = process.env.DATABASE_URL
+    ? createBoundedPool(
+      'cli',
+      { connectionString: process.env.DATABASE_URL },
+      (error: Error) => console.error('Idle isolated-build PostgreSQL connection lost', error),
+    )
+    : null;
   let record;
   try {
     const cancellationStore = artifactPool ? pgCancellationStore(artifactPool) : null;

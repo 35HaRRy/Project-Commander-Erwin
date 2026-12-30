@@ -69,7 +69,16 @@ function extractProjectKey(request: FastifyRequest): string | null {
 }
 
 function isPublicOrSelfManagedPath(method: string, pathname: string): boolean {
-  if (method === 'GET' && (pathname === '/health' || pathname === '/dashboard' || pathname.startsWith('/dashboard/'))) {
+  if (
+    method === 'GET'
+    && (
+      pathname === '/health'
+      || pathname === '/health/live'
+      || pathname === '/health/ready'
+      || pathname === '/dashboard'
+      || pathname.startsWith('/dashboard/')
+    )
+  ) {
     return true;
   }
   if (pathname.startsWith('/api/auth/')) {
@@ -144,6 +153,7 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
     pathname === '/scheduler/config'
     || pathname.startsWith('/agent-assignments')
     || pathname.startsWith('/shared-budgets')
+    || pathname.startsWith('/reconciliation/jira/backlog/')
   ) {
     return {
       role: 'admin',

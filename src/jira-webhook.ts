@@ -15,6 +15,7 @@ interface WebhookOptions {
   secret: string;
   runField: string;
   routeRun: (run: RunKey, metadata?: JiraIssueSchedulingMetadata) => Promise<void>;
+  routeAllocation?: (jiraKey: string) => Promise<void>;
   recordStatus?: (jiraKey: string, status: JiraTaskStatus, occurredAt: Date | undefined, transitionedTo: JiraTaskStatus | null) => Promise<void>;
   handleEdit?: (edit: ClassifiedJiraEdit) => Promise<unknown>;
 }
@@ -93,6 +94,18 @@ export const registerJiraWebhook: FastifyPluginAsync<WebhookOptions> = async (ap
       await options.handleEdit(edit);
     }
     const run = event.issue?.fields?.[options.runField];
+    if (options.routeAllocation) {
+      // The signed webhook records Ready/reopen evidence, while reconciliation alone writes the
+      // Jira Run field using live data and the shared allocation lock.
+      const labels = event.issue?.fields?.labels;
+      if (status === 'ready' && Array.isArray(labels) && !labels.includes('disengaged')
+          && (!hasEdit || edit?.reopened)) {
+        await options.routeAllocation(jiraKey);
+        return reply.code(202).send();
+      }
+      // A reopening to Waiting is recorded above, but must not dispatch before Ready.
+      return reply.code(hasEdit ? 202 : 204).send();
+    }
     if (!isRunNumber(run)) {
       return reply.code(hasEdit ? 202 : 204).send();
     }

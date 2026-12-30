@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { Client, Connection, WorkflowNotFoundError } from '@temporalio/client';
-import { Pool } from 'pg';
+import { createBoundedPool } from './db-pool.js';
 import { pgCancellationStore } from './cancellation-store.js';
 import { splitCommandLine } from './credential-broker.js';
 import { createGitHubScaffoldingClient } from './github-scaffolding.js';
@@ -72,7 +72,12 @@ async function invokeRevocation(commandLine: string, project: ProjectLifecycleSe
 async function migrate(env: NodeJS.ProcessEnv): Promise<void> {
   const path = env.PROJECT_LIFECYCLE_MIGRATION_PATH ?? 'db/013-project-lifecycle.sql';
   const sql = await readFile(path, 'utf8');
-  const pool = new Pool({ connectionString: databaseUrl(env), max: 1 });
+  const pool = createBoundedPool(
+    'migration',
+    { connectionString: databaseUrl(env) },
+    (error: Error) => console.error('Idle project-lifecycle migration connection lost', error),
+    env,
+  );
   try {
     await pool.query(sql);
     console.log(JSON.stringify({ migration: path, applied: true }));
@@ -92,7 +97,12 @@ async function onboard(settingsPath: string, env: NodeJS.ProcessEnv): Promise<nu
   }
   const project = parseProjectLifecycleSettings(raw);
   const githubApiUrl = env.PROJECT_LIFECYCLE_GITHUB_API_URL ?? env.GITHUB_API_URL;
-  const pool = new Pool({ connectionString: databaseUrl(env), max: 2 });
+  const pool = createBoundedPool(
+    'cli',
+    { connectionString: databaseUrl(env), max: 2 },
+    (error: Error) => console.error('Idle project-lifecycle onboard connection lost', error),
+    env,
+  );
   try {
     const result = await onboardProject(project, {
       store: pgProjectLifecycleStore(pool),
@@ -111,7 +121,12 @@ async function onboard(settingsPath: string, env: NodeJS.ProcessEnv): Promise<nu
 }
 
 async function offboard(projectKey: string, mode: OffboardingMode, actor: string, env: NodeJS.ProcessEnv): Promise<number> {
-  const pool = new Pool({ connectionString: databaseUrl(env), max: 3 });
+  const pool = createBoundedPool(
+    'cli',
+    { connectionString: databaseUrl(env), max: 3 },
+    (error: Error) => console.error('Idle project-lifecycle offboard connection lost', error),
+    env,
+  );
   let temporal: Client | undefined;
   let connection: Connection | undefined;
   try {

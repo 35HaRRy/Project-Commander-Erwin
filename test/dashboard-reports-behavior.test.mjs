@@ -323,3 +323,25 @@ test('URL deep link, roving keyboard tabs and associated panel survive history o
   await page.evaluate('history.back()');
   await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-runs')`, 'history restored tab');
 });
+
+test('inspector keeps focus across consecutive keyboard tab activations and restores it on Escape', async (t) => {
+  const { page, baseUrl } = await startReportsDashboard(t);
+  await page.navigate(`${baseUrl}/dashboard/reports?view=scorecard`);
+  const opener = 'button[aria-label="Inspect run BETA-42#2"]';
+  await untilBrowser(page, `Boolean(document.querySelector(${JSON.stringify(opener)}))`, 'run inspector opener');
+  await page.evaluate(`(() => {
+    const button = document.querySelector(${JSON.stringify(opener)});
+    button.focus(); button.click();
+  })()`);
+  const selected = '#run-evidence-inspector [role="tab"][aria-selected="true"]';
+  await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-summary')`, 'initial inspector tab');
+  await page.evaluate(`document.querySelector(${JSON.stringify(selected)}).focus()`);
+  for (const tab of ['evidence', 'steps']) {
+    await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true, cancelable: true}))`);
+    await untilBrowser(page, `new URLSearchParams(location.search).get('inspector') === ${JSON.stringify(tab)}`, 'keyboard activation ' + tab);
+    assert.equal(await page.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(selected)})`), true);
+  }
+  await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))`);
+  await untilBrowser(page, `!document.querySelector('#run-evidence-inspector')`, 'inspector closes on Escape');
+  assert.equal(await page.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(opener)})`), true);
+});

@@ -1,5 +1,5 @@
 import { TabPanel, tabProps, onTabKeyDown } from './navigation';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   computeRunTimeSplit,
   computeUsageSharePercent,
@@ -235,15 +235,18 @@ function RunEvidenceDrawer({
 }) {
   const drawerRef = useRef<HTMLElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  useLayoutEffect(() => { onCloseRef.current = onClose; }, [onClose]);
+  const inspectedRunKey = run ? `${run.jiraKey}#${run.run}` : null;
 
   useEffect(() => {
-    if (!run) return;
+    if (!inspectedRunKey) return;
     const prevFocus = document.activeElement as HTMLElement | null;
     closeRef.current?.focus();
     const focusableSelector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== 'Tab' || !drawerRef.current) return;
@@ -270,7 +273,7 @@ function RunEvidenceDrawer({
       window.removeEventListener('keydown', onKeyDown);
       prevFocus?.focus();
     };
-  }, [run, onClose]);
+  }, [inspectedRunKey]);
 
   if (!run) return null;
 

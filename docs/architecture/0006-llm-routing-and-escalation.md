@@ -20,5 +20,5 @@ Work needs to reach the right provider, model and effort. Observations from the 
 ## Consequences
 
 - Escalation matches the failure type instead of always paying for the highest effort.
-- Provider independence for review is guaranteed.
+- [ADR-0013](0013-single-provider-review.md) defines the sole consent-based exception to provider separation.
 - Models Sol, Astra and Tera and the free model's data terms still need verification.

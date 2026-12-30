@@ -1,14 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import {
-  dashboardThemeTokens,
-  TASK_STATUSES,
-} from '../../src/dashboard-baseline';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import {
   fixtureModeCopy,
-  fixtureNow,
-  fixtureQueue,
-  fixtureQueueItems,
-  fixtureTaskDetail,
   formatElapsed,
   validateDecisionInput,
   type DashboardAction,
@@ -17,6 +9,7 @@ import {
   type DashboardQueueItem,
   type DashboardTaskDetail,
 } from '../../src/dashboard-ui-contract';
+import { type Navigate } from './navigation';
 import { readConfig, readQueue, readTask, submitDecision, type DecisionOutcome } from './api';
 import { probeAuthSession, readAuthProviders, type DashboardAuthProvider, type DashboardAuthSession } from './auth-api';
 import { AgentsSettingsPage } from './AgentsSettingsPage';
@@ -26,9 +19,18 @@ import { RunReportsPage } from './RunReportsPage';
 import { SessionsSettingsPage } from './SessionsSettingsPage';
 import { EmergencyControlsPage } from './EmergencyControlsPage';
 import {
+  baselineNavItems,
+  BaselineShowcasePage,
+  FIXTURES_ENABLED,
+  fixtureQueue,
+  fixtureStaleDecisionOutcome,
+  fixtureTaskDetail,
+  readFixtureSelector,
+  withFixtureQuery,
+} from './fixtures';
+import {
   ApprovalDialog,
   Badge,
-  DataTable,
   EvidenceCard,
   formatDisplayTime,
   GateBadge,
@@ -38,7 +40,6 @@ import {
   Shell,
   StateView,
   StatusLabel,
-  type DataTableColumn,
   type NavItem,
 } from './components';
 
@@ -55,25 +56,34 @@ function displayTime(value: string): string {
   return formatDisplayTime(value);
 }
 
-function useLocation(): { path: string; query: URLSearchParams; navigate: (path: string, query?: URLSearchParams) => void } {
-  const [location, setLocation] = useState(() => `${window.location.pathname}${window.location.search}`);
+function useLocation(): { path: string; query: URLSearchParams; navigate: Navigate } {
+  const readLocation = () => `${window.location.pathname}${window.location.search}`;
+  const [location, setLocation] = useState(readLocation);
   useEffect(() => {
-    const onPop = () => setLocation(`${window.location.pathname}${window.location.search}`);
-    window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
+    const normalize = () => {
+      if (window.location.pathname === '/dashboard') {
+        window.history.replaceState(null, '', `/dashboard/${window.location.search}${window.location.hash}`);
+      }
+      setLocation(readLocation());
+    };
+    normalize();
+    window.addEventListener('popstate', normalize);
+    return () => window.removeEventListener('popstate', normalize);
   }, []);
-  const navigate = useCallback((path: string, query?: URLSearchParams) => {
-    const suffix = query?.toString() ? `?${query!.toString()}` : '';
-    window.history.pushState(null, '', `${path}${suffix}`);
-    setLocation(`${path}${suffix}`);
+  const navigate = useCallback<Navigate>((path, query, replace = false) => {
+    const suffix = query?.toString() ? `?${query.toString()}` : '';
+    const target = `${path === '/dashboard' ? '/dashboard/' : path}${suffix}`;
+    if (target === readLocation()) return;
+    if (replace) window.history.replaceState(null, '', target);
+    else window.history.pushState(null, '', target);
+    setLocation(target);
   }, []);
-  const [path, search] = location.split('?');
-  return { path, query: new URLSearchParams(search ?? ''), navigate };
+  const url = new URL(location, window.location.origin);
+  return { path: url.pathname, query: url.searchParams, navigate };
 }
 
 function withFixture(query: URLSearchParams, path: string): string {
-  const suffix = query.toString() ? `?${query.toString()}` : '';
-  return `${path}${suffix}`;
+  return withFixtureQuery(query, path);
 }
 
 function RetryButton({ onRetry }: { onRetry: () => void }) {
@@ -108,7 +118,7 @@ function QueueCard({ item, oldest, query }: { item: DashboardQueueItem; oldest: 
 
 function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (path: string, query?: URLSearchParams) => void }) {
   const project = query.get('project') ?? '';
-  const fixture = query.get('fixture');
+  const fixture = readFixtureSelector(query);
   const [state, setState] = useState<LoadState<DashboardQueue>>(() => loadingState<DashboardQueue>());
   const [reloadIndex, setReloadIndex] = useState(0);
 
@@ -270,15 +280,7 @@ function DecisionPanel({ detail, fixture, query, onReload }: { detail: Dashboard
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [result, setResult] = useState<DecisionOutcome | null>(() => fixture === 'stale' ? {
-    status: 'stale',
-    current: {
-      actor: 'U123456',
-      action: 'reject',
-      reason: 'Already rejected in Slack',
-      decidedAt: '2026-12-16T11:00:00.000Z',
-    },
-  } : null);
+  const [result, setResult] = useState<DecisionOutcome | null>(() => (fixture === 'stale' ? fixtureStaleDecisionOutcome() : null));
   const bindingKey = pending ? `${pending.gate}:${pending.revision}:${pending.decisionRound}` : null;
   const bindingRef = useRef(bindingKey);
 
@@ -368,7 +370,7 @@ function DecisionPanel({ detail, fixture, query, onReload }: { detail: Dashboard
 }
 
 function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number; query: URLSearchParams }) {
-  const fixture = query.get('fixture');
+  const fixture = readFixtureSelector(query);
   const [reloadIndex, setReloadIndex] = useState(0);
   const [state, setState] = useState<LoadState<DashboardTaskDetail>>(() => loadingState<DashboardTaskDetail>());
 
@@ -429,149 +431,6 @@ function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number;
   );
 }
 
-const baselineTableColumns: readonly DataTableColumn<DashboardQueueItem>[] = [
-  { key: 'jiraKey', header: 'Task', mono: true, render: (row) => `${row.jiraKey} · Run ${row.run}` },
-  { key: 'project', header: 'Project', mono: true, render: (row) => <Badge>{row.projectKey}</Badge> },
-  { key: 'gate', header: 'Gate', render: (row) => <GateBadge gate={row.gate} /> },
-  { key: 'status', header: 'Status', render: () => <StatusLabel status="Awaiting Human" /> },
-  { key: 'wait', header: 'Elapsed wait', align: 'right', render: (row) => <span className="elapsed">{formatElapsed(row.waitingMs)}</span> },
-];
-
-function BaselineShowcasePage() {
-  const [modalOpen, setModalOpen] = useState(false);
-  const [actor, setActor] = useState('supervisor@example.test');
-  const [action, setAction] = useState<DashboardAction>('approve');
-  const [reason, setReason] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<DecisionOutcome | null>(null);
-
-  const handleModalSubmit = (event: FormEvent) => {
-    event.preventDefault();
-    const validation = validateDecisionInput({ action, reason });
-    if (validation) {
-      setError(validation);
-      return;
-    }
-    setError(null);
-    setResult({
-      status: 'accepted',
-      current: {
-        actor: actor || 'supervisor@example.test',
-        action,
-        ...(reason.trim() ? { reason: reason.trim() } : {}),
-        decidedAt: fixtureNow,
-      },
-    });
-  };
-
-  const resetModal = () => {
-    setAction('approve');
-    setReason('');
-    setError(null);
-    setResult(null);
-  };
-
-  const colorEntries = Object.entries(dashboardThemeTokens.color).slice(0, 12);
-
-  return (
-    <main className="page baseline-grid">
-      <header className="page-heading">
-        <h1>
-          Dashboard design baseline
-          <span className="count">Classic Dashboard</span>
-        </h1>
-        <p>Shared theme tokens and reusable React components captured at {displayTime(fixtureNow)}.</p>
-      </header>
-
-      <EvidenceCard icon="document" title="Theme tokens (color, type, spacing, radii)">
-        <div className="token-grid">
-          {colorEntries.map(([key, token]) => (
-            <div className="token-swatch" key={key}>
-              <span className="token-chip" style={{ background: token.value }} aria-hidden="true" />
-              <div className="token-meta">
-                <code>{token.cssVar}</code>
-                <span>{token.value}</span>
-              </div>
-            </div>
-          ))}
-        </div>
-        <div className="inset">
-          <p className="split">
-            <span>Type scale: <strong>{dashboardThemeTokens.type.xs.value} / {dashboardThemeTokens.type.sm.value} / {dashboardThemeTokens.type.md.value} / {dashboardThemeTokens.type.lg.value}</strong></span>
-            <span>Spacing: <strong>{dashboardThemeTokens.spacing.space1.value}–{dashboardThemeTokens.spacing.space4.value}</strong></span>
-            <span>Radii: <strong>{dashboardThemeTokens.radii.sm.value} / {dashboardThemeTokens.radii.md.value} / {dashboardThemeTokens.radii.lg.value}</strong></span>
-          </p>
-        </div>
-      </EvidenceCard>
-
-      <EvidenceCard icon="shield" title="Status labels and gate badges">
-        <div className="badge-row">
-          {TASK_STATUSES.map((status) => <StatusLabel key={status} status={status} />)}
-        </div>
-        <div className="badge-row">
-          <GateBadge gate="plan-approval" />
-          <GateBadge gate="pr-approval" />
-        </div>
-      </EvidenceCard>
-
-      <EvidenceCard icon="filter" title="Reusable data table">
-        <DataTable
-          ariaLabel="Baseline pending decisions table"
-          caption="Pending decisions"
-          columns={baselineTableColumns}
-          rows={fixtureQueueItems}
-          rowKey={(row) => `${row.jiraKey}/${row.run}`}
-          highlightRow={(row) => row.jiraKey === 'BETA-42'}
-        />
-        <DataTable
-          ariaLabel="Empty data table example"
-          columns={baselineTableColumns}
-          rows={[]}
-          rowKey={(row) => row.jiraKey}
-          emptyTitle="No matching rows"
-          emptyBody="Filter criteria matched zero synthetic records."
-        />
-      </EvidenceCard>
-
-      <EvidenceCard
-        icon="shield"
-        title="Reusable approval dialog"
-        meta={
-          <button
-            type="button"
-            className="primary-button"
-            onClick={() => {
-              resetModal();
-              setModalOpen(true);
-            }}
-          >
-            Open approval dialog
-          </button>
-        }
-      >
-        <p>Approval controls render either inline in Task detail or as an accessible modal dialog for secondary screens.</p>
-      </EvidenceCard>
-
-      <ApprovalDialog
-        variant="dialog"
-        open={modalOpen}
-        subjectLabel="PR approval"
-        description={fixtureQueueItems[0].reason}
-        actor={actor}
-        onActorChange={setActor}
-        action={action}
-        onActionChange={(next) => { setAction(next); setError(null); }}
-        reason={reason}
-        onReasonChange={setReason}
-        error={error}
-        result={result}
-        onSubmit={handleModalSubmit}
-        onClose={() => setModalOpen(false)}
-      />
-    </main>
-  );
-}
-
 function SignInView({ redirectTo }: { redirectTo: string }) {
   const [providers, setProviders] = useState<DashboardAuthProvider[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -614,10 +473,14 @@ function SignInView({ redirectTo }: { redirectTo: string }) {
 
 export default function App() {
   const { path, query, navigate } = useLocation();
-  const fixture = query.get('fixture');
+  const fixture = readFixtureSelector(query);
   const viewport = query.get('viewport') === 'mobile' ? 'viewport-mobile' : 'viewport-desktop';
   const match = path.match(/^\/dashboard\/tasks\/([A-Z][A-Z0-9_]{1,19}-\d+)\/(\d+)\/?$/);
-  const isBaseline = /^\/dashboard\/baseline\/?$/.test(path) && fixture === 'baseline';
+  const isBaselinePath = /^\/dashboard\/baseline\/?$/.test(path);
+  const isBaseline = FIXTURES_ENABLED && isBaselinePath && fixture === 'baseline';
+  // The known design-preview route falls back to live queue outside fixture mode.
+  // Unrecognized paths still render the accessible not-found page.
+  const isQueue = /^\/dashboard\/?$/.test(path) || (isBaselinePath && !isBaseline);
   const isHealth = /^\/dashboard\/health\/?$/.test(path);
   const isBudgets = /^\/dashboard\/budgets\/?$/.test(path);
   const isReports = /^\/dashboard\/reports\/?$/.test(path);
@@ -670,16 +533,9 @@ export default function App() {
   const settingsHref = '/dashboard/settings/agents';
   const sessionsHref = '/dashboard/settings/sessions';
   const navItems: readonly NavItem[] = isBaseline
-    ? [
-        { id: 'queue', label: 'Human queue', href: '/dashboard/?fixture=queue', badge: fixtureQueueItems.length },
-        { id: 'health', label: 'Project health', href: '/dashboard/health?fixture=health' },
-        { id: 'budgets', label: 'Budgets & Quotas', href: '/dashboard/budgets?fixture=budgets' },
-        { id: 'reports', label: 'Reports & Scorecards', href: '/dashboard/reports?fixture=reports' },
-        { id: 'agents', label: 'Agents & Subscriptions', href: '/dashboard/settings/agents?fixture=settings' },
-        { id: 'baseline', label: 'Design baseline', href: '/dashboard/baseline?fixture=baseline', active: true },
-      ]
+    ? baselineNavItems()
     : [
-        { id: 'queue', label: 'Human queue', href: queueHref, active: !isAgentsSettings && !isSessionsSettings && !isHealth && !isBudgets && !isReports && !isControls },
+        { id: 'queue', label: 'Human queue', href: queueHref, active: isQueue || Boolean(match) },
         { id: 'health', label: 'Project health', href: healthHref, active: isHealth },
         { id: 'budgets', label: 'Budgets & Quotas', href: budgetsHref, active: isBudgets },
         { id: 'reports', label: 'Reports & Scorecards', href: reportsHref, active: isReports },
@@ -708,6 +564,7 @@ export default function App() {
                 : isAgentsSettings
                 ? <AgentsSettingsPage
                     query={query}
+                    navigate={navigate}
                     defaultProjectKey={
                       authSession && !authSession.user.globalRole
                         ? Object.keys(authSession.user.projectRoles).sort()[0]
@@ -717,10 +574,47 @@ export default function App() {
                 : isSessionsSettings
                   ? <SessionsSettingsPage session={authSession} onSignedOut={() => setAuthSession(null)} />
                   : match
-                    ? <TaskDetailPage jiraKey={match[1]} run={Number(match[2])} query={query} />
-                    : <QueuePage query={query} navigate={navigate} />;
+                    ? <TaskDetailPage key={`${match[1]}/${match[2]}`} jiraKey={match[1]} run={Number(match[2])} query={query} />
+                    : isQueue
+                      ? <QueuePage query={query} navigate={navigate} />
+                      : <main className="page"><h1>Page not found</h1><p>The requested dashboard route does not exist.</p><a href="/dashboard/" className="primary-button">Return to Human queue</a></main>;
+  // Use native links for modified clicks, external URLs, downloads, and new tabs.
+  const followDashboardLink = (event: MouseEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[href]');
+    if (!anchor || anchor.hasAttribute('download') || (anchor.target && anchor.target !== '_self')) return;
+    const url = new URL(anchor.href);
+    const dashboardRoute = /^\/dashboard(?:\/(?:health|budgets|reports|controls|baseline|settings\/(?:agents|sessions)|tasks\/[A-Z][A-Z0-9_]{1,19}-\d+\/\d+))?\/?$/;
+    if (url.origin !== window.location.origin || !dashboardRoute.test(url.pathname) || url.hash) return;
+    if (readFixtureSelector(url.searchParams) !== fixture) return;
+    event.preventDefault();
+    navigate(url.pathname, url.searchParams);
+  };
+  const lastFocusedPath = useRef(path);
+  useLayoutEffect(() => {
+    if (lastFocusedPath.current === path) return;
+    lastFocusedPath.current = path;
+    // Loading states may not have a heading yet. Reset scroll immediately,
+    // then wait for the destination heading without relying on App re-renders.
+    window.scrollTo(0, 0);
+    const focusHeading = () => {
+      const heading = document.querySelector<HTMLElement>('.app-shell > main h1');
+      if (!heading) return false;
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+      return true;
+    };
+    if (focusHeading()) return;
+    const shell = document.querySelector('.app-shell');
+    if (!shell) return;
+    const observer = new MutationObserver(() => {
+      if (focusHeading()) observer.disconnect();
+    });
+    observer.observe(shell, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [path]);
   return (
-    <div className={viewport}>
+    <div className={viewport} onClick={followDashboardLink}>
       <Shell queueHref={queueHref} navItems={navItems}>{content}</Shell>
     </div>
   );

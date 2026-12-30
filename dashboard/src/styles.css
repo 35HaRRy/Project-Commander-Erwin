@@ -737,3 +737,6 @@ legend { margin-bottom: .25rem; padding: 0; color: var(--muted); font-size: var(
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation: none; }
 }
+
+.dashboard-tabpanel { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
+.dashboard-tabpanel:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }

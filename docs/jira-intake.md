@@ -72,7 +72,9 @@ of action IDs with `POST /reconciliation/jira/backlog/:projectKey/approve`
 (body: `{"actionIds":["123","124"]}`). The action requires a fresh human admin
 session and CSRF token. Approval persists the verified actor, exact observed Task/Run,
 and Project connection timestamp. Repeated approval is idempotent; stale and
-cross-Project selections are rejected. The next reconciliation verifies current
+cross-Project selections are rejected. If the Run changes, the latest observation
+is listed again for a fresh administrator approval. The prior receipt remains
+immutable for audit, but only the newest approved observation grants admission. The next reconciliation verifies current
 Ready eligibility and the Run before queuing. No generic Project resume, onboarding
 completion or service token implies backlog approval.
 

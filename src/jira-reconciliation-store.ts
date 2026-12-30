@@ -373,9 +373,12 @@ export function pgJiraReconciliationStore(
           [jiraKey],
         );
         const { rows: [approval] } = await client.query<{ approved: boolean }>(
-          `SELECT EXISTS (SELECT 1 FROM jira_backlog_approvals
+          `SELECT COALESCE((
+            SELECT observed_run IS NOT DISTINCT FROM $4::integer OR (observed_run IS NULL AND $4::integer IS NOT DISTINCT FROM 1)
+            FROM jira_backlog_approvals
             WHERE project_key = $1 AND jira_key = $2 AND connected_at = $3
-              AND (observed_run IS NOT DISTINCT FROM $4::integer OR (observed_run IS NULL AND $4::integer = 1))) AS approved`,
+            ORDER BY observed_action_id DESC LIMIT 1
+          ), false) AS approved`,
           [projectKeyFromJiraKey(jiraKey), jiraKey, project?.created_at ?? null,
             typeof run === 'number' && Number.isInteger(run) && run >= 1 && run <= 2147483647 ? run : null],
         );
@@ -428,13 +431,17 @@ export function pgJiraReconciliationStore(
              ORDER BY jira_key, action_id DESC
            ) candidate
            JOIN project_lifecycle project ON project.project_key = $1
+           LEFT JOIN LATERAL (
+             SELECT observed_action_id, observed_run FROM jira_backlog_approvals
+             WHERE project_key = $1 AND jira_key = candidate.jira_key AND connected_at = project.created_at
+             ORDER BY observed_action_id DESC LIMIT 1
+           ) approved ON true
            WHERE candidate.action = 'skipped-ineligible'
              AND candidate.detail->>'reason' = 'Existing Ready backlog requires approval'
              AND (candidate.detail->>'connectionCreatedAt')::timestamptz = project.created_at
-             AND NOT EXISTS (
-               SELECT 1 FROM jira_backlog_approvals approved
-               WHERE approved.project_key = $1 AND approved.jira_key = candidate.jira_key
-                 AND approved.connected_at = project.created_at)
+             AND (approved.observed_action_id IS NULL OR NOT (
+               approved.observed_run IS NOT DISTINCT FROM candidate.run
+               OR (approved.observed_run IS NULL AND candidate.run IS NOT DISTINCT FROM 1)))
            ORDER BY candidate.jira_key LIMIT 500`, [projectKey],
       );
       return rows;
@@ -456,9 +463,22 @@ export function pgJiraReconciliationStore(
          )
          SELECT observed_action_id::text AS "actionId", jira_key AS "jiraKey", approved_by AS "approvedBy", approved_at AS "approvedAt"
          FROM inserted UNION ALL
-         SELECT observed_action_id::text, jira_key, approved_by, approved_at
-         FROM jira_backlog_approvals WHERE project_key = $1 AND observed_action_id = ANY($2::bigint[])
-           AND connected_at = (SELECT created_at FROM project_lifecycle WHERE project_key = $1)`,
+         SELECT approved.observed_action_id::text, approved.jira_key, approved.approved_by, approved.approved_at
+         FROM jira_backlog_approvals approved WHERE approved.project_key = $1 AND approved.observed_action_id = ANY($2::bigint[])
+           AND approved.connected_at = (SELECT created_at FROM project_lifecycle WHERE project_key = $1)
+           AND NOT EXISTS (
+             SELECT 1 FROM jira_backlog_approvals newer
+             WHERE newer.project_key = approved.project_key AND newer.jira_key = approved.jira_key
+               AND newer.connected_at = approved.connected_at AND newer.observed_action_id > approved.observed_action_id)
+           AND NOT EXISTS (
+             SELECT 1 FROM inserted newer
+             WHERE newer.jira_key = approved.jira_key AND newer.observed_action_id > approved.observed_action_id)
+           AND NOT EXISTS (
+             SELECT 1 FROM latest
+             WHERE latest.jira_key = approved.jira_key AND latest.action = 'skipped-ineligible'
+               AND latest.detail->>'reason' = 'Existing Ready backlog requires approval'
+               AND NOT (approved.observed_run IS NOT DISTINCT FROM latest.run
+                 OR (approved.observed_run IS NULL AND latest.run IS NOT DISTINCT FROM 1)))`,
         [projectKey, actionIds, actor],
       );
       return rows;

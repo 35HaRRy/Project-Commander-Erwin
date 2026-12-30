@@ -12,6 +12,7 @@ async function startBudgetsDashboard(t) {
     failBudgets: false,
     delayMs: 0,
     paceDecisions: [],
+    longAccountId: null,
   };
   const app = Fastify();
   app.get('/api/dashboard/config', async () => ({ supervisor: 'supervisor@example.test', decisionToken: 'test-token' }));
@@ -21,6 +22,10 @@ async function startBudgetsDashboard(t) {
     if (state.failBudgets) return reply.code(500).send({ message: 'Budgets API failed' });
     const payload = fixtureBudgetsQuotas(state.mode, request.query.project);
     if (state.mode === 'budgets') {
+      if (state.longAccountId) {
+        payload.blockedReservations = payload.blockedReservations.map((row) =>
+          row.source === 'budget' ? { ...row, accountId: state.longAccountId } : row);
+      }
       const decidedProviders = new Map(state.paceDecisions.map((item) => [item.provider, item]));
       return {
         ...payload,
@@ -68,6 +73,24 @@ async function startBudgetsDashboard(t) {
       tab?.click();
     })()`);
   return { state, page, baseUrl, sees, clickTab };
+}
+
+async function assertPageLayout(page, padding) {
+  assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('main, [role="main"]')]
+    .map((element) => getComputedStyle(element).padding)`), [padding]);
+}
+
+async function assertNotice(page, tone, palette = tone) {
+  assert.ok(await page.evaluate(`(() => {
+    const style = getComputedStyle(document.querySelector('.notice.${tone}'));
+    const sample = document.createElement('span');
+    sample.style.cssText = 'color: var(--${palette}-text); background: var(--${palette}-surface)';
+    document.body.append(sample);
+    const expected = getComputedStyle(sample);
+    const matches = style.color === expected.color && style.backgroundColor === expected.backgroundColor;
+    sample.remove();
+    return matches;
+  })()`), `${tone} notice uses the ${palette} palette`);
 }
 
 test('navigates to Budgets & Quotas, compares measured vs estimated quota, inspects blocked reservations, distinguishes timed wait from approval, filters project, and opens pending decision', async (t) => {
@@ -131,6 +154,7 @@ test('navigates to Budgets & Quotas, compares measured vs estimated quota, inspe
     button?.click();
   })()`);
   await sees('Decision incomplete');
+  await assertNotice(page, 'danger');
 
   // Select postpone-low-priority radio option, enter supervisor actor, and submit
   await page.evaluate(`(() => {
@@ -143,6 +167,8 @@ test('navigates to Budgets & Quotas, compares measured vs estimated quota, inspe
     button?.click();
   })()`);
   await sees('Decided: Postpone low priority');
+  await assertNotice(page, 'info', 'accent');
+  await assertNotice(page, 'success');
   assert.equal(state.paceDecisions.length, 1);
   assert.equal(state.paceDecisions[0].provider, 'claude-code');
   assert.equal(state.paceDecisions[0].decision, 'postpone-low-priority');
@@ -180,16 +206,41 @@ test('navigates to Budgets & Quotas, compares measured vs estimated quota, inspe
 });
 
 test('renders Budgets & Quotas with zero horizontal overflow at 390px mobile across all views', async (t) => {
-  const { page, baseUrl, sees, clickTab } = await startBudgetsDashboard(t);
+  const { state, page, baseUrl, sees, clickTab } = await startBudgetsDashboard(t);
+  state.longAccountId = 'task:' + 'A'.repeat(160);
   await page.setViewport(390, 844);
   await page.navigate(`${baseUrl}/dashboard/budgets`);
   await sees('Budgets & Provider Quotas');
+  await sees('$36.20');
+  await assertPageLayout(page, '12px');
+  assert.ok(await page.evaluate(`parseFloat(getComputedStyle(document.querySelector('.kpi-value')).fontSize)
+    > parseFloat(getComputedStyle(document.querySelector('.kpi-label')).fontSize)`));
+
+  for (const mode of ['budgets', 'empty', 'stale']) {
+    state.mode = mode;
+    await page.navigate(`${baseUrl}/dashboard/budgets`);
+    await sees(mode === 'empty' ? 'No budget or provider quota data yet' : mode === 'stale' ? 'Budget and quota snapshot may be stale' : '$36.20');
+    assert.ok(await page.evaluate(`(() => {
+      const main = document.querySelector('main');
+      const group = document.querySelector('.budgets-tablist');
+      return main.getBoundingClientRect().right <= innerWidth &&
+        (!group || [...group.querySelectorAll('[role="tab"]')].every(tab =>
+          tab.getBoundingClientRect().right <= group.getBoundingClientRect().right));
+    })()`), `All ${mode} mobile Budget tabs must fit without clipping`);
+  }
+  state.mode = 'budgets';
+  await page.navigate(`${baseUrl}/dashboard/budgets`);
   await sees('$36.20');
 
   for (const tabLabel of ['Overview', 'Quotas & Pace', 'Decisions', 'Blocked Waits', 'Budgets']) {
     await clickTab(tabLabel);
     await new Promise((resolve) => setTimeout(resolve, 100));
-    const overflow = await page.evaluate(`document.documentElement.scrollWidth - window.innerWidth`);
+    if (tabLabel === 'Blocked Waits') {
+      await sees(state.longAccountId);
+      assert.ok(await page.evaluate(`[...document.querySelectorAll('.kv-list dd')]
+        .some((value) => value.textContent.includes('${state.longAccountId}') && value.scrollWidth <= value.clientWidth)`));
+    }
+    const overflow = await page.evaluate(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
     assert.ok(overflow <= 0, `Expected zero horizontal overflow at 390px on ${tabLabel}, got ${overflow}px`);
   }
 });
@@ -201,18 +252,23 @@ test('exercises loading, empty, stale with refresh, and error with retry states 
   state.delayMs = 400;
   await page.navigate(`${baseUrl}/dashboard/budgets`);
   await sees('Loading budgets and provider quotas');
+  await assertPageLayout(page, '32px');
   state.delayMs = 0;
   await sees('$36.20');
+  await assertPageLayout(page, '32px');
 
   // Empty state
   state.mode = 'empty';
   await page.navigate(`${baseUrl}/dashboard/budgets`);
   await sees('No budget or provider quota data yet');
+  await assertPageLayout(page, '32px');
 
   // Stale state banner + refresh recovery
   state.mode = 'stale';
   await page.navigate(`${baseUrl}/dashboard/budgets`);
   await sees('Budget and quota snapshot may be stale');
+  await assertNotice(page, 'warning');
+  await assertPageLayout(page, '32px');
   state.mode = 'budgets';
   await page.evaluate(`(() => {
     const button = document.querySelector('[data-testid="budgets-stale-banner"] button');
@@ -224,6 +280,7 @@ test('exercises loading, empty, stale with refresh, and error with retry states 
   state.failBudgets = true;
   await page.navigate(`${baseUrl}/dashboard/budgets`);
   await sees('Budgets and quotas unavailable');
+  await assertPageLayout(page, '32px');
   await sees('Budgets API failed');
   state.failBudgets = false;
   await page.evaluate(`(() => {
@@ -231,6 +288,7 @@ test('exercises loading, empty, stale with refresh, and error with retry states 
     button?.click();
   })()`);
   await sees('$36.20');
+  await assertPageLayout(page, '32px');
 });
 
 test('URL deep link, roving keyboard tabs and associated panel survive history on Budgets and quotas views', async (t) => {

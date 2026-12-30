@@ -226,42 +226,42 @@
       "route": "budgets?fixture=budgets",
       "width": 1440,
       "height": 1000,
-      "sha256": "2fcfda8193e2937313c9ebde248512aaff6473e2581aec17ada1fc45c957032e"
+      "sha256": "def472e47b009374612ce608e5ecb7f95b668185c9b9a8425719140f2d3e0d4d"
     },
     {
       "file": "budgets-quotas-mobile.png",
       "route": "budgets?fixture=budgets",
       "width": 390,
       "height": 844,
-      "sha256": "215f04cddbca1ac4b337119cd63e8947b3ff70eb4b67dd6cdb073e72e4083d1b"
+      "sha256": "b82c08a35f40d8800a3b34d874f113d785faf15da5352f90f81e31492897396c"
     },
     {
       "file": "budgets-quotas-empty-desktop.png",
       "route": "budgets?fixture=empty",
       "width": 1440,
       "height": 1000,
-      "sha256": "d8b69b222345d704b3d85a683fafb876b90ea221d0a987274d55ead243a51014"
+      "sha256": "5c4238e6e2c6fc9b5e15abcc30b74a81b78c8df405c773cc3ad47a2b382a7d50"
     },
     {
       "file": "budgets-quotas-empty-mobile.png",
       "route": "budgets?fixture=empty",
       "width": 390,
       "height": 844,
-      "sha256": "dda58a8ee9af5709567df931beb04639ee8eacbffefdee4fc1b5d8b2400e6e60"
+      "sha256": "2029469d1c653e4683ee749c1fbdefa001c97e72c9065cb6ba22c884e086a98f"
     },
     {
       "file": "budgets-quotas-stale-desktop.png",
       "route": "budgets?fixture=stale",
       "width": 1440,
       "height": 1000,
-      "sha256": "04868a1da5b979f840db6bd1ddebe0394024111762abff02ab28f1d914331890"
+      "sha256": "7e482f929f6ba7fa8fc98239980894ed98c6b363d70b9ef12853ed68bd48a96a"
     },
     {
       "file": "budgets-quotas-stale-mobile.png",
       "route": "budgets?fixture=stale",
       "width": 390,
       "height": 844,
-      "sha256": "8f79ead5889360251e448ba813455d73eb70befdf879b21f303f220ecd8a4cba"
+      "sha256": "30c8ca7c2b40cbcfafbb7ecf5d45a587d66a88d0d2b05b5e2bf069652d4db3b7"
     },
     {
       "file": "run-reports-desktop.png",
@@ -307,8 +307,8 @@
     }
   ],
   "baselineReview": {
-    "reviewedBy": "devin",
-    "reason": "Adapt Agents & Subscriptions screen from AI Studio design (issue #29)",
-    "updatedAt": "2026-12-27T20:36:49.408Z"
+    "reviewedBy": "35HaRRy",
+    "reason": "PR #169 / issue #130: approved six Budget screenshots, corrected 390px responsive layout and wrapped tabs, canonical Ubuntu CI capture 52747242328",
+    "updatedAt": "2026-12-30T12:12:38.708Z"
   }
 }

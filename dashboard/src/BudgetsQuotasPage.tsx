@@ -399,26 +399,30 @@ export function BudgetsQuotasPage({
 
   if (state.status === 'loading') {
     return (
-      <StateView
-        kind="loading"
-        title="Loading budgets and provider quotas"
-        body="Reading daily and monthly spend, budget accounts, provider quota readings, and blocked reservations."
-      />
+      <main className="page budgets-page">
+        <StateView
+          kind="loading"
+          title="Loading budgets and provider quotas"
+          body="Reading daily and monthly spend, budget accounts, provider quota readings, and blocked reservations."
+        />
+      </main>
     );
   }
 
   if (state.status === 'error') {
     return (
-      <StateView
-        kind="error"
-        title="Budgets and quotas unavailable"
-        body={state.error}
-        action={
-          <button type="button" className="primary-button" onClick={() => setReloadTick((t) => t + 1)}>
-            Retry
-          </button>
-        }
-      />
+      <main className="page budgets-page">
+        <StateView
+          kind="error"
+          title="Budgets and quotas unavailable"
+          body={state.error}
+          action={
+            <button type="button" className="primary-button" onClick={() => setReloadTick((t) => t + 1)}>
+              Retry
+            </button>
+          }
+        />
+      </main>
     );
   }
 
@@ -608,7 +612,7 @@ export function BudgetsQuotasPage({
   ];
 
   return (
-    <main className="budgets-page" data-testid="budgets-quotas-page">
+    <main className="page budgets-page" data-testid="budgets-quotas-page">
       <header className="budgets-hero">
         <div className="budgets-hero-copy">
           <div className="budgets-eyebrow">

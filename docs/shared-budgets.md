@@ -12,7 +12,7 @@ See [Review existing budgets](project-lifecycle.md#review-existing-budgets) befo
 ## Ceilings, 10-15% Buffer, and 80% Warning
 
 - **Step ceiling (`stepCeilingMicros`)**: rejects any single step reservation above the configured step limit (`blockedScope: 'step'`).
-- **Task ceiling (`taskCeilingMicros`)**: hard stop requiring explicit human approval to increase (`status: 'approval-required'`).
+- **Task ceiling (`taskCeilingMicros`)**: hard stop requiring explicit human approval to increase (`status: 'approval-required'`). An explicit input constrains a new Task account when created. For an existing managed Task, the locked, operator-approved account ceiling plus approved increases governs subsequent reservations across Runs; stale inputs do not create a separate Run ceiling or extra Task-wide approval. Project/global and step guards remain in force.
 - **Project ceiling and buffer**: configurable `bufferPercent` between `10` and `15` (default `10`). At 80% committed, a `warning` event is emitted. Once the reserve buffer is reached (`committed > ceiling - buffer`), new Tasks for that project are blocked (`buffer-blocked`), while other projects sharing the same global account continue and running Tasks/steps finish.
 - **Global ceiling and buffer**: once the global reserve buffer or 100% ceiling is reached, no new work starts across any project; already-reserved running steps finish and settle.
 

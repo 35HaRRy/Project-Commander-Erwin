@@ -431,8 +431,11 @@ async function lockChain(client: PoolClient, rows: ReturnType<typeof hierarchy>)
       || (!managed && row.ceilingConfigured && numberValue(current.ceiling_micros) !== row.ceilingMicros)) {
       throw new BudgetInputError(`Budget account ${row.accountId} already exists with different scope, parent, or ceiling`);
     }
-    // A Run may still supply its original limit after the operator changes the account.
-    if (managed && row.ceilingConfigured) {
+    // An explicit Task ceiling provisions the account. Once managed, the locked
+    // stored Task ceiling is authoritative: a stale input must not manufacture
+    // a Task-wide approval shortfall or raise the operator-approved ceiling.
+    // Retain the tighter explicit Project limit for the parent guard.
+    if (managed && row.scope === 'project' && row.ceilingConfigured) {
       current.ceiling_micros = Math.min(numberValue(current.ceiling_micros), row.ceilingMicros);
     }
     locked.push(current);

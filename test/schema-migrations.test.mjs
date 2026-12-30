@@ -230,6 +230,7 @@ test('registered Project ceilings govern Task creation and survive reconciliatio
   pool = new pg.Pool({ connectionString: url, options: '-c role=control_writer' });
   const { pgProjectLifecycleStore } = await import('../dist/project-store.js');
   const { pgSharedBudgetStore } = await import('../dist/shared-budget-store.js');
+  const { pgBudgetStore } = await import('../dist/budget-store.js');
   const projects = pgProjectLifecycleStore(pool);
   const budgets = pgSharedBudgetStore(pool);
   const settings = {
@@ -323,7 +324,43 @@ test('registered Project ceilings govern Task creation and survive reconciliatio
   await projects.beginOnboarding(settings);
   assert.equal((await step(1, 100_000)).duplicate, true);
   assert.equal((await step(2, 100_000)).status, 'reserved');
-  assert.equal((await step(3, 300_001)).status, 'approval-required');
+  // The explicit Task ceiling is a creation input, not another Run budget.
+  // The operator approved a new live base of 2M; stale Run inputs cannot create
+  // an extra approval on top of the live limit, and higher inputs cannot raise it.
+  assert.equal((await step(3, 300_001)).status, 'reserved');
+  const budgetStore = pgBudgetStore(pool);
+  const snapshot = () => budgetStore.readTaskBudget('LIMIT-7');
+  assert.equal((await snapshot()).task.effectiveCeilingMicros, 2_000_000);
+  const approval = await step(4, 1_700_000);
+  assert.equal(approval.status, 'approval-required');
+  assert.equal(approval.requiredIncreaseMicros, 200_001);
+  await budgetStore.recordTaskBudgetDecision({ jiraKey: 'LIMIT-7', run: 1, stepNumber: 4,
+    actor: 'operator', action: 'approve-increase', increaseMicros: approval.requiredIncreaseMicros,
+    budget: { globalAccountId, projectAccountId, taskCeilingMicros: 500_000 },
+  });
+  assert.equal((await snapshot()).task.effectiveCeilingMicros, 2_200_001);
+  assert.equal((await step(4, 1_700_000)).status, 'reserved');
+  await projects.beginOnboarding({ ...settings, budget: { monthlyUsd: 20, perTaskUsd: 1 } });
+  const largerInput = await budgets.reserveStep({ jiraKey: 'LIMIT-7', run: 2, stepNumber: 1,
+    step: 'intake', taskCeilingMicros: 9_000_000, globalAccountId, projectAccountId, estimatedCostMicros: 1 });
+  assert.equal(largerInput.status, 'approval-required');
+  assert.equal(largerInput.requiredIncreaseMicros, 1_000_001);
+  assert.equal((await snapshot()).task.effectiveCeilingMicros, 1_200_001);
+  const newTask = await budgets.reserveStep({ jiraKey: 'LIMIT-8', run: 1, stepNumber: 1,
+    step: 'intake', taskCeilingMicros: 100_000, globalAccountId, projectAccountId, estimatedCostMicros: 100_001 });
+  assert.equal(newTask.status, 'approval-required');
+  assert.equal(newTask.requiredIncreaseMicros, 1);
+  const guarded = (stepNumber, budget, estimatedCostMicros) => budgetStore.reserveStep({
+    run: { jiraKey: 'LIMIT-7', run: 3, workflowId: 'lead/LIMIT-7/3', executionId: 'test' },
+    step: 'intake', stepNumber, estimatedCostMicros, budget: { globalAccountId, projectAccountId, ...budget },
+  });
+  const parentGuard = await guarded(1, { projectCeilingMicros: 1 }, 0);
+  assert.equal(parentGuard.status, 'blocked');
+  assert.equal(parentGuard.blockedScope, 'project');
+  const stepGuard = await guarded(2, { stepCeilingMicros: 1 }, 2);
+  assert.equal(stepGuard.status, 'blocked');
+  assert.equal(stepGuard.blockedScope, 'step');
+
 });
 
 test('budget CLI reviews legacy Projects individually before installing registered limits', async (t) => {

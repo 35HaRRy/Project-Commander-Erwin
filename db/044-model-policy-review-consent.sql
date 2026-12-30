@@ -109,7 +109,39 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
             JOIN public.agent_assignment_decision_options decision
               ON decision.role = 'reviewer' AND decision.agent = account.provider
             WHERE decision.model_provider = awaited.provider
-              AND account.connection_state = 'available' AND account.validation_status = 'available')
+              AND account.connection_state = 'available' AND account.validation_status = 'available'
+              AND decision.tier IN ('mid', 'top')
+              AND account.capabilities #>> '{authentication,status}' = 'verified'
+              AND account.capabilities #> '{acp,protocolVersion}' = '1'::jsonb
+              AND account.capabilities #>> '{acp,modelSelection}' = 'verified'
+              AND account.validation_sample -> 'sessionCreated' = 'true'::jsonb
+              AND account.validation_sample -> 'modelSelectionVerified' = 'true'::jsonb
+              AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(CASE
+                  WHEN jsonb_typeof(account.capabilities #> '{acp,availableModels}') = 'array'
+                  THEN account.capabilities #> '{acp,availableModels}' ELSE '[]'::jsonb END) AS available_model(entry)
+                WHERE jsonb_typeof(available_model.entry -> 'value') = 'string' AND (
+                  lower(available_model.entry ->> 'value') = lower(trim(decision.model))
+                  OR (account.provider = 'claude-code' AND lower(decision.model) IN ('opus', 'sonnet', 'haiku')
+                    AND EXISTS (
+                      SELECT 1 FROM unnest(ARRAY[available_model.entry->>'value', available_model.entry->>'name', available_model.entry->>'description']) AS model_field(value)
+                      WHERE lower(model_field.value) ~ ('(^|[^a-z0-9])' || lower(decision.model) || '([^a-z0-9]|$)')))))
+              AND (
+                account.billing ->> 'choice' = 'subscription'
+                OR (account.billing ->> 'choice' = 'paid-api'
+                    AND account.billing -> 'paidApiOptIn' = 'true'::jsonb
+                    AND EXISTS (
+                      SELECT 1 FROM unnest(ARRAY['implementer', 'reviewer']) AS assignment_role(name)
+                      CROSS JOIN LATERAL (
+                        SELECT version.assignments -> assignment_role.name AS assignment
+                        FROM public.agent_assignment_versions version
+                        WHERE version.status = 'active'
+                          AND (version.scope_type = 'global' OR version.project_key = consent.project_key)
+                          AND version.assignments ? assignment_role.name
+                        ORDER BY (version.scope_type = 'project') DESC
+                        LIMIT 1) configured
+                      WHERE configured.assignment ->> 'agent' = account.provider
+                        AND configured.assignment ->> 'accountAlias' = account.account_alias))))
           AND (
             SELECT COALESCE(bool_and(EXISTS (
                 SELECT 1 FROM jsonb_array_elements_text(source.providers) AS permitted(provider)
@@ -132,7 +164,6 @@ DECLARE
     restored text;
 BEGIN
     IF NEW.connection_state <> 'available' OR NEW.validation_status <> 'available' THEN RETURN NULL; END IF;
-    IF TG_OP = 'UPDATE' AND OLD.connection_state = 'available' AND OLD.validation_status = 'available' THEN RETURN NULL; END IF;
     FOR restored IN
         SELECT DISTINCT model_provider FROM public.agent_assignment_decision_options
         WHERE role = 'reviewer' AND agent = NEW.provider
@@ -144,7 +175,7 @@ END;
 $$;
 
 CREATE TRIGGER subscription_accounts_restore_review_separation
-    AFTER INSERT OR UPDATE OF connection_state, validation_status ON subscription_accounts
+    AFTER INSERT OR UPDATE OF connection_state, validation_status, capabilities, validation_sample, billing ON subscription_accounts
     FOR EACH ROW EXECUTE FUNCTION expire_review_consent_on_account();
 
 CREATE FUNCTION expire_review_consent_on_health() RETURNS trigger

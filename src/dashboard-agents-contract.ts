@@ -698,7 +698,13 @@ export function describeReviewConsent(state: DashboardReviewConsentState): { tit
   }
   if (state.reviewer.status === 'selected') {
     if (state.reviewer.separation === 'different-provider') {
-      return { title: 'Reviews use a separate provider', body: `${state.reviewer.agent} reviews with ${state.reviewer.model}.` };
+      return {
+        title: 'Reviews use a separate provider',
+        body: `${state.reviewer.agent} reviews with ${state.reviewer.model}.`
+          + (state.holds.length > 0
+            ? ' Runs admitted under an earlier provider policy may remain held because their pinned policy cannot be widened. If a Run stays held after policy re-evaluation, cancel it and start a new Run under the current Project policy; Project Continue cannot override a pinned policy.'
+            : ''),
+      };
     }
     return {
       title: state.activeConsent?.kind === 'outage' ? 'Temporary same-provider review is active' : 'Same-provider review is active',

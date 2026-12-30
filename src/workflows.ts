@@ -43,7 +43,7 @@ import {
 } from './workflow-versioning';
 import { extractAcceptanceCriteria } from './jira-task-input';
 import type { ReviewPolicyNotice } from './review-consent-store';
-import { reviewPolicyChangedSignalName } from './review-consent';
+import { ReviewHoldRestart, reviewPolicyChangedSignalName, waitForReviewHoldResume } from './review-consent';
 import type { createEmergencyControlActivities } from './emergency-controls-activities';
 import {
   EMERGENCY_PAUSE_PATCH_ID,
@@ -276,17 +276,20 @@ async function untilReviewPermitted<T>(
   attempt: () => Promise<{ held: boolean; result: T; notices: ReviewPolicyNotice[] }>,
   supervisor: string | undefined,
   evidenceBaseUrl: string | undefined,
+  interruptOnRestart = false,
 ): Promise<T> {
   for (let waits = 0; ; waits++) {
     const seen = controller.changes;
     const { held, result, notices } = await attempt();
     await deliverReviewNotices(notices, supervisor, evidenceBaseUrl);
     if (!held) return result;
+    const interrupt = interruptOnRestart && patched('interrupt-held-review-on-emergency-restart');
     await condition(
-      () => controller.changes !== seen || Boolean(controller.emergencyPause?.isPauseRequested()),
+      () => controller.changes !== seen || Boolean(controller.emergencyPause?.isPauseRequested())
+        || (interrupt && Boolean(controller.emergencyPause?.isRestartRequested())),
       Math.min(2 ** waits, 15) * 60_000,
     );
-    await controller.emergencyPause?.waitWithinStep();
+    await waitForReviewHoldResume(controller.emergencyPause, interrupt);
   }
 }
 
@@ -337,7 +340,7 @@ async function reviewUnderPolicy(
       result: outcome as Exclude<NativeReview, ReviewWaiting>,
       notices: await claimPendingReviewNotices(identity),
     };
-  }, supervisor, evidenceBaseUrl);
+  }, supervisor, evidenceBaseUrl, true);
 }
 
 type DecisionGate = ReturnType<typeof createDecisionGate>;
@@ -1090,7 +1093,7 @@ interface PlanningState {
 }
 
 type StepExecution = {
-  status: 'continue' | 'rejected' | 'restart-from-plan' | 'cancelled';
+  status: 'continue' | 'rejected' | 'restart-from-plan' | 'cancelled' | 'emergency-review-restart';
   clarity?: PlanningState['clarity'];
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
@@ -1921,6 +1924,7 @@ async function runBudgetedStep(
     return { status: 'continue', triageOutcome: output?.triageOutcome };
   } catch (error) {
     await settleCurrentStep('failed');
+    if (error instanceof ReviewHoldRestart) return { status: 'emergency-review-restart' };
     if (error instanceof DescriptionChangedBeforeMerge) return { status: 'restart-from-plan', descriptionEdit: error.edit };
     throw error;
   }
@@ -2198,6 +2202,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
         throw error;
       }
 
+      if (execution.status === 'emergency-review-restart') continue;
       if (execution.status === 'restart-from-plan') {
         markReplanRequired();
         const edit = execution.descriptionEdit;
@@ -2756,6 +2761,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
             throw error;
           }
 
+          if (execution.status === 'emergency-review-restart') continue;
           if (execution.status === 'restart-from-plan' && !execution.descriptionEdit) {
             await applyPendingJiraEditBeforeRestart(stepNumber, step);
             markJiraReplanRequired(true);

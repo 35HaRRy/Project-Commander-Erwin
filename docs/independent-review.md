@@ -50,3 +50,14 @@ When no separate provider can review, the Run is held and the supervisor is told
 | `DELETE /agent-assignments/review-consent/{projectKey}` | admin, fresh sign-in | Revoke |
 
 Continue resumes held Runs at once. A restored provider is found by a check that runs at most every 15 minutes.
+
+### Held Runs admitted before a provider policy expansion
+
+The admitted Run policy remains pinned; widening the Project policy does not grant that
+Run access to the newly permitted provider. A Project-wide Continue cannot override
+the pinned policy or be granted when a separate reviewer is now available to the Project.
+If an older Run remains held after the next policy re-evaluation, cancel it and start a
+new Run under the expanded policy. For Jira-backed work, cancel the old Run first to
+release its scheduler slot, advance the Jira Run number and return the issue to Ready.
+For other paused Runs, Emergency controls offers Restart from beginning to create the
+next Run. Restart from plan is not a way to widen the admitted policy.

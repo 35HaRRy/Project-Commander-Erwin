@@ -114,3 +114,17 @@ export function selectReviewer(input: ReviewerSelectionInput): ReviewerSelection
     continueAvailable: substitute !== undefined,
   };
 }
+/** An operator restart must leave the current budgeted review step before consuming its directive. */
+export class ReviewHoldRestart extends Error {
+  constructor() {
+    super('Operator requested restart while review was held');
+  }
+}
+
+export async function waitForReviewHoldResume(
+  pause: { waitWithinStep(): Promise<void>; isRestartRequested(): boolean } | undefined,
+  interruptOnRestart: boolean,
+): Promise<void> {
+  await pause?.waitWithinStep();
+  if (interruptOnRestart && pause?.isRestartRequested()) throw new ReviewHoldRestart();
+}

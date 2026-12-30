@@ -1254,3 +1254,29 @@ test('a Task description edit while the PR is queued removes it from the merge q
   assert.equal((await merge()).status, 'stale');
   assert.equal(enqueues, 1, 'a retry must not queue the outdated revision again');
 });
+
+test('a paused merge-time review restart propagates out before renewed approval or another merge', async () => {
+  const { runNativeMergeQueueLoop } = await import('../dist/merge-queue.js');
+  const { waitForReviewHoldResume, ReviewHoldRestart } = await import('../dist/review-consent.js');
+  const order = [];
+  let restart = false;
+  const controller = {
+    waitWithinStep: async () => { order.push('paused'); restart = true; },
+    isRestartRequested: () => restart,
+  };
+  await assert.rejects(runNativeMergeQueueLoop({
+    target,
+    approvedRevision: headSha,
+    mergeApprovedRevision: async () => { order.push('merge-conflict'); return { status: 'conflict', detail: 'conflict' }; },
+    correctConflict: async () => { order.push('corrected'); return { status: 'corrected', headSha: correctedHeadSha, detail: 'corrected' }; },
+    verifyAndReview: async () => {
+      await waitForReviewHoldResume(controller, true);
+      order.push('review');
+      return { status: 'approved', detail: 'reviewed' };
+    },
+    renewApproval: async () => { order.push('approval'); return { status: 'approved', approvedRevision: correctedHeadSha, approvedBy: 'U123', detail: 'approved' }; },
+  }), ReviewHoldRestart);
+  assert.deepEqual(order, ['merge-conflict', 'corrected', 'paused']);
+  restart = false;
+  await waitForReviewHoldResume({ ...controller, waitWithinStep: async () => {} }, true);
+});

@@ -83,3 +83,16 @@ test('policy sources combine to the strictest result and fail closed', async () 
   assert.equal(modelPolicyViolation({ ...policy, permittedProviders: [] }, call).code, 'provider-not-permitted');
   assert.equal(modelPolicyViolation({ ...policy, confidential: true }, { ...call, free: true }).code, 'confidential-free-model');
 });
+
+test('project separation with older held Runs explains the cancel and restart path without granting consent', async () => {
+  const { describeReviewConsent } = await import('../dist/dashboard-agents-contract.js');
+  const state = {
+    projectKey: 'PILOT', policyMissing: false,
+    reviewer: { status: 'selected', agent: 'codex', model: 'gpt-5.1-codex', separation: 'different-provider' },
+    holds: [{ jiraKey: 'PILOT-7', run: 1 }], activeConsent: null, history: [],
+  };
+  const copy = describeReviewConsent(state);
+  assert.match(copy.body, /pinned policy cannot be widened/);
+  assert.match(copy.body, /cancel it and start a new Run/);
+  assert.doesNotMatch(describeReviewConsent({ ...state, holds: [] }).body, /cancel it/);
+});

@@ -113,6 +113,20 @@ test('review consent survives restart and ends on revocation, restoration and th
   await pinned(await startRun(2));
   assert.equal(psql(`SELECT count(*) FROM review_policy_notices WHERE project_key = '${projectKey}' AND kind = 'hold'`), '1');
 
+  // Widening the allowlist is not restoration if the validated account cannot execute the
+  // reviewer model, or if its billing is not authorized. Keep all fixture mutations rolled back.
+  const ineligible = psql(`BEGIN;
+    UPDATE subscription_accounts SET capabilities = jsonb_set(capabilities, '{acp,availableModels}', '[{"value":"not-the-reviewer"}]'::jsonb) WHERE provider = 'codex';
+    UPDATE project_lifecycle SET settings = settings || '{"permittedProviders":["anthropic","openai"]}'::jsonb WHERE project_key = '${projectKey}';
+    SELECT status FROM project_review_consents WHERE project_key = '${projectKey}' AND consent_id = '${granted.body.activeConsent.consentId}';
+    ROLLBACK;`);
+  assert.ok(ineligible.split(/\r?\n/).includes('active'), ineligible);
+  const unapprovedBilling = psql(`BEGIN;
+    UPDATE subscription_accounts SET billing = '{"choice":"paid-api","paidApiOptIn":false}'::jsonb WHERE provider = 'codex';
+    UPDATE project_lifecycle SET settings = settings || '{"permittedProviders":["anthropic","openai"]}'::jsonb WHERE project_key = '${projectKey}';
+    SELECT status FROM project_review_consents WHERE project_key = '${projectKey}' AND consent_id = '${granted.body.activeConsent.consentId}';
+    ROLLBACK;`);
+  assert.ok(unapprovedBilling.split(/\r?\n/).includes('active'), unapprovedBilling);
   setPolicy({ permittedProviders: ['anthropic', 'openai'] });
   setPolicy({ permittedProviders: ['anthropic'] });
   const widened = await request(consentPath);

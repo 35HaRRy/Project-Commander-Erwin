@@ -179,6 +179,8 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
   let closeSupported = false;
   const phaseResults: ImplementerPhaseResult[] = [];
   const client = AcpClient.start({
+    telemetryRole: 'implementer',
+    telemetryProvider: options.modelSelectionMode === 'exact' ? 'codex' : 'claude-code',
     command: options.command,
     args: options.args ?? [],
     cwd: options.cwd,

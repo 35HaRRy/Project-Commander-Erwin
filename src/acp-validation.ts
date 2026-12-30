@@ -591,6 +591,8 @@ async function validateOne(
     let stage = 'spawn';
     try {
       client = AcpClient.start({
+        telemetryRole: 'validation',
+        telemetryProvider: connection.provider,
         command: launchCommand,
         args: launchArgs,
         cwd: workspace,

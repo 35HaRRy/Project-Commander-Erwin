@@ -172,6 +172,8 @@ export async function runCodexReviewer(options: CodexReviewerOptions): Promise<I
     throw new Error(`Pinned reviewer '${reviewerProvider}' is not executable as an enforced read-only reviewer.`);
   }
   const client = AcpClient.start({
+    telemetryRole: 'reviewer',
+    telemetryProvider: reviewerProvider,
     command: options.command,
     args: options.args ?? [],
     cwd: options.cwd,

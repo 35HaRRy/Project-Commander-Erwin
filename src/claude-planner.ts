@@ -153,6 +153,8 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
   let sessionId = '';
   let closeSupported = false;
   const client = AcpClient.start({
+    telemetryRole: 'planner',
+    telemetryProvider: options.modelSelectionMode === 'exact' ? 'codex' : 'claude-code',
     command: options.command,
     args: options.args ?? [],
     cwd: options.cwd,

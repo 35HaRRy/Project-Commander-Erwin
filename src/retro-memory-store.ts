@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { emitTelemetry, currentTelemetry } from './telemetry.js';
 import type { Pool } from 'pg';
 import type { RunIdentity, RunKey } from './contracts';
 import type {
@@ -212,7 +213,11 @@ export function pgRetroMemoryStore(pool: Pick<Pool, 'query'>): RetroMemoryStore 
             proposal.writtenBy,
           ],
         );
-        if ((result.rowCount ?? 0) > 0) insertedCount += 1;
+        if ((result.rowCount ?? 0) > 0) {
+          insertedCount += 1;
+          emitTelemetry('lead.memory.proposal', { count: 1 }, currentTelemetry(),
+            JSON.stringify([identity.jiraKey, identity.run, proposal.proposalFingerprint]));
+        }
       }
       const events = await this.listProposals({ jiraKey: identity.jiraKey, run: identity.run });
       return { insertedCount, events };

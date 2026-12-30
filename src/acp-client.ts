@@ -1,5 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { currentTelemetry, emitTelemetry, type EventFields } from './telemetry.js';
+import { createClaudeTelemetrySession } from './claude-telemetry.js';
 
 export interface AcpProcessExit {
   code: number | null;
@@ -19,6 +21,8 @@ interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+  startedAt: number;
+  promptId?: string;
 }
 
 export interface AcpClientOptions {
@@ -26,6 +30,8 @@ export interface AcpClientOptions {
   args?: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
+  telemetryRole?: EventFields['role'];
+  telemetryProvider?: EventFields['provider'];
   onNotification?: (method: string, params: unknown) => void;
   onStderr?: (line: string) => void;
   permissionHandler?: (params: unknown) => Promise<unknown> | unknown;
@@ -42,6 +48,46 @@ export class AcpClient {
   private readonly exitPromise: Promise<AcpProcessExit>;
   private nextId = 1;
   private spawnError: Error | undefined;
+  private readonly traceScope = currentTelemetry();
+  private traceSession: string | undefined;
+  private tracePrompt: string | undefined;
+  private traceEnded = false;
+  private closeNativeTelemetry: (() => void) | undefined;
+  private adapterSessionId: string | undefined;
+
+  private emit(name: Parameters<typeof emitTelemetry>[0], fields: EventFields): void {
+    if (!this.traceScope?.exporter.enabled) return;
+    emitTelemetry(name, { ...fields, role: this.options.telemetryRole, provider: this.options.telemetryProvider, adapterSessionId: this.adapterSessionId }, this.traceScope);
+  }
+
+  private traceRequest(pending: PendingRequest, failed: boolean): void {
+    const methods = ['initialize', 'session/new', 'session/prompt', 'session/close', 'session/set_model', 'session/set_config_option'] as const;
+    const rpcMethod = methods.find((value) => value === pending.method) ?? 'other';
+    this.emit(failed ? 'acp.api_error' : pending.method === 'session/prompt' ? 'acp.prompt' : 'acp.request', {
+      sessionId: this.traceSession, promptId: pending.promptId, rpcMethod,
+      durationMs: Date.now() - pending.startedAt, outcome: failed ? 'failure' : 'success',
+    });
+    if (pending.promptId === this.tracePrompt && pending.promptId !== undefined) this.tracePrompt = undefined;
+  }
+
+  private traceUpdate(params: unknown): void {
+    if (!this.traceScope?.exporter.enabled) return;
+    if (!isObject(params) || !isObject(params.update)) return;
+    const update = params.update;
+    const toolId = typeof update.toolCallId === 'string' ? update.toolCallId : undefined;
+    const outcome = (['pending', 'in_progress', 'completed', 'failed'] as const).find((state) => state === update.status);
+    const fields: EventFields = { sessionId: this.traceSession, promptId: this.tracePrompt, toolId, outcome };
+    if (update.sessionUpdate === 'tool_call') this.emit('acp.tool.call', fields);
+    else if (update.sessionUpdate === 'tool_call_update') this.emit('acp.tool.result', fields);
+    else if (update.sessionUpdate === 'compaction' || update.sessionUpdate === 'compaction_update') {
+      this.emit('acp.compaction', fields);
+    } else if (update.sessionUpdate === 'usage_update') {
+      // ACP usage updates can be cumulative. Export only non-additive samples.
+      if (typeof update.used === 'number') fields.usageTokens = update.used;
+      if (typeof update.size === 'number') fields.contextTokens = update.size;
+      this.emit('acp.usage', fields);
+    }
+  }
 
   private constructor(child: ChildProcessWithoutNullStreams, private readonly options: AcpClientOptions) {
     this.child = child;
@@ -78,29 +124,47 @@ export class AcpClient {
   }
 
   static start(options: AcpClientOptions): AcpClient {
-    const child = spawn(options.command, options.args ?? [], {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    return new AcpClient(child, options);
+    const native = options.telemetryProvider === 'claude-code'
+      ? createClaudeTelemetrySession(currentTelemetry(), options.env, options.telemetryRole)
+      : undefined;
+    try {
+      const child = spawn(options.command, options.args ?? [], {
+        cwd: options.cwd,
+        env: native?.env ?? options.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const client = new AcpClient(child, options);
+      client.closeNativeTelemetry = native?.close;
+      client.adapterSessionId = native?.correlationId;
+      return client;
+    } catch (error) {
+      native?.close();
+      throw error;
+    }
   }
 
   async request(method: string, params: unknown, timeoutMs = 60_000): Promise<unknown> {
     if (this.spawnError) throw this.spawnError;
     const id = this.nextId++;
+    const promptId = method === 'session/prompt' ? `${this.traceSession ?? ''}/${id}` : undefined;
+    if (promptId !== undefined) this.tracePrompt = promptId;
+    const startedAt = Date.now();
     return await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        const pending = this.pending.get(id);
         this.pending.delete(id);
+        if (pending) this.traceRequest(pending, true);
         reject(new Error(`ACP request ${method} timed out after ${timeoutMs}ms.`));
       }, timeoutMs);
       timer.unref();
-      this.pending.set(id, { method, resolve, reject, timer });
+      this.pending.set(id, { method, resolve, reject, timer, startedAt, promptId });
       try {
         this.send({ jsonrpc: '2.0', id, method, params });
       } catch (error) {
         clearTimeout(timer);
+        const pending = this.pending.get(id);
         this.pending.delete(id);
+        if (pending) this.traceRequest(pending, true);
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
@@ -141,6 +205,11 @@ export class AcpClient {
       ]);
     }
     this.rejectAll(new Error('ACP agent stopped before answering.'));
+    if (this.traceSession !== undefined && !this.traceEnded) {
+      this.traceEnded = true;
+      this.emit('acp.session.end', { sessionId: this.traceSession, outcome: forced || !exit || exit.code !== 0 ? 'failure' : 'success' });
+    }
+    this.closeNativeTelemetry?.();
     return { exit: exit ?? { code: null, signal: null }, forced };
   }
 
@@ -161,7 +230,10 @@ export class AcpClient {
     if (!isObject(message)) return;
     if (typeof message.method === 'string') {
       if ('id' in message) void this.answerRequest(message);
-      else this.options.onNotification?.(message.method, message.params);
+      else {
+        if (message.method === 'session/update') this.traceUpdate(message.params);
+        this.options.onNotification?.(message.method, message.params);
+      }
       return;
     }
     if (!('id' in message)) return;
@@ -173,8 +245,14 @@ export class AcpClient {
     if (isObject(message.error)) {
       const code = typeof message.error.code === 'number' ? message.error.code : -32000;
       const text = typeof message.error.message === 'string' ? message.error.message : 'ACP request failed.';
+      this.traceRequest(pending, true);
       pending.reject(new AcpRpcError(code, text, message.error.data));
     } else {
+      if (pending.method === 'session/new' && isObject(message.result) && typeof message.result.sessionId === 'string') {
+        this.traceSession = message.result.sessionId;
+        this.emit('acp.session.start', { sessionId: this.traceSession });
+      }
+      this.traceRequest(pending, false);
       pending.resolve(message.result);
     }
   }
@@ -184,6 +262,15 @@ export class AcpClient {
     try {
       if (message.method === 'session/request_permission' && this.options.permissionHandler) {
         const outcome = await this.options.permissionHandler(message.params);
+        const params = isObject(message.params) ? message.params : {};
+        const tool = isObject(params.toolCall) ? params.toolCall : {};
+        const choices = Array.isArray(params.options) ? params.options.filter(isObject) : [];
+        const selected = isObject(outcome) ? choices.find((choice) => choice.optionId === outcome.optionId) : undefined;
+        const decision = selected?.kind === 'allow_once' || selected?.kind === 'allow_always' ? 'allowed'
+          : selected?.kind === 'reject_once' || selected?.kind === 'reject_always' ? 'denied' : 'cancelled';
+        this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: this.tracePrompt,
+          toolId: typeof tool.toolCallId === 'string' ? tool.toolCallId : undefined, outcome: decision,
+          rpcMethod: 'session/request_permission' });
         this.send({ jsonrpc: '2.0', id, result: { outcome } });
         return;
       }
@@ -192,8 +279,14 @@ export class AcpClient {
         throw new AcpRpcError(-32601, `Unsupported client method ${String(message.method)}`);
       }
       this.send({ jsonrpc: '2.0', id, result: await handler(message.params) ?? {} });
+      this.emit('acp.tool.result', { sessionId: this.traceSession, promptId: this.tracePrompt,
+        rpcMethod: message.method === 'fs/read_text_file' || message.method === 'fs/write_text_file' ? message.method : 'other',
+        outcome: 'success' });
     } catch (error) {
       const rpc = error instanceof AcpRpcError ? error : new AcpRpcError(-32603, 'Client method failed.');
+      this.emit('acp.tool.result', { sessionId: this.traceSession, promptId: this.tracePrompt,
+        rpcMethod: message.method === 'fs/read_text_file' || message.method === 'fs/write_text_file' ? message.method : 'other',
+        outcome: 'failure' });
       try {
         this.send({ jsonrpc: '2.0', id, error: { code: rpc.code, message: rpc.message } });
       } catch {
@@ -205,6 +298,7 @@ export class AcpClient {
   private rejectAll(error: Error): void {
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer);
+      this.traceRequest(pending, true);
       pending.reject(error);
       this.pending.delete(id);
     }

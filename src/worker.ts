@@ -18,6 +18,9 @@ import { assertProductionRuntimeConfig, resolveDatabaseConnectionString } from '
 import { createProjectDeliveryResolver, type ProjectDeliveryRepositoryConfig } from './project-delivery';
 import { createEmergencyControlActivities } from './emergency-controls-activities';
 import { workerDeploymentOptionsFromEnv } from './workflow-versioning';
+import { telemetryFromEnv } from './telemetry.js';
+import { withWorkerTelemetry } from './worker-telemetry.js';
+import { ClaudeTelemetryBridge, configureClaudeTelemetryBridge } from './claude-telemetry.js';
 
 function bundleLoader(env: NodeJS.ProcessEnv): () => Stage1Bundle | Promise<Stage1Bundle> {
   const path = env.STAGE1_BUNDLE_PATH;
@@ -239,13 +242,20 @@ function projectRepositoriesFromEnv(env: NodeJS.ProcessEnv): Record<string, Proj
 
 async function main() {
   assertProductionRuntimeConfig('worker', process.env);
+  const telemetry = telemetryFromEnv(process.env);
   const connection = await NativeConnection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const databaseUrl = resolveDatabaseConnectionString(process.env.DATABASE_URL, process.env.DATABASE_PASSWORD);
   const pool = new Pool({ connectionString: databaseUrl });
   pool.on('error', (error: Error) => console.error('Idle PostgreSQL connection lost', error));
   const postMergeFencePool = new Pool({ connectionString: databaseUrl, max: 2 });
   postMergeFencePool.on('error', (error: Error) => console.error('Idle PostgreSQL post-merge fence connection lost', error));
+  const nativeTelemetry = telemetry.enabled && process.env.PC_ERWIN_NATIVE_CLAUDE_TELEMETRY === 'true'
+    ? new ClaudeTelemetryBridge() : undefined;
   try {
+    if (nativeTelemetry) {
+      await nativeTelemetry.start();
+      configureClaudeTelemetryBridge(nativeTelemetry);
+    }
     const { recordHumanDecision } = decisionStore(pool);
     const readLegacyPilot = legacyPilotReader(process.env);
     const implementationBase = implementationConfig(process.env);
@@ -281,15 +291,18 @@ async function main() {
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       ...(workerDeploymentOptions ? { workerDeploymentOptions } : {}),
-      activities: {
+      activities: withWorkerTelemetry({
         ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMerge, deployment),
         ...createEmergencyControlActivities(pool),
         ...jira, recordHumanDecision,
         ...slackActivities(process.env),
-      },
+      }, telemetry),
     });
     await worker.run();
   } finally {
+    configureClaudeTelemetryBridge(undefined);
+    await nativeTelemetry?.close();
+    await telemetry.flush();
     await Promise.all([pool.end(), postMergeFencePool.end(), connection.close()]);
   }
 }

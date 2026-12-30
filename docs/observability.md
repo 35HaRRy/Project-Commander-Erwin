@@ -1,0 +1,38 @@
+# Run telemetry (OTLP)
+
+Issue #175 adds an opt-in, bounded OTLP/HTTP JSON trace exporter to the Lead worker. Temporal remains the orchestrator; PostgreSQL's append-only events and budget ledger remain the authoritative evidence. Telemetry is deliberately best effort, not an alternate event store.
+
+## Configuration
+
+Point the worker to an operator-controlled OpenTelemetry collector with an OTLP HTTP receiver, using one of:
+
+- `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318`
+- `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://collector.example/v1/traces`
+
+Use an internal protected network or HTTPS. Credentials in URLs, query strings and fragments are rejected. Redirects are disabled. No endpoint means disabled; `OTEL_SDK_DISABLED=true` also disables it. The worker does not require the collector to start, and does not change the production service network, privileges, or credentials.
+
+The exporter queues at most 256 spans, batches up to 64, and sends asynchronously with a two-second request deadline. It never retries a possibly accepted batch; collector downtime or an overloaded queue can lose telemetry but does not alter workflow results or duplicate authoritative events. Consequently, reconcile operational dashboards with PostgreSQL, not with a sum of telemetry spans.
+
+### Native Claude Code logs (optional)
+
+Set `PC_ERWIN_NATIVE_CLAUDE_TELEMETRY=true` with the preceding tracing configuration to enable Claude Code native event collection. The worker opens an ephemeral **loopback-only** receiver. Each Claude Code adapter process gets a dedicated random short-lived route and an explicit OTLP HTTP/JSON logs-only environment; raw prompts, responses, tool content/details, raw API bodies, metrics, and native detailed tracing are disabled. The relay caps request size and accepts only specific native event types and selected structural values, never original log bodies or raw resource attributes. Exported identifiers originating from agents are hashed. The route expires when the adapter shuts down.
+
+This relies on the installed Claude Code adapter passing the configured environment to Claude Code, and on managed settings not redirecting telemetry to some other endpoint. Review local/managed Claude settings before opting in: do not enable native telemetry if enterprise or gateway policy overrides the relay. When disabled or unavailable, the ACP instrumentation still covers visible protocol activity; it cannot claim visibility into provider-internal API calls or compaction events that are not emitted. See [Claude Code Monitoring](https://code.claude.com/docs/en/monitoring-usage).
+
+## Correlation
+
+Find service `pc-erwin`, then filter on `erwin.task.reference` (the existing Jira reference) and `erwin.run`. The trace ID is SHA-256 over the stable legacy Run key, truncated to 16 bytes; this is a trace correlation ID, not a Task ID. Inspect `erwin.workflow.id`, `erwin.execution.id`, `erwin.project.key` (using the existing Jira Project key resolver), `erwin.activity.id`, `erwin.attempt`, and `erwin.step.number` where applicable. The optional `erwin.task.id` is absent until supplied by a real Task identity (#149); no synthetic Task ID is fabricated.
+
+ACP spans inherit the activity trace and have hashed `erwin.session.id`, `erwin.prompt.id` and `erwin.tool.id` when available. With the native relay enabled, `erwin.adapter_session.id` also joins ACP and Claude Code native records from one launched adapter process even if each reports a different provider session identifier. Native events retain hashes of their own actual session/prompt/tool IDs. The versioned telemetry scope is `pc-erwin.run/1`; future role-contract work (#171) can add a pinned role-version field without changing Run identity.
+
+Coverage:
+- `lead.activity` spans every Run-scoped registered worker activity (duration, attempt and success/failure), including existing paths for planning, implementation, verification, approval, deployment, intake, recovery and scheduler-related activity. No activity arguments or outputs are captured.
+- `lead.step.*` only after actual PostgreSQL insertion; terminal duration is the authoritative recorded duration.
+- `lead.approval.decision` and `lead.memory.proposal` only after actual insertion; no actor, reason, title, lesson, evidence, or proposal content.
+- `lead.budget.settlement` only after a new committed settlement, never a duplicate. Settled actual cost and tokens are authoritative ledger evidence; ACP and Claude usage fields are **samples**, not additive accounting. Reservation, release and other budget transitions remain in the authoritative ledger and activity traces.
+- `acp.session.*`, `acp.request`, `acp.prompt`, `acp.api_error`, `acp.tool.*`, `acp.usage`, and `acp.compaction` when the adapter reports it. Provider-specific Claude native events include sessions, prompts, API request/error, tool decisions/results and compaction when actually emitted. No command, tool name or arguments, path, terminal output, provider error message, prompt text, API request or response body, or credentials enter exported spans.
+
+## Verification
+
+`npm run build && node --test test/telemetry.test.mjs` exercises the real ACP child process fixture, local OTLP-shaped HTTP receiver, duplicate-row suppression, retries, collector outage, disabled config, concurrent flush, and a malicious Claude log sample through the loopback relay, and joining one simulated Claude ACP process and native events across different provider IDs. A local smoke test also confirmed that an actual OpenTelemetry Collector 0.123.0 accepts Lead, ACP and native fixture spans into one trace without exporting the injected secret. This is not yet a live Claude/pilot test. The test is included in CI via `test:acceptance-tests`. Before a real pilot, enable the collector in a nonproduction environment, run a permitted real Claude-backed Task, confirm the native and ACP traces join by Run and adapter session, verify compaction and tool event coverage with the installed CLI, then test collector downtime and compare to authoritative database events. Do not mark the real-pilot verification complete without this exercise.
+

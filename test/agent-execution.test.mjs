@@ -40,9 +40,11 @@ function executablePinRow(overrides = {}) {
   };
 }
 
-function poolReturning(rows) {
+function poolReturning(rows, policy = { policy_missing: false, confidential: true, permitted_providers: ['anthropic', 'openai'] }) {
   return {
-    async query() {
+    async query(sql) {
+      if (sql.includes('run_policy_pins')) return { rows: policy ? [policy] : [], rowCount: policy ? 1 : 0 };
+      if (sql.includes('project_lifecycle')) return { rows: [], rowCount: 0 };
       return { rows, rowCount: rows.length };
     },
   };
@@ -352,4 +354,50 @@ test('ACP model confirmation is exact for Codex and canonical for Claude family 
     model: 'gpt-5.1-codex',
     role: 'implementer',
   }), /did not confirm/);
+});
+
+test('every model call rechecks the pinned policy and fails closed', async () => {
+  const { resolvePinnedAgentExecution } = await import('../dist/agent-execution.js');
+  const policy = { policy_missing: false, confidential: true, permitted_providers: ['anthropic'] };
+  const run = { jiraKey: 'PILOT-20', run: 1 };
+  const box = await createTrustedAdapterSandbox();
+  const row = executablePinRow({ connection_config: { command: box.command, args: [], configHome: box.configHome } });
+  const execution = await resolvePinnedAgentExecution(poolReturning([row], policy), run, 'planner', box.env);
+  await execution.authorize();
+  policy.permitted_providers = [];
+  await assert.rejects(() => execution.authorize(), (error) => error.type === 'ModelCallNotAuthorized' && error.nonRetryable
+    && error.details[0].code === 'provider-not-permitted');
+  await assert.rejects(() => resolvePinnedAgentExecution(poolReturning([row], null), run, 'planner', box.env),
+    (error) => error.code === 'project-policy-missing');
+});
+test('an independent Reviewer uses the Implementer pin identity without requiring the old account to execute', async () => {
+  const { resolveReviewerExecution } = await import('../dist/agent-execution.js');
+  const box = await createTrustedAdapterSandbox();
+  const account = executablePinRow({
+    role: 'reviewer', account_alias: 'reviewer@example.test', model: 'Opus',
+    connection_config: { command: box.command, args: ['--profile', 'planner'], configHome: box.configHome },
+    tier: 'top', default_rank: 1, health: null,
+  });
+  const queries = [];
+  const pool = {
+    async query(sql) {
+      queries.push(sql);
+      let rows = [];
+      if (sql.includes('FROM run_agent_assignment_pins')) rows = [
+        { role: 'implementer', agent: 'codex', model: 'gpt-5.1-codex', model_provider: 'openai', account_alias: 'offline@example.test' },
+        account,
+      ];
+      else if (sql.includes('FROM run_policy_pins')) rows = [{ policy_missing: false, confidential: true, permitted_providers: ['anthropic', 'openai'] }];
+      else if (sql.includes('FROM agent_assignment_decision_options')) rows = [account];
+      return { rows, rowCount: rows.length };
+    },
+    async connect() { return { query: this.query.bind(this), release() {} }; },
+  };
+  const selected = await resolveReviewerExecution(pool, { jiraKey: 'PILOT-165', run: 1 }, 'top', box.env);
+  assert.equal(selected.status, 'ready');
+  assert.equal(selected.implementationAgent, 'codex');
+  assert.equal(selected.execution.agent, 'claude-code');
+  assert.equal(selected.authorization.separation, 'different-provider');
+  assert.equal(queries.some((sql) => sql.includes('pin.role') && sql.includes('LEFT JOIN subscription_accounts')), false);
+  await selected.execution.authorize();
 });

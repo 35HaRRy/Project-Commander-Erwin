@@ -398,9 +398,18 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   app.post('/kill-switch', async (request) => ({ recordedActor: request.body.actor }));
   app.put('/scheduler/config', async (request) => ({ recordedActor: request.body.actor }));
   app.get('/subscription-accounts', async () => ({ accounts: [] }));
+  app.post('/agent-assignments/review-consent/:projectKey', async (request) => ({ actor: verifiedActor(request) }));
 
   // Unauthenticated request -> 401
   assert.equal((await app.inject({ method: 'GET', url: '/runs/ALPHA-1/1/plan' })).statusCode, 401);
+
+  // Review consent needs Project admin; naming another Project in the query does not help.
+  const consentAs = (rawToken, url) => app.inject({
+    method: 'POST', url, headers: { cookie: `erwin_session=${rawToken}`, 'x-csrf-token': rawToken === adminSession.rawToken ? adminSession.session.csrfToken : alphaSession.session.csrfToken },
+  });
+  assert.equal((await consentAs(alphaSession.rawToken, '/agent-assignments/review-consent/ALPHA')).statusCode, 403);
+  assert.equal((await consentAs(alphaSession.rawToken, '/agent-assignments/review-consent/BETA?projectKey=ALPHA')).statusCode, 403);
+  assert.equal((await consentAs(adminSession.rawToken, '/agent-assignments/review-consent/ALPHA')).statusCode, 200);
 
   // Authorized viewer on BETA -> 200
   const betaRead = await app.inject({

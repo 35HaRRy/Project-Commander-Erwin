@@ -1,3 +1,5 @@
+import { combineModelPolicies, modelPolicyViolation } from './provider-policy.js';
+
 export const FIVE_HOUR_WINDOW_MS = 5 * 60 * 60 * 1000;
 export const WEEK_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 export const INTERACTIVE_RESERVE_PERCENT = 20;
@@ -96,6 +98,7 @@ export interface FallbackRejection {
   reason:
     | 'same-as-primary'
     | 'billing-choice-mismatch'
+    | 'project-policy-missing'
     | 'provider-not-permitted'
     | 'confidential-free-model-disallowed'
     | 'reviewer-independence-violated'
@@ -350,9 +353,7 @@ export function selectPermittedFallback(input: {
 }): FallbackSelectionResult {
   const primary = normalizeProviderName(input.primaryProvider);
   const requestedBilling = validateCapacityBillingChoice(input.requestedBillingChoice);
-  const permitted = input.permittedProviders
-    ? new Set(input.permittedProviders.map((entry) => entry.trim().toLowerCase()))
-    : null;
+  const policy = combineModelPolicies([{ confidential: input.confidential, permittedProviders: input.permittedProviders }]);
   const implementer = input.implementerProvider?.trim().toLowerCase();
   const rejected: FallbackRejection[] = [];
 
@@ -376,21 +377,13 @@ export function selectPermittedFallback(input: {
       });
       continue;
     }
-    if (input.confidential && candidate.free) {
+    const violation = modelPolicyViolation(policy, { provider, model: candidate.model, free: candidate.free === true });
+    if (violation) {
       rejected.push({
         provider,
         model: candidate.model,
         billingChoice: candidate.billingChoice,
-        reason: 'confidential-free-model-disallowed',
-      });
-      continue;
-    }
-    if (permitted && !permitted.has(provider)) {
-      rejected.push({
-        provider,
-        model: candidate.model,
-        billingChoice: candidate.billingChoice,
-        reason: 'provider-not-permitted',
+        reason: violation.code === 'confidential-free-model' ? 'confidential-free-model-disallowed' : violation.code,
       });
       continue;
     }

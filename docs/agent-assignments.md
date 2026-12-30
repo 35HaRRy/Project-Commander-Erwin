@@ -95,3 +95,9 @@ Planner, Implementer, CI-correction and independent-review execution resolve the
 Execution fails closed when the pin is absent, the pinned account was disconnected or lost validated capability evidence, the account provider does not match the pin, the row is absent from the executable decision table, or the agent cannot select/confirm the pinned model. It does not silently fall back to another account, provider, model or ambient adapter configuration. Infrastructure errors can still retry through Temporal; semantic assignment mismatches are non-retryable.
 
 Compose applies migration 014 automatically through the `migrate` service. Drain or terminate native Runs started before assignment pinning existed before deploying this version: those histories have no pinned account evidence, and the execution activities intentionally fail closed instead of silently returning to ambient adapter settings.
+
+## Project model policy
+
+A Project's confidentiality and permitted providers come from its registration (`project_lifecycle.settings`) and its active assignment version. When both exist, the stricter value applies. The policy is pinned when a Run is admitted and checked again before every model prompt, including retries, corrections and fallbacks. A later change can tighten a running Run but never loosens it.
+
+Model calls are refused when the policy is missing, when no provider is permitted, and when a confidential Project would use a free model. Native Runs fail at intake without a policy. Register a Project before upgrading if its Runs have no stored policy.

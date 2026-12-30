@@ -55,6 +55,7 @@ import {
   StatusLabel,
   type DataTableColumn,
 } from './components';
+import { ReviewConsentCard } from './ReviewConsentCard';
 
 type LoadState<T> =
   | { status: 'loading'; data: null; error: null }
@@ -1699,6 +1700,10 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
               )}
             </div>
           </div>
+
+          {scopeType === 'project' && !fixture && (
+            <ReviewConsentCard projectKey={activeProjectKey} reloadIndex={reloadIndex} />
+          )}
 
           {previewStatus === 'dirty' ? (
             <div className="outcome" role="status">

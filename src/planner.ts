@@ -148,12 +148,6 @@ export function assertPlanUsesStandards(plan: TaskPlan, standards: PlanningStand
   return plan;
 }
 
-export function claudePlannerPermitted(task: SimulatedTaskInput | undefined, provider = 'anthropic'): boolean {
-  const permitted = task?.project?.permittedProviders;
-  if (!permitted) return true;
-  return permitted.some((candidate) => candidate.trim().toLowerCase() === provider.trim().toLowerCase());
-}
-
 export function plannerWriteScope(jiraKey: string): string[] {
   return [
     `specs/${jiraKey}/specification.md`,

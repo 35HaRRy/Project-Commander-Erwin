@@ -7,6 +7,7 @@ import type {
   DashboardDecisionTable,
   DashboardEffectiveAssignmentsResponse,
   DashboardModelCatalogEntry,
+  DashboardReviewConsentState,
   DashboardRoleSelection,
   DashboardSubscriptionAccount,
 } from '../../src/dashboard-agents-contract';
@@ -179,4 +180,20 @@ export function createAssignmentChange(payload: CreateAssignmentChangePayload): 
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+function reviewConsentUrl(projectKey: string): string {
+  return `/agent-assignments/review-consent/${encodeURIComponent(projectKey)}`;
+}
+
+export function readReviewConsent(projectKey: string): Promise<DashboardReviewConsentState> {
+  return requestJson<DashboardReviewConsentState>(reviewConsentUrl(projectKey));
+}
+
+export function grantReviewConsent(projectKey: string): Promise<DashboardReviewConsentState> {
+  return requestJson<DashboardReviewConsentState>(reviewConsentUrl(projectKey), { method: 'POST' });
+}
+
+export function revokeReviewConsent(projectKey: string): Promise<DashboardReviewConsentState> {
+  return requestJson<DashboardReviewConsentState>(reviewConsentUrl(projectKey), { method: 'DELETE' });
 }

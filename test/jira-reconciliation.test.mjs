@@ -933,3 +933,31 @@ test('a lost reopen webhook is reconstructed once before dispatch; incomplete hi
   assert.deepEqual((await schedulerStore.listTasks()).map(({ jiraKey, run }) => [jiraKey, run]), [['PILOT-301', 2]]);
   assert.deepEqual(state.transitions, []);
 });
+
+test('Ready reconciliation signals the exact already-running unadmitted execution without dispatching a duplicate', async () => {
+  const { jiraDeliverySignal } = await import('../dist/contracts.js');
+  const { state, activities, temporal } = await reconciliationHarness();
+  const key = 'PILOT-42';
+  const workflowId = `jira-lead/${key}/1`;
+  state.issuesByProject.set('PILOT', [{ key, fields: {
+    project: { key: 'PILOT' }, status: { name: 'Ready' }, labels: [],
+    customfield_10001: 1,
+  } }]);
+  state.workflows.set(workflowId, { workflowId, executionId: 'pending-exec', status: 'RUNNING', signals: [] });
+  const originalGetHandle = temporal.workflow.getHandle;
+  const signaledExecutions = [];
+  temporal.workflow.getHandle = (id, executionId) => {
+    const handle = originalGetHandle(id);
+    return { ...handle, async signal(name, ...args) {
+      signaledExecutions.push({ id, executionId, name });
+      return handle.signal(name, ...args);
+    } };
+  };
+  await activities.reconcileJiraWithTemporal({ trigger: 'jira-webhook', jiraKey: key });
+  assert.deepEqual(signaledExecutions, [{ id: workflowId, executionId: 'pending-exec', name: jiraDeliverySignal }]);
+  assert.equal(state.signalWithStartCalls, 0);
+  assert.equal(state.workflows.size, 1);
+  state.admittedRuns.set(`${key}:1`, 'pending-exec');
+  await activities.reconcileJiraWithTemporal({ trigger: 'jira-webhook', jiraKey: key });
+  assert.equal(signaledExecutions.length, 1);
+});

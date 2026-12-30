@@ -754,6 +754,20 @@ export function createJiraReconciliationActivities(deps: {
                 },
               });
             } else if (planned.action === 'already-in-sync') {
+              // The allocator replaced direct API-to-Lead delivery. Preserve the Ready
+              // signal when a previous admission read is still in flight, without
+              // creating a second dispatch or signaling a different execution.
+              if (project.ready && issue.statusName.trim().toLowerCase() === 'ready'
+                  && temporalState?.workflowStatus === 'RUNNING'
+                  && temporalState.workflowId.startsWith('jira-lead/')
+                  && temporalState.admittedInDb === false
+                  && !dbState.cancelledInDb && !dbState.killSwitchActive) {
+                try {
+                  await deps.temporal.workflow.getHandle(temporalState.workflowId, temporalState.executionId).signal(jiraDeliverySignal);
+                } catch (error) {
+                  if (!isWorkflowNotFound(error)) throw error;
+                }
+              }
               summary.alreadyInSync += 1;
             } else {
               summary.skipped += 1;

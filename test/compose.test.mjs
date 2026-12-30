@@ -254,13 +254,13 @@ test('API pool replaces terminated idle connections without replaying statements
 
 test('Jira intake rechecks a Ready update delivered during an in-flight rejection', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
   const fixture = await readFile(new URL('./fixtures/jira-ready-race.mjs', import.meta.url));
-  compose('stop', 'worker');
+  compose('stop', 'worker', 'maintenance-worker');
   try {
     const output = execFileSync('docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node',
       'worker', '--input-type=module', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
     assert.match(output, /Ready delivery triggered a second admission check and one projection/);
   } finally {
-    compose('start', 'worker');
+    compose('start', 'worker', 'maintenance-worker');
   }
 });
 

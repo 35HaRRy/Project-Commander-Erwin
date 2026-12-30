@@ -367,6 +367,20 @@ async function runReconciliationTest() {
     assert.deepEqual(await store.approveBacklogCandidates('OTHER', [candidate.actionId], 'admin@example.test'), []);
     assert.equal(await store.withAllocationLock(backlogKey, null, evidence => Promise.resolve(evidence.backlogApproved)), true);
     assert.equal(await store.withAllocationLock(backlogKey, 2, evidence => Promise.resolve(evidence.backlogApproved)), false);
+    // Two workers (or a delayed signed webhook) use the same advisory-lock and
+    // unique previous-Run ledger; a reconstructed event is committed only once.
+    const recoveryKey = `${projectKey}-999`;
+    await pool.query('INSERT INTO lead_dispatches (jira_key, run, workflow_id) VALUES ($1, 1, $2)',
+      [recoveryKey, `jira-lead/${recoveryKey}/1`]);
+    const candidateEvent = { eventId: randomUUID(), actor: 'mock-operator',
+      fromStatus: 'Failed', toStatus: 'Ready', occurredAt: new Date().toISOString() };
+    const recordRecovered = () => store.withAllocationLock(recoveryKey, 1, (_evidence, reserve) => reserve(candidateEvent));
+    const reservations = await Promise.all([recordRecovered(), recordRecovered()]);
+    assert.deepEqual(reservations.sort(), [false, true]);
+    const ledger = await pool.query('SELECT previous_run, allocated_run FROM jira_task_reopens WHERE jira_key = $1', [recoveryKey]);
+    assert.deepEqual(ledger.rows, [{ previous_run: 1, allocated_run: 2 }]);
+    const audit = await pool.query("SELECT count(*)::int AS n FROM run_recovery_events WHERE jira_key = $1 AND event_type = 'jira-reopen-allocated'", [recoveryKey]);
+    assert.equal(audit.rows[0].n, 1);
     const disengagedIssue = mockJira.state.issuesByProject.get(projectKey).find((i) => i.key === disengagedKey);
     assert.equal(disengagedIssue.fields.status.name, 'Ready');
     assert.equal((mockJira.state.commentsByIssue.get(disengagedKey) ?? []).length, 0);

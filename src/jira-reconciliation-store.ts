@@ -5,6 +5,7 @@ import { steps, type RunIdentity, type RunKey, type Step } from './contracts';
 import { isValidJiraPilotBaseUrl } from './jira-task-input';
 import type { DeliveryEvidence } from './jira-reconciliation';
 import type { JiraAllocationEvidence } from './jira-run-allocation';
+import type { RecoveredReopenEvidence } from './jira-reopen-changelog';
 import { deliveryJiraStatus, type PostMergeDeployment } from './post-merge';
 import type { CheckpointKind } from './run-recovery';
 
@@ -117,7 +118,7 @@ export interface JiraReconciliationStore {
   listManagedProjects(): Promise<ManagedJiraProject[]>;
   listBacklogCandidates(projectKey: string): Promise<JiraBacklogCandidate[]>;
   approveBacklogCandidates(projectKey: string, actionIds: string[], actor: string): Promise<JiraBacklogApproval[]>;
-  withAllocationLock<T>(jiraKey: string, run: unknown, work: (evidence: JiraAllocationEvidence) => Promise<T>): Promise<T>;
+  withAllocationLock<T>(jiraKey: string, run: unknown, work: (evidence: JiraAllocationEvidence, reserveRecoveredReopen?: (candidate: RecoveredReopenEvidence) => Promise<boolean>) => Promise<T>): Promise<T>;
   startRun(input: { scheduleId?: string | null; workflowId?: string | null; trigger: string }): Promise<string>;
   finishRun(
     reconciliationId: string,
@@ -311,6 +312,26 @@ export function pgJiraReconciliationStore(
           triggerLabel: project?.trigger_label ?? null,
           projectReady: project?.allowed ?? false,
           existingNumberedWork: history.existing_work,
+        }, async candidate => {
+          // Same transaction and advisory lock as webhook recovery.
+          if (!project?.allowed || reopen || !history.existing_work || run !== history.latest_run
+              || run !== history.started_run || typeof run !== 'number' || run >= 2147483647
+              || Date.parse(candidate.occurredAt) <= project.created_at.getTime()) return false;
+          const { rows: [correction] } = await client.query<{ blocked: boolean }>(
+            'SELECT EXISTS (SELECT 1 FROM jira_status_corrections WHERE jira_key = $1 AND run = $2 AND (webhook_event_id = $3 OR (lower(from_status) = lower($4) AND lower(to_status) = lower($5)))) AS blocked',
+            [jiraKey, run, candidate.eventId, candidate.fromStatus, candidate.toStatus],
+          );
+          if (correction.blocked) return false;
+          const inserted = await client.query(
+            'INSERT INTO jira_task_reopens (reopen_event_id, jira_key, previous_run, allocated_run, from_status, to_status, actor) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING allocated_run',
+            [candidate.eventId, jiraKey, run, run + 1, candidate.fromStatus, candidate.toStatus, candidate.actor],
+          );
+          if (inserted.rowCount !== 1) return false;
+          await client.query(
+            "INSERT INTO run_recovery_events (jira_key, run, event_type, actor, channel, detail) VALUES ($1, $2, 'jira-reopen-allocated', $3, 'jira', $4::jsonb)",
+            [jiraKey, run + 1, candidate.actor, JSON.stringify({ reopenEventId: candidate.eventId, previousRun: run, allocatedRun: run + 1, fromStatus: candidate.fromStatus, toStatus: candidate.toStatus, recoveredFrom: 'jira-changelog', occurredAt: candidate.occurredAt })],
+          );
+          return true;
         });
         await client.query('COMMIT');
         return result;

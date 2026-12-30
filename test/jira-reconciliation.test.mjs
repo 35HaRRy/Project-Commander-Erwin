@@ -409,7 +409,7 @@ async function reconciliationHarness({ allocation, schedulerStore } = {}) {
     recordedRuns: [],
     recordedActions: [],
     outageQueue: [], // array of '503' | '429' | 'econnrefused'
-    signalWithStartCalls: 0, runWrites: [],
+    signalWithStartCalls: 0, runWrites: [], changelogs: new Map(),
     commentPosts: 0,
     commentPuts: 0,
     transitions: [],
@@ -478,6 +478,7 @@ async function reconciliationHarness({ allocation, schedulerStore } = {}) {
               workflowId: wf.workflowId,
               runId: wf.executionId,
               status: { name: wf.status },
+              closeTime: wf.closeTime,
             };
           },
           async cancel() {
@@ -539,6 +540,10 @@ async function reconciliationHarness({ allocation, schedulerStore } = {}) {
       if (!issue) return new Response(null, { status: 404 });
 
       if (!subpath && method === 'GET') return Response.json(issue);
+      if (subpath === '/changelog' && method === 'GET') {
+        const values = state.changelogs.get(key) ?? [];
+        return Response.json({ values, total: values.length, startAt: 0, isLast: true });
+      }
       if (!subpath && method === 'PUT') {
         if (Object.hasOwn(body.fields, 'customfield_10001')) state.runWrites.push([key, body.fields.customfield_10001]);
         Object.assign(issue.fields, body.fields);
@@ -879,4 +884,50 @@ test('legacy pilot with a pending reopen admits only the manually numbered reser
     activities.reconcileJiraWithTemporal({ trigger: 'jira-webhook', jiraKey: 'PILOT-202' })]);
   assert.deepEqual(state.runWrites, []);
   assert.deepEqual((await schedulerStore.listTasks()).map(({ jiraKey, run }) => [jiraKey, run]), [['PILOT-202', 2]]);
+});
+test('a lost reopen webhook is reconstructed once before dispatch; incomplete history remains untouched', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const schedulerStore = inMemoryTaskSchedulerStore();
+  const pending = new Map();
+  const recovered = [];
+  let lock = Promise.resolve();
+  const allocation = async (jiraKey, run, work) => {
+    const previous = lock;
+    let unlock;
+    lock = new Promise(resolve => { unlock = resolve; });
+    await previous;
+    try {
+      return await work({
+        latestRun: 1, pendingReopen: pending.get(jiraKey) ?? null,
+        connectedAt: '2026-12-20T00:00:00Z', readyTransitionAt: null,
+        triggerLabel: null, projectReady: true, existingNumberedWork: true,
+      }, async event => {
+        if (pending.has(jiraKey)) return false;
+        recovered.push([jiraKey, event.eventId]);
+        pending.set(jiraKey, { previousRun: 1, allocatedRun: 2 });
+        return true;
+      });
+    } finally { unlock(); }
+  };
+  const { state, activities } = await reconciliationHarness({ allocation, schedulerStore });
+  for (const jiraKey of ['PILOT-301', 'PILOT-302']) {
+    state.issuesByProject.get('PILOT').push({ key: jiraKey, fields: {
+      project: { key: 'PILOT' }, status: { name: 'Ready' }, labels: [],
+      customfield_10001: 1, updated: '2026-12-22T00:02:00Z',
+    } });
+    state.admittedRuns.set(`${jiraKey}:1`, 'old-exec');
+    state.workflows.set(`jira-lead/${jiraKey}/1`, {
+      workflowId: `jira-lead/${jiraKey}/1`, executionId: 'old-exec', status: 'FAILED',
+      closeTime: new Date('2026-12-22T00:00:00Z'), signals: [],
+    });
+  }
+  state.changelogs.set('PILOT-301', [{ id: '1000', created: '2026-12-22T00:01:00Z',
+    author: { accountId: 'operator' }, items: [{ field: 'status', fromString: 'Failed', toString: 'Ready' }] }]);
+  await Promise.all([activities.reconcileJiraWithTemporal({ trigger: 'scheduled' }),
+    activities.reconcileJiraWithTemporal({ trigger: 'jira-webhook', jiraKey: 'PILOT-301' })]);
+  await activities.reconcileJiraWithTemporal({ trigger: 'scheduled' });
+  assert.deepEqual(recovered, [['PILOT-301', '1000']]);
+  assert.deepEqual(state.runWrites, [['PILOT-301', 2]]);
+  assert.deepEqual((await schedulerStore.listTasks()).map(({ jiraKey, run }) => [jiraKey, run]), [['PILOT-301', 2]]);
+  assert.deepEqual(state.transitions, []);
 });

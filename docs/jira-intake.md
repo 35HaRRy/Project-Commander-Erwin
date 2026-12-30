@@ -72,8 +72,16 @@ cross-Project selections are rejected. The next reconciliation verifies current
 Ready eligibility and the Run before queuing. No generic Project resume, onboarding
 completion or service token implies backlog approval.
 
-**Remaining before this feature is considered complete:** if a reopen webhook was lost
-before the durable reopen reservation was made, reconciliation
-does not manufacture a new Run from a terminal history and a Ready snapshot alone.
-A verified Jira changelog transition, with deduplication against the same reopen ledger
-and a bounded pagination/retry contract, is required for this recovery case.
+**Missed reopen webhook recovery.** For a managed Project, reconciliation may
+recover a missing reservation from the tenant's authenticated
+[issue changelog endpoint](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-issueidorkey-changelog-get).
+It requires an admitted, terminal Temporal Run with a known close time, a
+complete and continuous post-close status history ending at the current
+Ready or Waiting status, and the Jira changelog ID and actor. It bounds
+pagination to 20 pages of 50 entries, rejects duplicate IDs, changing totals,
+ambiguous histories and changes during the read, and checks the ledger for
+reconciler-generated transitions. A recovered reservation uses the same key
+lock and unique previous Run as the webhook. It commits before the normal
+allocation path writes the Run field or dispatches. Missing permissions,
+expired Temporal history, ambiguous events or incomplete history do not
+authorize a new Run. Legacy pilots retain the manually numbered workflow.

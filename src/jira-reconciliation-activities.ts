@@ -9,6 +9,7 @@ import { jiraDeliverySignal, taskQueue, workflowIdFor, type RunIdentity, type St
 import { descriptionToText } from './jira-task-input';
 import {
   planIssueReconciliation,
+  deriveAuthoritativeJiraStatus,
   type CanonicalJiraStatus,
   type ReconciliationIssueSnapshot,
   type TemporalRunState,
@@ -24,6 +25,7 @@ import { jiraEditSignalName } from './run-recovery';
 import { enqueueJiraRun, extractJiraIssueScheduling } from './jira-scheduler-intake';
 import { jiraSchedulerStatus, isRunNumber, jiraKeyPattern } from './jira-webhook';
 import { chooseJiraIntakeRun } from './jira-run-allocation';
+import { findVerifiedReopen } from './jira-reopen-changelog';
 import type { TaskSchedulerStore } from './task-scheduler-store';
 
 export interface JiraReconciliationConfig {
@@ -252,7 +254,7 @@ export function createJiraReconciliationActivities(deps: {
   async function describeWorkflowForRun(
     jiraKey: string,
     run: number,
-  ): Promise<{ workflowId: string; executionId: string; status: TemporalWorkflowStatusName } | null> {
+  ): Promise<{ workflowId: string; executionId: string; status: TemporalWorkflowStatusName; closeTime?: Date } | null> {
     const candidates = [`jira-lead/${jiraKey}/${run}`, workflowIdFor({ jiraKey, run })];
     for (const candidate of candidates) {
       try {
@@ -261,6 +263,7 @@ export function createJiraReconciliationActivities(deps: {
           workflowId: candidate,
           executionId: desc.runId,
           status: desc.status.name as TemporalWorkflowStatusName,
+          closeTime: desc.closeTime,
         };
       } catch (error) {
         if (!isWorkflowNotFound(error)) throw error;
@@ -326,6 +329,52 @@ export function createJiraReconciliationActivities(deps: {
     }
   }
 
+  /**
+   * Reconstruct a lost webhook only with confirmed ended Run identity and a complete,
+   * post-close, continuous Jira status history. Reservation commits before the intake
+   * path writes the Jira Run or enqueues it.
+   */
+  async function recoverMissingReopen(project: ManagedJiraProject, config: JiraReconciliationConfig, issue: ReconciliationIssueSnapshot): Promise<string | null> {
+    if (!deps.store.withAllocationLock || project.legacy || !project.ready
+        || !isRunNumber(issue.run) || !['Ready', 'Waiting'].includes(issue.statusName)
+        || issue.labels.includes('disengaged')) return null;
+    const run = issue.run;
+    // Read DB/Temporal evidence before holding the allocation connection; the locked
+    // store revalidates the latest Run and reservation before any ledger insertion.
+    const db = await deps.store.readRunDbState(issue.jiraKey, run);
+    if (!db.admittedExecutionId) return null;
+    const desc = await describeWorkflowForRun(issue.jiraKey, run);
+    if (!desc || !desc.closeTime || ['RUNNING', 'CONTINUED_AS_NEW'].includes(desc.status)) return null;
+    const terminal = deriveAuthoritativeJiraStatus({ ...db, exists: true,
+      workflowId: desc.workflowId, executionId: desc.executionId, workflowStatus: desc.status });
+    if (!terminal || !['Done', 'Failed', 'Cancelled'].includes(terminal)) return null;
+    const closedAt = desc.closeTime;
+    return deps.store.withAllocationLock(issue.jiraKey, run, async (evidence, reserve) => {
+      if (!reserve || !evidence.projectReady || !evidence.connectedAt || evidence.pendingReopen
+          || !evidence.existingNumberedWork || evidence.latestRun !== run) return null;
+      const request = jiraRequest(project, config);
+      const path = `/rest/api/3/issue/${encodeURIComponent(issue.jiraKey)}`;
+      const snapshot = () => request<JiraSearchIssue | null>(
+        `${path}?fields=project,status,labels,updated,${config.runField}`, 'GET', undefined, true,
+      );
+      const live = await snapshot();
+      const matches = (value: JiraSearchIssue | null) => value?.key === issue.jiraKey
+        && value.fields?.project?.key === project.projectKey && value.fields[config.runField] === run
+        && value.fields.status?.name === issue.statusName && Array.isArray(value.fields.labels)
+        && !value.fields.labels.includes('disengaged');
+      if (!matches(live) || typeof live?.fields?.updated !== 'string') return 'Unverified live Task snapshot during reopen recovery';
+      const candidate = await findVerifiedReopen(
+        startAt => request(`${path}/changelog?startAt=${startAt}&maxResults=50`, 'GET', undefined, true),
+        closedAt, terminal, issue.statusName,
+      );
+      const confirmed = await snapshot();
+      if (!candidate || !matches(confirmed) || confirmed?.fields?.updated !== live.fields.updated) {
+        return 'Ready or Waiting after terminal Run requires verified reopen history';
+      }
+      if (!await reserve(candidate)) return 'Reopen history conflicts with the existing Run or a reconciler correction';
+      return null;
+    });
+  }
   async function prepareJiraIntake(project: ManagedJiraProject, config: JiraReconciliationConfig, issue: ReconciliationIssueSnapshot) {
     if (!deps.store.withAllocationLock || issue.statusName !== 'Ready') return { issue, reason: null as string | null };
     return deps.store.withAllocationLock(issue.jiraKey, issue.run, async evidence => {
@@ -475,6 +524,14 @@ export function createJiraReconciliationActivities(deps: {
                 'jira-reconciliation',
                 observedAt,
               );
+            }
+            const recoveryReason = await recoverMissingReopen(project, config, issue);
+            if (recoveryReason) {
+              summary.skipped += 1;
+              await deps.store.recordAction(reconciliationId, { projectKey: project.projectKey,
+                jiraKey: issue.jiraKey, run: isRunNumber(issue.run) ? issue.run : null,
+                action: 'skipped-ineligible', detail: { reason: recoveryReason } });
+              continue;
             }
             const prepared = await prepareJiraIntake(project, config, issue);
             issue = prepared.issue;

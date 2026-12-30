@@ -17,3 +17,4 @@ CREATE TABLE jira_backlog_approvals (
 );
 GRANT SELECT ON jira_backlog_approvals TO maintenance_writer, maintenance_reader, event_reader;
 GRANT SELECT, INSERT ON jira_backlog_approvals TO control_writer;
+GRANT INSERT ON jira_task_reopens TO maintenance_writer;

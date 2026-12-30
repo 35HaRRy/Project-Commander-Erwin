@@ -260,3 +260,36 @@ test('readiness probe bounds hanging dependency checks by timeoutMs', async (t) 
   assert.equal(res.statusCode, 503);
   assert.ok(Date.now() - started < 1_000, 'readiness probe should abort promptly on timeout');
 });
+
+test('evidence readers share SQL concurrency across stores using the same report pool', async () => {
+  const { pgTaskPrReportStore } = await import('../dist/task-pr-report-store.js');
+  for (const max of [1, 3]) {
+    let active = 0;
+    let peak = 0;
+    let calls = 0;
+    const pool = {
+      options: { max },
+      async query() {
+        active++;
+        calls++;
+        peak = Math.max(peak, active);
+        try {
+          assert.ok(active <= max, 'do not queue evidence SQL inside the connection pool');
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          return { rows: [] };
+        } finally {
+          active--;
+        }
+      },
+    };
+    const firstStore = pgTaskPrReportStore(pool);
+    const secondStore = pgTaskPrReportStore(pool);
+    assert.deepEqual(await Promise.all([
+      firstStore.readRunEvidence({ jiraKey: 'TEST-1', run: 1 }),
+      firstStore.readRunEvidence({ jiraKey: 'TEST-2', run: 1 }),
+      secondStore.readRunEvidence({ jiraKey: 'TEST-3', run: 1 }),
+    ]), [null, null, null]);
+    assert.equal(calls, 51);
+    assert.equal(peak, max);
+  }
+});

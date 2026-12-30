@@ -1,4 +1,4 @@
-import type { Pool } from 'pg';
+import type { Pool, QueryResultRow } from 'pg';
 import type { RunKey } from './contracts';
 import {
   projectKeyFromJiraKey,
@@ -120,12 +120,47 @@ export function inMemoryTaskPrReportStore(
   };
 }
 
+interface ReportQuerySlots {
+  active: number;
+  waiting: Array<() => void>;
+}
+
+const reportQuerySlotsByPool = new WeakMap<Pool, ReportQuerySlots>();
+
+// Share the admission queue across stores that use the same pool. Waiting here
+// must not start pg's connection acquisition timeout for a healthy long query.
+function boundedReportQuery(pool: Pool) {
+  let slots = reportQuerySlotsByPool.get(pool);
+  if (!slots) {
+    slots = { active: 0, waiting: [] };
+    reportQuerySlotsByPool.set(pool, slots);
+  }
+  const queue = slots;
+  const max = pool.options?.max ?? 3;
+
+  return async <Row extends QueryResultRow>(sql: string, values?: unknown[]) => {
+    if (queue.active < max) {
+      queue.active++;
+    } else {
+      await new Promise<void>((resolve) => queue.waiting.push(resolve));
+    }
+    try {
+      return await pool.query<Row>(sql, values);
+    } finally {
+      const next = queue.waiting.shift();
+      if (next) next();
+      else queue.active--;
+    }
+  };
+}
+
 export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
+  const query = boundedReportQuery(pool);
   return {
     async recordSkillInvocation(input) {
       const projectKey = projectKeyFromJiraKey(input.jiraKey);
       const occurredAt = input.occurredAt ?? new Date().toISOString();
-      const inserted = await pool.query<{
+      const inserted = await query<{
         idempotency_key: string;
         jira_key: string;
         run: number;
@@ -181,7 +216,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
         };
       }
 
-      const existing = await pool.query<{
+      const existing = await query<{
         idempotency_key: string;
         jira_key: string;
         run: number;
@@ -234,7 +269,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
         conditions.push(`project_key = $${params.length}`);
       }
       const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-      const { rows } = await pool.query<{
+      const { rows } = await query<{
         idempotency_key: string;
         jira_key: string;
         run: number;
@@ -280,7 +315,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
         conditions.push(`jira_key LIKE $${params.length}`);
       }
       const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-      const { rows } = await pool.query<{ jira_key: string; run: number }>(
+      const { rows } = await query<{ jira_key: string; run: number }>(
         `SELECT DISTINCT jira_key, run
          FROM (
            SELECT jira_key, run FROM lead_events_with_archive
@@ -324,7 +359,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
         skillRes,
         jiraRunRes,
       ] = await Promise.all([
-        pool.query<{
+        query<{
           jira_key: string;
           run: number;
           workflow_id: string;
@@ -343,13 +378,13 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            ORDER BY step_number ASC, (outcome = 'started') DESC, occurred_at ASC`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{ decision_point: string; outcome: TriageDecisionEvidence['outcome'] }>(
+        query<{ decision_point: string; outcome: TriageDecisionEvidence['outcome'] }>(
           `SELECT decision_point, outcome
            FROM triage_decisions
            WHERE jira_key = $1 AND run = $2`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           reservation_id: string;
           jira_key: string;
           run: number;
@@ -370,7 +405,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            ORDER BY step_number ASC`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           session_id: string;
           jira_key: string;
           run: number;
@@ -392,7 +427,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            ORDER BY created_at ASC`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           intervention_id: string;
           step_number: number;
           role: string;
@@ -407,7 +442,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            ORDER BY created_at ASC`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           workflow_id: string;
           execution_id: string;
           status: string;
@@ -419,7 +454,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            WHERE jira_key = $1 AND run = $2`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           workflow_id: string;
           execution_id: string;
           status: string;
@@ -432,7 +467,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            WHERE jira_key = $1 AND run = $2`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           workflow_id: string;
           execution_id: string;
           status: string;
@@ -447,7 +482,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            WHERE jira_key = $1 AND run = $2`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           status: string;
           current_round: number;
           pull_request: PrApprovalEvidence['pullRequest'];
@@ -458,14 +493,14 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            WHERE jira_key = $1 AND run = $2`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{ gate: string; revision: string; decision_round: number; requested_at: Date | string }>(
+        query<{ gate: string; revision: string; decision_round: number; requested_at: Date | string }>(
           `SELECT gate, revision, decision_round, requested_at
            FROM human_decision_requests
            WHERE jira_key = $1 AND run = $2
            ORDER BY requested_at ASC`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           gate: string;
           revision: string;
           decision_round: number;
@@ -480,7 +515,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            ORDER BY decided_at ASC`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           decision_id: string;
           step_number: number | null;
           action: string;
@@ -494,7 +529,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            ORDER BY decided_at ASC`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           workflow_id: string;
           execution_id: string;
           status: string;
@@ -506,7 +541,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            WHERE jira_key = $1 AND run = $2`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           workflow_id: string;
           execution_id: string;
           actor: string;
@@ -519,13 +554,13 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            WHERE jira_key = $1 AND run = $2`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{ proposal_fingerprint: string; proposal_kind: string; category: string }>(
+        query<{ proposal_fingerprint: string; proposal_kind: string; category: string }>(
           `SELECT proposal_fingerprint, proposal_kind, category
            FROM memory_proposal_events
            WHERE jira_key = $1 AND run = $2`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{
+        query<{
           idempotency_key: string;
           jira_key: string;
           run: number;
@@ -544,7 +579,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
            ORDER BY occurred_at ASC`,
           [key.jiraKey, key.run],
         ),
-        pool.query<{ admitted_at: Date | string }>(
+        query<{ admitted_at: Date | string }>(
           `SELECT admitted_at FROM jira_runs WHERE jira_key = $1 AND run = $2`,
           [key.jiraKey, key.run],
         ),
@@ -749,7 +784,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
       let readyAt: string | null = null;
       if (intakeStartedAt) {
         const priorRunStart = key.run > 1
-          ? await pool.query<{ start_at: Date | string | null }>(
+          ? await query<{ start_at: Date | string | null }>(
               `SELECT MIN(occurred_at) AS start_at
                FROM lead_events_with_archive
                WHERE jira_key = $1
@@ -763,7 +798,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
           : null;
         const lowerBound = priorRunStart?.rows[0]?.start_at ? iso(priorRunStart.rows[0].start_at) : null;
 
-        const transitionedReady = await pool.query<{ ready_at: string }>(
+        const transitionedReady = await query<{ ready_at: string }>(
           `SELECT detail->>'occurredAt' AS ready_at
            FROM task_scheduler_events
            WHERE event = 'jira-blocker-updated'
@@ -779,7 +814,7 @@ export function pgTaskPrReportStore(pool: Pool): TaskPrReportStore {
         if (transitionedReady.rows[0]?.ready_at) {
           readyAt = new Date(transitionedReady.rows[0].ready_at).toISOString();
         } else {
-          const observedReady = await pool.query<{ ready_at: string }>(
+          const observedReady = await query<{ ready_at: string }>(
             `SELECT detail->>'occurredAt' AS ready_at
              FROM task_scheduler_events
              WHERE event = 'jira-blocker-updated'

@@ -218,9 +218,13 @@ async function main(): Promise<number> {
   if (command === 'budgets') {
     const [key, choice, revision] = args;
     if (args.length > 1 && (args.length !== 3 || !revision || (choice !== 'keep' && choice !== 'registered'))) usage();
-    const pool = new Pool({ connectionString: databaseUrl(process.env), max: 1 });
+    const pool = createBoundedPool(
+      'cli',
+      { connectionString: databaseUrl(process.env), max: 1 },
+      (error: Error) => console.error('Idle project-lifecycle budgets connection lost', error),
+    );
     try {
-      const keys: string[] = key ? [key] : (await pool.query(
+      const keys: string[] = key ? [key] : (await pool.query<{ project_key: string }>(
         'SELECT project_key FROM project_lifecycle ORDER BY project_key',
       )).rows.map(row => row.project_key);
       for (const projectKey of keys) {

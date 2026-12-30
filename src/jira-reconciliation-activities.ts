@@ -331,7 +331,7 @@ export function createJiraReconciliationActivities(deps: {
     return deps.store.withAllocationLock(issue.jiraKey, issue.run, async evidence => {
       // Legacy explicitly configured pilots retain numbered intake, but never auto-allocate blank Runs.
       if (isRunNumber(issue.run) && !evidence.pendingReopen
-          && (!evidence.connectedAt || evidence.existingNumberedWork)) return { issue, reason: null };
+          && ((project.legacy && !evidence.connectedAt) || evidence.existingNumberedWork)) return { issue, reason: null };
       const request = jiraRequest(project, config);
       const path = `/rest/api/3/issue/${encodeURIComponent(issue.jiraKey)}`;
       const live = await request<JiraSearchIssue | null>(
@@ -343,6 +343,15 @@ export function createJiraReconciliationActivities(deps: {
       const fields = live.fields;
       if (!evidence.pendingReopen && fields[config.runField] !== issue.run) return { issue, reason: 'Stale Jira snapshot; retry reconciliation' };
       const labels = Array.isArray(fields.labels) ? fields.labels.filter((value): value is string => typeof value === 'string') : [];
+      const legacy = project.legacy === true && !evidence.connectedAt;
+      const liveRun = fields[config.runField];
+      if (legacy) {
+        if (!project.ready || fields.status?.name !== 'Ready' || labels.includes('disengaged')
+            || !isRunNumber(liveRun) || (evidence.pendingReopen && liveRun !== evidence.pendingReopen.allocatedRun)) {
+          return { issue, reason: 'Legacy pilot requires a manually assigned eligible Run' };
+        }
+        return { issue: { ...issue, labels, run: liveRun }, reason: null };
+      }
       const decision = chooseJiraIntakeRun({
         status: fields.status?.name ?? '', labels, run: fields[config.runField],
         createdAt: typeof fields.created === 'string' ? fields.created : null,

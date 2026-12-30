@@ -29,6 +29,7 @@ export interface ManagedJiraProject {
   baseUrl: string;
   cloudId: string | null;
   ready: boolean;
+  legacy?: boolean;
 }
 
 export interface JiraStatusRepair {
@@ -188,6 +189,7 @@ function parseLegacyPilot(value: unknown): ManagedJiraProject | null {
     baseUrl: jira.baseUrl,
     cloudId,
     ready: record.readiness?.canAcceptWork === true,
+    legacy: true,
   };
 }
 

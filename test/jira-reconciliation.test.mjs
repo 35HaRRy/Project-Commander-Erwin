@@ -860,3 +860,23 @@ test('terminal numbered Ready task is not rolled back without verified reopen ev
       workflowStatus: 'COMPLETED', closedMerged: true, currentStep: null },
   }).action, 'skipped-ineligible');
 });
+test('legacy pilot with a pending reopen admits only the manually numbered reserved Run', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const schedulerStore = inMemoryTaskSchedulerStore();
+  const { state, activities } = await reconciliationHarness({ schedulerStore,
+    allocation: async (_jiraKey, _run, work) => work({
+      latestRun: 1, pendingReopen: { previousRun: 1, allocatedRun: 2 },
+      connectedAt: null, readyTransitionAt: null, triggerLabel: null,
+      projectReady: false, existingNumberedWork: false,
+    }),
+  });
+  state.projects[0].legacy = true;
+  const task = (number, run) => ({ key: `PILOT-${number}`, fields: {
+    project: { key: 'PILOT' }, status: { name: 'Ready' }, labels: [], customfield_10001: run,
+  } });
+  state.issuesByProject.set('PILOT', [task(201, 1), task(202, 2), task(203, null), task(204, 3)]);
+  await Promise.all([activities.reconcileJiraWithTemporal({ trigger: 'scheduled' }),
+    activities.reconcileJiraWithTemporal({ trigger: 'jira-webhook', jiraKey: 'PILOT-202' })]);
+  assert.deepEqual(state.runWrites, []);
+  assert.deepEqual((await schedulerStore.listTasks()).map(({ jiraKey, run }) => [jiraKey, run]), [['PILOT-202', 2]]);
+});

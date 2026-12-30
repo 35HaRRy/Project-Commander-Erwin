@@ -1,3 +1,4 @@
+import { TabPanel, tabProps, onTabKeyDown } from './navigation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   computeRunTimeSplit,
@@ -316,7 +317,7 @@ function RunEvidenceDrawer({
             </button>
           </div>
 
-          <div className="reports-drawer-tabs" role="tablist" aria-label="Run inspector sections">
+          <div className="reports-drawer-tabs" role="tablist" onKeyDown={onTabKeyDown} aria-label="Run inspector sections">
             {(
               [
                 { id: 'summary', label: 'Summary & time' },
@@ -327,8 +328,7 @@ function RunEvidenceDrawer({
               <button
                 key={tab.id}
                 type="button"
-                role="tab"
-                aria-selected={subTab === tab.id}
+                {...tabProps('reports-inspector', tab.id, subTab === tab.id)}
                 className={`reports-subtab${subTab === tab.id ? ' is-active' : ''}`}
                 onClick={() => onSubTabChange(tab.id)}
               >
@@ -339,6 +339,7 @@ function RunEvidenceDrawer({
         </header>
 
         <div className="reports-drawer-body">
+          <TabPanel group="reports-inspector" tab={subTab}>
           {subTab === 'summary' && (
             <div className="reports-drawer-section">
               <dl className="reports-drawer-metrics">
@@ -536,6 +537,7 @@ function RunEvidenceDrawer({
               />
             </div>
           )}
+          </TabPanel>
         </div>
 
         <footer className="reports-drawer-footer">
@@ -861,7 +863,7 @@ export function RunReportsPage({
   const [state, setState] = useState<LoadState<DashboardReportsPayload>>(() => loadingState<DashboardReportsPayload>());
   const [reloadIndex, setReloadIndex] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [inspectorSubTab, setInspectorSubTab] = useState<InspectorSubTab>('summary');
+  const inspectorSubTab: InspectorSubTab = query.get('inspector') === 'evidence' ? 'evidence' : query.get('inspector') === 'steps' ? 'steps' : 'summary';
   const [snapshotOpen, setSnapshotOpen] = useState(false);
   const [traceNotice, setTraceNotice] = useState<string | null>(null);
 
@@ -923,6 +925,7 @@ export function RunReportsPage({
     view?: ReportsViewTab;
     sub?: string | null;
     run?: string | null;
+    inspector?: InspectorSubTab | null;
   }) => {
     const next = new URLSearchParams(query);
     if (updates.project !== undefined) {
@@ -945,24 +948,26 @@ export function RunReportsPage({
       if (updates.run) next.set('run', updates.run);
       else next.delete('run');
     }
+    if (updates.inspector !== undefined) {
+      if (updates.inspector && updates.inspector !== 'summary') next.set('inspector', updates.inspector);
+      else next.delete('inspector');
+    }
     navigate('/dashboard/reports', next);
   };
 
   const inspectRun = (runKey: string) => {
-    setInspectorSubTab('summary');
     setTraceNotice(null);
-    updateQuery({ run: runKey });
+    updateQuery({ run: runKey, inspector: null });
   };
 
   const inspectMatchedRun = (matched: DashboardScorecardMatchedRun) => {
     const resolution = resolveCrossProjectTrace(project, matched);
-    setInspectorSubTab('summary');
     if (resolution.didResetFilter) {
       setTraceNotice(`Project filter reset from ${project} to All to inspect ${resolution.nextRunKey}.`);
-      updateQuery({ project: resolution.nextProject, run: resolution.nextRunKey });
+      updateQuery({ project: resolution.nextProject, run: resolution.nextRunKey, inspector: null });
     } else {
       setTraceNotice(null);
-      updateQuery({ run: resolution.nextRunKey });
+      updateQuery({ run: resolution.nextRunKey, inspector: null });
     }
   };
 
@@ -1233,6 +1238,7 @@ export function RunReportsPage({
               <button
                 type="button"
                 className="secondary-button"
+                aria-label="Refresh reports and scorecards"
                 onClick={() => setReloadIndex((value) => value + 1)}
               >
                 <Icon name="retry" />Refresh
@@ -1283,15 +1289,14 @@ export function RunReportsPage({
 
         {state.status === 'ready' && !isEmpty && (
           <div className="reports-view-bar">
-            <div className="reports-tablist" role="tablist" aria-label="Reports sections">
+            <div className="reports-tablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Reports sections">
               {viewTabs.map((tab) => {
                 const isActive = activeView === tab.id;
                 return (
                   <button
                     key={tab.id}
                     type="button"
-                    role="tab"
-                    aria-selected={isActive}
+                    {...tabProps('reports-view', tab.id, isActive)}
                     className={`reports-tab${isActive ? ' is-active' : ''}`}
                     onClick={() => updateQuery({ view: tab.id, sub: null })}
                   >
@@ -1319,6 +1324,7 @@ export function RunReportsPage({
           <button
             type="button"
             className="secondary-button action-button-sm"
+            aria-label="Refresh reports and scorecards"
             onClick={() => setReloadIndex((value) => value + 1)}
           >
             <Icon name="retry" />Refresh
@@ -1388,6 +1394,7 @@ export function RunReportsPage({
 
       {state.status === 'ready' && !isEmpty && (
         <>
+          <TabPanel group="reports-view" tab={activeView}>
           {activeView === 'overview' && (
             <div className="reports-overview">
               <section className="reports-kpi-strip" aria-label="Run report summary">
@@ -1556,7 +1563,7 @@ export function RunReportsPage({
                     {state.data.runs.length} run{state.data.runs.length === 1 ? '' : 's'} sorted by highest cost · Select any run to open its PR evidence and step breakdown.
                   </p>
                 </div>
-                <div className="reports-subtablist" role="tablist" aria-label="Runs and usage views">
+                <div className="reports-subtablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Runs and usage views">
                   {(
                     [
                       { id: 'list', label: 'All runs' },
@@ -1567,8 +1574,7 @@ export function RunReportsPage({
                     <button
                       key={tab.id}
                       type="button"
-                      role="tab"
-                      aria-selected={runsSubTab === tab.id}
+                      {...tabProps('reports-runs', tab.id, runsSubTab === tab.id)}
                       className={`reports-subtab${runsSubTab === tab.id ? ' is-active' : ''}`}
                       onClick={() => updateQuery({ view: 'runs', sub: tab.id })}
                     >
@@ -1578,6 +1584,7 @@ export function RunReportsPage({
                 </div>
               </div>
 
+              <TabPanel group="reports-runs" tab={runsSubTab}>
               {runsSubTab === 'list' && (
                 <EvidenceCard icon="document" title="Task statistics & Run reports">
                   <DataTable
@@ -1619,6 +1626,7 @@ export function RunReportsPage({
                   />
                 </EvidenceCard>
               )}
+              </TabPanel>
             </div>
           )}
 
@@ -1639,11 +1647,10 @@ export function RunReportsPage({
                 </div>
 
                 {state.data.scorecard && swap.currentRow && swap.proposedRow && (
-                  <div className="reports-subtablist" role="tablist" aria-label="Scorecard views">
+                  <div className="reports-subtablist" role="tablist" onKeyDown={onTabKeyDown} aria-label="Scorecard views">
                     <button
                       type="button"
-                      role="tab"
-                      aria-selected={scorecardSubTab === 'matrix'}
+                      {...tabProps('reports-scorecard', 'matrix', scorecardSubTab === 'matrix')}
                       className={`reports-subtab${scorecardSubTab === 'matrix' ? ' is-active' : ''}`}
                       onClick={() => updateQuery({ view: 'scorecard', sub: 'matrix' })}
                     >
@@ -1651,8 +1658,7 @@ export function RunReportsPage({
                     </button>
                     <button
                       type="button"
-                      role="tab"
-                      aria-selected={scorecardSubTab === 'compare'}
+                      {...tabProps('reports-scorecard', 'compare', scorecardSubTab === 'compare')}
                       className={`reports-subtab${scorecardSubTab === 'compare' ? ' is-active' : ''}`}
                       onClick={() => updateQuery({ view: 'scorecard', sub: 'compare' })}
                     >
@@ -1677,6 +1683,7 @@ export function RunReportsPage({
                 </div>
               )}
 
+              <TabPanel group="reports-scorecard" tab={scorecardSubTab} enabled={Boolean(state.data.scorecard && swap.currentRow && swap.proposedRow)}>
               {state.data.scorecard ? (
                 scorecardSubTab === 'compare' && swap.currentRow && swap.proposedRow ? (
                   <ScorecardComparisonCards
@@ -1711,6 +1718,7 @@ export function RunReportsPage({
               ) : (
                 <p className="inset">No monthly role scorecard has been generated yet.</p>
               )}
+              </TabPanel>
             </div>
           )}
 
@@ -1721,6 +1729,7 @@ export function RunReportsPage({
               query={query}
             />
           )}
+          </TabPanel>
         </>
       )}
 
@@ -1728,8 +1737,8 @@ export function RunReportsPage({
         run={selectedRun}
         query={query}
         subTab={inspectorSubTab}
-        onSubTabChange={setInspectorSubTab}
-        onClose={() => updateQuery({ run: null })}
+        onSubTabChange={(inspector) => updateQuery({ inspector })}
+        onClose={() => updateQuery({ run: null, inspector: null })}
       />
     </main>
   );

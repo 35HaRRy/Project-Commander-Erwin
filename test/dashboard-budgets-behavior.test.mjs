@@ -232,3 +232,27 @@ test('exercises loading, empty, stale with refresh, and error with retry states 
   })()`);
   await sees('$36.20');
 });
+
+test('URL deep link, roving keyboard tabs and associated panel survive history on Budgets and quotas views', async (t) => {
+  const { page, baseUrl } = await startBudgetsDashboard(t);
+  await page.navigate(`${baseUrl}/dashboard/budgets?view=decisions&decisions=pace`);
+  const group = '[role="tablist"][aria-label="Budgets and quotas views"]';
+  const selected = group + ' [aria-selected="true"]';
+  await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-decisions')`, 'deep linked selected tab');
+  assert.equal(await page.evaluate(`(() => {
+    const tab = document.querySelector(${JSON.stringify(selected)});
+    const panel = document.getElementById(tab.getAttribute('aria-controls'));
+    return panel?.getAttribute('role') === 'tabpanel' && panel.getAttribute('aria-labelledby') === tab.id &&
+      tab.tabIndex === 0 && [...document.querySelectorAll(${JSON.stringify(group + ' [role="tab"]')})].filter(t => t.tabIndex === 0).length === 1;
+  })()`), true);
+  await page.evaluate(`(() => {
+    const tab = document.querySelector(${JSON.stringify(selected)});
+    tab.focus();
+    tab.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));
+  })()`);
+  await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-waits')`, 'keyboard selected next tab');
+  assert.equal(await page.evaluate(`new URLSearchParams(location.search).get('view')`), 'waits');
+  assert.equal(await page.evaluate(`document.activeElement.id.endsWith('-waits')`), true);
+  await page.evaluate('history.back()');
+  await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-decisions')`, 'history restored tab');
+});

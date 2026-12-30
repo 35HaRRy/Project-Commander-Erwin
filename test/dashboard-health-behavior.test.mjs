@@ -175,3 +175,43 @@ test('exercises loading, empty, error with retry, and stale snapshot states agai
   })()`);
   await sees('BETA-42');
 });
+
+test('deep-linked health filters, keyboard tabs, history and unknown routes remain accessible', async (t) => {
+  const { page, baseUrl, sees } = await startHealthDashboard(t);
+  await page.navigate(`${baseUrl}/dashboard/health?view=runs&runsSearch=BETA-40`);
+  await sees('Delivery outcomes & Runs');
+  assert.equal(await page.evaluate(`document.querySelector('[aria-label="Filter delivery runs"]').value`), 'BETA-40');
+  assert.equal(await page.evaluate(`(() => {
+    const tab = document.querySelector('[aria-label="Project health views"] [aria-selected="true"]');
+    const panel = document.getElementById(tab.getAttribute('aria-controls'));
+    return tab.tabIndex === 0 && panel?.getAttribute('role') === 'tabpanel' && panel.getAttribute('aria-labelledby') === tab.id;
+  })()`), true);
+  await page.evaluate(`(() => {
+    const tab = document.querySelector('[aria-label="Project health views"] [aria-selected="true"]');
+    tab.focus();
+    tab.dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', bubbles: true}));
+  })()`);
+  await sees('Task status breakdown');
+  assert.equal(await page.evaluate(`document.activeElement.getAttribute('role') === 'tab'`), true);
+  assert.equal(await page.evaluate(`document.querySelector('.health-status-bar').getAttribute('role')`), 'group');
+  await page.evaluate('history.back()');
+  await sees('Delivery outcomes & Runs');
+  assert.equal(await page.evaluate(`document.querySelector('[aria-label="Filter delivery runs"]').value`), 'BETA-40');
+  await page.navigate(`${baseUrl}/dashboard/nonexistent`);
+  await sees('Page not found');
+  await page.evaluate(`document.querySelector('main a[href="/dashboard/"]').click()`);
+  await sees('Decisions waiting');
+
+  await page.navigate(`${baseUrl}/dashboard?project=ALPHA`);
+  await untilBrowser(page, `location.pathname === '/dashboard/' && location.search === '?project=ALPHA'`, 'canonical root and query');
+  assert.equal(await page.evaluate(`(() => {
+    const link = document.querySelector('nav a[href="/dashboard/health"]');
+    let intercepted;
+    document.addEventListener('click', e => { intercepted = e.defaultPrevented; e.preventDefault(); }, {once: true});
+    link.dispatchEvent(new MouseEvent('click', {ctrlKey: true, button: 0, bubbles: true, cancelable: true}));
+    return intercepted;
+  })()`), false);
+  await page.evaluate(`document.querySelector('nav a[href="/dashboard/health"]').click()`);
+  await sees('Project health & WIP');
+  assert.equal(await page.evaluate(`document.activeElement.tagName`), 'H1');
+});

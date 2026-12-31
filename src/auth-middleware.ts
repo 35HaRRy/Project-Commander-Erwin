@@ -102,6 +102,12 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
     ? (typeof pathJiraKey === 'string' ? projectKeyFromJiraKey(pathJiraKey) : null)
     : extractProjectKey(request);
 
+  if (pathname === '/api/dashboard/maintenance' || pathname.startsWith('/api/dashboard/maintenance/')) {
+    const read = method === 'GET' || method === 'HEAD';
+    return { role: 'admin', scope: read ? 'maintenance:read' : 'maintenance:write',
+      globalOnly: true, requireFreshAuth: !read };
+  }
+
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     if (pathname.startsWith('/subscription-accounts')) {
       return {

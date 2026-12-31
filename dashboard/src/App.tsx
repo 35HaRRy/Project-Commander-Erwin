@@ -18,6 +18,7 @@ import { AgentsSettingsPage } from './AgentsSettingsPage';
 import { BudgetsQuotasPage } from './BudgetsQuotasPage';
 import { ProjectHealthPage } from './ProjectHealthPage';
 import { RunReportsPage } from './RunReportsPage';
+import { BackupMaintenancePage } from './BackupMaintenancePage';
 import { SessionsSettingsPage } from './SessionsSettingsPage';
 import { EmergencyControlsPage } from './EmergencyControlsPage';
 import {
@@ -454,6 +455,7 @@ export default function App() {
   const isQueue = /^\/dashboard\/?$/.test(path) || (isBaselinePath && !isBaseline);
   const isHealth = /^\/dashboard\/health\/?$/.test(path);
   const isBudgets = /^\/dashboard\/budgets\/?$/.test(path);
+  const isMaintenance = /^\/dashboard\/maintenance\/?$/.test(path);
   const isReports = /^\/dashboard\/reports\/?$/.test(path);
   const isControls = /^\/dashboard\/controls\/?$/.test(path);
   const isAgentsSettings = /^\/dashboard\/settings\/agents\/?$/.test(path);
@@ -514,6 +516,9 @@ export default function App() {
         ...(!fixture || isControls
           ? [{ id: 'controls', label: 'Emergency controls', href: controlsHref, active: isControls }]
           : []),
+        ...(!fixture && ['admin','owner'].includes(authSession?.user.globalRole ?? '')
+          ? [{ id: 'backups', label: 'Backup assurance', href: '/dashboard/maintenance', active: isMaintenance }]
+          : []),
         ...(!fixture || isSessionsSettings
           ? [{ id: 'sessions', label: 'Sessions & Auth', href: sessionsHref, active: isSessionsSettings }]
           : []),
@@ -530,7 +535,9 @@ export default function App() {
             ? <BudgetsQuotasPage query={query} navigate={navigate} />
             : isReports
               ? <RunReportsPage query={query} navigate={navigate} />
-              : isControls
+              : isMaintenance
+                ? <BackupMaintenancePage />
+                : isControls
                 ? <EmergencyControlsPage query={query} actorEmail={authSession?.user.email} />
                 : isAgentsSettings
                 ? <AgentsSettingsPage

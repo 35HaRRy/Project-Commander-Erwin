@@ -37,6 +37,7 @@ import { pgVerificationStore } from './verification-store';
 import { pgAcceptanceTestStore } from './test-writer-store';
 import { pgSubagentExecutionStore } from './subagent-execution-store';
 import { registerDashboardApi } from './dashboard-api';
+import { registerDashboardMaintenanceApi } from './dashboard-maintenance-api';
 import { registerDashboardStatic } from './dashboard-static';
 import { pgAgentTaskProposalStore } from './agent-task-proposals';
 import { registerTaskScheduler } from './task-scheduler-api';
@@ -278,6 +279,7 @@ async function main() {
       return { status: exact ? 'duplicate' : 'stale', current };
     }
   };
+  await registerDashboardMaintenanceApi(app, pool, temporal);
   await registerDashboardApi(app, {
     pool,
     reportPool,

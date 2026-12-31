@@ -6,7 +6,7 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import { createBoundedPool } from './db-pool';
 import { assertProductionRuntimeConfig } from './deployment-security';
 import {
-  createMaintenanceActivities, maintenanceDatabaseConfig, maintenanceTaskQueue,
+  createMaintenanceActivities, maintenanceDatabaseConfig, maintenanceTaskQueue, observeMaintenance,
   type MemoryRepositorySource,
 } from './maintenance';
 import {
@@ -22,6 +22,8 @@ import { pgTaskSchedulerStore } from './task-scheduler-store';
 import { ensureBackgroundSchedules } from './background-schedules';
 import { createBackgroundWorkActivities } from './background-work-activities';
 import { telemetryFromEnv } from './telemetry';
+import { backupAlertIntervalMs, scanBackupHealth } from './maintenance-alerts';
+import { backupKeyFromEnv } from './backup-artifact';
 
 function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
   if (!env.MAINTENANCE_MEMORY_REPOSITORIES) return [];
@@ -75,6 +77,13 @@ function scheduleOptions(): ScheduleOptions[] {
     workflowExecutionTimeout: '45 minutes',
   } as const;
   return [
+    {
+      scheduleId: 'pc-erwin-backup-health',
+      spec: { intervals: [{ every: backupAlertIntervalMs }] },
+      action: { type: 'startWorkflow', workflowType: 'maintenanceBackupHealthWorkflow', args: [], ...shared },
+      policies: { overlap: ScheduleOverlapPolicy.SKIP, pauseOnFailure: false },
+      memo: { purpose: 'Monitor stale/failed backups', policy: 'docs/backup-retention.md' },
+    },
     {
       scheduleId: 'pc-erwin-backup-daily',
       spec: { cronExpressions: ['0 2 * * *'] },
@@ -173,6 +182,9 @@ async function main(): Promise<void> {
       taskQueue: maintenanceTaskQueue,
       workflowsPath: require.resolve('./maintenance-workflows'),
       activities: {
+        async scanMaintenanceBackupHealth() {
+          return observeMaintenance(telemetry,'backup-health',() => scanBackupHealth(writerPool));
+        },
         ...createBackgroundWorkActivities({ pool: writerPool, temporal, env: process.env, telemetry }),
         ...createMaintenanceActivities({
           writerPool,
@@ -180,6 +192,8 @@ async function main(): Promise<void> {
           backupRoot: process.env.MAINTENANCE_BACKUP_ROOT ?? '/backups',
           memoryRepositories: memoryRepositories(process.env),
           temporal,
+          backupKey: backupKeyFromEnv(process.env),
+          telemetry,
         }),
         consolidateMemoryWeekly: createMemoryConsolidationActivities(writerPool).consolidateMemoryWeekly,
         generateRoleScorecard: createRoleScorecardActivities({ evidencePool: readerPool, writerPool }).generateRoleScorecard,

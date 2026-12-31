@@ -96,11 +96,11 @@ async function main(): Promise<void> {
     if (!hasScope(principal, requiredScope)) {
       return reply.code(403).send({ message: `Service credential lacks required scope: ${requiredScope}` });
     }
-    const requiredRole = isRead ? 'viewer' : 'admin';
+    const requiredRole = 'admin';
     if (!hasGlobalPermission(principal, requiredRole)) {
       return reply.code(403).send({
         message: isRead
-          ? 'Global service credential is required for maintenance reads'
+          ? 'Global Admin role is required for maintenance reads'
           : 'Global Admin role is required for maintenance mutations',
       });
     }

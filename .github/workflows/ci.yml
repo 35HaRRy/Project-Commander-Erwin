@@ -30,3 +30,16 @@ jobs:
         run: docker compose logs --tail=100
       - if: always()
         run: docker compose down --volumes
+
+  isolated-temporal-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: node --test test/temporal-persistence-recovery.test.mjs

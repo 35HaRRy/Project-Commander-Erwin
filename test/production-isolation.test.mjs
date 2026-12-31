@@ -93,6 +93,7 @@ function validProductionEnv() {
     MAINTENANCE_WRITER_PASSWORD: 'prod#maint@writer:secret-05',
     MAINTENANCE_READER_PASSWORD: 'prod#maint@reader:secret-06',
     MAINTENANCE_API_TOKEN: 'prod-maint-api-token-07',
+    MAINTENANCE_BACKUP_KEY: Buffer.alloc(32,7).toString('base64'),
     ERWIN_SERVICE_TOKENS: JSON.stringify([
       {
         id: 'prod-cli',

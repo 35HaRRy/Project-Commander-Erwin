@@ -32,7 +32,7 @@
     "test:provider-capacity": "npm run build && node --test test/provider-capacity.test.mjs test/provider-capacity-compose.test.mjs",
     "test:provider-routing": "npm run build && node --test test/provider-routing.test.mjs test/provider-routing-compose.test.mjs",
     "test:acceptance-tests": "npm run build && node --test test/risk-gate.test.mjs test/test-writer.test.mjs test/telemetry.test.mjs",
-    "test:cancellation": "node --test test/cancellation.test.mjs test/maintenance.test.mjs test/project-lifecycle-compose.test.mjs",
+    "test:cancellation": "node --test test/cancellation.test.mjs test/backup-artifact.test.mjs test/maintenance.test.mjs test/project-lifecycle-compose.test.mjs",
     "test:emergency-controls": "npm run build && node --test test/emergency-controls.test.mjs test/step-controls.test.mjs",
     "test:step-controls-compose": "npm run build && node --test test/step-controls-compose.test.mjs",
     "posttest": "npm run test:review-approval",

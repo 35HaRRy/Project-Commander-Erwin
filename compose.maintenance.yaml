@@ -11,6 +11,7 @@ services:
       MAINTENANCE_WRITER_PASSWORD: ${MAINTENANCE_WRITER_PASSWORD:-local-maintenance-writer}
       MAINTENANCE_READER_PASSWORD: ${MAINTENANCE_READER_PASSWORD:-local-maintenance-reader}
       MAINTENANCE_BACKUP_ROOT: /backups
+      MAINTENANCE_BACKUP_KEY: ${MAINTENANCE_BACKUP_KEY:-W1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1s=}
       MAINTENANCE_MEMORY_REPOSITORIES: '[{"name":"orchestrator-docs","path":"/memory-repos/orchestrator"}]'
       JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:-}
       JIRA_STEP_FIELD: ${JIRA_STEP_FIELD:-}

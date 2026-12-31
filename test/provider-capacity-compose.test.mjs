@@ -720,6 +720,16 @@ test('reserves running-step estimates, handles mid-step snapshots, preserves sta
   assert.equal(completedAfterSnapshot.body.provider.fiveHourUsedTokens, 40_000);
   assert.equal(completedAfterSnapshot.body.provider.weeklyUsedTokens, 40_000);
 
+  // A newer-than-last-receipt but delayed remote snapshot cannot erase locally completed usage.
+  const delayed = await api(`/provider-capacity/providers/${provider}/quota-reading`, {
+    method: 'POST', body: JSON.stringify({fiveHourUsedTokens: 11_000, weeklyUsedTokens: 11_000,
+      fiveHourResetAt: fiveHourReset, weeklyResetAt: weekReset, recordedAt: '2026-12-18T01:06:00.000Z'}),
+  });
+  assert.equal(delayed.status, 200);
+  assert.equal(delayed.body.fiveHourUsedTokens, 40_000);
+  assert.equal(delayed.body.weeklyUsedTokens,40_000);
+  assert.equal(delayed.body.lastReadingAt,t1);
+
   // 3. Updating provider limits via PUT must preserve usage counters and active pace decisions
   await api(`/provider-capacity/providers/${provider}/pace-decision`, {
     method: 'POST',
@@ -822,12 +832,14 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
   const projectKey='PA'+suffix;
   const budget=await createBudgetScope(suffix,projectKey); const reservationId=await budget.reserve(4);
   const deniedReservationId=await budget.reserve(4,2);
+  const writerReservationId=await budget.reserve(5,3);
   const {status} = await api('/provider-capacity/task-paid-consents',{method:'POST',body:JSON.stringify({jiraKey:budget.jiraKey,run:1,adapter:'codex',model:'gpt-5.1-codex',accountAlias:'forged',approvedAdditionalCostMicros:10000})});
   assert.equal(status,403,'service credential cannot grant paid consent');
   const script = `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
     import { randomUUID } from 'node:crypto';
+    import { mkdir, mkdtemp } from 'node:fs/promises';
     const require=createRequire(import.meta.url);
     const {Pool}=require('pg');
     const {pgProviderCapacityStore}=require('./dist/provider-capacity-store.js');
@@ -835,10 +847,13 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
     const {withModelCallAccounting}=require('./dist/model-call-accounting.js');
     const {pgBudgetStore}=require('./dist/budget-store.js');
     const {AcpClient}=require('./dist/acp-client.js');
+    const {resolveConfiguredTestWriterExecution}=require('./dist/agent-execution.js');
+    const {runClaudeCodeTestWriter}=require('./dist/claude-test-writer.js');
     const writer=new Pool({connectionString:'postgresql://event_writer:local-event-writer@postgres:5432/erwin'});
     const control=new Pool({connectionString:'postgresql://control_writer:local-control-writer@postgres:5432/erwin'});
     const run={jiraKey:${JSON.stringify(budget.jiraKey)},run:1,workflowId:'fixture',executionId:randomUUID()};
     const reservationId=${JSON.stringify(reservationId)}, alias='zz-paid-capacity-${suffix}@example.test', accountId=randomUUID(), revision=randomUUID(), validationId=randomUUID();
+    const writerAccountId=randomUUID(), writerRevision=randomUUID(), writerValidation=randomUUID(), writerAlias='zz-paid-writer-${suffix}@example.test';
     let client;
     try {
       const source=(await control.query("SELECT * FROM subscription_accounts WHERE provider='codex' AND validation_status='available' AND account_alias LIKE 'test-bootstrap-%' LIMIT 1")).rows[0];
@@ -880,10 +895,40 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
       await control.query('UPDATE subscription_accounts SET connection_revision=$2 WHERE account_id=$1',[accountId,randomUUID()]);
       await assert.rejects(()=>worker.produceTaskPlan(run,4),/account-or-billing-changed/);
       assert.equal((await client.request('fixture/count',{})).prompts,1);
+      // Native Test writer uses its independently configured, validated Sonnet account,
+      // never the Implementer credentials. Exercise real synthetic ACP prompt and paid gate.
+      const writerSource=(await control.query("SELECT * FROM subscription_accounts WHERE provider='claude-code' AND validation_status='available' AND account_alias LIKE 'test-bootstrap-%' LIMIT 1")).rows[0];
+      assert.ok(writerSource);
+      const writerHome='/tmp/paid-writer-capacity-${suffix}'; await mkdir(writerHome,{recursive:true,mode:0o700});
+      await control.query(\`INSERT INTO subscription_accounts (account_id,provider,account_alias,connection_state,connection_revision,validation_status,billing,connection_config,capabilities,validation_sample,unavailable_reasons,validation_id,validated_at)
+        VALUES ($1,'claude-code',$2,'available',$3,'available',$4,$5,$6,$7,'[]'::jsonb,$8,clock_timestamp())\`,
+        [writerAccountId,writerAlias,writerRevision,JSON.stringify({choice:'paid-api',paidApiOptIn:true}),JSON.stringify({...writerSource.connection_config,configHome:writerHome}),writerSource.capabilities,writerSource.validation_sample,writerValidation]);
+      await control.query(\`INSERT INTO subscription_account_validations(validation_id,account_id,status,report,validated_at) VALUES ($1,$2,'available','{}',clock_timestamp())\`,[writerValidation,writerAccountId]);
+      await writer.query(\`INSERT INTO run_policy_pins(jira_key,run,project_key,policy_missing,confidential,permitted_providers) VALUES ($1,3,$2,false,false,ARRAY['anthropic'])\`,[run.jiraKey,${JSON.stringify(projectKey)}]);
+      const writerProvider=providerCapacityKey('anthropic',writerAccountId);
+      await pgProviderCapacityStore(control).configureProvider({provider:writerProvider,billingChoice:'paid-api',quotaSource:'token-estimate',fiveHourLimitTokens:100000,weeklyLimitTokens:1000000,
+        fiveHourWindowStartedAt:new Date(now-60*60000).toISOString(),fiveHourResetAt:new Date(now+240*60000).toISOString(),weekStartedAt:new Date(now-3*86400000).toISOString(),weeklyResetAt:new Date(now+4*86400000).toISOString()});
+      const writerRun={...run,run:3,executionId:randomUUID()};
+      const writerEnv={...process.env,FAKE_ACP_PROFILE:'test-writer',FAKE_ACP_TEST_FILE:'test/acceptance/'+run.jiraKey+'/webhook.test.mjs',FAKE_ACP_TERMINAL_USAGE:JSON.stringify({inputTokens:3,outputTokens:2})};
+      const configured=await resolveConfiguredTestWriterExecution(writer,writerRun,writerAlias,writerEnv);
+      assert.equal(configured.capacityAccount.accountId,writerAccountId);
+      assert.equal(configured.costBillingMode,'api');
+      assert.equal(configured.env.CLAUDE_CONFIG_DIR,writerHome);
+      const cwd=await mkdtemp('/tmp/erwin-paid-writer-');
+      const writerWorker=withModelCallAccounting({async writeAcceptanceTests(){return runClaudeCodeTestWriter({...configured,cwd,jiraKey:run.jiraKey,prompt:'write acceptance tests',reservedCostMicros:10000});}},writer,()=>({activityId:'fixture-paid-writer'}),{ERWIN_DEPLOYMENT_MODE:'production'});
+      await assert.rejects(()=>writerWorker.writeAcceptanceTests(writerRun,5),/task-paid-consent-required/);
+      assert.equal((await writer.query('SELECT 1 FROM model_call_costs WHERE reservation_id=$1',[${JSON.stringify(writerReservationId)}])).rowCount,0);
+      const writerInput={jiraKey:run.jiraKey,run:3,adapter:'claude-code',model:'Sonnet',accountAlias:writerAlias};
+      const writerQuote=await previewTaskPaidCost(control,writerInput,actor);assert.ok(writerQuote?.estimatedAdditionalCostMicros>0);
+      assert.ok(await grantTaskPaidConsent(control,{...writerInput,approvedAdditionalCostMicros:writerQuote.estimatedAdditionalCostMicros},actor));
+      const writerOutput=await writerWorker.writeAcceptanceTests(writerRun,5);
+      assert.equal(writerOutput.writes.length,1);assert.equal(writerOutput.writes[0].path,'test/acceptance/'+run.jiraKey+'/webhook.test.mjs');
+      const writerQuota=await pgProviderCapacityStore(writer).readOverview(writerProvider);assert.equal(writerQuota.providers[0].fiveHourUsedTokens,5);
+      assert.equal((await writer.query("SELECT 1 FROM model_call_costs WHERE reservation_id=$1 AND billing_mode='api' AND role='test-writer'",[${JSON.stringify(writerReservationId)}])).rowCount,1);
       console.log('native paid admission fixture passed');
     } finally {
       await client?.shutdown();
-      await control.query("UPDATE subscription_accounts SET connection_state='disconnected', disconnected_at=clock_timestamp() WHERE account_id=$1",[accountId]).catch(()=>undefined);
+      await control.query("UPDATE subscription_accounts SET connection_state='disconnected', disconnected_at=clock_timestamp() WHERE account_id = ANY($1::uuid[])",[[accountId,writerAccountId]]).catch(()=>undefined);
       await writer.end();await control.end();
     }
   `;

@@ -196,6 +196,57 @@ export function configuredClaudeAuthorization(pool: Pool | null, run: RunKey, ta
   });
 }
 
+/** An independently configured Test writer is not a Planner/Implementer pin.
+ * Resolve its explicit operator-selected account; never infer it from the
+ * implementation command, inherited API key or whichever account is available. */
+export async function resolveConfiguredTestWriterExecution(
+  pool: Pool, run: RunKey, accountAlias: string, env: NodeJS.ProcessEnv = process.env, task?: SimulatedTaskInput,
+): Promise<Pick<PinnedAgentExecution,'command'|'args'|'env'|'capacityAccount'|'costBillingMode'|'authorize'>> {
+  const model = getRoleContract('test-writer').model.configuredModel!;
+  const read = async (): Promise<ExecutionRow> => {
+    const {rows} = await pool.query<ExecutionRow>(
+      `SELECT account_id, connection_revision, validation_id, provider, connection_state, validation_status, billing,
+              connection_config, capabilities, validation_sample, account_alias
+         FROM subscription_accounts a
+        WHERE provider='claude-code' AND account_alias=$1 AND connection_state='available' AND validation_status='available'
+          AND EXISTS (SELECT 1 FROM subscription_account_validations v WHERE v.account_id=a.account_id AND v.validation_id=a.validation_id AND v.status='available')`,
+      [accountAlias],
+    );
+    const row=rows[0];
+    if (!row?.account_id || !row.connection_revision || !row.validation_id || !row.connection_config || !row.billing ||
+        row.provider !== 'claude-code' || row.account_alias !== accountAlias || row.connection_state !== 'available' || row.validation_status !== 'available' ||
+        (row.billing.choice === 'paid-api' && row.billing.paidApiOptIn !== true) ||
+        !accountHasExecutableEvidence({accountId:row.account_id,provider:row.provider,accountAlias:row.account_alias,
+          connectionState:row.connection_state,validationStatus:row.validation_status,capabilities:row.capabilities,validationSample:row.validation_sample}) ||
+        !accountSupportsModel({accountId:row.account_id,provider:row.provider,accountAlias:row.account_alias,
+          connectionState:row.connection_state,validationStatus:row.validation_status,capabilities:row.capabilities,validationSample:row.validation_sample},model)) {
+      fail('test-writer-account-unavailable','The configured Test writer account lacks verified executable Sonnet evidence or paid opt-in.');
+    }
+    return row;
+  };
+  await configuredClaudeAuthorization(pool,run,task)();
+  const account = await read();
+  const bound = {accountAlias,accountId:account.account_id!,connectionRevision:account.connection_revision!,validationId:account.validation_id!};
+  let launch;
+  try {
+    launch=await resolveAdapterLaunch({provider:'claude-code',command:account.connection_config!.command,args:account.connection_config!.args,configHome:account.connection_config!.configHome},
+      adapterLaunchPolicyFromEnv(env),{requireWorkspace:false});
+  } catch(error) {
+    if(error instanceof AdapterLaunchPolicyError) fail(error.code,error.message);
+    throw error;
+  }
+  return {
+    command:launch.command,args:launch.args,env:providerChildEnvironment('claude-code',account.billing!,env,launch.configHome),
+    capacityAccount:bound,costBillingMode:account.billing!.choice === 'paid-api' ? 'api' : 'subscription',
+    authorize:nonRetryableAuthorization(async()=>{
+      await configuredClaudeAuthorization(pool,run,task)();
+      const current=await read();
+      if(current.account_id!==bound.accountId || current.connection_revision!==bound.connectionRevision || current.validation_id!==bound.validationId || current.billing?.choice!==account.billing?.choice)
+        fail('test-writer-account-changed','The configured Test writer account binding changed; do not dispatch using the old credentials.');
+    }),
+  };
+}
+
 export async function resolvePinnedAgentExecution(
   pool: Pool,
   run: RunKey,

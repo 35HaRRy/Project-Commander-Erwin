@@ -78,3 +78,12 @@ test('production native admission refuses missing quota policy before ACP sends 
   await assert.rejects(()=>worker.produceTaskPlan({jiraKey:'FIX-1',run:1,executionId:'run'},4),/capacity-policy-missing/);
   assert.equal(sent,0);assert.equal(denied.length,1);assert.equal(denied[0][5],'capacity-policy-missing');
 });
+
+test('configured production policy does not authorize an unbound subscription prompt', async () => {
+  const {admitNativeCapacity}=await import('../dist/provider-capacity-admission.js');
+  const pool={async query(sql){
+    if(sql.includes('FROM provider_capacity_policies'))return {rows:[{provider:'openai',last_reading_at:new Date(),reliable_local_usage:true,quota_source:'token-estimate'}]};
+    throw Error('Unbound account must be denied before eligibility or capacity reservation');
+  }};
+  await assert.rejects(()=>admitNativeCapacity(pool,{callId:'fixture',run:{jiraKey:'FIX-1',run:1},reservationId:'fixture',stepNumber:4,reservedMicros:10000,adapter:'codex',model:'gpt-5.1-codex',billingMode:'subscription'},{ERWIN_DEPLOYMENT_MODE:'production'}),/account-binding-required/);
+});

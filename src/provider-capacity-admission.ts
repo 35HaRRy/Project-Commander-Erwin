@@ -180,7 +180,8 @@ export async function admitNativeCapacity(pool: Pool, input: NativeAdmission, en
     if (!fixtureAllowsMissingPolicy(env) || billingChoice === 'paid-api') reject('capacity-policy-missing');
     return; // Only explicit nonproduction synthetic subscription fixtures may take this branch.
   }
-  const account = input.account ? await readAccount(pool, input.adapter, input.account.accountAlias) : null;
+  if (!input.account) reject('account-binding-required');
+  const account = await readAccount(pool, input.adapter, input.account.accountAlias);
   // Do not let a missing or changed account skip the narrower capacity and billing gate.
   if (input.account && (!account || !accountSupportsModel(account.evidence,input.model) || account.billing.choice !== billingChoice || account.account_id !== input.account.accountId
       || account.connection_revision !== input.account.connectionRevision || account.validation_id !== input.account.validationId)) reject('account-or-billing-changed');
@@ -199,7 +200,7 @@ export async function admitNativeCapacity(pool: Pool, input: NativeAdmission, en
   const store = pgProviderCapacityStore(pool);
   const checked = await store.checkStepCapacity({budgetReservationId:input.reservationId, jiraKey:input.run.jiraKey, run:input.run.run,
     stepNumber:input.stepNumber, provider:policy.provider, model:input.model, estimatedTokens, priority, billingChoice},
-    {callId:input.callId, adapter:input.adapter, accountId:account?.account_id, accountAlias:input.account?.accountAlias, estimatedAdditionalCostMicros:billingChoice === 'paid-api' ? input.reservedMicros : undefined});
+    {callId:input.callId, adapter:input.adapter, accountId:account?.account_id, accountAlias:input.account.accountAlias, connectionRevision:input.account.connectionRevision, validationId:input.account.validationId, estimatedAdditionalCostMicros:billingChoice === 'paid-api' ? input.reservedMicros : undefined});
   if (checked.status !== 'allowed' || !checked.stepCheckId || checked.assignedProvider !== policy.provider) reject(checked.reason ?? checked.status,checked.retryAfter);
   emitTelemetry('lead.capacity.decision', {outcome:'allowed'});
   const id = checked.stepCheckId;

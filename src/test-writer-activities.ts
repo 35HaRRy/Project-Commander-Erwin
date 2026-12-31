@@ -4,9 +4,10 @@ import { dirname, join, resolve } from 'node:path';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
+import { isProductionMode } from './deployment-security';
 import { invokeCredentialBroker } from './credential-broker';
 import { restoreWorkspaceCheckpoint, assertWorkspaceClean, pinWorkspaceRevision, invalidateWorkspaceInitialization, readWorkspaceRevision, type WorkspaceCheckpointScope, type WorkspaceRevision } from './workspace-checkpoint';
-import { configuredClaudeAuthorization, resolveConfiguredRoleContext, roleContractFailure } from './agent-execution';
+import { configuredClaudeAuthorization, resolveConfiguredRoleContext, resolveConfiguredTestWriterExecution, roleContractFailure } from './agent-execution';
 import { runIsolatedBuild, type CredentialScope, type IsolatedBuildInput, type IsolatedRunArtifact } from './isolated-build';
 import type { ProjectDeliveryResolver } from './project-delivery';
 import type { TaskPlanRecord } from './planner-store';
@@ -42,6 +43,8 @@ export type AcceptanceTestBuildRunner = (input: IsolatedBuildInput) => Promise<A
 
 export interface TestWriterActivityConfig {
   command?: string;
+  accountAlias?: string;
+  accountEnvironment?: NodeJS.ProcessEnv;
   args?: string[];
   env?: NodeJS.ProcessEnv;
   repositoryPath?: string;
@@ -186,7 +189,7 @@ export function createTestWriterActivities(
       const record = produced.record;
       const existing = await acceptanceTestStore.readRun(run, record.planSha256);
       if (existing?.writerMode === 'simulated') return existing;
-      if (!existing && !config.command) {
+      if (!existing && !config.command && !config.accountAlias) {
         const catalog = createSimulatedAcceptanceTestCatalog(run.jiraKey, record.plan);
         return await acceptanceTestStore.saveRun(run, {
           planSha256: record.planSha256,
@@ -206,6 +209,14 @@ export function createTestWriterActivities(
       const roleContext = existing ? undefined : await resolveConfiguredRoleContext(pool, run, 'test-writer', index).catch(error => {
         throw roleContractFailure(error) ?? error;
       });
+      const hostEnv = config.accountEnvironment ?? process.env;
+      if (!existing && config.accountAlias && !pool) throw ApplicationFailure.nonRetryable('Configured Test writer account requires a database connection.','AcceptanceTestWriterConfigInvalid');
+      if (!existing && !config.accountAlias && pool && (isProductionMode(hostEnv) || hostEnv.PC_ERWIN_TEST_UNCONFIGURED_CAPACITY !== 'true')) {
+        throw ApplicationFailure.nonRetryable('Explicit verified Test writer account binding is required.','AcceptanceTestWriterConfigInvalid');
+      }
+      const accountExecution = !existing && config.accountAlias && pool
+        ? await resolveConfiguredTestWriterExecution(pool,run,config.accountAlias,hostEnv,task).catch(nonRetryable)
+        : undefined;
       const resolvedDelivery = config.projectDelivery
         ? await config.projectDelivery.resolveDelivery(run, {
             operation: 'read',
@@ -237,7 +248,8 @@ export function createTestWriterActivities(
         await restoreWorkspaceCheckpoint(repositoryPath, testWriterWorkspacePath(workspaceRoot, run.jiraKey, run.run), checkpointScope, existing.evidence.workspaceRevision);
         return existing;
       }
-      if (!config.command) throw new Error('Test writer command is missing.');
+      const command=accountExecution?.command ?? config.command;
+      if (!command) throw new Error('Test writer command is missing.');
       const activity = currentActivityContext();
       const cancellationSignal = activity?.cancellationSignal;
       const heartbeats = setInterval(() => activity?.heartbeat('Acceptance test writing'), 1_000);
@@ -265,14 +277,17 @@ export function createTestWriterActivities(
         await assertWorkspaceClean(worktree, { commitSha: head, treeSha: await gitOutput(worktree, ['rev-parse', 'HEAD^{tree}']) });
         try {
           written = await runClaudeCodeTestWriter({
-            command: config.command,
-            args: config.args,
+            command,
+            args: accountExecution?.args ?? config.args,
             cwd: worktree,
-            env: config.env ?? {},
+            env: accountExecution?.env ?? config.env ?? {},
+            capacityAccount: accountExecution?.capacityAccount,
+            costBillingMode: accountExecution?.costBillingMode,
             jiraKey: run.jiraKey,
             prompt: createTestWriterPrompt(run.jiraKey, record.plan),
             authorize: async () => {
               await authorize();
+              await accountExecution?.authorize();
               await resolveConfiguredRoleContext(pool, run, 'test-writer', index);
             },
             ...roleContext,

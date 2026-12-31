@@ -827,6 +827,18 @@ export function pgProviderCapacityStore(pool: Pool) {
           return toSummary(row, new Date(Math.max(+recordedAt, +row.last_reading_at)), await runningStepsCountFor(client, provider));
         }
 
+        // A newer receipt may still be delayed relative to a local completion. It
+        // cannot reliably separate that usage from its own snapshot; defer until a
+        // fresh observation instead of erasing usage or summing it twice.
+        const laterLocalUsage = await client.query(
+          `SELECT 1 FROM provider_capacity_steps WHERE assigned_provider=$1
+           AND lifecycle_status='completed' AND actual_tokens > 0 AND completed_at > $2 LIMIT 1`,
+          [provider, recordedAt],
+        );
+        if (laterLocalUsage.rows.length) {
+          return toSummary(row, new Date(Math.max(+recordedAt, +row.updated_at)), await runningStepsCountFor(client, provider));
+        }
+
         const fiveHourLimit = input.fiveHourLimitTokens !== undefined
           ? validateNonNegativeTokens(input.fiveHourLimitTokens, 'fiveHourLimitTokens')
           : Number(row.five_hour_limit_tokens);
@@ -1010,7 +1022,7 @@ export function pgProviderCapacityStore(pool: Pool) {
       });
     },
 
-    async checkStepCapacity(input: CheckStepCapacityInput, native?: { callId: string; adapter: string; accountId?: string; accountAlias?: string; estimatedAdditionalCostMicros?: number }): Promise<CheckStepCapacityResult> {
+    async checkStepCapacity(input: CheckStepCapacityInput, native?: { callId: string; adapter: string; accountId?: string; accountAlias?: string; connectionRevision?: string; validationId?: string; estimatedAdditionalCostMicros?: number }): Promise<CheckStepCapacityResult> {
       const primaryProvider = normalizeProviderName(input.provider);
       const estimatedTokens = validateNonNegativeTokens(input.estimatedTokens, 'estimatedTokens');
       const priority = validateWorkPriority(input.priority);
@@ -1100,6 +1112,19 @@ export function pgProviderCapacityStore(pool: Pool) {
              requestedBillingChoice,priority,estimatedTokens,now,native.callId,native.estimatedAdditionalCostMicros??null,reason,native.accountId??null]);
           return {status:'wait',reason};
         };
+        if (native) {
+          // Recheck the original worker account binding in the same capacity transaction,
+          // rather than allowing a concurrent reconnect/consent to authorize old credentials.
+          if (!native.accountId || !native.accountAlias || !native.connectionRevision || !native.validationId) return blockNative('account-binding-required');
+          const account = await client.query(
+            `SELECT 1 FROM subscription_accounts a
+             JOIN subscription_account_validations v ON v.account_id=a.account_id AND v.validation_id=a.validation_id AND v.status='available'
+             WHERE a.account_id=$1 AND a.account_alias=$2 AND a.provider=$3 AND a.connection_revision=$4 AND a.validation_id=$5
+               AND a.connection_state='available' AND a.validation_status='available' AND a.billing->>'choice'=$6`,
+            [native.accountId,native.accountAlias,native.adapter,native.connectionRevision,native.validationId,requestedBillingChoice],
+          );
+          if (!account.rows.length) return blockNative('account-or-billing-changed');
+        }
         let consentId: string | null = null;
         if (requestedBillingChoice === 'paid-api') {
           if (!native?.accountAlias || !input.model || !native.estimatedAdditionalCostMicros) return blockNative('task-paid-consent-required');
@@ -1110,8 +1135,9 @@ export function pgProviderCapacityStore(pool: Pool) {
              JOIN subscription_accounts a ON a.account_id = c.account_id AND a.connection_revision = c.connection_revision AND a.validation_id = c.validation_id
              WHERE c.jira_key = $1 AND c.run = $2 AND c.adapter = $3 AND c.model = $4 AND a.account_alias = $5
              AND a.account_id = $6 AND a.provider = c.adapter AND a.billing->>'choice' = 'paid-api' AND a.billing->'paidApiOptIn' = 'true'::jsonb
-             AND a.connection_state = 'available' AND a.validation_status = 'available'`,
-            [input.jiraKey, input.run, native.adapter, input.model, native.accountAlias, native.accountId??null]);
+             AND a.connection_state = 'available' AND a.validation_status = 'available'
+             AND c.connection_revision=$7 AND c.validation_id=$8`,
+            [input.jiraKey, input.run, native.adapter, input.model, native.accountAlias, native.accountId??null,native.connectionRevision,native.validationId]);
           if (consent.rows.length !== 1) return blockNative('task-paid-consent-required');
           consentId = consent.rows[0].consent_id;
           // Known completed paid costs replace their estimate; unknown, failed or in-flight

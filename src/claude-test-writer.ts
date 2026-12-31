@@ -1,3 +1,4 @@
+import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
 import { advertisedAcpFamilyModel, ensureAcpModelSelection } from './acp-model-selection.js';
 import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
 import { emitTelemetry } from './telemetry.js';
@@ -27,6 +28,8 @@ export interface ClaudeCodeTestWriterOptions {
   args?: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
+  capacityAccount?: CapacityAccountBinding;
+  costBillingMode?: 'subscription' | 'api';
   jiraKey: string;
   prompt: string;
   timeoutMs?: number;
@@ -147,6 +150,8 @@ export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptio
   const client = AcpClient.start({
     roleGuard,
     model: configuredModel,
+    capacityAccount: options.capacityAccount,
+    costBillingMode: options.costBillingMode,
     telemetryRole: 'test-writer',
     telemetryProvider: 'claude-code',
     command: options.command,

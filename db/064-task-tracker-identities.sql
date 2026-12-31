@@ -49,3 +49,12 @@ ALTER TABLE agent_task_proposals DROP CONSTRAINT agent_task_proposals_status_che
 ALTER TABLE agent_task_proposals ADD CHECK (status IN ('kept-in-run','existing','created','create-uncertain','create-rejected'));
 GRANT INSERT, DELETE ON task_tracker_step_comments TO event_writer;
 GRANT UPDATE (delivered_at) ON task_tracker_step_comments TO event_writer;
+
+-- New ancillary projection audit outcome, keeping all historical action values.
+ALTER TABLE jira_reconciliation_actions DROP CONSTRAINT jira_reconciliation_actions_action_check;
+ALTER TABLE jira_reconciliation_actions ADD CONSTRAINT jira_reconciliation_actions_action_check CHECK (action IN (
+    'intake-started','status-corrected','jira-cancel-synced','description-edit-synced',
+    'historical-done-discrepancy','transition-unavailable','skipped-status-changed',
+    'skipped-project-not-ready','skipped-disengaged','skipped-cancelled','skipped-ineligible',
+    'already-in-sync','tracker-progress-pending'
+));

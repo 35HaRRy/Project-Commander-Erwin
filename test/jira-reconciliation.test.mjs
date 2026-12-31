@@ -540,7 +540,10 @@ async function reconciliationHarness({ allocation, schedulerStore, trackerProgre
       const issue = allIssues.find((item) => item.key === key);
       if (!issue) return new Response(null, { status: 404 });
 
-      if (!subpath && method === 'GET') return Response.json(issue);
+      if (!subpath && method === 'GET') {
+        if (state.progressReadUnavailable) return new Response(null,{status:503});
+        return Response.json(issue);
+      }
       if (subpath === '/changelog' && method === 'GET') {
         const error = state.changelogErrors.get(key);
         if (error) return new Response(null, { status: error });
@@ -1037,4 +1040,38 @@ test('unavailable progress comments cannot prevent authoritative Jira cancellati
   assert.equal(result.status,'succeeded');
   assert.equal(state.workflows.get('jira-lead/PILOT-99/1').cancelled,true);
   assert.ok(state.recordedActions.some(a=>a.action==='tracker-progress-pending'));
+});
+
+test('progress preflight GET or identity lookup failure must not delay authoritative Jira cancellation', async () => {
+  for (const failure of ['GET','identity']) {
+    const {state,activities}=await reconciliationHarness({
+      trackerProgress:async()=>{throw new Error('fixture identity lookup unavailable');},
+    });
+    state.progressReadUnavailable=failure==='GET';
+    state.issuesByProject.set('PILOT',[{key:'PILOT-98',fields:{project:{key:'PILOT'},status:{name:'Cancelled'},
+      labels:[],customfield_10001:1,customfield_10002:'implement',description:'Fixture'}}]);
+    state.workflows.set('jira-lead/PILOT-98/1',{workflowId:'jira-lead/PILOT-98/1',executionId:'exec-98',status:'RUNNING',signals:[],cancelled:false});
+    state.admittedRuns.set('PILOT-98:1','exec-98');
+    const result=await activities.reconcileJiraWithTemporal({trigger:'scheduled-15m'});
+    assert.equal(result.status,'succeeded',failure);
+    assert.equal(state.workflows.get('jira-lead/PILOT-98/1').cancelled,true,failure);
+    assert.ok(state.recordedActions.some(a=>a.action==='tracker-progress-pending'),failure);
+  }
+});
+
+test('all authoritative cancellations run before any ancillary progress preflight', async () => {
+  const {state,activities}=await reconciliationHarness({
+    trackerProgress:async()=>{assert.ok([...state.workflows.values()].every(w=>w.cancelled));
+      throw new Error('fixture lookup unavailable');},
+  });
+  state.issuesByProject.set('PILOT',[96,97].map(n=>({key:`PILOT-${n}`,fields:{project:{key:'PILOT'},status:{name:'Cancelled'},
+    labels:[],customfield_10001:1,customfield_10002:'implement',description:'Fixture'}})));
+  for (const n of [96,97]) {
+    state.workflows.set(`jira-lead/PILOT-${n}/1`,{workflowId:`jira-lead/PILOT-${n}/1`,executionId:`exec-${n}`,status:'RUNNING',signals:[],cancelled:false});
+    state.admittedRuns.set(`PILOT-${n}:1`,`exec-${n}`);
+  }
+  await activities.reconcileJiraWithTemporal({trigger:'scheduled-15m'});
+  const actions=state.recordedActions.map(a=>a.action);
+  assert.deepEqual(actions.slice(0,2),['jira-cancel-synced','jira-cancel-synced']);
+  assert.deepEqual(actions.slice(2),['tracker-progress-pending','tracker-progress-pending']);
 });

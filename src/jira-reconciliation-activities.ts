@@ -516,6 +516,7 @@ export function createJiraReconciliationActivities(deps: {
       });
 
       try {
+        const progressJobs: (() => Promise<void>)[] = [];
         const projects = await deps.store.listManagedProjects();
         summary.projectsChecked = projects.length;
 
@@ -594,57 +595,6 @@ export function createJiraReconciliationActivities(deps: {
               }
             }
 
-            // Reconcile each reached step from the durable Run timeline, even
-            // when status/step already agrees. Recheck ownership immediately
-            // before every external write; never mutate an old Run after reopen.
-            if (deps.store.trackerProgress && runNumber !== null
-                && (temporalState?.executionId || dbState.admittedExecutionId)
-                && project.ready && !issue.labels.includes('disengaged')
-                && issue.projectKey === project.projectKey
-                && issue.jiraKey.startsWith(project.projectKey + '-')) {
-              const tracker = jiraIssueTracker(jiraRequest(project, config));
-              const ref = issue.jiraKey;
-              const fields = `?fields=project,status,labels,${config.runField}`;
-              const owns = (live: JiraSearchIssue | null) => live?.key === ref
-                && (live.fields?.project?.key ?? (project.legacy ? project.projectKey : null)) === project.projectKey
-                && live.fields?.[config.runField] === runNumber
-                && Array.isArray(live.fields.labels) && !live.fields.labels.includes('disengaged');
-              let progressPending = false;
-              const progressSync = async (pendingRun: number | null, progressStore: Pick<JiraCorrectionStore, 'trackerProgress'>) => {
-                if (!progressStore.trackerProgress || pendingRun !== null && pendingRun !== runNumber) return;
-                const live = await tracker.read<JiraSearchIssue | null>(ref, fields, true);
-                if (!owns(live)) return;
-                const run = {jiraKey: ref, run: runNumber, workflowId: temporalState?.workflowId ?? `jira-lead/${ref}/${runNumber}`,
-                  executionId: (temporalState?.executionId ?? dbState.admittedExecutionId)!};
-                const progress = await progressStore.trackerProgress(run, live?.id);
-                for (const item of [{run,evidence:progress.evidence}, ...progress.prior]) {
-                  // Only append immutable evidence for older admitted executions
-                  // following an observed immutable tracker issue ID. Never
-                  // transition or edit an older Run, even when it is now visible.
-                  try { await syncTrackerStepComments({tracker, run: item.run, evidence: item.evidence, taskId: progress.taskId, store: progress.store,
-                    historyUrl: `${config.temporalUi}/namespaces/${encodeURIComponent(config.namespace ?? 'default')}/workflows/`
-                      + `${encodeURIComponent(item.run.workflowId)}/${encodeURIComponent(item.run.executionId)}/history`,
-                    verifyOwnership: async () => {
-                      const fresh = await tracker.read<JiraSearchIssue | null>(ref, fields, true);
-                      return owns(fresh) && fresh?.id === live?.id;
-                    },
-                    knownNotSent: error => error instanceof JiraConnectionUnavailable
-                      || error instanceof JiraHttpError && error.status === 429,
-                  }); } catch {
-                    // Comment delivery is an ancillary projection. Do not let an
-                    // unavailable comment endpoint hold cancellation, recovery,
-                    // or status correction hostage. Reservations stay durable.
-                    progressPending = true;
-                  }
-                }
-              };
-              if (deps.store.withCorrectionLock) await deps.store.withCorrectionLock(ref, progressSync);
-              else await progressSync(null, deps.store);
-              if (progressPending) await deps.store.recordAction(reconciliationId, {
-                projectKey: project.projectKey, jiraKey: ref, run: runNumber,
-                action: 'tracker-progress-pending', detail: {reason: 'Step comment delivery requires reconciliation'},
-              });
-            }
             const openRepair = dbState.openRepair ?? null;
             const planned = planIssueReconciliation({
               projectReady: project.ready,
@@ -841,9 +791,69 @@ export function createJiraReconciliationActivities(deps: {
                 detail: { reason: planned.reason },
               });
             }
+            // Queue ancillary progress only AFTER the entire pass of authoritative
+            // cancellation, status/description correction and dispatch. Even a
+            // slow or failed progress preflight, identity lookup or lock cannot
+            // delay those actions for this Task or later Tasks.
+            // Recheck ownership before every append; never change old Run state.
+            if (deps.store.trackerProgress && runNumber !== null
+                && (temporalState?.executionId || dbState.admittedExecutionId)
+                && project.ready && !issue.labels.includes('disengaged')
+                && issue.projectKey === project.projectKey
+                && issue.jiraKey.startsWith(project.projectKey + '-')) {
+              const tracker = jiraIssueTracker(jiraRequest(project, config));
+              const ref = issue.jiraKey;
+              const fields = `?fields=project,status,labels,${config.runField}`;
+              const owns = (live: JiraSearchIssue | null) => live?.key === ref
+                && (live.fields?.project?.key ?? (project.legacy ? project.projectKey : null)) === project.projectKey
+                && live.fields?.[config.runField] === runNumber
+                && Array.isArray(live.fields.labels) && !live.fields.labels.includes('disengaged');
+              let progressPending = false;
+              const progressSync = async (pendingRun: number | null, progressStore: Pick<JiraCorrectionStore, 'trackerProgress'>) => {
+                if (!progressStore.trackerProgress || pendingRun !== null && pendingRun !== runNumber) return;
+                const live = await tracker.read<JiraSearchIssue | null>(ref, fields, true);
+                if (!owns(live)) return;
+                const run = {jiraKey: ref, run: runNumber, workflowId: temporalState?.workflowId ?? `jira-lead/${ref}/${runNumber}`,
+                  executionId: (temporalState?.executionId ?? dbState.admittedExecutionId)!};
+                const progress = await progressStore.trackerProgress(run, live?.id);
+                for (const item of [{run,evidence:progress.evidence}, ...progress.prior]) {
+                  // Only append immutable evidence for older admitted executions
+                  // following an observed immutable tracker issue ID. Never
+                  // transition or edit an older Run, even when it is now visible.
+                  try { await syncTrackerStepComments({tracker, run: item.run, evidence: item.evidence, taskId: progress.taskId, store: progress.store,
+                    historyUrl: `${config.temporalUi}/namespaces/${encodeURIComponent(config.namespace ?? 'default')}/workflows/`
+                      + `${encodeURIComponent(item.run.workflowId)}/${encodeURIComponent(item.run.executionId)}/history`,
+                    verifyOwnership: async () => {
+                      const fresh = await tracker.read<JiraSearchIssue | null>(ref, fields, true);
+                      return owns(fresh) && fresh?.id === live?.id;
+                    },
+                    knownNotSent: error => error instanceof JiraConnectionUnavailable
+                      || error instanceof JiraHttpError && error.status === 429,
+                  }); } catch {
+                    // Comment delivery is an ancillary projection. Do not let an
+                    // unavailable comment endpoint hold cancellation, recovery,
+                    // or status correction hostage. Reservations stay durable.
+                    progressPending = true;
+                  }
+                }
+              };
+              progressJobs.push(async () => {
+                try {
+                  if (deps.store.withCorrectionLock) await deps.store.withCorrectionLock(ref, progressSync);
+                  else await progressSync(null, deps.store);
+                } catch {
+                  progressPending = true; // preflight, identity lookup and lock are ancillary too
+                }
+                if (progressPending) await deps.store.recordAction(reconciliationId, {
+                  projectKey: project.projectKey, jiraKey: ref, run: runNumber,
+                  action: 'tracker-progress-pending', detail: {reason: 'Step comment delivery requires reconciliation'},
+                });
+              });
+            }
           }
         }
 
+        for (const progress of progressJobs) await progress();
         await deps.store.finishRun(reconciliationId, 'succeeded', summary);
         return { reconciliationId, status: 'succeeded', summary };
       } catch (error) {

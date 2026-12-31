@@ -353,6 +353,9 @@ async function runReconciliationTest() {
     assert.equal(first.status, 'succeeded');
     assert.equal(second.status, 'succeeded');
     assert.equal(mockJira.state.loseOneComment,false,'one synthetic committed comment lost its acknowledgement');
+    const progressAudits = await Promise.all([store.getRunWithActions(first.reconciliationId),store.getRunWithActions(second.reconciliationId)]);
+    assert.ok(progressAudits.some(entry => entry?.actions.some(action=>action.action==='tracker-progress-pending')),
+      'PostgreSQL persists the new ancillary progress audit value');
     const allocatedIssue = mockJira.state.issuesByProject.get(projectKey).find(i => i.key === readyKey);
     assert.equal(allocatedIssue.fields[RUN_FIELD], 1);
 

@@ -327,6 +327,7 @@ async function reviewUnderPolicy(
   evidenceBaseUrl: string | undefined,
   review: () => Promise<NativeReview>,
   identity: RunIdentity,
+  initialAlreadyAdmitted = false,
 ): Promise<Exclude<NativeReview, ReviewWaiting>> {
   const waiting = (outcome: NativeReview): outcome is ReviewWaiting =>
     outcome.status === 'held' || outcome.status === 'reselect-reviewer';
@@ -334,7 +335,7 @@ async function reviewUnderPolicy(
     await controller.stepGate?.('independent-review');
     return review();
   };
-  const first = await guardedReview();
+  const first = initialAlreadyAdmitted ? await review() : await guardedReview();
   if (!waiting(first)) {
     if (patched('scoped-review-consent')) {
       await deliverReviewNotices(await claimPendingReviewNotices(identity), supervisor, evidenceBaseUrl);
@@ -669,8 +670,12 @@ async function reserveWithBudgetApproval(
   runRecoveryEnabled = false,
   budgetAttempt?: number,
   enableRecoveryReminders = false,
+  stepGate?: StepGate,
 ): Promise<{ reservedCostMicros: number; action?: 'restart-from-plan' | 'cancel' }> {
   for (;;) {
+    // Every attempt, including a retry after human budget approval, must
+    // obtain admission before reserving shared capacity.
+    await stepGate?.(step);
     const reservation = budgetAttempt !== undefined
       ? await reserveStepBudget(identity, index, step, input.budget, budgetAttempt)
       : await reserveStepBudget(identity, index, step, input.budget);
@@ -1337,6 +1342,7 @@ async function runNativePrApprovalLoop(
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
   recordDecisionRequests = false,
+  initialAlreadyAdmitted = false,
 ): Promise<{ status: 'approved' | 'rejected'; detail: string; approvedRevision?: string | null; approvedBy?: string | null }> {
   if (!supervisor) {
     throw ApplicationFailure.nonRetryable('A supervisor is required for native PR approval', 'PrApprovalSupervisorUnavailable');
@@ -1345,8 +1351,10 @@ async function runNativePrApprovalLoop(
     throw ApplicationFailure.nonRetryable('The Task plan is required for native PR approval', 'PrApprovalPlanMissing');
   }
   const evidenceBase = decisionEvidenceBase(evidenceBaseUrl);
+  let first = true;
   for (;;) {
-    await planning.reviewHolds.stepGate?.('human-approval');
+    if (!first || !initialAlreadyAdmitted) await planning.reviewHolds.stepGate?.('human-approval');
+    first = false;
     const prepared = await prepareNativePrApproval(identity, index, evidenceBase);
     if (prepared.status === 'unavailable') {
       throw ApplicationFailure.nonRetryable(prepared.detail, 'PrApprovalEvidenceUnavailable');
@@ -1423,19 +1431,28 @@ async function runBudgetedStep(
     : minimumActualCostMicros !== undefined
       ? settleStepBudget(identity, index, step, input.budget, scenario, terminalOutcome, minimumActualCostMicros)
       : settleStepBudget(identity, index, step, input.budget, scenario, terminalOutcome));
-  const budgetReservation = await reserveWithBudgetApproval(
-    input,
-    identity,
-    index,
-    step,
-    supervisor,
-    registry,
-    postMergeCloseEnabled,
-    recoveryController,
-    runRecoveryEnabled,
-    budgetAttempt,
-    enableRecoveryReminders,
-  );
+  let budgetReservation: Awaited<ReturnType<typeof reserveWithBudgetApproval>>;
+  try {
+    budgetReservation = await reserveWithBudgetApproval(
+      input,
+      identity,
+      index,
+      step,
+      supervisor,
+      registry,
+      postMergeCloseEnabled,
+      recoveryController,
+      runRecoveryEnabled,
+      budgetAttempt,
+      enableRecoveryReminders,
+      planning.reviewHolds.stepGate,
+    );
+  } catch (error) {
+    // The admission gate has not reserved anything. Restart at the outer
+    // workflow boundary without attempting to settle a nonexistent reservation.
+    if (error instanceof ReviewHoldRestart) return { status: 'emergency-review-restart' };
+    throw error;
+  }
   if (budgetReservation.action === 'restart-from-plan') {
     return { status: 'restart-from-plan' };
   }
@@ -1443,7 +1460,6 @@ async function runBudgetedStep(
     return { status: 'cancelled' };
   }
   try {
-    await planning.reviewHolds.stepGate?.(step);
     if (prApprovalEnabled && step === 'human-approval' && planning.implementation?.pullRequest) {
       const approval = await runNativePrApprovalLoop(
         input,
@@ -1454,6 +1470,7 @@ async function runBudgetedStep(
         planning,
         evidenceBaseUrl,
         postMergeCloseEnabled,
+        true,
       );
       await finishNativePrApproval(identity, index, approval.status, approval.detail);
       await settleCurrentStep('succeeded');
@@ -1694,7 +1711,7 @@ async function runBudgetedStep(
           planning.plan!,
           planning.triageOutcome?.routing.tier ?? 'mid',
           planning.triageOutcome?.risk.isRisky === true,
-        )), identity);
+        )), identity, true);
       if (review.status === 'unavailable') {
         const detail = review.detail ?? 'Independent review became unavailable after implementation produced a verified PR';
         await settleCurrentStep('failed');
@@ -2154,9 +2171,11 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
         }
       }
 
-      try { await planning.reviewHolds.stepGate?.(step); } catch (error) {
-        if (error instanceof ReviewHoldRestart) continue;
-        throw error;
+      if (!budgeted) {
+        try { await planning.reviewHolds.stepGate?.(step); } catch (error) {
+          if (error instanceof ReviewHoldRestart) continue;
+          throw error;
+        }
       }
       let execution: StepExecution;
       const stepAttempt = (stepAttempts.get(stepNumber) ?? 0) + 1;
@@ -2735,10 +2754,6 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
             }
           }
 
-          try { await reviewHolds.stepGate?.(step); } catch (error) {
-            if (error instanceof ReviewHoldRestart) continue;
-            throw error;
-          }
           let execution: StepExecution;
           const stepAttempt = (stepAttempts.get(stepNumber) ?? 0) + 1;
           stepAttempts.set(stepNumber, stepAttempt);

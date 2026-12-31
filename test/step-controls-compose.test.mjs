@@ -135,3 +135,51 @@ test('real durable workflow holds: project isolation, mandatory gates, step re-e
     assert.ok([200,409].includes(resume.status));
   }
 });
+
+test('disabling a step while a budget increase is pending prevents reservation after approval', async () => {
+  const suffix = randomInt(1,1_000_000_000);
+  const project = `STEPBUDGET${suffix}`;
+  const jiraKey = `${project}-1`;
+  const start = await request('/simulated-runs',{
+    jiraKey,run:1,scenario:'success',supervisor:'U123456',
+    budget:{
+      globalAccountId:`global-step-budget-${suffix}`, globalCeilingMicros:100_000_000,
+      projectAccountId:`project-step-budget-${suffix}`, projectCeilingMicros:100_000_000,
+      taskCeilingMicros:5_000, approvalIncreaseMicros:5_000_000,
+      price:{inputMicrosPerMillionTokens:1_000_000,outputMicrosPerMillionTokens:1_000_000},
+      steps:[{step:'intake',estimatedInputTokens:20_000,estimatedOutputTokens:20_000,actualInputTokens:10_000,actualOutputTokens:10_000}],
+    },
+    recovery:{budgetBlockViaRecovery:true},
+  });
+  assert.equal(start.status,202);
+  const checkpoints = async () => (await request(`/runs/${jiraKey}/1/recovery`)).body.checkpoints;
+  const ledger = async () => (await request(`/tasks/${jiraKey}/budget`)).body;
+  const events = async () => (await request(`/simulated-runs/${jiraKey}/1/events`)).body;
+  const setHeld = disabled => change('project',project,'intake',disabled);
+  try {
+    const waiting = await until(checkpoints, rows => rows.some(cp => cp.kind === 'budget-block' && cp.status === 'waiting'));
+    const checkpoint = waiting.find(cp => cp.kind === 'budget-block' && cp.status === 'waiting');
+    assert.equal((await setHeld(true)).changed,true);
+    const approval = await request(`/runs/${jiraKey}/1/recovery`,{
+      command:'continue',actor:'U123456',channel:'slack',commandId:`step-budget-${suffix}`,
+      checkpointId:checkpoint.checkpointId,executionId:start.body.executionId,
+    });
+    assert.equal(approval.status,200,JSON.stringify(approval.body));
+    assert.ok(approval.body.budgetDecisionId);
+    await until(async () => (await request(endpoint + '?projectKey=' + project)).body.waiting,
+      rows => rows.some(row => row.jiraKey === jiraKey && row.step === 'intake'));
+    const heldLedger = await ledger();
+    assert.equal(heldLedger.task.reservedMicros,0);
+    assert.equal(heldLedger.reservations.filter(row => row.step === 'intake').length,0);
+    assert.equal((await events()).length,0);
+    assert.equal(heldLedger.decisions.filter(row => row.action === 'approve-increase').length,1);
+    await setHeld(false);
+    const completed = await until(events,rows => rows.some(row => row.step === 'close' && row.outcome === 'succeeded'));
+    assert.equal(completed.length,22);
+    const settled = await until(ledger,body => body.reservations.length === 11 && body.task.reservedMicros === 0);
+    assert.equal(settled.reservations.filter(row => row.step === 'intake').length,1);
+    assert.equal(settled.decisions.filter(row => row.action === 'approve-increase').length,1);
+  } finally {
+    await setHeld(false);
+  }
+});

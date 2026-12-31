@@ -3,8 +3,7 @@
 The authoritative controls are persisted in PostgreSQL. A global setting and a
 Project setting are independent. Disabling a step does not change a Run's
 plan, mark the step complete, revoke previous approvals, or cancel work.
-A held step does not enter its execution or budget reservation; a step already
-admitted at its checkpoint is allowed to finish. Subsequent review/approval
+A held step does not enter its execution or budget reservation. Admission is checked before **each** reservation attempt, including after a budget increase is approved. An admitted step retains the reservation for its in-flight work; it is not re-reserved or double charged. Subsequent review/approval
 attempts and merge admission re-check the controls. The merge step also waits
 when independent review or human approval is disabled: existing gates and
 revision-bound approval evidence are still mandatory after a hold is lifted.

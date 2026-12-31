@@ -1,3 +1,4 @@
+import type { RunCheckpoint, RecoveryCommandInput, RecoveryCommandResult } from '../../src/run-recovery';
 import type { DashboardBudgetsQuotas } from '../../src/dashboard-budgets-contract';
 import type { WeeklyPaceDecision } from '../../src/provider-capacity';
 import { getCsrfToken } from './auth-api';
@@ -27,5 +28,25 @@ export async function submitPaceDecision(
       ...(csrfToken ? { 'x-csrf-token': csrfToken } : {}),
     },
     body: JSON.stringify(payload),
+  });
+}
+
+
+function recoveryPath(jiraKey: string, run: number) {
+  return `/runs/${encodeURIComponent(jiraKey)}/${run}/recovery`;
+}
+
+export async function readBudgetHold(jiraKey: string, run: number): Promise<RunCheckpoint | null> {
+  const snapshot = await fetchJson<{checkpoints: RunCheckpoint[]}>(recoveryPath(jiraKey, run));
+  return snapshot.checkpoints.findLast(checkpoint => checkpoint.status === 'waiting' && checkpoint.kind === 'budget-block' && checkpoint.budgetHold) ?? null;
+}
+
+export async function submitBudgetHold(checkpoint: RunCheckpoint, command: Pick<RecoveryCommandInput, 'command' | 'budgetAction' | 'extraBudgetMicros' | 'actor'>): Promise<RecoveryCommandResult> {
+  const token = await getCsrfToken();
+  if (!token) throw new Error('Verified operator session is required.');
+  return fetchJson(recoveryPath(checkpoint.jiraKey, checkpoint.run), {
+    method: 'POST',
+    headers: {'content-type': 'application/json', 'x-csrf-token': token},
+    body: JSON.stringify({...command, checkpointId: checkpoint.checkpointId, executionId: checkpoint.executionId, commandId: crypto.randomUUID()}),
   });
 }

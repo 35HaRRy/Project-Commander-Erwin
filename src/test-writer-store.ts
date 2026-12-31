@@ -1,9 +1,11 @@
 import type { Pool } from 'pg';
+import type { WorkspaceRevision } from './workspace-checkpoint';
 import type { RunIdentity, RunKey } from './contracts';
 import type { AcceptanceTestFailure, AcceptanceTestFileRecord } from './test-writer';
 
 export interface AcceptanceTestEvidence {
   kind: 'simulated' | 'isolated-build';
+  workspaceRevision?: WorkspaceRevision;
   status: 'failing';
   path: string | null;
   sha256: string | null;

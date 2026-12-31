@@ -243,3 +243,78 @@ test('OAuth state cookies honor configured HTTPS or trusted proxy TLS, never an 
     assert.equal(/(?:;\s*)Secure(?:;|$)/.test(String(response.headers['set-cookie'])), secure);
   }
 });
+
+test('master budget-hold Slack actions remain authorized, revision-scoped and replay-fenced after integration', async (t) => {
+  const app = Fastify();
+  t.after(() => app.close());
+  const submitted = [];
+  const ts = 1_800_000_000;
+  const binding = {
+    jiraKey: 'ALPHA-8', run: 7, executionId: '11111111-2222-4333-8444-555555555555',
+    checkpointId: 'budget:5:1', step: 'implement',
+  };
+  const user = { id: 'U123' };
+  await app.register(registerSlackDecision, {
+    deliveryStore: fixtureWebhookDeliveryStore(), secret: jiraSecret, team: 'T123', supervisor: 'ULEGACY',
+    now: () => ts * 1000,
+    async authorizeSlackUser({ teamId, slackUserId, projectKey }) {
+      return teamId === 'T123' && slackUserId === 'U123' && projectKey === 'ALPHA' ? { actor: 'operator@example.test' } : null;
+    },
+    async submit() { assert.fail('budget holds must be scoped recovery commands'); },
+    async submitRecovery(command) {
+      submitted.push(command);
+      return { status: 'accepted', command: command.command, checkpoint: null, detail: 'synthetic budget decision' };
+    },
+  });
+  const send = (payload, timestamp = ts, secret = jiraSecret) => {
+    const body = new URLSearchParams({ payload: JSON.stringify({ team: { id: 'T123' }, user, ...payload }) }).toString();
+    const signature = 'v0=' + createHmac('sha256', secret).update(`v0:${timestamp}:${body}`).digest('hex');
+    return app.inject({ method: 'POST', url: '/webhooks/slack/decisions', payload: body, headers: {
+      'content-type': 'application/x-www-form-urlencoded', 'x-slack-signature': signature, 'x-slack-request-timestamp': String(timestamp),
+    } });
+  };
+  const button = (action) => ({
+    type: 'block_actions', trigger_id: 'trigger-' + action,
+    response_url: 'https://hooks.slack.com/actions/test',
+    actions: [{ action_id: 'recovery:' + action, value: JSON.stringify(binding), action_ts: 'action-' + action }],
+  });
+  assert.equal((await send(button('increase-25'), ts, 'forged')).statusCode, 401);
+  assert.equal((await send({ ...button('increase-25'), user: { id: 'UOTHER' } })).statusCode, 403);
+  assert.equal(submitted.length, 0);
+  for (const action of ['increase-25', 'remind', 'wait-reset']) {
+    assert.equal((await send(button(action))).statusCode, 200);
+    const call = submitted.at(-1);
+    assert.equal(call.budgetAction, action);
+    assert.equal(call.command, 'continue');
+    assert.equal(call.actor, 'operator@example.test');
+    assert.equal(call.checkpointId, binding.checkpointId);
+    assert.equal(call.executionId, binding.executionId);
+    assert.match(call.commandId, new RegExp(':' + action + ':'));
+    const replay = await send(button(action), ts + 1);
+    assert.equal(replay.headers['x-erwin-webhook-replay'], 'true');
+    assert.deepEqual(replay.json(), { response: {} });
+  }
+  assert.equal(submitted.length, 3);
+  const modal = (await send(button('custom'))).json().open;
+  assert.equal(modal.view.callback_id, 'erwin-budget-custom');
+  assert.deepEqual(JSON.parse(modal.view.private_metadata), binding);
+  const replayModal = await send(button('custom'), ts + 1);
+  assert.equal(replayModal.headers['x-erwin-webhook-replay'], 'true');
+  assert.equal(replayModal.json().open, undefined);
+  assert.equal(submitted.length, 3);
+  const submission = (value) => ({
+    type: 'view_submission', trigger_id: 'custom-amount-' + value,
+    view: { ...modal.view, state: { values: { reason: { reason: { value } } } } },
+  });
+  assert.equal((await send(submission('0'))).json().response.response_action, 'errors');
+  assert.equal((await send({ ...submission('123'), user: { id: 'UOTHER' } })).statusCode, 403);
+  assert.equal(submitted.length, 3);
+  assert.deepEqual((await send(submission('123'))).json(), { response: { response_action: 'clear' } });
+  assert.deepEqual(submitted.at(-1), {
+    jiraKey: binding.jiraKey, run: binding.run, executionId: binding.executionId,
+    checkpointId: binding.checkpointId, command: 'continue', budgetAction: 'custom', extraBudgetMicros: 123,
+    actor: 'operator@example.test', channel: 'slack', commandId: `slack-custom:${binding.executionId}:${binding.checkpointId}:123`,
+  });
+  assert.equal((await send(submission('123'), ts + 1)).headers['x-erwin-webhook-replay'], 'true');
+  assert.equal(submitted.length, 4);
+});

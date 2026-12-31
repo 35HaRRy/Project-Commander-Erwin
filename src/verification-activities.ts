@@ -8,7 +8,7 @@ import { pgCancellationStore } from './cancellation-store';
 import { runNativeImplementation, type ImplementationGitHubConfig } from './implementation';
 import { assertPullRequestRepositoryMatch, type ProjectDeliveryResolver } from './project-delivery';
 import { ImplementerCancelledError } from './claude-implementer';
-import { pgImplementationStore } from './implementation-store';
+import { pgImplementationStore, resumeCorrectionCheckpoints } from './implementation-store';
 import { pgVerificationStore } from './verification-store';
 import { githubCiVerificationProvider } from './github-verification';
 import { defaultRequiredVerificationChecks, runSimulatedVerificationScenario } from './verification-simulation';
@@ -169,7 +169,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       };
       const resolveCorrectionImplementer = async (): Promise<PinnedAgentExecution> => {
         try {
-          return await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task);
+          return await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task, index);
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           throw ApplicationFailure.nonRetryable(detail, 'ImplementerAssignmentInvalid');
@@ -231,6 +231,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
               return { status: 'not-corrected', headSha: null, summary: 'native implementation state is missing its branch or PR' };
             }
             const approval = latest.dependency.approval;
+            const correctionKey = `ci:${request.round}:${request.assessment.headSha}`;
             const correction = await runNativeImplementation({
               run,
               task: {
@@ -248,8 +249,12 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
                 args: pinnedImplementer.args,
                 env: correctionAcpEnv(pinnedImplementer.env, request.effort),
                 model: pinnedImplementer.model,
+                costModel: pinnedImplementer.costModel,
+                costBillingMode: pinnedImplementer.costBillingMode,
                 modelConfigId: pinnedImplementer.modelConfigId,
                 modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
+                roleContractVersion: pinnedImplementer.roleContractVersion,
+                reservedCostMicros: pinnedImplementer.reservedCostMicros,
                 modelProvider: pinnedImplementer.modelProvider,
                 authorize: pinnedImplementer.authorize,
               },
@@ -257,6 +262,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
               workspaceRoot,
               ref: implementationConfig.ref,
               correctionHeadSha: request.assessment.headSha,
+              correctionKey,
               environmentFile,
               protectedBranches,
               github,
@@ -276,7 +282,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
               resume: {
                 branch: latest.branch,
                 baseRef: latest.baseRef,
-                checkpoints: {},
+                checkpoints: resumeCorrectionCheckpoints(latest, produced.record.planSha256, correctionKey),
                 dependency: latest.dependency,
                 modelUsage: latest.modelUsage,
                 pullRequest: latest.pullRequest,
@@ -293,8 +299,8 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
                   baseRef: state.baseRef,
                   branch: state.branch,
                   detail: `CI correction ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
-                  checkpoints: { ...(current?.checkpoints ?? {}), ...state.checkpoints },
-                  dependency: current?.dependency ?? {},
+                  checkpoints: state.checkpoints,
+                  dependency: {},
                   modelUsage: { ...(current?.modelUsage ?? {}), ...state.modelUsage },
                   pullRequest: current?.pullRequest ?? null,
                 });

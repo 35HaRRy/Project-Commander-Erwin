@@ -5,7 +5,8 @@ import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { invokeCredentialBroker } from './credential-broker';
-import { configuredClaudeAuthorization } from './agent-execution';
+import { restoreWorkspaceCheckpoint, assertWorkspaceClean, pinWorkspaceRevision, invalidateWorkspaceInitialization, readWorkspaceRevision, type WorkspaceCheckpointScope, type WorkspaceRevision } from './workspace-checkpoint';
+import { configuredClaudeAuthorization, resolveConfiguredRoleContext, roleContractFailure } from './agent-execution';
 import { runIsolatedBuild, type CredentialScope, type IsolatedBuildInput, type IsolatedRunArtifact } from './isolated-build';
 import type { ProjectDeliveryResolver } from './project-delivery';
 import type { TaskPlanRecord } from './planner-store';
@@ -114,6 +115,7 @@ export async function prepareTestWriterWorktree(
     return worktree;
   }
   await mkdir(dirname(worktree), { recursive: true });
+  await invalidateWorkspaceInitialization(worktree);
   const added = await runGit(repository, ['worktree', 'add', '--force', '--detach', worktree, ref]);
   if (added.code !== 0) {
     throw new Error(`git worktree add failed: ${added.stderr.trim() || added.stdout.trim()}`);
@@ -156,6 +158,8 @@ function isolatedEvidence(report: AcceptanceTestBuildReport): AcceptanceTestEvid
 
 function nonRetryable(error: unknown): never {
   if (error instanceof ApplicationFailure) throw error;
+  const roleFailure = roleContractFailure(error);
+  if (roleFailure) throw roleFailure;
   const message = error instanceof Error ? error.message : String(error);
   throw ApplicationFailure.nonRetryable(`Acceptance test writer failed: ${message}`, 'AcceptanceTestWriterFailed');
 }
@@ -181,8 +185,8 @@ export function createTestWriterActivities(
     ) {
       const record = produced.record;
       const existing = await acceptanceTestStore.readRun(run, record.planSha256);
-      if (existing) return existing;
-      if (!config.command) {
+      if (existing?.writerMode === 'simulated') return existing;
+      if (!existing && !config.command) {
         const catalog = createSimulatedAcceptanceTestCatalog(run.jiraKey, record.plan);
         return await acceptanceTestStore.saveRun(run, {
           planSha256: record.planSha256,
@@ -196,7 +200,12 @@ export function createTestWriterActivities(
         });
       }
       const authorize = configuredClaudeAuthorization(pool, run, task);
-      await authorize();
+      // A cached verified workspace does not launch a model. New writes must
+      // pass role preflight before resolving delivery or touching the checkout.
+      if (!existing) await authorize();
+      const roleContext = existing ? undefined : await resolveConfiguredRoleContext(pool, run, 'test-writer', index).catch(error => {
+        throw roleContractFailure(error) ?? error;
+      });
       const resolvedDelivery = config.projectDelivery
         ? await config.projectDelivery.resolveDelivery(run, {
             operation: 'read',
@@ -220,12 +229,22 @@ export function createTestWriterActivities(
       if (!repositoryPath || !workspaceRoot) {
         throw ApplicationFailure.nonRetryable('ACP acceptance test writing requires repositoryPath and workspaceRoot.', 'AcceptanceTestWriterConfigInvalid');
       }
+      const checkpointScope: WorkspaceCheckpointScope = {
+        ...run, repository: resolvedDelivery?.scope.repository ?? resolve(repositoryPath),
+        planSha256: record.planSha256, step: 'test-writer',
+      };
+      if (existing) {
+        await restoreWorkspaceCheckpoint(repositoryPath, testWriterWorkspacePath(workspaceRoot, run.jiraKey, run.run), checkpointScope, existing.evidence.workspaceRevision);
+        return existing;
+      }
+      if (!config.command) throw new Error('Test writer command is missing.');
       const activity = currentActivityContext();
       const cancellationSignal = activity?.cancellationSignal;
       const heartbeats = setInterval(() => activity?.heartbeat('Acceptance test writing'), 1_000);
       heartbeats.unref();
       let written: ClaudeCodeTestWriterResult | undefined;
       let report: AcceptanceTestBuildReport | undefined;
+      let revision: WorkspaceRevision | undefined;
       try {
         const expectedWorktree = testWriterWorkspacePath(workspaceRoot, run.jiraKey, run.run);
         const reused = await pathExists(expectedWorktree);
@@ -243,6 +262,7 @@ export function createTestWriterActivities(
           artifactKey: worktree,
           detail: { role: 'test-writer', head, reused },
         });
+        await assertWorkspaceClean(worktree, { commitSha: head, treeSha: await gitOutput(worktree, ['rev-parse', 'HEAD^{tree}']) });
         try {
           written = await runClaudeCodeTestWriter({
             command: config.command,
@@ -251,11 +271,21 @@ export function createTestWriterActivities(
             env: config.env ?? {},
             jiraKey: run.jiraKey,
             prompt: createTestWriterPrompt(run.jiraKey, record.plan),
-            authorize,
+            authorize: async () => {
+              await authorize();
+              await resolveConfiguredRoleContext(pool, run, 'test-writer', index);
+            },
+            ...roleContext,
             cancellationSignal,
           });
           throwIfTestWriterCancelled(cancellationSignal);
           await writeAcceptanceTestFiles(worktree, run.jiraKey, written.writes);
+          await gitOutput(worktree, ['add', '-A', '--', `:(literal)${acceptanceTestWriteScope(run.jiraKey)}`]);
+          const staged = await runGit(worktree, ['diff', '--cached', '--quiet', '--']);
+          if (staged.code === 1) await gitOutput(worktree, ['commit', '-m', `Checkpoint ${run.jiraKey} acceptance tests`]);
+          else if (staged.code !== 0) throw new Error('Could not inspect acceptance test checkpoint.');
+          revision = await readWorkspaceRevision(worktree);
+          await assertWorkspaceClean(worktree, revision);
           throwIfTestWriterCancelled(cancellationSignal);
         } catch (error) {
           if (error instanceof TestWriterCancelledError) throw error;
@@ -263,7 +293,7 @@ export function createTestWriterActivities(
         }
         report = await buildRunner({
           repositoryPath,
-          ref: head,
+          ref: revision.commitSha,
           jiraKey: run.jiraKey,
           run: run.run,
           role: 'test-writer',
@@ -273,10 +303,14 @@ export function createTestWriterActivities(
           credentialScope,
         });
         throwIfTestWriterCancelled(cancellationSignal);
+        await assertWorkspaceClean(worktree, revision);
+        if (report.status === 'failed' && (report.evidence.summary.testsFailed ?? 0) > 0) {
+          await pinWorkspaceRevision(repositoryPath, worktree, checkpointScope);
+        }
       } finally {
         clearInterval(heartbeats);
       }
-      if (!written || !report) {
+      if (!written || !report || !revision) {
         throw ApplicationFailure.nonRetryable('Acceptance test writing did not produce build evidence.', 'AcceptanceTestEvidenceMissing');
       }
       const testsFailed = report.evidence.summary.testsFailed ?? 0;
@@ -293,7 +327,7 @@ export function createTestWriterActivities(
         writeScope: [acceptanceTestWriteScope(run.jiraKey)],
         testFiles: written.catalog.files,
         failingTests: written.catalog.failingTests,
-        evidence: isolatedEvidence(report),
+        evidence: { ...isolatedEvidence(report), workspaceRevision: revision },
         detail: `Acceptance tests written by the independent Test writer failed before implementation step ${index}.`,
       });
     },

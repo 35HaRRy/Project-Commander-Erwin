@@ -281,24 +281,32 @@ export async function readDashboardBudgets(options: {
     ),
     options.pool.query<DailySpendRow>(
       `SELECT split_part(jira_key, '-', 1) AS project_key,
-              billing_mode,
-              COALESCE(SUM(actual_cost_micros), 0) AS total_micros
+              spend.billing_mode,
+              COALESCE(SUM(spend.amount), 0) AS total_micros
          FROM step_budget_reservations
+         CROSS JOIN LATERAL (VALUES
+           ('api', COALESCE(additional_paid_micros, CASE WHEN billing_mode = 'api' THEN actual_cost_micros ELSE 0 END)),
+           ('subscription', actual_cost_micros - COALESCE(additional_paid_micros, CASE WHEN billing_mode = 'api' THEN actual_cost_micros ELSE 0 END))
+         ) AS spend(billing_mode, amount)
         WHERE status = 'settled'
           AND settled_at >= $1
           AND settled_at < $2
-        GROUP BY split_part(jira_key, '-', 1), billing_mode`,
+        GROUP BY split_part(jira_key, '-', 1), spend.billing_mode`,
       [dayStart.toISOString(), dayEnd.toISOString()],
     ),
     options.pool.query<DailySpendRow>(
       `SELECT split_part(jira_key, '-', 1) AS project_key,
-              billing_mode,
-              COALESCE(SUM(actual_cost_micros), 0) AS monthly_micros
+              spend.billing_mode,
+              COALESCE(SUM(spend.amount), 0) AS monthly_micros
          FROM step_budget_reservations
+         CROSS JOIN LATERAL (VALUES
+           ('api', COALESCE(additional_paid_micros, CASE WHEN billing_mode = 'api' THEN actual_cost_micros ELSE 0 END)),
+           ('subscription', actual_cost_micros - COALESCE(additional_paid_micros, CASE WHEN billing_mode = 'api' THEN actual_cost_micros ELSE 0 END))
+         ) AS spend(billing_mode, amount)
         WHERE status = 'settled'
           AND settled_at >= $1
           AND settled_at < $2
-        GROUP BY split_part(jira_key, '-', 1), billing_mode`,
+        GROUP BY split_part(jira_key, '-', 1), spend.billing_mode`,
       [monthStart.toISOString(), nextMonthStart.toISOString()],
     ),
     options.pool.query<BudgetEventRow>(

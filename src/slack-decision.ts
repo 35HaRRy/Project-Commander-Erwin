@@ -6,6 +6,7 @@ import {
 } from './human-decision';
 import type { VerificationEscalation } from './verification';
 import {
+  budgetHoldActions,
   formatRecoveryResultText,
   parseRecoveryBinding,
   recoveryActionPrefix,
@@ -355,13 +356,23 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
 
         if (payload.type === 'block_actions' && Array.isArray(payload.actions) && payload.actions.length === 1) {
           const actionItem = payload.actions[0];
-          const recoveryCommand = recoveryCommands.find((candidate) => actionItem?.action_id === recoveryActionPrefix + candidate);
+          const budgetAction = budgetHoldActions.find(candidate => actionItem?.action_id === recoveryActionPrefix + candidate);
+          const recoveryCommand = budgetAction ? 'continue' : recoveryCommands.find((candidate) => actionItem?.action_id === recoveryActionPrefix + candidate);
           if (recoveryCommand && options.submitRecovery) {
             const binding = parseRecoveryBinding(actionItem?.value);
             if (!binding) return reject(400);
             capture(binding);
             const authorized = await resolveSlackActor(binding.jiraKey);
             if (!authorized) return reject(403);
+            if (budgetAction === 'custom') {
+              if (typeof payload.trigger_id !== 'string' || !payload.trigger_id) return reject(400);
+              return { open: { trigger_id: payload.trigger_id, view: {
+                type: 'modal', callback_id: 'erwin-budget-custom', title: plain('Increase Task budget'), submit: plain('Approve amount'),
+                private_metadata: JSON.stringify(binding),
+                blocks: [{ type: 'input', block_id: 'reason', label: plain('Increase (whole micro-USD)'),
+                  element: { type: 'plain_text_input', action_id: 'reason', max_length: 16 } }],
+              } } };
+            }
             const responseUrl = typeof payload.response_url === 'string' ? URL.parse(payload.response_url) : null;
             if (!responseUrl || responseUrl.origin !== 'https://hooks.slack.com' || responseUrl.username
               || responseUrl.password || !responseUrl.pathname.startsWith('/actions/')) return reject(400);
@@ -376,9 +387,10 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
               executionId: binding.executionId,
               checkpointId: binding.checkpointId,
               command: recoveryCommand,
+              ...(budgetAction ? { budgetAction } : {}),
               actor: authorized.actor,
               channel: 'slack',
-              commandId: `slack:${binding.jiraKey}:${binding.run}:${binding.checkpointId}:${recoveryCommand}:${actionKey}`,
+              commandId: `slack:${binding.jiraKey}:${binding.run}:${binding.checkpointId}:${budgetAction ?? recoveryCommand}:${actionKey}`,
             });
             return {
               responseUrl: responseUrl.href,
@@ -419,6 +431,26 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
           };
         }
 
+        if (payload.type === 'view_submission' && payload.view?.callback_id === 'erwin-budget-custom' && options.submitRecovery) {
+          const binding = parseRecoveryBinding(payload.view.private_metadata);
+          if (!binding) return reject(400);
+          capture(binding);
+          const authorized = await resolveSlackActor(binding.jiraKey);
+          if (!authorized) return reject(403);
+          const raw = payload.view.state?.values?.reason?.reason?.value;
+          const amount = typeof raw === 'string' && /^[1-9][0-9]{0,15}$/.test(raw) ? Number(raw) : 0;
+          if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 1_000_000_000_000_000) {
+            return { response: { response_action: 'errors', errors: { reason: 'Enter a positive whole micro-USD amount.' } } };
+          }
+          const result = await options.submitRecovery({
+            jiraKey: binding.jiraKey, run: binding.run, executionId: binding.executionId,
+            checkpointId: binding.checkpointId, command: 'continue', budgetAction: 'custom', extraBudgetMicros: amount,
+            actor: authorized.actor, channel: 'slack', commandId: `slack-custom:${binding.executionId}:${binding.checkpointId}:${amount}`,
+          });
+          if (result.status === 'accepted' || result.status === 'duplicate') return { response: { response_action: 'clear' } };
+          return { response: { response_action: 'update', view: { type: 'modal', title: plain('Budget decision status'), close: plain('Close'),
+            blocks: [{ type: 'section', text: plain(formatRecoveryResultText(result)) }] } } };
+        }
         const submittedAction = payload.view?.callback_id === textCallbacks.reject ? 'reject'
           : payload.view?.callback_id === textCallbacks.grill ? 'grill' : null;
         if (payload.type === 'view_submission' && submittedAction && payload.view) {

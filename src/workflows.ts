@@ -29,6 +29,9 @@ import {
   jiraEditSignalName,
   recoveryUpdateName,
   waitForRecoveryResolution,
+  waitForBudgetHoldResolution,
+  validateBudgetHoldCommand,
+  type BudgetHold,
   type JiraEditSignal,
   type RecoveryCommandInput,
   type RecoveryCommandResult,
@@ -486,6 +489,7 @@ function installRecoveryAndEditHandlers(identity: RunIdentity) {
   let expectingCheckpointId: string | null = null;
   let checkpointSequence = 0;
   let pendingCommand: RecoveryCommandInput | null = null;
+  let budgetReminderAt: number | null = null;
   let pendingReplan: JiraEditSignal | null = null;
   const seenJiraEditEventIds = new Set<string>();
   const resolvedCheckpointIds = new Set<string>();
@@ -568,6 +572,23 @@ function installRecoveryAndEditHandlers(identity: RunIdentity) {
     }
 
     const targetCheckpoint = activeCheckpoint;
+    if (targetCheckpoint.budgetHold) {
+      const validated = validateBudgetHoldCommand(targetCheckpoint.budgetHold, cmd);
+      if (validated.error) return { status: 'invalid', command: cmd.command, checkpoint: targetCheckpoint, detail: validated.error };
+      if (cmd.budgetAction === 'remind') {
+        budgetReminderAt = Date.now() + 15 * 60 * 1000;
+        const result: RecoveryCommandResult = {status: 'accepted', command: cmd.command, checkpoint: targetCheckpoint, detail: 'Task remains blocked; reminder scheduled in 15 minutes'};
+        acceptedCommands.set(cmd.commandId, result);
+        await recordRecoveryCommandOutcome({
+          commandId: cmd.commandId, jiraKey: identity.jiraKey, run: identity.run, checkpointId: targetCheckpoint.checkpointId,
+          command: cmd.command, actor: cmd.actor, channel: cmd.channel, outcome: 'accepted', detail: result.detail,
+        });
+        return result;
+      }
+      if (validated.increaseMicros !== undefined) cmd = { ...cmd, extraBudgetMicros: validated.increaseMicros };
+    } else if (cmd.budgetAction) {
+      return { status: 'invalid', command: cmd.command, checkpoint: targetCheckpoint, detail: 'This checkpoint does not support budget actions' };
+    }
     resolvedCheckpointIds.add(targetCheckpoint.checkpointId);
     pendingCommand = { ...cmd, checkpointId: targetCheckpoint.checkpointId };
     await condition(() => processedCommands.has(cmd.commandId));
@@ -591,7 +612,26 @@ function installRecoveryAndEditHandlers(identity: RunIdentity) {
       activeCheckpoint = checkpoint;
       expectingCheckpointId = null;
       pendingCommand = null;
-      if (options?.enableReminders) {
+      if (checkpoint.budgetHold) {
+        budgetReminderAt = null;
+        await waitForBudgetHoldResolution({
+          now: Date.now,
+          isResolved: () => pendingCommand !== null,
+          manualReminderAt: () => budgetReminderAt,
+          clearManualReminder: () => { budgetReminderAt = null; },
+          periodic: options?.enableReminders === true,
+          waitForChange: (requested, waitMs) => waitMs === undefined
+            ? condition(() => pendingCommand !== null || budgetReminderAt !== requested).then(() => true)
+            : condition(() => pendingCommand !== null || budgetReminderAt !== requested, waitMs),
+          onReminder: async (reminder) => {
+            try {
+              await notifyRecoveryReminder({run: identity, checkpoint, supervisor: options?.supervisor, reminder});
+            } catch {
+              log.warn('Could not deliver budget reminder; Task remains blocked', {checkpointId: checkpoint.checkpointId});
+            }
+          },
+        });
+      } else if (options?.enableReminders) {
         await waitForRecoveryResolution({
           isResolved: () => pendingCommand !== null,
           wait: (ms) => condition(() => pendingCommand !== null, ms),
@@ -671,7 +711,7 @@ async function reserveWithBudgetApproval(
   budgetAttempt?: number,
   enableRecoveryReminders = false,
   stepGate?: StepGate,
-): Promise<{ reservedCostMicros: number; action?: 'restart-from-plan' | 'cancel' }> {
+): Promise<{ reservedCostMicros: number; action?: 'restart-from-plan' | 'cancel'; replanBudgetMicros?: number }> {
   for (;;) {
     // Every attempt, including a retry after human budget approval, must
     // obtain admission before reserving shared capacity.
@@ -692,6 +732,31 @@ async function reserveWithBudgetApproval(
         });
       }
       return { reservedCostMicros: reservation.reservation.reservedCostMicros };
+    }
+    const approvedHoldActions = patched('approved-budget-hold-actions-140');
+    if (reservation.status === 'blocked' && approvedHoldActions && runRecoveryEnabled && recoveryController && (input.recovery?.budgetBlockViaRecovery || input.recovery?.enabled)) {
+      const scope = reservation.blockedScope;
+      const period = reservation.currentPeriod;
+      const [year, month] = period ? period.split('-').map(Number) : [0, 0];
+      const resetAt = period && (scope === 'project' || scope === 'global')
+        ? new Date(Date.UTC(year, month, 1)).toISOString() : null;
+      const budgetHold: BudgetHold = { scope, ceilingMicros: reservation.ceilingMicros, requiredIncreaseMicros: null, resetAt, remainingMicros: reservation.remainingMicros };
+      const checkpointId = recoveryController.nextCheckpointId('budget', index);
+      recoveryController.prepareCheckpoint(checkpointId);
+      const checkpoint = await openRecoveryCheckpoint({run: identity, checkpointId, kind: 'budget-block', stepNumber: index, step,
+        detail: `Step ${step} cannot start: ${scope} budget ceiling would be exceeded`, budgetHold, supervisor});
+      const command = await recoveryController.waitForCheckpoint(checkpoint, {supervisor, enableReminders: enableRecoveryReminders});
+      const detail = command.budgetAction === 'wait-reset' ? 'Waiting for renewable budget reset before checking admission again'
+        : command.command === 'restart-from-plan' ? 'Replanning within remaining budget' : 'Task cancelled from budget hold';
+      const resolved = await resolveRecoveryCheckpoint({run: identity, checkpointId, command: command.command,
+        actor: command.actor, channel: command.channel, commandId: command.commandId, detail});
+      recoveryController.markProcessed(command.commandId, {status: 'accepted', command: command.command, checkpoint: resolved.checkpoint ?? checkpoint, detail});
+      if (command.budgetAction === 'wait-reset' && resetAt) {
+        const delay = Date.parse(resetAt) - Date.now();
+        await sleep(delay > 0 ? delay : 15 * 60 * 1000);
+        continue;
+      }
+      return {reservedCostMicros: 0, action: command.command === 'restart-from-plan' ? 'restart-from-plan' : 'cancel', replanBudgetMicros: budgetHold.remainingMicros};
     }
     if (reservation.status === 'blocked') {
       return await failUnstartedStep(
@@ -716,6 +781,7 @@ async function reserveWithBudgetApproval(
         step,
         detail: `Task budget limit reached before ${step}; extra ${increaseMicros} micro-USD required`,
         requiredBudgetIncreaseMicros: increaseMicros,
+        ...(approvedHoldActions ? {budgetHold: {scope: 'task' as const, ceilingMicros: reservation.effectiveCeilingMicros, requiredIncreaseMicros: increaseMicros, maxIncreaseMicros: reservation.maxIncreaseMicros, remainingMicros: reservation.remainingMicros, resetAt: null}} : {}),
         supervisor,
       });
       const command = await recoveryController.waitForCheckpoint(checkpoint, {
@@ -723,7 +789,7 @@ async function reserveWithBudgetApproval(
         enableReminders: enableRecoveryReminders,
       });
       if (command.command === 'continue') {
-        const effectiveIncrease = Math.max(increaseMicros, command.extraBudgetMicros ?? 0);
+        const effectiveIncrease = checkpoint.budgetHold ? command.extraBudgetMicros! : Math.max(increaseMicros, command.extraBudgetMicros ?? 0);
         const approval = await approveBudgetViaRecoveryContinue({
           run: identity,
           stepNumber: index,
@@ -773,7 +839,7 @@ async function reserveWithBudgetApproval(
           ? `Restarting Run from plan after budget block at ${step}`
           : `Cancelling Run from budget block at ${step}`,
       });
-      return { reservedCostMicros: 0, action: command.command };
+      return { reservedCostMicros: 0, action: command.command, replanBudgetMicros: checkpoint.budgetHold?.remainingMicros };
     }
 
     const evidenceUrl = input.budget?.approvalEvidenceUrl;
@@ -1454,6 +1520,10 @@ async function runBudgetedStep(
     throw error;
   }
   if (budgetReservation.action === 'restart-from-plan') {
+    if (budgetReservation.replanBudgetMicros !== undefined) {
+      planning.planRejectionReasons = [...(planning.planRejectionReasons ?? []),
+        `Replan within the existing remaining approved budget of ${budgetReservation.replanBudgetMicros} micro-USD. Do not increase Task or parent limits; reduce/split scope or defer work that cannot fit.`];
+    }
     return { status: 'restart-from-plan' };
   }
   if (budgetReservation.action === 'cancel') {

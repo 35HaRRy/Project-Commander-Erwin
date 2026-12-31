@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -665,4 +665,106 @@ test('merge queue correction preserves an approved head that is ahead of the loc
 
   assert.equal(correction.status, 'succeeded');
   execFileSync('git', ['-C', correction.workspace, 'merge-base', '--is-ancestor', approvedHeadSha, 'HEAD']);
+});
+
+test('supervisor retry rebuilds a lost red workspace without rerunning the completed TDD step', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-red-recovery-'));
+  const input = inputFor(repo, workspaceRoot, writes);
+  const verify = verification();
+  const pr = prClient();
+  let saved;
+  await assert.rejects(() => runNativeImplementation(input, {
+    verificationRunner: verify.runner, pullRequestClient: pr.client,
+    pushBranch: async () => assert.fail('red checkpoint must not publish'),
+    onCheckpoint: async (checkpoint, state) => {
+      saved = state;
+      assert.equal(checkpoint.phase, 'red');
+      throw new Error('simulated worker loss after durable red state');
+    },
+  }), /simulated worker loss/);
+  const worktree = join(workspaceRoot, input.run.jiraKey, String(input.run.run), 'implementer', 'worktree');
+  await rm(worktree, { recursive: true, force: true });
+  const result = await runNativeImplementation({ ...input, resume: saved }, {
+    verificationRunner: verify.runner, pullRequestClient: pr.client, pushBranch: async () => {},
+  });
+  assert.deepEqual(verify.calls, ['red', 'green']);
+  assert.deepEqual(result.checkpoints.red, saved.checkpoints.red);
+  assert.equal(git(result.workspace, ['rev-parse', 'HEAD']), result.checkpoints.green.workspaceRevision.commitSha);
+  assert.match(await readFile(join(result.workspace, 'test/feature.test.js'), 'utf8'), /assert.equal/);
+  assert.equal(pr.state.createAttempts, 1);
+});
+
+test('lost completed workspace restores the delivery revision without ACP, verification, push or PR creation', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-delivered-recovery-'));
+  const input = inputFor(repo, workspaceRoot, writes);
+  let pushes = 0;
+  const verify = verification();
+  const pr = prClient();
+  const options = { verificationRunner: verify.runner, pullRequestClient: pr.client, pushBranch: async () => { pushes++; } };
+  const first = await runNativeImplementation(input, options);
+  await rm(first.workspace, { recursive: true, force: true });
+  const resumed = await runNativeImplementation({ ...input, acp: { ...input.acp, command: '/missing-agent' }, resume: first }, options);
+  assert.equal(resumed.commitSha, first.commitSha);
+  assert.equal(resumed.pullRequest.number, first.pullRequest.number);
+  assert.deepEqual(resumed.modelUsage, first.modelUsage);
+  assert.deepEqual(verify.calls, ['red', 'green']);
+  assert.equal(pushes, 1);
+  assert.equal(pr.state.createAttempts, 1);
+
+  await writeFile(join(resumed.workspace, 'src/feature.js'), 'wrong content');
+  await assert.rejects(() => runNativeImplementation({ ...input, resume: first }, options), /contents do not match/);
+  await rm(resumed.workspace, { recursive: true, force: true });
+  const refs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/pc-erwin/workspace-checkpoints']).split('\n');
+  const greenRef = refs.find((ref) => ref.endsWith(first.commitSha));
+  git(repo, ['update-ref', '-d', greenRef]);
+  await assert.rejects(() => runNativeImplementation({ ...input, resume: first }, options), /checkpoint Git operation failed/);
+  assert.equal(pushes, 1);
+  assert.deepEqual(verify.calls, ['red', 'green']);
+});
+
+test('unchanged completed phase reuses the previous Git revision', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-reused-checkpoint-'));
+  const input = inputFor(repo, workspaceRoot, { ...writes, green: { writes: [], text: 'unchanged' } });
+  const result = await runNativeImplementation(input, {
+    verificationRunner: verification().runner, pullRequestClient: prClient().client, pushBranch: async () => {},
+  });
+  assert.deepEqual(result.checkpoints.red.workspaceRevision, result.checkpoints.green.workspaceRevision);
+});
+
+test('dependency approval cannot be reused for a changed verified Git revision', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-approval-revision-'));
+  const dependencyWrites = {
+    ...writes,
+    green: { writes: [...writes.green.writes, {
+      path: 'package.json',
+      content: JSON.stringify({ name: 'native-fixture', dependencies: { 'left-pad': '1.3.0' } }) + '\n',
+    }], text: 'new dependency' },
+  };
+  const input = inputFor(repo, workspaceRoot, dependencyWrites);
+  input.plan = planRecord(['src/feature.js', 'test/feature.test.js', 'package.json']);
+  const pr = prClient();
+  const opts = { verificationRunner: verification().runner, pullRequestClient: pr.client, pushBranch: async () => {} };
+  const initial = await runNativeImplementation(input, opts);
+  const approval = { actor: 'supervisor', action: 'approve', gate: 'dependency-approval', revision: initial.dependency.fingerprint, decidedAt: new Date().toISOString() };
+  const approved = await runNativeImplementation({ ...input, resume: initial, dependencyApproval: approval }, opts);
+  const correctionWrites = { ...writes, green: {
+    writes: [{ path: 'src/feature.js', content: 'export function feature() { return "new revision"; }\n' }], text: 'correction',
+  }};
+  const corrected = await runNativeImplementation({ ...input,
+    acp: { ...input.acp, env: { ...input.acp.env, FAKE_ACP_IMPLEMENTATION: JSON.stringify(correctionWrites) } },
+    resume: { ...approved, checkpoints: {} }, correctionHeadSha: approved.commitSha, dependencyApproval: approval,
+  }, opts);
+  assert.equal(corrected.status, 'dependency-approval-required');
+  assert.notEqual(corrected.dependency.fingerprint, approval.revision);
+  assert.equal(corrected.dependency.approval, undefined);
+  assert.equal(pr.state.createAttempts, 1);
+  assert.notEqual(corrected.checkpoints.green.workspaceRevision.commitSha, approved.commitSha);
 });

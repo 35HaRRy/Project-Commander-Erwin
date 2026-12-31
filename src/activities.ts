@@ -521,8 +521,8 @@ export function createActivities(
               baseRef: state.baseRef,
               branch: state.branch,
               detail: `${checkpoint.phase} TDD checkpoint recorded: ${checkpoint.status}`,
-              checkpoints: { ...(latest?.checkpoints ?? {}), ...state.checkpoints },
-              dependency: latest?.dependency ?? {},
+              checkpoints: state.checkpoints,
+              dependency: {},
               modelUsage: { ...(latest?.modelUsage ?? {}), ...state.modelUsage },
               pullRequest: latest?.pullRequest ?? null,
             });

@@ -1,11 +1,14 @@
 import type { Pool } from 'pg';
 import type { RunIdentity, RunKey } from './contracts';
+import type { WorkspaceRevision } from './workspace-checkpoint';
 
 export type ImplementationStatus = 'in-progress' | 'dependency-approval-required' | 'succeeded' | 'failed' | 'rejected';
 export type ImplementationCheckpointPhase = 'red' | 'green';
 
 export interface ImplementationCheckpoint {
   phase: ImplementationCheckpointPhase;
+  workspaceRevision?: WorkspaceRevision;
+  delivery?: { commitSha: string; pullRequestNumber: number };
   status: 'failing-test-observed' | 'passing-test-observed';
   evidencePath: string | null;
   evidenceSha256: string | null;

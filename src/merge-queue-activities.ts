@@ -738,8 +738,8 @@ export function createMergeQueueActivities(
               baseRef: state.baseRef,
               branch: state.branch,
               detail: `Merge queue conflict correction ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
-              checkpoints: { ...(current?.checkpoints ?? {}), ...state.checkpoints },
-              dependency: current?.dependency ?? {},
+              checkpoints: state.checkpoints,
+              dependency: {},
               modelUsage: { ...(current?.modelUsage ?? {}), ...state.modelUsage },
               pullRequest: current?.pullRequest ?? null,
             });

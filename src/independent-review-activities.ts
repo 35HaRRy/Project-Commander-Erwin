@@ -549,8 +549,8 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               baseRef: state.baseRef,
               branch: state.branch,
               detail: `${input.source} correction ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
-              checkpoints: { ...(current?.checkpoints ?? {}), ...state.checkpoints },
-              dependency: current?.dependency ?? {},
+              checkpoints: state.checkpoints,
+              dependency: {},
               modelUsage: { ...(current?.modelUsage ?? {}), ...state.modelUsage },
               pullRequest: current?.pullRequest ?? null,
             });

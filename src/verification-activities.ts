@@ -293,8 +293,8 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
                   baseRef: state.baseRef,
                   branch: state.branch,
                   detail: `CI correction ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
-                  checkpoints: { ...(current?.checkpoints ?? {}), ...state.checkpoints },
-                  dependency: current?.dependency ?? {},
+                  checkpoints: state.checkpoints,
+                  dependency: {},
                   modelUsage: { ...(current?.modelUsage ?? {}), ...state.modelUsage },
                   pullRequest: current?.pullRequest ?? null,
                 });

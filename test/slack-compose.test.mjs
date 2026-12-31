@@ -94,9 +94,10 @@ async function interact(payload) {
   });
 }
 
+let clickId = 0;
 function click(button, overrides) {
   return interact({
-    type: 'block_actions', actions: [button], trigger_id: 'synthetic-trigger',
+    type: 'block_actions', actions: [button], trigger_id: `synthetic-trigger-${++clickId}`,
     response_url: 'https://hooks.slack.com/actions/T123456/456/synthetic', ...overrides,
   });
 }

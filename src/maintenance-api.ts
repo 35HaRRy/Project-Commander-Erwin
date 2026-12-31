@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { Client, Connection, ScheduleClient } from '@temporalio/client';
 import Fastify from 'fastify';
+import { registerHttpSecurity, trustedHttpProxies } from './http-security';
+import { createIngressAudit } from './ingress-observability';
+import { telemetryFromEnv } from './telemetry';
 import { createBoundedPool } from './db-pool';
 import { createHealthChecks, registerHealthRoutes } from './health';
 import {
@@ -57,7 +60,11 @@ async function main(): Promise<void> {
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
   const schedules = new ScheduleClient({ connection });
-  const app = Fastify({ logger: true });
+  const app = Fastify({
+    logger: { serializers: { req: (request) => ({ method: request.method, id: request.id }) } },
+    trustProxy: trustedHttpProxies(process.env),
+  });
+  registerHttpSecurity(app, { audit: createIngressAudit(app.log, telemetryFromEnv(process.env)) });
   const authStore = pgAuthStore(pool);
   const envServiceTokens = parseEnvServiceTokenEntries(process.env.ERWIN_SERVICE_TOKENS);
   const legacyToken = process.env.MAINTENANCE_API_TOKEN?.trim() || null;

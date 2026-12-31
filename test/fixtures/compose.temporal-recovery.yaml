@@ -34,13 +34,16 @@ services:
       timeout: 5s
       retries: 60
   target-temporal:
-    image: temporalio/server:1.29.1
+    image: temporalio/auto-setup:1.29.1
     environment:
       DB: postgres12
       DB_PORT: "5432"
       POSTGRES_USER: fixture
       POSTGRES_PWD: isolated-fixture-only
       POSTGRES_SEEDS: postgres
+      # Existing restored schema and namespace must never be initialized or replaced.
+      SKIP_SCHEMA_SETUP: "true"
+      SKIP_DEFAULT_NAMESPACE_CREATION: "true"
       DBNAME: erwin_restore_temporal_state
       VISIBILITY_DBNAME: erwin_restore_temporal_visibility
     ports:

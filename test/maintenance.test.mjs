@@ -165,7 +165,7 @@ test('scheduled maintenance backs up protected data rehearse-restores it and rep
   assert.ok(reportAfterFailure.failedRestores.some((job) => job.workflowId === missing.body.workflowId));
   const file=`/backups/${backup.backupId}/temporal/history.jsonl.gz.enc`;
   try {
-    maintenanceWorkerShell(`cp ${file} ${file}.fixture-original; printf x | dd of=${file} bs=1 seek=25 conv=notrunc 2>/dev/null`);
+    maintenanceWorkerShell(`cp ${file} ${file}.fixture-original; node -e 'const fs=require("node:fs");const fd=fs.openSync(process.argv[1],"r+");const byte=Buffer.alloc(1);fs.readSync(fd,byte,0,1,25);byte[0]^=255;fs.writeSync(fd,byte,0,1,25);fs.closeSync(fd)' ${file}`);
     const corrupted=await request('/maintenance/restore-rehearsals',{trigger:'corruption-fixture',backupId:backup.backupId});
     assert.equal(corrupted.status,202);
     const failure=await waitForJob('restoreRehearsals',corrupted.body.workflowId,'failed','authenticated ciphertext corruption rejection');

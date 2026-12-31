@@ -184,13 +184,14 @@ async function insertRunning(
   id: string,
   workflowId: string | undefined,
   trigger: string,
-): Promise<void> {
-  await pool.query(
+): Promise<boolean> {
+  const result = await pool.query(
     `INSERT INTO ${table} (${idColumn}, workflow_id, trigger, status)
      VALUES ($1, $2, $3, 'running')
      ON CONFLICT DO NOTHING`,
     [id, workflowId ?? `manual/${id}`, trigger],
   );
+  return result.rowCount === 1;
 }
 
 async function completeJob(
@@ -230,7 +231,15 @@ async function runBackup(config: MaintenanceActivityConfig, input: MaintenanceJo
   const backupId = `${jobId('backup', input.workflowId)}-attempt-${activityInfo().attempt}`;
   const trigger = input.trigger ?? 'manual';
   await mkdir(config.backupRoot, { recursive: true });
-  await insertRunning(config.writerPool, 'maintenance_backup_runs', 'backup_id', backupId, input.workflowId, trigger);
+  const claimed = await insertRunning(config.writerPool, 'maintenance_backup_runs', 'backup_id', backupId, input.workflowId, trigger);
+  if (!claimed) {
+    // A duplicate activity invocation cannot mutate the owning attempt's row
+    // or files. Retries get a new attempt id from Temporal.
+    const prior = (await config.writerPool.query<{status:string;details:unknown}>(
+      'SELECT status,details FROM maintenance_backup_runs WHERE backup_id=$1',[backupId])).rows[0];
+    if (prior?.status === 'succeeded') return prior.details;
+    throw new Error('Backup attempt already claimed.');
+  }
   const destination = path.join(config.backupRoot, backupId);
   let created = false;
   let finalized = false;

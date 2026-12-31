@@ -73,7 +73,8 @@ test('isolated terminal checkpoint restores real PostgreSQL and active Temporal 
       stateTarget:'erwin_restore_temporal_state',visibilityTarget:'erwin_restore_temporal_visibility',key});
     assert.ok(restored.state.rowsRestored>0&&restored.visibility.rowsRestored>0);
     await Promise.all([stateTarget.end(),visibilityTarget.end()]);stateTarget=visibilityTarget=undefined;
-    compose('up','-d','--wait','target-temporal');
+    try { compose('up','-d','--wait','target-temporal'); }
+    catch (error) { console.error(compose('logs','--tail=100','target-temporal')); throw error; }
     await withWorker('target-temporal',async client=>{
       const handle=client.workflow.getHandle(workflowId,runId);
       assert.equal((await handle.describe()).runId,runId);

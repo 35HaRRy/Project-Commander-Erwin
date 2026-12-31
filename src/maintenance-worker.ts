@@ -156,6 +156,7 @@ async function ensureSchedules(client: ScheduleClient): Promise<void> {
 
 async function main(): Promise<void> {
   assertProductionRuntimeConfig('maintenance-worker', process.env);
+  const backupKey = backupKeyFromEnv(process.env);
   const temporalAddress = process.env.TEMPORAL_ADDRESS;
   const writerPool = createBoundedPool(
     'maintenance-writer',
@@ -192,7 +193,7 @@ async function main(): Promise<void> {
           backupRoot: process.env.MAINTENANCE_BACKUP_ROOT ?? '/backups',
           memoryRepositories: memoryRepositories(process.env),
           temporal,
-          backupKey: backupKeyFromEnv(process.env),
+          backupKey,
           telemetry,
         }),
         consolidateMemoryWeekly: createMemoryConsolidationActivities(writerPool).consolidateMemoryWeekly,

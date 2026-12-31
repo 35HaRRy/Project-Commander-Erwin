@@ -6,7 +6,7 @@ import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { invokeCredentialBroker } from './credential-broker';
 import { restoreWorkspaceCheckpoint, assertWorkspaceClean, pinWorkspaceRevision, invalidateWorkspaceInitialization, readWorkspaceRevision, type WorkspaceCheckpointScope, type WorkspaceRevision } from './workspace-checkpoint';
-import { configuredClaudeAuthorization } from './agent-execution';
+import { configuredClaudeAuthorization, resolveConfiguredRoleContext, roleContractFailure } from './agent-execution';
 import { runIsolatedBuild, type CredentialScope, type IsolatedBuildInput, type IsolatedRunArtifact } from './isolated-build';
 import type { ProjectDeliveryResolver } from './project-delivery';
 import type { TaskPlanRecord } from './planner-store';
@@ -158,6 +158,8 @@ function isolatedEvidence(report: AcceptanceTestBuildReport): AcceptanceTestEvid
 
 function nonRetryable(error: unknown): never {
   if (error instanceof ApplicationFailure) throw error;
+  const roleFailure = roleContractFailure(error);
+  if (roleFailure) throw roleFailure;
   const message = error instanceof Error ? error.message : String(error);
   throw ApplicationFailure.nonRetryable(`Acceptance test writer failed: ${message}`, 'AcceptanceTestWriterFailed');
 }
@@ -197,6 +199,13 @@ export function createTestWriterActivities(
           detail: `Acceptance tests recorded before implementation step ${index}.`,
         });
       }
+      const authorize = configuredClaudeAuthorization(pool, run, task);
+      // A cached verified workspace does not launch a model. New writes must
+      // pass role preflight before resolving delivery or touching the checkout.
+      if (!existing) await authorize();
+      const roleContext = existing ? undefined : await resolveConfiguredRoleContext(pool, run, 'test-writer', index).catch(error => {
+        throw roleContractFailure(error) ?? error;
+      });
       const resolvedDelivery = config.projectDelivery
         ? await config.projectDelivery.resolveDelivery(run, {
             operation: 'read',
@@ -229,8 +238,6 @@ export function createTestWriterActivities(
         return existing;
       }
       if (!config.command) throw new Error('Test writer command is missing.');
-      const authorize = configuredClaudeAuthorization(pool, run, task);
-      await authorize();
       const activity = currentActivityContext();
       const cancellationSignal = activity?.cancellationSignal;
       const heartbeats = setInterval(() => activity?.heartbeat('Acceptance test writing'), 1_000);
@@ -264,7 +271,11 @@ export function createTestWriterActivities(
             env: config.env ?? {},
             jiraKey: run.jiraKey,
             prompt: createTestWriterPrompt(run.jiraKey, record.plan),
-            authorize,
+            authorize: async () => {
+              await authorize();
+              await resolveConfiguredRoleContext(pool, run, 'test-writer', index);
+            },
+            ...roleContext,
             cancellationSignal,
           });
           throwIfTestWriterCancelled(cancellationSignal);

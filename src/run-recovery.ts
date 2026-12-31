@@ -26,6 +26,36 @@ const jiraKeyPattern = /^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/;
 const uuidPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const checkpointIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,127}$/;
 
+export const budgetHoldActions = ['increase-25', 'custom', 'remind', 'wait-reset'] as const;
+export type BudgetHoldAction = (typeof budgetHoldActions)[number];
+export interface BudgetHold {
+  scope: 'task' | 'step' | 'project' | 'global';
+  ceilingMicros: number;
+  maxIncreaseMicros?: number;
+  remainingMicros?: number;
+  requiredIncreaseMicros: number | null;
+  resetAt: string | null;
+}
+export function budgetHoldActionOptions(hold: BudgetHold) {
+  return {
+    increase25Micros: hold.scope === 'task' ? Math.ceil(hold.ceilingMicros / 4) : null,
+    resetEnabled: (hold.scope === 'project' || hold.scope === 'global') && hold.resetAt !== null,
+  };
+}
+export function validateBudgetHoldCommand(hold: BudgetHold, command: Pick<RecoveryCommandInput, 'command' | 'budgetAction' | 'extraBudgetMicros'>): {error?: string; increaseMicros?: number} {
+  if (command.budgetAction !== undefined && !budgetHoldActions.includes(command.budgetAction)) return {error: 'Invalid budget action'};
+  if (command.command !== 'continue') return command.budgetAction ? {error: 'Budget action requires Continue'} : {};
+  const options = budgetHoldActionOptions(hold);
+  if (command.budgetAction === 'remind') return {};
+  if (command.budgetAction === 'wait-reset') return options.resetEnabled ? {} : {error: 'Fixed Task and step budgets do not reset'};
+  if (hold.scope !== 'task') return {error: 'Only a Task ceiling can be increased by this action'};
+  const amount = command.budgetAction === 'increase-25' ? options.increase25Micros
+    : command.budgetAction === undefined ? command.extraBudgetMicros ?? hold.requiredIncreaseMicros : command.extraBudgetMicros;
+  if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount <= 0 || amount > 1_000_000_000_000_000) return {error: 'Approve an explicit positive Task-only amount'};
+  if (hold.maxIncreaseMicros !== undefined && amount > hold.maxIncreaseMicros) return {error: 'Task-only increase would exceed a parent ceiling'};
+  return {increaseMicros: amount};
+}
+
 export interface RunCheckpointSummary {
   checkpointId: string;
   kind: CheckpointKind;
@@ -33,6 +63,7 @@ export interface RunCheckpointSummary {
   step: Step;
   detail: string;
   requiredBudgetIncreaseMicros: number | null;
+  budgetHold?: BudgetHold;
 }
 
 export interface RunCheckpoint extends RunCheckpointSummary {
@@ -68,6 +99,7 @@ export interface RecoveryCommandInput extends RunKey {
   actor: string;
   channel: RecoveryChannel;
   commandId: string;
+  budgetAction?: BudgetHoldAction;
   extraBudgetMicros?: number;
   reason?: string;
 }
@@ -181,11 +213,24 @@ export function buildRecoverySlackMessage({ run, checkpoint, supervisor, reminde
     checkpointId: checkpoint.checkpointId,
     step: checkpoint.step,
   };
-  const budgetNote = checkpoint.kind === 'budget-block' && checkpoint.requiredBudgetIncreaseMicros !== null
+  const budgetNote = !checkpoint.budgetHold && checkpoint.kind === 'budget-block' && checkpoint.requiredBudgetIncreaseMicros !== null
     ? ` Continuing explicitly approves an extra budget of ${checkpoint.requiredBudgetIncreaseMicros} micro-USD.`
     : '';
   const prefix = reminder > 0 ? `Reminder #${reminder}: ` : '';
-  const text = `${prefix}${run.jiraKey} Run ${run.run} is waiting at ${checkpoint.step} (${checkpoint.kind}): ${checkpoint.detail}.${budgetNote}`;
+  const hold = checkpoint.budgetHold;
+  const options = hold ? budgetHoldActionOptions(hold) : null;
+  const resetNote = hold ? options?.resetEnabled
+    ? ` Next renewable reset (estimated UTC): ${hold.resetAt}.`
+    : ' Fixed Task and step budgets do not reset.' : '';
+  const text = `${prefix}${run.jiraKey} Run ${run.run} is waiting at ${checkpoint.step} (${checkpoint.kind}): ${checkpoint.detail}.${budgetNote}${resetNote}`;
+  const budgetElements = hold ? [
+    ...(options?.increase25Micros !== null && options?.increase25Micros !== undefined
+      ? [{label: `Increase by 25% (+${options.increase25Micros} µUSD)`, action: 'increase-25'}, {label: 'Custom amount', action: 'custom'}] : []),
+    {label: 'Remind in 15 mins', action: 'remind'},
+    ...(options?.resetEnabled ? [{label: 'Wait for limit reset', action: 'wait-reset'}] : []),
+    {label: 'Replan within remaining budget', action: 'restart-from-plan'},
+    {label: 'Cancel Task', action: 'cancel'},
+  ] : null;
   return {
     recipient: supervisor,
     message: {
@@ -197,7 +242,9 @@ export function buildRecoverySlackMessage({ run, checkpoint, supervisor, reminde
         { type: 'section', text: plain(text.slice(0, 2_500)) },
         {
           type: 'actions',
-          elements: recoveryCommands.map((command) => ({
+          elements: budgetElements ? budgetElements.map(({label, action}) => ({
+            type: 'button', text: plain(label), action_id: recoveryActionPrefix + action, value: JSON.stringify(binding),
+          })) : recoveryCommands.map((command) => ({
             type: 'button',
             text: plain(recoveryCommandLabel(command, checkpoint.kind)),
             action_id: recoveryActionPrefix + command,
@@ -220,6 +267,39 @@ export function isMeaningfulDescriptionChange(fromValue: unknown, toValue: unkno
 
 export const defaultRecoveryFirstReminderMs = 24 * 60 * 60 * 1000;
 export const defaultRecoveryRepeatReminderMs = 7 * 24 * 60 * 60 * 1000;
+
+/** Manual budget reminders augment, rather than replace, the ordinary checkpoint reminder cadence. */
+export async function waitForBudgetHoldResolution(options: {
+  now: () => number;
+  isResolved: () => boolean;
+  manualReminderAt: () => number | null;
+  clearManualReminder: () => void;
+  waitForChange: (manualAt: number | null, waitMs?: number) => Promise<boolean>;
+  onReminder: (reminderNumber: number) => Promise<void>;
+  periodic: boolean;
+  firstReminderMs?: number;
+  repeatReminderMs?: number;
+}): Promise<void> {
+  let periodicAt = options.periodic ? options.now() + (options.firstReminderMs ?? defaultRecoveryFirstReminderMs) : null;
+  let reminder = 0;
+  while (!options.isResolved()) {
+    const requested = options.manualReminderAt();
+    const deadlines = [requested, periodicAt].filter((value): value is number => value !== null);
+    const deadline = deadlines.length ? Math.min(...deadlines) : null;
+    if (deadline === null) {
+      await options.waitForChange(requested);
+      continue;
+    }
+    if (await options.waitForChange(requested, Math.max(1, deadline - options.now()))) continue;
+    if (options.isResolved()) return;
+    const now = options.now();
+    const manualDue = requested !== null && options.manualReminderAt() === requested && requested <= now;
+    const periodicDue = periodicAt !== null && periodicAt <= now;
+    if (manualDue) options.clearManualReminder();
+    if (periodicDue) periodicAt = now + (options.repeatReminderMs ?? defaultRecoveryRepeatReminderMs);
+    if (manualDue || periodicDue) await options.onReminder(++reminder);
+  }
+}
 
 export async function waitForRecoveryResolution(options: {
   isResolved: () => boolean;

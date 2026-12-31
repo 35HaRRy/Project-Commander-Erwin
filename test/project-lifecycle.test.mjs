@@ -218,7 +218,7 @@ test('scaffolding contains standards agent instructions memory and specification
   const files = requiredScaffoldFiles(parseProjectLifecycleSettings(baseSettings));
   for (const path of [
     'AGENTS.md', 'CLAUDE.md', 'docs/standards/workflow.md', 'docs/standards/coding.md',
-    'docs/standards/security.md', 'memory/README.md', 'specs/README.md',
+    'docs/standards/security.md', 'docs/standards/REVIEW.md', 'docs/standards/APPROVAL_POLICY.md', 'memory/README.md', 'specs/README.md',
   ]) {
     assert.ok(files[path], `missing ${path}`);
   }
@@ -273,7 +273,10 @@ test('repeated onboarding reuses the scaffolding PR and enables intake only afte
   assert.equal(state.createPrCalls, 1);
   assert.equal(state.upsertCalls.length, Object.keys(state.branchFiles).length);
 
-  state.baseFiles = { ...state.branchFiles };
+  state.baseFiles = { ...state.branchFiles,
+    'docs/standards/REVIEW.md': '# Existing Project review criteria',
+    'docs/standards/APPROVAL_POLICY.md': '# Existing Project approval criteria',
+  };
   Object.assign(state.pullRequest, { state: 'closed', merged: true });
   const ready = await onboardProject(project, deps);
   assert.equal(ready.status, 'ready');
@@ -283,7 +286,11 @@ test('repeated onboarding reuses the scaffolding PR and enables intake only afte
   assert.equal(records.get('SECOND').status, 'ready');
   assert.equal(records.get('SECOND').intakeEnabled, true);
 
+  const priorWrites = [...state.upsertCalls];
+  const priorFiles = { ...state.baseFiles };
   const reverify = await onboardProject(project, deps);
+  assert.deepEqual(state.upsertCalls, priorWrites);
+  assert.deepEqual(state.baseFiles, priorFiles);
   assert.equal(intakeDuringInspect, false);
   assert.equal(reverify.status, 'ready');
 });
@@ -294,7 +301,7 @@ test('onboarding never enables intake when CI or protection readiness fails', as
   const { client, state } = scaffoldClient({
     baseFiles: Object.fromEntries([
       'AGENTS.md', 'CLAUDE.md', 'docs/standards/workflow.md', 'docs/standards/coding.md',
-      'docs/standards/security.md', 'memory/README.md', 'specs/README.md',
+      'docs/standards/security.md', 'docs/standards/REVIEW.md', 'docs/standards/APPROVAL_POLICY.md', 'memory/README.md', 'specs/README.md',
     ].map((path) => [path, '# existing\n'])),
   });
   const result = await onboardProject(parseProjectLifecycleSettings(baseSettings), {

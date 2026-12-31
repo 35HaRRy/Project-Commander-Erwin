@@ -6,6 +6,8 @@ import { workflowIdFor, type RunKey } from './contracts';
 import type { pgCancellationStore } from './cancellation-store';
 import { classifyJiraEditEvent, type ClassifiedJiraEdit, type JiraWebhookPayload } from './jira-edits';
 import {
+  budgetHoldActions,
+  type BudgetHoldAction,
   jiraEditSignalName,
   recoveryCommands,
   recoveryUpdateName,
@@ -626,6 +628,7 @@ interface RecoveryBody {
   commandId?: string;
   checkpointId?: string;
   executionId?: string;
+  budgetAction?: BudgetHoldAction;
   extraBudgetMicros?: number;
   reason?: string;
 }
@@ -657,6 +660,7 @@ export const registerRunRecoveryRoutes: FastifyPluginAsync<{
           commandId: { type: 'string', minLength: 1, maxLength: 200 },
           checkpointId: { type: 'string', minLength: 1, maxLength: 128 },
           executionId: { type: 'string', pattern: '^[a-f\\d]{8}(?:-[a-f\\d]{4}){3}-[a-f\\d]{12}$' },
+          budgetAction: { type: 'string', enum: budgetHoldActions },
           extraBudgetMicros: { type: 'integer', minimum: 1, maximum: 1_000_000_000_000_000 },
           reason: { type: 'string', minLength: 1, maxLength: 500 },
         },
@@ -679,6 +683,7 @@ export const registerRunRecoveryRoutes: FastifyPluginAsync<{
       commandId,
       ...(request.body.checkpointId ? { checkpointId: request.body.checkpointId } : {}),
       ...(request.body.executionId ? { executionId: request.body.executionId } : {}),
+      ...(request.body.budgetAction ? { budgetAction: request.body.budgetAction } : {}),
       ...(request.body.extraBudgetMicros !== undefined ? { extraBudgetMicros: request.body.extraBudgetMicros } : {}),
       ...(request.body.reason ? { reason: request.body.reason.trim() } : {}),
     });

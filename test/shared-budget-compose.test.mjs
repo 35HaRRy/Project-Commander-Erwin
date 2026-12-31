@@ -1,7 +1,7 @@
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomInt } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 
@@ -556,4 +556,82 @@ test('verifies once-only release, observable monthly reset across restarts, and 
   assert.equal(projectSnapshot.spentMicros, 600);
   assert.equal(projectSnapshot.subscriptionSpentMicros, 600);
   assert.equal(projectSnapshot.reservedMicros, 1_500);
+});
+
+test('late verified cost reconciles one settlement across parent reset without restoring Task ceiling or double charging', async () => {
+  const suffix = randomInt(1, 1_000_000_000);
+  const globalAccountId = `global:reconcile-${suffix}`;
+  const projectAccountId = `project:reconcile-${suffix}`;
+  const jiraKey = `COST-${suffix}`;
+  const send = (path, method, body) => api(path, {method, body: JSON.stringify(body)});
+  assert.equal((await send(`/budgets/accounts/${globalAccountId}`, 'PUT', {scope: 'global', ceilingMicros: 10000, currentPeriod: '2026-12'})).status, 200);
+  assert.equal((await send(`/budgets/accounts/${projectAccountId}`, 'PUT', {scope: 'project', parentAccountId: globalAccountId, ceilingMicros: 5000, currentPeriod: '2026-12'})).status, 200);
+  const reserve = await send('/budgets/reservations', 'POST', {
+    jiraKey, run: 1, stepNumber: 4, step: 'plan', globalAccountId, projectAccountId, taskCeilingMicros: 1200,
+    estimatedCostMicros: 1000, billingMode: 'api',
+  });
+  assert.equal(reserve.status, 201);
+  const path = `/budgets/reservations/${reserve.body.reservation.reservationId}/settle`;
+  const initial = await send(path, 'POST', {evidenceSource: 'reservation'});
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.actualCostMicros, 1000);
+  assert.equal(initial.body.reservation.costSource, 'reservation');
+  assert.equal(initial.body.reservation.additionalPaidMicros, 1000);
+  const reset = await send('/budgets/resets', 'POST', {globalAccountId, nextPeriod: '2027-01', trigger: 'scheduled-monthly', actor: 'fixture'});
+  assert.equal(reset.status, 201);
+  const corrected = await send(path, 'POST', {evidenceSource: 'provider-cost', actualCostMicros: 700});
+  assert.equal(corrected.status, 200);
+  assert.equal(corrected.body.status, 'reconciled');
+  assert.equal(corrected.body.actualCostMicros, 700);
+  assert.equal(corrected.body.reservation.additionalPaidMicros, 700);
+  const duplicate = await send(path, 'POST', {evidenceSource: 'provider-cost', actualCostMicros: 700});
+  assert.equal(duplicate.body.status, 'duplicate');
+  const lower = await send(path, 'POST', {evidenceSource: 'reservation'});
+  assert.equal(lower.body.status, 'duplicate');
+  const overview = await api(`/budgets/overview?globalAccountId=${encodeURIComponent(globalAccountId)}`);
+  assert.equal(overview.body.global.spentMicros, 0);
+  assert.equal(overview.body.global.reservedMicros, 0);
+  assert.equal(overview.body.tuningSnapshots.find(snapshot => snapshot.accountId === globalAccountId).spentMicros, 700);
+  const blocked = await send('/budgets/reservations', 'POST', {
+    jiraKey, run: 1, stepNumber: 5, step: 'implement', globalAccountId, projectAccountId, taskCeilingMicros: 1200, estimatedCostMicros: 501,
+  });
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.body.status, 'approval-required');
+  assert.equal(blocked.body.requiredIncreaseMicros, 1);
+});
+
+test('per-call late evidence reconciles mixed subscription and API usage without adding duplicate costs', async () => {
+  const suffix = randomInt(1, 1_000_000_000);
+  const globalAccountId = `global:call-cost-${suffix}`;
+  const projectAccountId = `project:call-cost-${suffix}`;
+  const jiraKey = `CALL-${suffix}`;
+  const send = (path, method, body) => api(path, {method, body: JSON.stringify(body)});
+  assert.equal((await send(`/budgets/accounts/${globalAccountId}`, 'PUT', {scope:'global', ceilingMicros:10000})).status, 200);
+  assert.equal((await send(`/budgets/accounts/${projectAccountId}`, 'PUT', {scope:'project', parentAccountId:globalAccountId, ceilingMicros:5000})).status, 200);
+  const reserve = await send('/budgets/reservations', 'POST', {jiraKey, run:1, stepNumber:4, step:'plan',
+    globalAccountId, projectAccountId, taskCeilingMicros:1200, estimatedCostMicros:1000});
+  assert.equal(reserve.status, 201);
+  const reservation = reserve.body.reservation.reservationId;
+  const callA = randomUUID(), callB = randomUUID();
+  await execFileAsync('docker', ['compose','exec','-T','postgres','psql','-U','erwin','-d','erwin','-v','ON_ERROR_STOP=1','-c',
+    `INSERT INTO model_call_costs (call_id,reservation_id,execution_id,activity_id,role,billing_mode,model,adapter,input_rate,output_rate)
+       VALUES ('${callA}', '${reservation}', 'synthetic-run', 'activity-1', 'planner', 'subscription','fixture','fixture',1000000,1000000),
+              ('${callB}', '${reservation}', 'synthetic-run', 'activity-2', 'planner', 'api','fixture','fixture',1000000,1000000)`]);
+  const root = `/budgets/reservations/${reservation}`;
+  assert.equal((await send(root+'/settle', 'POST', {evidenceSource:'reservation'})).status,200);
+  const first = await send(root+`/model-calls/${callA}/evidence`, 'POST', {evidenceSource:'actual-tokens', usage:{inputTokens:100, outputTokens:100}});
+  assert.equal(first.status,200,JSON.stringify(first.body));
+  assert.equal(first.body.actualCostMicros,1000);
+  assert.equal(first.body.reservation.additionalPaidMicros,800);
+  const second = await send(root+`/model-calls/${callB}/evidence`, 'POST', {evidenceSource:'provider-cost', actualCostMicros:300});
+  assert.equal(second.status,200,JSON.stringify(second.body));
+  assert.equal(second.body.actualCostMicros,500);
+  assert.equal(second.body.reservation.additionalPaidMicros,300);
+  const duplicate = await send(root+`/model-calls/${callB}/evidence`, 'POST', {evidenceSource:'provider-cost', actualCostMicros:300});
+  assert.equal(duplicate.body.status,'duplicate');
+  const snapshot = await api(`/tasks/${jiraKey}/budget`);
+  assert.equal(snapshot.body.task.spentMicros,500);
+  assert.equal(snapshot.body.task.subscriptionSpentMicros,200);
+  assert.equal(snapshot.body.task.apiSpentMicros,300);
+  assert.equal(snapshot.body.modelCalls.length,2);
 });

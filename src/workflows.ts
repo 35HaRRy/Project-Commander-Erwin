@@ -29,6 +29,9 @@ import {
   jiraEditSignalName,
   recoveryUpdateName,
   waitForRecoveryResolution,
+  waitForBudgetHoldResolution,
+  validateBudgetHoldCommand,
+  type BudgetHold,
   type JiraEditSignal,
   type RecoveryCommandInput,
   type RecoveryCommandResult,
@@ -66,6 +69,12 @@ const {
 } = proxyActivities<ReturnType<typeof createEmergencyControlActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 5 },
+});
+
+const { checkWorkflowStep, abandonWorkflowStep } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 seconds',
+  scheduleToCloseTimeout: '1 day',
+  retry: { initialInterval: '2 seconds', maximumInterval: '1 minute' },
 });
 
 const { evaluateClarity, failClarity, finishClarity, pinRunAssignments, processAgentTaskProposals, recordJiraIntakeStep, recordRunWorkflowVersion, recheckTaskDescription, simulateStep } = proxyActivities<ReturnType<typeof createActivities>>({
@@ -243,6 +252,7 @@ const { notifyHumanDecision } = proxyActivities<{ notifyHumanDecision(input: Dec
 const submitHumanDecision = defineUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName);
 
 interface ReviewHoldController {
+  stepGate?: StepGate;
   changes: number;
   emergencyPause?: EmergencyPauseController;
 }
@@ -320,10 +330,15 @@ async function reviewUnderPolicy(
   evidenceBaseUrl: string | undefined,
   review: () => Promise<NativeReview>,
   identity: RunIdentity,
+  initialAlreadyAdmitted = false,
 ): Promise<Exclude<NativeReview, ReviewWaiting>> {
   const waiting = (outcome: NativeReview): outcome is ReviewWaiting =>
     outcome.status === 'held' || outcome.status === 'reselect-reviewer';
-  const first = await review();
+  const guardedReview = async () => {
+    await controller.stepGate?.('independent-review');
+    return review();
+  };
+  const first = initialAlreadyAdmitted ? await review() : await guardedReview();
   if (!waiting(first)) {
     if (patched('scoped-review-consent')) {
       await deliverReviewNotices(await claimPendingReviewNotices(identity), supervisor, evidenceBaseUrl);
@@ -332,9 +347,9 @@ async function reviewUnderPolicy(
   }
   let pending: NativeReview | null = first;
   return untilReviewPermitted(controller, async () => {
-    let outcome = pending ?? await review();
+    let outcome = pending ?? await guardedReview();
     pending = null;
-    while (outcome.status === 'reselect-reviewer') outcome = await review();
+    while (outcome.status === 'reselect-reviewer') outcome = await guardedReview();
     return {
       held: outcome.status === 'held',
       result: outcome as Exclude<NativeReview, ReviewWaiting>,
@@ -474,6 +489,7 @@ function installRecoveryAndEditHandlers(identity: RunIdentity) {
   let expectingCheckpointId: string | null = null;
   let checkpointSequence = 0;
   let pendingCommand: RecoveryCommandInput | null = null;
+  let budgetReminderAt: number | null = null;
   let pendingReplan: JiraEditSignal | null = null;
   const seenJiraEditEventIds = new Set<string>();
   const resolvedCheckpointIds = new Set<string>();
@@ -556,6 +572,23 @@ function installRecoveryAndEditHandlers(identity: RunIdentity) {
     }
 
     const targetCheckpoint = activeCheckpoint;
+    if (targetCheckpoint.budgetHold) {
+      const validated = validateBudgetHoldCommand(targetCheckpoint.budgetHold, cmd);
+      if (validated.error) return { status: 'invalid', command: cmd.command, checkpoint: targetCheckpoint, detail: validated.error };
+      if (cmd.budgetAction === 'remind') {
+        budgetReminderAt = Date.now() + 15 * 60 * 1000;
+        const result: RecoveryCommandResult = {status: 'accepted', command: cmd.command, checkpoint: targetCheckpoint, detail: 'Task remains blocked; reminder scheduled in 15 minutes'};
+        acceptedCommands.set(cmd.commandId, result);
+        await recordRecoveryCommandOutcome({
+          commandId: cmd.commandId, jiraKey: identity.jiraKey, run: identity.run, checkpointId: targetCheckpoint.checkpointId,
+          command: cmd.command, actor: cmd.actor, channel: cmd.channel, outcome: 'accepted', detail: result.detail,
+        });
+        return result;
+      }
+      if (validated.increaseMicros !== undefined) cmd = { ...cmd, extraBudgetMicros: validated.increaseMicros };
+    } else if (cmd.budgetAction) {
+      return { status: 'invalid', command: cmd.command, checkpoint: targetCheckpoint, detail: 'This checkpoint does not support budget actions' };
+    }
     resolvedCheckpointIds.add(targetCheckpoint.checkpointId);
     pendingCommand = { ...cmd, checkpointId: targetCheckpoint.checkpointId };
     await condition(() => processedCommands.has(cmd.commandId));
@@ -579,7 +612,26 @@ function installRecoveryAndEditHandlers(identity: RunIdentity) {
       activeCheckpoint = checkpoint;
       expectingCheckpointId = null;
       pendingCommand = null;
-      if (options?.enableReminders) {
+      if (checkpoint.budgetHold) {
+        budgetReminderAt = null;
+        await waitForBudgetHoldResolution({
+          now: Date.now,
+          isResolved: () => pendingCommand !== null,
+          manualReminderAt: () => budgetReminderAt,
+          clearManualReminder: () => { budgetReminderAt = null; },
+          periodic: options?.enableReminders === true,
+          waitForChange: (requested, waitMs) => waitMs === undefined
+            ? condition(() => pendingCommand !== null || budgetReminderAt !== requested).then(() => true)
+            : condition(() => pendingCommand !== null || budgetReminderAt !== requested, waitMs),
+          onReminder: async (reminder) => {
+            try {
+              await notifyRecoveryReminder({run: identity, checkpoint, supervisor: options?.supervisor, reminder});
+            } catch {
+              log.warn('Could not deliver budget reminder; Task remains blocked', {checkpointId: checkpoint.checkpointId});
+            }
+          },
+        });
+      } else if (options?.enableReminders) {
         await waitForRecoveryResolution({
           isResolved: () => pendingCommand !== null,
           wait: (ms) => condition(() => pendingCommand !== null, ms),
@@ -658,8 +710,12 @@ async function reserveWithBudgetApproval(
   runRecoveryEnabled = false,
   budgetAttempt?: number,
   enableRecoveryReminders = false,
-): Promise<{ reservedCostMicros: number; action?: 'restart-from-plan' | 'cancel' }> {
+  stepGate?: StepGate,
+): Promise<{ reservedCostMicros: number; action?: 'restart-from-plan' | 'cancel'; replanBudgetMicros?: number }> {
   for (;;) {
+    // Every attempt, including a retry after human budget approval, must
+    // obtain admission before reserving shared capacity.
+    await stepGate?.(step);
     const reservation = budgetAttempt !== undefined
       ? await reserveStepBudget(identity, index, step, input.budget, budgetAttempt)
       : await reserveStepBudget(identity, index, step, input.budget);
@@ -676,6 +732,31 @@ async function reserveWithBudgetApproval(
         });
       }
       return { reservedCostMicros: reservation.reservation.reservedCostMicros };
+    }
+    const approvedHoldActions = patched('approved-budget-hold-actions-140');
+    if (reservation.status === 'blocked' && approvedHoldActions && runRecoveryEnabled && recoveryController && (input.recovery?.budgetBlockViaRecovery || input.recovery?.enabled)) {
+      const scope = reservation.blockedScope;
+      const period = reservation.currentPeriod;
+      const [year, month] = period ? period.split('-').map(Number) : [0, 0];
+      const resetAt = period && (scope === 'project' || scope === 'global')
+        ? new Date(Date.UTC(year, month, 1)).toISOString() : null;
+      const budgetHold: BudgetHold = { scope, ceilingMicros: reservation.ceilingMicros, requiredIncreaseMicros: null, resetAt, remainingMicros: reservation.remainingMicros };
+      const checkpointId = recoveryController.nextCheckpointId('budget', index);
+      recoveryController.prepareCheckpoint(checkpointId);
+      const checkpoint = await openRecoveryCheckpoint({run: identity, checkpointId, kind: 'budget-block', stepNumber: index, step,
+        detail: `Step ${step} cannot start: ${scope} budget ceiling would be exceeded`, budgetHold, supervisor});
+      const command = await recoveryController.waitForCheckpoint(checkpoint, {supervisor, enableReminders: enableRecoveryReminders});
+      const detail = command.budgetAction === 'wait-reset' ? 'Waiting for renewable budget reset before checking admission again'
+        : command.command === 'restart-from-plan' ? 'Replanning within remaining budget' : 'Task cancelled from budget hold';
+      const resolved = await resolveRecoveryCheckpoint({run: identity, checkpointId, command: command.command,
+        actor: command.actor, channel: command.channel, commandId: command.commandId, detail});
+      recoveryController.markProcessed(command.commandId, {status: 'accepted', command: command.command, checkpoint: resolved.checkpoint ?? checkpoint, detail});
+      if (command.budgetAction === 'wait-reset' && resetAt) {
+        const delay = Date.parse(resetAt) - Date.now();
+        await sleep(delay > 0 ? delay : 15 * 60 * 1000);
+        continue;
+      }
+      return {reservedCostMicros: 0, action: command.command === 'restart-from-plan' ? 'restart-from-plan' : 'cancel', replanBudgetMicros: budgetHold.remainingMicros};
     }
     if (reservation.status === 'blocked') {
       return await failUnstartedStep(
@@ -700,6 +781,7 @@ async function reserveWithBudgetApproval(
         step,
         detail: `Task budget limit reached before ${step}; extra ${increaseMicros} micro-USD required`,
         requiredBudgetIncreaseMicros: increaseMicros,
+        ...(approvedHoldActions ? {budgetHold: {scope: 'task' as const, ceilingMicros: reservation.effectiveCeilingMicros, requiredIncreaseMicros: increaseMicros, maxIncreaseMicros: reservation.maxIncreaseMicros, remainingMicros: reservation.remainingMicros, resetAt: null}} : {}),
         supervisor,
       });
       const command = await recoveryController.waitForCheckpoint(checkpoint, {
@@ -707,7 +789,7 @@ async function reserveWithBudgetApproval(
         enableReminders: enableRecoveryReminders,
       });
       if (command.command === 'continue') {
-        const effectiveIncrease = Math.max(increaseMicros, command.extraBudgetMicros ?? 0);
+        const effectiveIncrease = checkpoint.budgetHold ? command.extraBudgetMicros! : Math.max(increaseMicros, command.extraBudgetMicros ?? 0);
         const approval = await approveBudgetViaRecoveryContinue({
           run: identity,
           stepNumber: index,
@@ -757,7 +839,7 @@ async function reserveWithBudgetApproval(
           ? `Restarting Run from plan after budget block at ${step}`
           : `Cancelling Run from budget block at ${step}`,
       });
-      return { reservedCostMicros: 0, action: command.command };
+      return { reservedCostMicros: 0, action: command.command, replanBudgetMicros: checkpoint.budgetHold?.remainingMicros };
     }
 
     const evidenceUrl = input.budget?.approvalEvidenceUrl;
@@ -985,6 +1067,35 @@ function installEmergencyPauseController(identity: RunIdentity): EmergencyPauseC
       paused = false;
       return directive;
     },
+  };
+}
+
+type StepGate = (step: Step) => Promise<void>;
+
+/** A step admission point is durable in Temporal history. Polling only while
+ * held makes enabling independent of worker uptime and signal delivery. */
+function createStepGate(identity: RunIdentity, emergencyPause: EmergencyPauseController): StepGate {
+  let sequence = 0;
+  return async step => {
+    if (!patched('durable-workflow-step-controls-v1')) return;
+    const checkpoint = ++sequence;
+    const stepNumber = steps.indexOf(step) + 1;
+    const assertNotRestarting = async () => {
+      if (!emergencyPause.isRestartRequested()) return;
+      await abandonWorkflowStep(identity, stepNumber, step, checkpoint);
+      throw new ReviewHoldRestart();
+    };
+    for (;;) {
+      const reasons = await checkWorkflowStep(identity, stepNumber, step, checkpoint);
+      if (emergencyPause.isPauseRequested()) {
+        await emergencyPause.waitWithinStep();
+        await assertNotRestarting();
+        continue; // Recheck every applicable restriction after broader resume.
+      }
+      await assertNotRestarting();
+      if (reasons.length === 0) return;
+      await sleep('15 seconds');
+    }
   };
 }
 
@@ -1246,6 +1357,7 @@ async function refreshReviewedNativePr(
     throw ApplicationFailure.nonRetryable('The Task plan is required to refresh PR approval evidence', 'PrApprovalPlanMissing');
   }
   const verifyIndex = steps.indexOf('verify') + 1;
+  await planning.reviewHolds.stepGate?.('verify');
   const verification = await verifyNativeChange(
     identity,
     verifyIndex,
@@ -1296,6 +1408,7 @@ async function runNativePrApprovalLoop(
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
   recordDecisionRequests = false,
+  initialAlreadyAdmitted = false,
 ): Promise<{ status: 'approved' | 'rejected'; detail: string; approvedRevision?: string | null; approvedBy?: string | null }> {
   if (!supervisor) {
     throw ApplicationFailure.nonRetryable('A supervisor is required for native PR approval', 'PrApprovalSupervisorUnavailable');
@@ -1304,7 +1417,10 @@ async function runNativePrApprovalLoop(
     throw ApplicationFailure.nonRetryable('The Task plan is required for native PR approval', 'PrApprovalPlanMissing');
   }
   const evidenceBase = decisionEvidenceBase(evidenceBaseUrl);
+  let first = true;
   for (;;) {
+    if (!first || !initialAlreadyAdmitted) await planning.reviewHolds.stepGate?.('human-approval');
+    first = false;
     const prepared = await prepareNativePrApproval(identity, index, evidenceBase);
     if (prepared.status === 'unavailable') {
       throw ApplicationFailure.nonRetryable(prepared.detail, 'PrApprovalEvidenceUnavailable');
@@ -1324,6 +1440,7 @@ async function runNativePrApprovalLoop(
       return { status: 'approved', detail: recorded.record.detail, approvedRevision: recorded.record.approvedRevision, approvedBy: recorded.record.approvedBy };
     }
 
+    await planning.reviewHolds.stepGate?.('implement');
     const correction = await correctHumanRejectedNativeChange(
       identity,
       index,
@@ -1380,20 +1497,33 @@ async function runBudgetedStep(
     : minimumActualCostMicros !== undefined
       ? settleStepBudget(identity, index, step, input.budget, scenario, terminalOutcome, minimumActualCostMicros)
       : settleStepBudget(identity, index, step, input.budget, scenario, terminalOutcome));
-  const budgetReservation = await reserveWithBudgetApproval(
-    input,
-    identity,
-    index,
-    step,
-    supervisor,
-    registry,
-    postMergeCloseEnabled,
-    recoveryController,
-    runRecoveryEnabled,
-    budgetAttempt,
-    enableRecoveryReminders,
-  );
+  let budgetReservation: Awaited<ReturnType<typeof reserveWithBudgetApproval>>;
+  try {
+    budgetReservation = await reserveWithBudgetApproval(
+      input,
+      identity,
+      index,
+      step,
+      supervisor,
+      registry,
+      postMergeCloseEnabled,
+      recoveryController,
+      runRecoveryEnabled,
+      budgetAttempt,
+      enableRecoveryReminders,
+      planning.reviewHolds.stepGate,
+    );
+  } catch (error) {
+    // The admission gate has not reserved anything. Restart at the outer
+    // workflow boundary without attempting to settle a nonexistent reservation.
+    if (error instanceof ReviewHoldRestart) return { status: 'emergency-review-restart' };
+    throw error;
+  }
   if (budgetReservation.action === 'restart-from-plan') {
+    if (budgetReservation.replanBudgetMicros !== undefined) {
+      planning.planRejectionReasons = [...(planning.planRejectionReasons ?? []),
+        `Replan within the existing remaining approved budget of ${budgetReservation.replanBudgetMicros} micro-USD. Do not increase Task or parent limits; reduce/split scope or defer work that cannot fit.`];
+    }
     return { status: 'restart-from-plan' };
   }
   if (budgetReservation.action === 'cancel') {
@@ -1410,6 +1540,7 @@ async function runBudgetedStep(
         planning,
         evidenceBaseUrl,
         postMergeCloseEnabled,
+        true,
       );
       await finishNativePrApproval(identity, index, approval.status, approval.detail);
       await settleCurrentStep('succeeded');
@@ -1650,7 +1781,7 @@ async function runBudgetedStep(
           planning.plan!,
           planning.triageOutcome?.routing.tier ?? 'mid',
           planning.triageOutcome?.risk.isRisky === true,
-        )), identity);
+        )), identity, true);
       if (review.status === 'unavailable') {
         const detail = review.detail ?? 'Independent review became unavailable after implementation produced a verified PR';
         await settleCurrentStep('failed');
@@ -1711,6 +1842,7 @@ async function runBudgetedStep(
           initialConflictRound: conflictRound,
           mergeApprovedRevision: async ({ revision, conflictRound }): Promise<MergeQueueMergeResult> => {
             await assertCurrent();
+            await planning.reviewHolds.stepGate?.('merge-and-deploy');
             const result = planning.descriptionRecheck
               ? await mergeNativeApprovedPr(identity, index, revision, conflictRound, input.task?.description)
               : await mergeNativeApprovedPr(identity, index, revision, conflictRound);
@@ -1730,13 +1862,16 @@ async function runBudgetedStep(
               ...(result.protectionBlocked ? { protectionBlocked: true } : {}),
             };
           },
-          correctConflict: async (request) => correctMergeQueueConflict(
-            identity,
-            input.task,
-            planning.plan!,
-            request,
-            planning.triageOutcome?.routing.effort ?? 'medium',
-          ),
+          correctConflict: async (request) => {
+            await planning.reviewHolds.stepGate?.('implement');
+            return correctMergeQueueConflict(
+              identity,
+              input.task,
+              planning.plan!,
+              request,
+              planning.triageOutcome?.routing.effort ?? 'medium',
+            );
+          },
           verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl),
           renewApproval: async () => {
             const renewed = await runNativePrApprovalLoop(
@@ -1974,6 +2109,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const emergencyControlsEnabled = patched(EMERGENCY_PAUSE_PATCH_ID);
   const emergencyPause = installEmergencyPauseController(identity);
   if (emergencyControlsEnabled) planning.reviewHolds.emergencyPause = emergencyPause;
+  planning.reviewHolds.stepGate = createStepGate(identity, emergencyPause);
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -2105,6 +2241,12 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
         }
       }
 
+      if (!budgeted) {
+        try { await planning.reviewHolds.stepGate?.(step); } catch (error) {
+          if (error instanceof ReviewHoldRestart) continue;
+          throw error;
+        }
+      }
       let execution: StepExecution;
       const stepAttempt = (stepAttempts.get(stepNumber) ?? 0) + 1;
       stepAttempts.set(stepNumber, stepAttempt);
@@ -2424,6 +2566,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
   const emergencyControlsEnabled = patched(EMERGENCY_PAUSE_PATCH_ID);
   const emergencyPause = installEmergencyPauseController(identity);
   if (emergencyControlsEnabled) reviewHolds.emergencyPause = emergencyPause;
+  reviewHolds.stepGate = createStepGate(identity, emergencyPause);
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let deliveries = 0;
   let currentStepNumber = 1;
@@ -2437,6 +2580,12 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
     }
     for (;;) {
       const checkedThrough = deliveries;
+      try { await reviewHolds.stepGate?.('intake'); } catch (error) {
+        if (!(error instanceof ReviewHoldRestart)) throw error;
+        const directive = await emergencyPause.waitIfPaused(1, 'intake');
+        if (directive?.choice === 'restart-from-beginning') return;
+        continue;
+      }
       const pilot = await admitJiraRun(identity);
       if (pilot) {
         if (workflowUpgradeV2) {

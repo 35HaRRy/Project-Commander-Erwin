@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { emitTelemetry, currentTelemetry } from './telemetry.js';
+import { aggregateModelCosts, modelCostEvidenceRanks, type ModelCostSource, type ModelCostEvidence } from './model-cost';
 import type { Pool, PoolClient } from 'pg';
 import { BudgetInputError, budgetInput } from './budget';
 import type { RunIdentity, SimulationBudget, Step } from './contracts';
@@ -48,6 +49,10 @@ interface ReservationRow {
   estimated_cost_micros: string | number;
   reserved_cost_micros: string | number;
   actual_cost_micros: string | number | null;
+  cost_source: ModelCostSource | 'legacy' | null;
+  additional_paid_micros: string | number | null;
+  supplemental_cost_micros: string | number;
+  settled_period: string | null;
   billing_mode: BudgetBillingMode;
   provider: string | null;
   model: string | null;
@@ -96,6 +101,8 @@ export interface BudgetReservation {
   estimatedCostMicros: number;
   reservedCostMicros: number;
   actualCostMicros: number | null;
+  costSource: ModelCostSource | 'legacy' | null;
+  additionalPaidMicros: number | null;
   billingMode: BudgetBillingMode;
   provider: string | null;
   model: string | null;
@@ -126,6 +133,8 @@ export type ReserveStepResult =
   | {
       status: 'approval-required';
       requiredIncreaseMicros: number;
+      maxIncreaseMicros?: number;
+      remainingMicros?: number;
       committedMicros: number;
       effectiveCeilingMicros: number;
       warnings: BudgetWarning[];
@@ -137,12 +146,14 @@ export type ReserveStepResult =
       accountId: string;
       committedMicros: number;
       ceilingMicros: number;
+      currentPeriod?: string;
+      remainingMicros?: number;
     }
   | { status: 'cancelled' };
 
 export type SettleStepResult =
   | {
-      status: 'settled';
+      status: 'settled' | 'reconciled';
       duplicate: false;
       reservation: BudgetReservation;
       actualCostMicros: number;
@@ -179,6 +190,9 @@ export interface TaskBudgetSnapshot {
   task: AccountBalance;
   parents: AccountBalance[];
   reservations: BudgetReservation[];
+  modelCalls?: {callId: string; reservationId: string; role: string; activityStepNumber: number; model: string | null; adapter: string | null;
+    costSource: ModelCostSource; costMicros: number; billingMode: BudgetBillingMode; inputTokens: number | null;
+    outputTokens: number | null; durationMs: number | null}[];
   decisions: TaskBudgetDecision[];
   warnings: BudgetWarningEvent[];
 }
@@ -289,6 +303,8 @@ function reservation(row: ReservationRow): BudgetReservation {
     estimatedCostMicros: numberValue(row.estimated_cost_micros),
     reservedCostMicros: numberValue(row.reserved_cost_micros),
     actualCostMicros: row.actual_cost_micros === null ? null : numberValue(row.actual_cost_micros),
+    costSource: row.cost_source ?? null,
+    additionalPaidMicros: row.additional_paid_micros == null ? null : numberValue(row.additional_paid_micros),
     billingMode: row.billing_mode,
     provider: row.provider,
     model: row.model,
@@ -371,7 +387,7 @@ async function insertEvent(
     stepNumber?: number | null;
     type: 'reservation' | 'settlement' | 'release' | 'warning' | 'approval-required' | 'parent-ceiling-blocked'
       | 'step-ceiling-blocked' | 'buffer-blocked' | 'increase-approved' | 'increase-refused'
-      | 'monthly-reset' | 'account-configured';
+      | 'monthly-reset' | 'account-configured' | 'reconciliation';
     amountMicros?: number | null;
     detail: Record<string, unknown>;
   },
@@ -527,7 +543,7 @@ export function pgBudgetStore(pool: Pool) {
           });
           return {
             status: 'blocked', blockedScope: 'step', reason: 'step-ceiling-exceeded',
-            accountId: taskRow.account_id, committedMicros: reservedCostMicros, ceilingMicros: effectiveStepCeiling,
+            accountId: taskRow.account_id, committedMicros: reservedCostMicros, ceilingMicros: effectiveStepCeiling, remainingMicros: effectiveStepCeiling,
           };
         }
 
@@ -544,7 +560,7 @@ export function pgBudgetStore(pool: Pool) {
               },
             });
             return {
-              status: 'approval-required', requiredIncreaseMicros, committedMicros: committedAfter,
+              status: 'approval-required', requiredIncreaseMicros, maxIncreaseMicros: Math.max(0, Math.min(...balances.filter(item => item.scope !== 'task').map(item => item.effectiveCeilingMicros)) - balance.effectiveCeilingMicros), remainingMicros: Math.min(...balances.map(item => item.availableMicros)), committedMicros: committedAfter,
               effectiveCeilingMicros: balance.effectiveCeilingMicros, warnings,
             };
           }
@@ -554,12 +570,12 @@ export function pgBudgetStore(pool: Pool) {
               stepNumber: input.stepNumber, type: 'parent-ceiling-blocked', amountMicros: reservedCostMicros,
               detail: {
                 step: input.step, blockedScope: balance.scope, reason: 'ceiling-exceeded',
-                committedMicros: committedAfter, ceilingMicros: balance.effectiveCeilingMicros,
+                committedMicros: committedAfter, ceilingMicros: balance.effectiveCeilingMicros, currentPeriod: balance.currentPeriod,
               },
             });
             return {
               status: 'blocked', blockedScope: balance.scope, reason: 'ceiling-exceeded', accountId: balance.accountId,
-              committedMicros: committedAfter, ceilingMicros: balance.effectiveCeilingMicros,
+              committedMicros: committedAfter, ceilingMicros: balance.effectiveCeilingMicros, currentPeriod: balance.currentPeriod, remainingMicros: balance.availableMicros,
             };
           }
           if (
@@ -578,7 +594,7 @@ export function pgBudgetStore(pool: Pool) {
             });
             return {
               status: 'blocked', blockedScope: balance.scope, reason: 'buffer-reached', accountId: balance.accountId,
-              committedMicros: committedAfter, ceilingMicros: balance.newWorkLimitMicros,
+              committedMicros: committedAfter, ceilingMicros: balance.newWorkLimitMicros, currentPeriod: balance.currentPeriod, remainingMicros: Math.max(0, balance.newWorkLimitMicros - balance.committedMicros),
             };
           }
           const warning = warningFor(balance, committedAfter);
@@ -646,6 +662,12 @@ export function pgBudgetStore(pool: Pool) {
       attempt?: number;
       step: Step;
       actualCostMicros: number;
+      costSource?: ModelCostSource;
+      evidenceActor?: string;
+      useModelCalls?: boolean;
+      supplementalCostMicros?: number;
+      recomputeModelCalls?: boolean;
+      callEvidence?: {callId: string; evidence: ModelCostEvidence};
       terminalOutcome: 'succeeded' | 'failed';
       inputTokens?: number;
       outputTokens?: number;
@@ -654,7 +676,7 @@ export function pgBudgetStore(pool: Pool) {
       if (!Number.isInteger(attempt) || attempt < 1) {
         throw new BudgetInputError('attempt must be a positive integer');
       }
-      const actualCostMicros = micros(input.actualCostMicros, 'actualCostMicros');
+      micros(input.actualCostMicros, 'actualCostMicros');
       const result = await transact<SettleStepResult>(pool, async (client) => {
         const taskAccount = taskAccountId(input.run.jiraKey);
         const chain = await chainForTask(client, taskAccount);
@@ -665,10 +687,102 @@ export function pgBudgetStore(pool: Pool) {
         );
         const row = locked.rows[0];
         if (!row) throw new Error(`No budget reservation found for step ${input.stepNumber}`);
+        let improvedCall = false;
+        if (input.callEvidence) {
+          if (row.status !== 'settled') throw new BudgetInputError('Only a settled reservation can be reconciled');
+          const {callId, evidence} = input.callEvidence;
+          const existingCall = await client.query<{cost_source: ModelCostSource}>(
+            'SELECT cost_source FROM model_call_costs WHERE reservation_id = $1 AND call_id = $2 FOR UPDATE',
+            [row.reservation_id, callId],
+          );
+          if (!existingCall.rows[0]) throw new BudgetInputError('Model call not found in this reservation');
+          if (modelCostEvidenceRanks[evidence.source] > modelCostEvidenceRanks[existingCall.rows[0].cost_source]) {
+            await client.query(
+              `UPDATE model_call_costs SET cost_source = $2, cost_micros = $3, input_tokens = $4, output_tokens = $5
+               WHERE call_id = $1`,
+              [callId, evidence.source, evidence.costMicros, evidence.usage?.inputTokens ?? null, evidence.usage?.outputTokens ?? null],
+            );
+            improvedCall = true;
+          }
+        }
         const estimate = numberValue(row.estimated_cost_micros);
         const reserved = numberValue(row.reserved_cost_micros);
+        const supplemental = micros(input.supplementalCostMicros ?? numberValue(row.supplemental_cost_micros), 'supplementalCostMicros');
+        let actualCostMicros = input.actualCostMicros;
+        let costSource = input.costSource;
+        let additionalPaidMicros = row.billing_mode === 'api' ? actualCostMicros : 0;
+        let mixedModelBilling = false;
+        let inputTokens = input.inputTokens;
+        let outputTokens = input.outputTokens;
+        if (input.useModelCalls) {
+          const { rows: calls } = await client.query<{ call_id: string; cost_micros: string; cost_source: ModelCostSource; billing_mode: BudgetBillingMode; input_tokens: string | null; output_tokens: string | null }>(
+            'SELECT call_id, cost_micros, cost_source, billing_mode, input_tokens, output_tokens FROM model_call_costs WHERE reservation_id = $1', [row.reservation_id],
+          );
+          if (calls.length) {
+            const evidence = aggregateModelCosts(calls.map(call => ({
+              callId: call.call_id, costMicros: numberValue(call.cost_micros), source: call.cost_source,
+            })), Math.max(0, reserved - supplemental));
+            actualCostMicros = micros(evidence.costMicros + supplemental, 'aggregate model cost');
+            costSource = evidence.source;
+            inputTokens = calls.every(call => call.input_tokens !== null) ? calls.reduce((sum, call) => sum + numberValue(call.input_tokens), 0) : undefined;
+            outputTokens = calls.every(call => call.output_tokens !== null) ? calls.reduce((sum, call) => sum + numberValue(call.output_tokens), 0) : undefined;
+            const apiCalls = calls.filter(call => call.billing_mode === 'api');
+            const subscriptionCalls = calls.filter(call => call.billing_mode === 'subscription');
+            mixedModelBilling = apiCalls.length > 0 && subscriptionCalls.length > 0;
+            const knownApi = apiCalls.reduce((sum, call) => sum + numberValue(call.cost_micros), row.billing_mode === 'api' ? supplemental : 0);
+            const knownSubscription = subscriptionCalls.reduce((sum, call) => sum + numberValue(call.cost_micros), row.billing_mode === 'subscription' ? supplemental : 0);
+            // Attribute any unmeasured remainder conservatively to API when an API call was unmeasured.
+            additionalPaidMicros = apiCalls.some(call => call.cost_source === 'reservation')
+              ? actualCostMicros - knownSubscription : knownApi;
+          }
+        }
+        if (!input.useModelCalls && input.costSource && row.status === 'settled') {
+          const {rowCount} = await client.query('SELECT 1 FROM model_call_costs WHERE reservation_id = $1 LIMIT 1', [row.reservation_id]);
+          if (rowCount) throw new BudgetInputError('Native model calls require per-call reconciliation');
+        }
         const release = Math.max(0, reserved - actualCostMicros);
         if (row.status === 'settled') {
+          // Only strictly stronger evidence may replace the initial charge. An equal-rank duplicate
+          // is a no-op even when its amount conflicts; do not make retries extra charges.
+          if (costSource && row.cost_source && row.cost_source !== 'legacy'
+            && (improvedCall || modelCostEvidenceRanks[costSource] > modelCostEvidenceRanks[row.cost_source]
+              || (input.recomputeModelCalls && modelCostEvidenceRanks[costSource] >= modelCostEvidenceRanks[row.cost_source]
+                && (actualCostMicros !== numberValue(row.actual_cost_micros) || additionalPaidMicros !== numberValue(row.additional_paid_micros))))) {
+            const previous = numberValue(row.actual_cost_micros);
+            const delta = actualCostMicros - previous;
+            const previousPaid = row.additional_paid_micros == null ? (row.billing_mode === 'api' ? previous : 0) : numberValue(row.additional_paid_micros);
+            if (!input.useModelCalls && previousPaid !== 0 && previousPaid !== previous) {
+              throw new BudgetInputError('Mixed-mode reservation requires per-call reconciliation');
+            }
+            if (!input.useModelCalls && previousPaid === previous && previous > 0) additionalPaidMicros = actualCostMicros;
+            const apiDelta = additionalPaidMicros - previousPaid;
+            const subscriptionDelta = delta - apiDelta;
+            for (const accountRow of chain) {
+              const historical = accountRow.scope !== 'task' && row.settled_period !== accountRow.current_period;
+              const target = historical ? 'budget_period_usage_snapshots' : 'budget_accounts';
+              const reconciled = await client.query(
+                `UPDATE ${target} SET spent_micros = spent_micros + $2,
+                   subscription_spent_micros = subscription_spent_micros + $3,
+                   api_spent_micros = api_spent_micros + $4,
+                   peak_committed_micros = GREATEST(peak_committed_micros, reserved_micros + spent_micros + $2)
+                 WHERE account_id = $1${historical ? ' AND period_month = $5' : ''}`,
+                [accountRow.account_id, delta, subscriptionDelta, apiDelta, ...(historical ? [row.settled_period] : [])],
+              );
+              if (reconciled.rowCount !== 1) throw new BudgetInputError('Missing original budget period for reconciliation');
+            }
+            const corrected = await client.query<ReservationRow>(
+              `UPDATE step_budget_reservations SET actual_cost_micros = $2, cost_source = $3,
+                 input_tokens = $4, output_tokens = $5, additional_paid_micros = $6 WHERE reservation_id = $1 RETURNING *`,
+              [row.reservation_id, actualCostMicros, costSource, inputTokens ?? null, outputTokens ?? null, additionalPaidMicros],
+            );
+            await insertEvent(client, {
+              accountId: taskAccount, reservationId: row.reservation_id, jiraKey: row.jira_key, run: row.run,
+              stepNumber: row.step_number, type: 'reconciliation', amountMicros: Math.abs(delta),
+              detail: { deltaMicros: delta, previousCostMicros: previous, actualCostMicros, costSource, previousSource: row.cost_source, ...(input.evidenceActor && {actor: input.evidenceActor}), ...(input.callEvidence && {callId: input.callEvidence.callId}) },
+            });
+            return { status: 'reconciled', duplicate: false, reservation: reservation(corrected.rows[0]),
+              actualCostMicros, releasedCostMicros: release };
+          }
           return {
             status: 'duplicate', duplicate: true, reservation: reservation(row),
             actualCostMicros: numberValue(row.actual_cost_micros), releasedCostMicros: Math.max(0, reserved - numberValue(row.actual_cost_micros)),
@@ -682,14 +796,15 @@ export function pgBudgetStore(pool: Pool) {
                terminal_outcome = $6,
                settled_at = clock_timestamp(),
                input_tokens = COALESCE($7, input_tokens),
-               output_tokens = COALESCE($8, output_tokens)
+               output_tokens = COALESCE($8, output_tokens),
+               cost_source = $9, settled_period = $10, additional_paid_micros = $11, supplemental_cost_micros = $12
            WHERE jira_key = $1 AND run = $2 AND step_number = $3 AND attempt = $4
            RETURNING *`,
           [input.run.jiraKey, input.run.run, input.stepNumber, attempt, actualCostMicros, input.terminalOutcome,
-            input.inputTokens ?? null, input.outputTokens ?? null],
+            inputTokens ?? null, outputTokens ?? null, costSource ?? 'legacy', chain[0].current_period, additionalPaidMicros, supplemental],
         );
-        const subscriptionDelta = row.billing_mode === 'subscription' ? actualCostMicros : 0;
-        const apiDelta = row.billing_mode === 'api' ? actualCostMicros : 0;
+        const subscriptionDelta = actualCostMicros - additionalPaidMicros;
+        const apiDelta = additionalPaidMicros;
         for (const accountRow of chain) {
           await client.query(
             `UPDATE budget_accounts
@@ -707,7 +822,7 @@ export function pgBudgetStore(pool: Pool) {
           accountId: taskAccount, reservationId: current.reservationId, jiraKey: input.run.jiraKey,
           run: input.run.run, stepNumber: input.stepNumber, type: 'settlement', amountMicros: actualCostMicros,
           detail: { step: input.step, terminalOutcome: input.terminalOutcome, billingMode: current.billingMode,
-            estimatedCostMicros: estimate, reservedCostMicros: reserved, releasedCostMicros: release },
+            estimatedCostMicros: estimate, reservedCostMicros: reserved, releasedCostMicros: release, costSource: costSource ?? 'legacy', additionalPaidMicros, mixedModelBilling, supplementalCostMicros: supplemental, ...(input.evidenceActor && {actor: input.evidenceActor}) },
         });
         if (release > 0) {
           await insertEvent(client, {
@@ -721,7 +836,7 @@ export function pgBudgetStore(pool: Pool) {
           actualCostMicros, releasedCostMicros: release,
         };
       });
-      if (!result.duplicate) emitTelemetry('lead.budget.settlement', {
+      if (!result.duplicate && result.status === 'settled') emitTelemetry('lead.budget.settlement', {
         stepNumber: input.stepNumber, step: input.step, costMicros: result.actualCostMicros,
         inputTokens: result.reservation.inputTokens, outputTokens: result.reservation.outputTokens,
         outcome: input.terminalOutcome === 'failed' ? 'failure' : 'success',
@@ -745,8 +860,16 @@ export function pgBudgetStore(pool: Pool) {
       if (!input.actor.trim()) throw new BudgetInputError('A budget decision requires an actor');
       return transact(pool, async (client) => {
         const expected = await ensureHierarchy(client, input.budget, input.jiraKey);
-        await lockChain(client, expected);
+        const chain = await lockChain(client, expected);
         const decisionId = input.decisionId ?? randomUUID();
+        const existing = await client.query('SELECT 1 FROM task_budget_decisions WHERE decision_id = $1', [decisionId]);
+        if (existing.rows.length) return { decisionId, duplicate: true };
+        if (input.action === 'approve-increase') {
+          const taskLimit = numberValue(chain[2].ceiling_micros) + await approvedIncrease(client, chain[2].account_id) + increaseMicros;
+          if (chain.slice(0, 2).some(parent => taskLimit > numberValue(parent.ceiling_micros))) {
+            throw new BudgetInputError('Task-only increase would exceed a parent budget ceiling');
+          }
+        }
         const inserted = await client.query(
           `INSERT INTO task_budget_decisions
              (decision_id, task_account_id, jira_key, run, step_number, actor, action, increase_micros, reason, decided_at)
@@ -805,11 +928,24 @@ export function pgBudgetStore(pool: Pool) {
           [jiraKey],
         ),
       ]);
+      const modelCalls = await pool.query<{
+        call_id: string; reservation_id: string; role: string; activity_step_number: number; model: string | null; adapter: string | null;
+        cost_source: ModelCostSource; cost_micros: string; billing_mode: BudgetBillingMode;
+        input_tokens: string | null; output_tokens: string | null; duration_ms: string | null;
+      }>(`SELECT call.call_id, call.reservation_id, call.role, call.activity_step_number, call.model, call.adapter, call.cost_source,
+          call.cost_micros, call.billing_mode, call.input_tokens, call.output_tokens, call.duration_ms
+         FROM model_call_costs call JOIN step_budget_reservations reservation USING (reservation_id)
+         WHERE reservation.jira_key = $1 ORDER BY call.started_at, call.call_id`, [jiraKey]);
       return {
         jiraKey,
         task,
         parents,
         reservations: reservationRows.rows.map(reservation),
+        modelCalls: modelCalls.rows.map(call => ({callId: call.call_id, reservationId: call.reservation_id, role: call.role, activityStepNumber: call.activity_step_number,
+          model: call.model, adapter: call.adapter, costSource: call.cost_source, costMicros: numberValue(call.cost_micros),
+          billingMode: call.billing_mode, inputTokens: call.input_tokens === null ? null : numberValue(call.input_tokens),
+          outputTokens: call.output_tokens === null ? null : numberValue(call.output_tokens),
+          durationMs: call.duration_ms === null ? null : numberValue(call.duration_ms)})),
         decisions: decisionRows.rows.map((row) => ({
           decisionId: row.decision_id,
           actor: row.actor,

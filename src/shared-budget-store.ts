@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { resolveModelCost, type ModelCostSource } from './model-cost';
 import { BudgetInputError, simulationPrice } from './budget';
 import { pgBudgetStore, type ReserveStepResult, type SettleStepResult } from './budget-store';
 import type { SimulationBudget, Step, TokenPrice, TokenUsage } from './contracts';
@@ -396,6 +397,8 @@ export function pgSharedBudgetStore(pool: Pool) {
 
     async settleReservation(input: {
       reservationId: string;
+      evidenceSource?: ModelCostSource;
+      evidenceActor?: string;
       actualCostMicros?: number;
       usage?: TokenUsage;
       price?: TokenPrice;
@@ -408,10 +411,11 @@ export function pgSharedBudgetStore(pool: Pool) {
         attempt: number;
         step: Step;
         billing_mode: BudgetBillingMode;
+        reserved_cost_micros: string | number;
         input_price_micros_per_million: string | number | null;
         output_price_micros_per_million: string | number | null;
       }>(
-        `SELECT jira_key, run, step_number, attempt, step, billing_mode,
+        `SELECT jira_key, run, step_number, attempt, step, billing_mode, reserved_cost_micros,
                 input_price_micros_per_million, output_price_micros_per_million
          FROM step_budget_reservations WHERE reservation_id = $1`,
         [input.reservationId],
@@ -432,9 +436,20 @@ export function pgSharedBudgetStore(pool: Pool) {
             price: input.price ?? storedPrice ?? simulationPrice,
           })
         : null;
-      const actualCostMicros = charge
+      const explicitEvidence = input.evidenceSource === undefined ? undefined : resolveModelCost({
+        reservationMicros: num(row.reserved_cost_micros),
+        verifiedCostMicros: input.evidenceSource === 'provider-cost'
+          ? validateMicros(input.actualCostMicros ?? -1, 'actualCostMicros') : undefined,
+        usage: input.evidenceSource === 'actual-tokens' || input.evidenceSource === 'provider-cost' ? input.usage : undefined,
+        localEstimate: input.evidenceSource === 'local-estimate' ? input.usage : undefined,
+        price: storedPrice ?? input.price,
+      });
+      if (explicitEvidence && explicitEvidence.source !== input.evidenceSource) {
+        throw new BudgetInputError('The declared evidence source requires its corresponding usage and applicable price');
+      }
+      const actualCostMicros = explicitEvidence?.costMicros ?? (charge
         ? charge.costMicros
-        : validateMicros(input.actualCostMicros ?? -1, 'actualCostMicros');
+        : validateMicros(input.actualCostMicros ?? -1, 'actualCostMicros'));
       return baseStore.settleStep({
         run: {
           jiraKey: row.jira_key,
@@ -445,10 +460,44 @@ export function pgSharedBudgetStore(pool: Pool) {
         stepNumber: row.step_number,
         attempt: row.attempt,
         step: row.step,
-        actualCostMicros,
+        actualCostMicros, costSource: explicitEvidence?.source, evidenceActor: input.evidenceActor,
         terminalOutcome: input.terminalOutcome ?? 'succeeded',
-        inputTokens: charge?.inputTokens,
-        outputTokens: charge?.outputTokens,
+        inputTokens: explicitEvidence ? explicitEvidence.usage?.inputTokens : charge?.inputTokens,
+        outputTokens: explicitEvidence ? explicitEvidence.usage?.outputTokens : charge?.outputTokens,
+      });
+    },
+
+    async reconcileModelCall(input: {
+      reservationId: string;
+      callId: string;
+      evidenceSource: 'provider-cost' | 'actual-tokens' | 'local-estimate';
+      evidenceActor?: string;
+      actualCostMicros?: number;
+      usage?: TokenUsage;
+    }): Promise<SettleStepResult | null> {
+      const found = await pool.query<{
+        jira_key: string; run: number; step_number: number; attempt: number; step: Step;
+        input_rate: string | null; output_rate: string | null; terminal_outcome: 'succeeded' | 'failed';
+      }>(`SELECT reservation.jira_key, reservation.run, reservation.step_number, reservation.attempt, reservation.step,
+          reservation.terminal_outcome, call.input_rate, call.output_rate
+         FROM model_call_costs call JOIN step_budget_reservations reservation USING (reservation_id)
+         WHERE call.call_id = $1 AND reservation.reservation_id = $2 AND reservation.status = 'settled'`,
+        [input.callId, input.reservationId]);
+      const row = found.rows[0];
+      if (!row) return null;
+      const price = row.input_rate !== null && row.output_rate !== null ? {
+        inputMicrosPerMillionTokens: Number(row.input_rate), outputMicrosPerMillionTokens: Number(row.output_rate),
+      } : undefined;
+      const evidence = resolveModelCost({reservationMicros: 0, price,
+        verifiedCostMicros: input.evidenceSource === 'provider-cost' ? validateMicros(input.actualCostMicros ?? -1, 'actualCostMicros') : undefined,
+        usage: input.evidenceSource !== 'local-estimate' ? input.usage : undefined,
+        localEstimate: input.evidenceSource === 'local-estimate' ? input.usage : undefined,
+      });
+      if (evidence.source !== input.evidenceSource) throw new BudgetInputError('Evidence does not match the pinned price and source');
+      return baseStore.settleStep({
+        run: {jiraKey: row.jira_key, run: row.run, workflowId: `lead/${row.jira_key}/${row.run}`, executionId: randomUUID()},
+        stepNumber: row.step_number, step: row.step, attempt: row.attempt, actualCostMicros: 0, terminalOutcome: row.terminal_outcome,
+        useModelCalls: true, callEvidence: {callId: input.callId, evidence}, evidenceActor: input.evidenceActor,
       });
     },
 

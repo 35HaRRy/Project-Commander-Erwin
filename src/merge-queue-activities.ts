@@ -149,7 +149,7 @@ export function createMergeQueueActivities(
   const serializedMergeStore = options.serializedMergeStore ?? (pool ? pgSerializedMergeStore(pool) : inMemorySerializedMergeStore());
   const implementationRunner = options.implementationRunner ?? runNativeImplementation;
   const resolveImplementer = options.resolveImplementer ?? (pool
-    ? (run: RunIdentity, task?: SimulatedTaskInput) => resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task)
+    ? (run: RunIdentity, task?: SimulatedTaskInput) => resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task, 9)
     : null);
   const cancellationStore = pool ? pgCancellationStore(pool) : null;
   const recordEvents = options.recordEvents ?? pool !== null;
@@ -692,8 +692,12 @@ export function createMergeQueueActivities(
             args: pinnedImplementer.args,
             env: correctionAcpEnv(pinnedImplementer.env, effort),
             model: pinnedImplementer.model,
+            costModel: pinnedImplementer.costModel,
+            costBillingMode: pinnedImplementer.costBillingMode,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
+            roleContractVersion: pinnedImplementer.roleContractVersion,
+            reservedCostMicros: pinnedImplementer.reservedCostMicros,
             modelProvider: pinnedImplementer.modelProvider,
             authorize: pinnedImplementer.authorize,
           },

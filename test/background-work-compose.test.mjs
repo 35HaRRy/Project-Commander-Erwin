@@ -149,6 +149,9 @@ test('real Temporal/PG recovery attaches and delivers the kill-switch cancellati
           payload: { dispatch: { type: 'simulated', input: { ...key,
             plan: { subtasks: [{ id: 'fixture', files: ['other/' + projectKey + '.ts'] }] } } } } });
         const lease = (await store.leaseEligible({ batchSize: 1 }))[0];
+        assert.ok(lease, 'Expected fixture lease for ' + projectKey + '; scheduler state: '
+          + JSON.stringify((await store.listTasks()).filter(row => row.status === 'leased' || row.status === 'running')
+            .map(row => ({ jiraKey: row.jiraKey, status: row.status }))));
         assert.equal(lease.jiraKey, key.jiraKey);
         await cancellations.registerLeadDispatch({ ...key, workflowId });
         // Same durable evidence as kill-switch when dispatch intent exists,
@@ -180,6 +183,17 @@ test('real Temporal/PG recovery attaches and delivers the kill-switch cancellati
         assert.equal((await store.events(key)).filter(row => row.event === 'leased').length, 1);
         assert.equal((await store.events(key)).filter(row => row.event === 'started').length, 1);
         assert.equal((await controls.effectiveControlForProject(projectKey)).intakeOpen, false);
+        // This intentionally unpolled synthetic workflow cannot perform its
+        // normal cleanup. Release only its fixture reservation before the
+        // next case, which shares the CI scheduler's finite global capacity.
+        const exactHandle = temporal.workflow.getHandle(workflowId, accepted.firstExecutionRunId);
+        if (['RUNNING', 'PAUSED'].includes((await exactHandle.describe()).status.name)) {
+          await exactHandle.terminate('synthetic cancellation race case complete').catch(error => {
+            if (!(error instanceof WorkflowNotFoundError)) throw error;
+          });
+        }
+        await store.finish(key, 'cancelled', 'fixture cleanup after observed cancellation');
+        assert.equal((await store.events(key)).filter(row => row.event === 'capacity-released').length, 1);
       }
       console.log('exact-cancellation-recovered');
     } finally {

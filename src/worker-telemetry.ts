@@ -3,7 +3,7 @@ import { projectKeyFromRun } from './project-delivery.js';
 import { withActivityTelemetry, type RunTelemetryContext, type TelemetryExporter } from './telemetry.js';
 
 const numberedActivities = new Set([
-  'recordUnstartedStepFailure', 'cleanupCancelledRun', 'evaluateClarity', 'finishClarity', 'failClarity',
+  'checkWorkflowStep', 'abandonWorkflowStep', 'recordUnstartedStepFailure', 'cleanupCancelledRun', 'evaluateClarity', 'finishClarity', 'failClarity',
   'produceTaskPlan', 'failTaskPlan', 'finishTaskPlan', 'implementNativeChange', 'failNativeImplementation',
   'reserveStepBudget', 'settleStepBudget', 'recordTaskBudgetDecision', 'startSimulatedDecision', 'finishSimulatedDecision',
   'simulateStep', 'reviewNativeChange', 'writeAcceptanceTests', 'verifyNativeChange',

@@ -19,6 +19,7 @@ import { createJiraReconciliationActivities } from './dist/jira-reconciliation-a
 import { pgJiraReconciliationStore } from './dist/jira-reconciliation-store.js';
 import { pgTaskSchedulerStore } from './dist/task-scheduler-store.js';
 import { maintenanceTaskQueue } from './dist/maintenance.js';
+import { createBackgroundWorkActivities } from './dist/background-work-activities.js';
 import { buildPilotDeliveryEvidence, renderPilotDeliveryReport } from './dist/pilot-delivery-evidence.js';
 import { createSlackActivities } from './dist/slack-decision.js';
 import { defaultStage1Bundle } from './dist/triage-rules.js';
@@ -870,7 +871,6 @@ const apiProc = spawn(process.execPath, ['dist/api.js'], {
     HOST: '127.0.0.1',
     JIRA_WEBHOOK_SECRET: webhookSecret,
     JIRA_RUN_FIELD: runField,
-    SCHEDULER_POLL_MS: '1000',
     SLACK_SIGNING_SECRET: slackSigningSecret,
     SLACK_TEAM_ID: slackTeamId,
     SLACK_SUPERVISOR_ID: slackSupervisorId,
@@ -1135,7 +1135,11 @@ try {
     connection: nativeConnection,
     taskQueue: maintenanceTaskQueue,
     workflowsPath: '/app/dist/maintenance-workflows.js',
-    activities: { reconcileJiraWithTemporal: reconcileActivities.reconcileJiraWithTemporal },
+    activities: {
+      ...createBackgroundWorkActivities({ pool: maintenancePool, temporal,
+        env: { ...process.env, PC_ERWIN_PUBLIC_API_URL: apiBaseUrl, SLACK_SUPERVISOR_ID: slackSupervisorId } }),
+      reconcileJiraWithTemporal: reconcileActivities.reconcileJiraWithTemporal,
+    },
   });
   maintenancePromise = maintenanceWorker.run();
 

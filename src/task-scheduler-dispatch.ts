@@ -4,8 +4,8 @@ import {
 import { taskQueue, workflowIdFor, type RunKey, type Simulation } from './contracts';
 import type { pgCancellationStore } from './cancellation-store';
 import type { EmergencyControlsStore } from './emergency-controls-store';
-import type { SchedulerDispatcher, SchedulerExecutionProbe } from './task-scheduler-api';
-import { isJiraDispatchPayload, SchedulerPermanentDispatchError, type SchedulerTask } from './task-scheduler';
+import type { SchedulerDispatcher, SchedulerExecutionProbe, SchedulerLeaseProbe } from './task-scheduler-api';
+import { isJiraDispatchPayload, SchedulerPermanentDispatchError, SchedulerUncertainDispatchError, type SchedulerTask } from './task-scheduler';
 import { SIMULATED_WRITES_DISABLED_MESSAGE } from './simulation-policy';
 import type { JiraLeadInput, jiraLead, lead } from './workflows';
 
@@ -90,6 +90,57 @@ export function createTaskSchedulerExecutionProbe(
   };
 }
 
+/** The latest execution can belong to a previously rejected or reopened Run.
+ * Never adopt it unless the memo binds it to the expired dispatch lease. */
+export function createTaskSchedulerLeaseProbe(
+  options: Pick<TaskSchedulerDispatcherOptions, 'temporal' | 'cancellationStore'>,
+): SchedulerLeaseProbe {
+  return async task => {
+    if (!task.leaseToken) return null;
+    const pendingCancellation = async () => {
+      const record = await options.cancellationStore.readCancellation(task);
+      return record && !record.cleanupCompletedAt && !record.recoveredAt;
+    };
+    // The Lead may have marked itself running before the dispatcher lost its
+    // start acknowledgement. Retry incomplete cancellations for that same
+    // execution as well; do not probe all ordinary running Leads.
+    if (task.status === 'running' && !await pendingCancellation()) return null;
+    const workflowId = scheduledWorkflowIdFor(task);
+    let description;
+    try {
+      description = await options.temporal.workflow.getHandle(workflowId, task.executionId ?? undefined).describe();
+    } catch (error) {
+      if (error instanceof WorkflowNotFoundError) return null;
+      throw error;
+    }
+    if (description.memo?.schedulerLeaseToken !== task.leaseToken
+      || (task.executionId && task.executionId !== description.runId)) return null;
+    const name = description.status.name;
+    if (['UNSPECIFIED', 'UNKNOWN', 'CONTINUED_AS_NEW'].includes(name)) throw new SchedulerUncertainDispatchError();
+    const state = name === 'RUNNING' || name === 'PAUSED' ? 'active'
+      : name === 'COMPLETED' ? 'completed'
+        : name === 'CANCELLED' || name === 'TERMINATED' ? 'cancelled' : 'failed';
+    if (state === 'active' && await pendingCancellation()) {
+      // A kill switch may have found the persisted dispatch intent before
+      // Temporal could describe the accepted execution. Bind the cancellation
+      // to the verified run ID and retry delivery before adoption. Failure
+      // must not be mistaken for a missing workflow or expired lease.
+      try {
+        await options.cancellationStore.attachCancellationExecution(task, description.runId);
+        await options.temporal.workflow.getHandle(workflowId, description.runId).cancel();
+      } catch {
+        throw new SchedulerUncertainDispatchError();
+      }
+    }
+    return { executionId: description.runId, state, startedAt: description.startTime };
+  };
+}
+
+async function describeAccepted(handle: ReturnType<Client['workflow']['getHandle']>) {
+  try { return await handle.describe(); }
+  catch { throw new SchedulerUncertainDispatchError(); }
+}
+
 export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOptions): SchedulerDispatcher {
   const allowSimulatedWrites = options.allowSimulatedWrites ?? false;
   return async (task) => {
@@ -136,11 +187,12 @@ export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOp
         executionId = handle.firstExecutionRunId;
       } catch (error) {
         if (!(error instanceof WorkflowExecutionAlreadyStartedError)) {
-          await options.cancellationStore.deleteLeadDispatch(jiraInput);
-          throw error;
+          // A failed acknowledgement is not proof that Temporal rejected start.
+          // Keep the dispatch intent and original lease for a later exact probe.
+          throw new SchedulerUncertainDispatchError();
         }
         handle = options.temporal.workflow.getHandle(workflowId);
-        const description = await handle.describe();
+        const description = await describeAccepted(handle);
         const existingLeaseToken = typeof description.memo?.schedulerLeaseToken === 'string'
           ? description.memo.schedulerLeaseToken
           : '';
@@ -155,7 +207,8 @@ export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOp
         }
         executionId = description.runId;
       }
-      await cancellationRace(options.cancellationStore, jiraInput, executionId, () => handle.cancel());
+      try { await cancellationRace(options.cancellationStore, jiraInput, executionId, () => handle.cancel()); }
+      catch { throw new SchedulerUncertainDispatchError(); }
       return { executionId };
     }
 
@@ -181,11 +234,10 @@ export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOp
       executionId = handle.firstExecutionRunId;
     } catch (error) {
       if (!(error instanceof WorkflowExecutionAlreadyStartedError)) {
-        await options.cancellationStore.deleteLeadDispatch(input);
-        throw error;
+        throw new SchedulerUncertainDispatchError();
       }
       handle = options.temporal.workflow.getHandle(workflowId);
-      const description = await handle.describe();
+      const description = await describeAccepted(handle);
       if (description.memo?.schedulerLeaseToken !== task.leaseToken) {
         throw new SchedulerPermanentDispatchError('A Lead already exists for this Run without the current scheduler lease');
       }
@@ -194,7 +246,8 @@ export function createTaskSchedulerDispatcher(options: TaskSchedulerDispatcherOp
       }
       executionId = description.runId;
     }
-    await cancellationRace(options.cancellationStore, input, executionId, () => handle.cancel());
+    try { await cancellationRace(options.cancellationStore, input, executionId, () => handle.cancel()); }
+    catch { throw new SchedulerUncertainDispatchError(); }
     return { executionId };
   };
 }

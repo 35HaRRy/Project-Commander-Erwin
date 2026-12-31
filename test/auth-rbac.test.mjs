@@ -809,3 +809,57 @@ test('backlog approval requires a fresh human Project admin, CSRF, exact action 
   now += 20 * 60 * 1000;
   assert.equal((await approve('ALPHA', headers(adminSession))).statusCode, 403);
 });
+
+test('uncertain stuck-work delivery reconciliation requires scoped admin, CSRF, fresh user session and verified actor', async (t) => {
+  const { registerStuckWorkApi } = await import('../dist/stuck-work-api.js');
+  const { defaultStuckWorkConfig } = await import('../dist/stuck-work.js');
+  let now = Date.now();
+  const authStore = createInMemoryAuthStore(() => new Date(now));
+  const admin = await authStore.createUser({ email: 'stuck-admin@example.test', displayName: 'Admin', projectRoles: { ALPHA: 'admin' } });
+  const operator = await authStore.createUser({ email: 'stuck-op@example.test', displayName: 'Operator', projectRoles: { ALPHA: 'operator' } });
+  const foreign = await authStore.createUser({ email: 'stuck-other@example.test', displayName: 'Other', projectRoles: { BETA: 'admin' } });
+  const session = async user => authStore.createSession({ userId: user.userId, provider: 'github' });
+  const [adminSession, operatorSession, foreignSession] = await Promise.all([session(admin), session(operator), session(foreign)]);
+  const notificationId = 'de2e81ac-c575-4a45-8f37-da6d4e9d724f';
+  const incidentId = 'c97564a0-8d9d-4b2c-bc2f-95fa3b11b44b';
+  const incident = { jiraKey: 'ALPHA-1', run: 1, incidentId };
+  const calls = [];
+  const store = {
+    async listByRun(key) { return key.jiraKey === 'ALPHA-1' && key.run === 1 ? [incident] : []; },
+    async findActiveIncident() { return incident; },
+    async withObservationLock(_key, work) { return work(store); },
+    notifications: {
+      async list(kind, scope) {
+        assert.equal(kind, 'stuck-work');
+        return scope === 'ALPHA-1/1' ? [{ notificationId, eventKey: 'stuck-work:' + incidentId + ':1', state: 'uncertain' }] : [];
+      },
+      async reconcile(input) { calls.push(input); return true; },
+    },
+  };
+  const app = Fastify({ ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
+  t.after(() => app.close());
+  await registerAuthGuard(app, { store: authStore, now: () => new Date(now) });
+  await app.register(registerStuckWorkApi, { store, config: defaultStuckWorkConfig });
+  const headers = (s, csrf = true) => ({
+    cookie: `erwin_session=${s.rawToken}`,
+    ...(csrf ? { 'x-csrf-token': s.session.csrfToken } : {}),
+  });
+  const reconcile = (h = {}, payload = { delivered: true, reason: 'Verified alert reference' }) => app.inject({
+    method: 'POST', url: '/runs/ALPHA-1/1/stuck-work/notifications/' + notificationId + '/reconcile', headers: h, payload,
+  });
+  assert.equal((await reconcile()).statusCode, 401);
+  assert.equal((await reconcile(headers(operatorSession))).statusCode, 403);
+  assert.equal((await reconcile(headers(foreignSession))).statusCode, 403);
+  assert.equal((await reconcile(headers(adminSession, false))).statusCode, 403);
+  assert.equal((await reconcile(headers(adminSession), { delivered: true, reason: 'verified', actor: 'spoof' })).statusCode, 400);
+  const accepted = await reconcile(headers(adminSession));
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].actor, 'stuck-admin@example.test');
+  assert.equal(calls[0].scopeKey, 'ALPHA-1/1');
+  now += 20 * 60 * 1000;
+  const stale = await reconcile(headers(adminSession));
+  assert.equal(stale.statusCode, 403);
+  assert.equal(stale.json().code, 'FRESH_AUTH_REQUIRED');
+  assert.equal(calls.length, 1);
+});

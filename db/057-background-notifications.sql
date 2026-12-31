@@ -30,6 +30,7 @@ CREATE INDEX background_notifications_pending_idx ON background_notifications (k
 CREATE INDEX background_notifications_claim_idx ON background_notifications (kind, claimed_until) WHERE state = 'delivering';
 CREATE INDEX background_notifications_scope_idx ON background_notifications (kind, scope_key, created_at);
 GRANT SELECT, INSERT, UPDATE ON background_notifications TO control_writer, maintenance_writer;
+GRANT SELECT ON background_notifications TO maintenance_reader;
 -- The maintenance worker reuses the existing control-plane scheduler and cancellation
 -- dispatch hooks; grant only the missing reads/writes, not control_writer membership.
 GRANT SELECT, INSERT, UPDATE ON stuck_work_incidents TO maintenance_writer;

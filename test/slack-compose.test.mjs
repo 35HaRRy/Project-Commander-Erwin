@@ -409,4 +409,19 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
     "SELECT actor, action, reason FROM human_decisions WHERE jira_key = 'RISK-12' AND gate = 'plan-approval'");
   assert.equal(rejectionAudit.trim(), 'U123456|reject|Revise the risky plan');
   assert.ok(riskyRun.executionId);
+
+  // The same n8n delivery gateway must distinguish an explicit rejection
+  // before a visible Slack message from an ambiguous response after delivery.
+  const gateway = (text) => fetch(`${n8n}/webhook/slack-decision-delivery`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic-webhook' },
+    body: JSON.stringify({ recipient: 'U123456', message: { text } }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const beforeGateway = (await json(fake)).deliveries.length;
+  const rejectedGateway = await gateway('fixture definite stuck-work rejection');
+  assert.equal(rejectedGateway.status, 422, await rejectedGateway.text());
+  assert.equal((await json(fake)).deliveries.length, beforeGateway);
+  const uncertainGateway = await gateway('fixture uncertain stuck-work response').catch(() => null);
+  if (uncertainGateway) assert.ok(!uncertainGateway.ok && uncertainGateway.status !== 422);
+  assert.equal((await json(fake)).deliveries.length, beforeGateway + 1);
 });

@@ -196,6 +196,24 @@ test('real PostgreSQL reserves one event across replica pools and recovers durab
       assert.equal(deliveries.filter(status => status === 'delivered').length, 1);
       assert.equal(visible.filter(id => id === retryId).length, 1);
 
+      // Recovery racing a definitive failure must not restore that message to
+      // pending. Exercise the production SQL state transition across pools.
+      const racedObservation = { ...observation, activityId: 'test-act-recovery-race' };
+      let releaseDelivery;
+      let notifyStarted;
+      const startedDelivery = new Promise(resolve => { notifyStarted = resolve; });
+      const finishDelivery = new Promise(resolve => { releaseDelivery = resolve; });
+      const race = monitor(restarted, { async notifyStuckWork(alert) {
+        notifyStarted(alert.notificationId);
+        await finishDelivery;
+        throw new NotificationRejected('fixture rejection after recovery');
+      } }).evaluateObservation(racedObservation);
+      const racedId = await Promise.race([startedDelivery, race.then(() => { throw new Error('reservation failed before delivery'); })]);
+      try { await monitor(storeB).evaluateObservation({ ...racedObservation, waitKind: 'awaiting-human' }); }
+      finally { releaseDelivery(); }
+      assert.equal((await race).alertSent, false);
+      assert.equal((await storeB.notifications.list(STUCK_WORK_NOTIFICATION_KIND, scopeKey)).find(row => row.notificationId === racedId).state, 'cancelled');
+
       // A hard crash after claim: no retry once a claim could have been sent.
       const pendingRef = await restarted.notifications.reserve({
         eventKey: 'fixture-interrupted:' + jiraKey, kind: STUCK_WORK_NOTIFICATION_KIND,
@@ -217,6 +235,26 @@ test('real PostgreSQL reserves one event across replica pools and recovers durab
       assert.equal(reconciled.state, 'delivered');
       assert.equal(reconciled.reconciledBy, 'fixture');
       assert.equal(visible.filter(id => id === retryId).length, 1);
+      // Reconcile a real incident-bound ambiguous notification through the
+      // authenticated API, never trusting a caller-provided actor.
+      let uncertainId;
+      const ambiguous = await monitor(recovered, { async notifyStuckWork(alert) {
+        uncertainId = alert.notificationId;
+        throw new Error('lost acknowledgement after a synthetic accepted message');
+      } }).evaluateObservation({ ...observation, activityId: 'test-act-ambiguous' });
+      assert.equal(ambiguous.alertSent, false);
+      assert.equal((await recovered.notifications.list(STUCK_WORK_NOTIFICATION_KIND, scopeKey)).find(row => row.notificationId === uncertainId).state, 'uncertain');
+      const reconcilePath = (key) => 'http://api:3000/runs/' + key + '/1/stuck-work/notifications/' + uncertainId + '/reconcile';
+      const reconcileRequest = key => fetch(reconcilePath(key), { method: 'POST',
+        headers: { authorization: 'Bearer local-erwin-service-token', 'content-type': 'application/json' },
+        body: JSON.stringify({ delivered: true, reason: 'fixture verified exact reference' }),
+      });
+      assert.equal((await reconcileRequest('OTHER-1')).status, 409);
+      const reconciledResponse = await reconcileRequest(jiraKey);
+      assert.equal(reconciledResponse.status, 200);
+      assert.equal((await reconciledResponse.json()).state, 'delivered');
+      const apiReconciled = (await recovered.notifications.list(STUCK_WORK_NOTIFICATION_KIND, scopeKey)).find(row => row.notificationId === uncertainId);
+      assert.match(apiReconciled.reconciledBy, /^service:/);
       // Verify the real authenticated read surface exposes state, not payload.
       const response = await fetch('http://api:3000/runs/' + jiraKey + '/1/stuck-work', {
         headers: { authorization: 'Bearer local-erwin-service-token' },

@@ -588,6 +588,7 @@ test('ambiguous Temporal start keeps the original lease and restart adopts the a
   const reserved = await store.readTask({ jiraKey: 'ALPHA-1', run: 1 });
   assert.equal(reserved.status, 'leased');
   assert.equal(reserved.leaseToken, memo.schedulerLeaseToken);
+  assert.equal((await store.events(reserved)).filter(row => row.event === 'dispatch-uncertain').length, 1);
   now = new Date(now.getTime() + 2_000);
   const second = await evaluateSchedulerTasks(store, dispatcher, { now, leaseMs: 1_000, leaseProbe });
   assert.equal(second.started.length, 1);

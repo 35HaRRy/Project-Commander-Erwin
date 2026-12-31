@@ -97,7 +97,7 @@ export function pgBackgroundNotifications(db: Queryable): BackgroundNotification
          SET cancel_if_unsent = true,
              state = CASE WHEN state = 'pending' THEN 'cancelled' ELSE state END,
              updated_at = clock_timestamp()
-         WHERE kind = $1 AND left(event_key, length($2)) = $2 AND state IN ('pending','delivering','uncertain')`,
+         WHERE kind = $1 AND left(event_key, length($2::text)) = $2::text AND state IN ('pending','delivering','uncertain')`,
         [kind, eventKeyPrefix],
       );
     },
@@ -107,8 +107,8 @@ export function pgBackgroundNotifications(db: Queryable): BackgroundNotification
         `UPDATE background_notifications
          SET state = CASE WHEN $3 = 'pending' AND cancel_if_unsent THEN 'cancelled' ELSE $3 END,
              last_error = $4, claimed_until = NULL, claim_token = NULL,
-             available_at = $5, updated_at = $6,
-             delivered_at = CASE WHEN $3 = 'delivered' THEN $6 ELSE NULL END
+             available_at = $5::timestamptz(3), updated_at = $6::timestamptz(3),
+             delivered_at = CASE WHEN $3 = 'delivered' THEN $6::timestamptz(3) ELSE NULL::timestamptz(3) END
          WHERE notification_id = $1 AND claim_token = $2 AND state IN ('delivering','uncertain')`,
         [notificationId, claimToken, state, outcome === 'delivered' ? null : outcome,
           new Date(now.getTime() + retryMs), now],

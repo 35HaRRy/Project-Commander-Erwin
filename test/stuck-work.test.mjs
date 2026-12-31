@@ -457,9 +457,13 @@ test('Slack alert payload includes Task, workflow, step, reason, and validated d
       detail: 'No heartbeat for 6m',
     },
     supervisor: 'U123456',
+    notificationId: 'fixture-alert-reference',
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].init.headers.authorization, 'Bearer tok-44');
+  assert.match(JSON.parse(calls[0].init.body).message.text, /Alert reference: fixture-alert-reference/);
+  assert.ok(JSON.parse(calls[0].init.body).message.blocks.some(block => block.type === 'context'
+    && block.elements.some(element => element.text.includes('fixture-alert-reference'))));
 });
 
 test('human reminders stay on their own 24h and 7d schedule while stuck-work checks never alert during human waits', async () => {

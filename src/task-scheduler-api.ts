@@ -121,7 +121,9 @@ export async function evaluateSchedulerTasks(
       const message = error instanceof Error ? error.message : 'dispatch failed';
       if (error instanceof SchedulerPermanentDispatchError) {
         await store.finishLease(lease, lease.leaseToken ?? '', 'failed', message);
-      } else if (!(error instanceof SchedulerUncertainDispatchError)) {
+      } else if (error instanceof SchedulerUncertainDispatchError) {
+        await store.recordUncertainDispatch(lease, lease.leaseToken ?? '');
+      } else {
         await store.abortLease(lease, lease.leaseToken ?? '', message);
       }
       dispatchErrors.push({

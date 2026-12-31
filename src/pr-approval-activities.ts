@@ -11,7 +11,7 @@ import { pgCancellationStore } from './cancellation-store';
 import { runNativeImplementation } from './implementation';
 import { assertPullRequestRepositoryMatch } from './project-delivery';
 import { ImplementerCancelledError } from './claude-implementer';
-import { pgImplementationStore } from './implementation-store';
+import { pgImplementationStore, resumeCorrectionCheckpoints } from './implementation-store';
 import { pgVerificationStore } from './verification-store';
 import { pgIndependentReviewStore } from './independent-review-store';
 import { githubCiVerificationProvider } from './github-verification';
@@ -345,6 +345,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
         };
       }
       const correctionBaseSha = outcome.revision;
+      const correctionKey = `human:${round.round}:${correctionBaseSha}`;
       const activity = currentActivityContext();
       const heartbeats = setInterval(() => activity?.heartbeat('Human rejection correction'), 1_000);
       heartbeats.unref();
@@ -381,6 +382,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
           workspaceRoot,
           ref: implementationConfig.ref,
           correctionHeadSha: correctionBaseSha,
+          correctionKey,
           environmentFile: delivery.environmentFile,
           protectedBranches: delivery.protectedBranches,
           github,
@@ -400,7 +402,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
           resume: {
             branch: implementation.branch,
             baseRef: implementation.baseRef,
-            checkpoints: {},
+            checkpoints: resumeCorrectionCheckpoints(implementation, produced.record.planSha256, correctionKey),
             dependency: implementation.dependency,
             modelUsage: implementation.modelUsage,
             pullRequest: implementation.pullRequest,
@@ -417,8 +419,8 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
               baseRef: state.baseRef,
               branch: state.branch,
               detail: `${correctionMarker}: ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
-              checkpoints: { ...(current?.checkpoints ?? {}), ...state.checkpoints },
-              dependency: current?.dependency ?? {},
+              checkpoints: state.checkpoints,
+              dependency: {},
               modelUsage: { ...(current?.modelUsage ?? {}), ...state.modelUsage },
               pullRequest: current?.pullRequest ?? null,
             });

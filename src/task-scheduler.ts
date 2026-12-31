@@ -15,6 +15,15 @@ export class SchedulerPermanentDispatchError extends Error {
     this.name = 'SchedulerPermanentDispatchError';
   }
 }
+/** Temporal may accept a workflow start even when its acknowledgement is lost.
+ * Preserve the exact lease until a later tick can reconcile the workflow. */
+export class SchedulerUncertainDispatchError extends Error {
+  constructor() {
+    super('Scheduler workflow dispatch outcome is uncertain; lease retained for reconciliation');
+    this.name = 'SchedulerUncertainDispatchError';
+  }
+}
+
 
 export interface SchedulerConfigEntry {
   scope: SchedulerConfigScope;

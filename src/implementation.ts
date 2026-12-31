@@ -17,6 +17,7 @@ import {
 import { stableJson, type TaskPlan } from './planner';
 import type { TaskPlanRecord } from './planner-store';
 import { implementationBranch } from './implementation-branch';
+import { assertWorkspaceClean, assertWorkspaceRevision, pinWorkspaceRevision, invalidateWorkspaceInitialization, readWorkspaceRevision, restoreWorkspaceCheckpoint, type WorkspaceCheckpointScope, type WorkspaceRevision } from './workspace-checkpoint';
 import { assertWorkerCannotWriteSharedMemory } from './shared-memory-guard';
 import type {
   DependencyChange,
@@ -60,6 +61,7 @@ export interface NativeImplementationInput {
   workspaceRoot: string;
   ref?: string;
   correctionHeadSha?: string;
+  correctionKey?: string;
   mergeTargetBranch?: {
     branch: string;
     remote?: string;
@@ -289,6 +291,7 @@ async function prepareWorkspace(
     }
     return worktree;
   }
+  await invalidateWorkspaceInitialization(worktree);
   const added = await git(resolve(input.repositoryPath), ['worktree', 'add', '--force', '--detach', worktree, workspaceRef]);
   if (added.code !== 0) {
     throw new ImplementationError(`git worktree add failed: ${added.stderr.trim() || added.stdout.trim()}`, 'ImplementationWorkspaceInvalid');
@@ -397,6 +400,9 @@ async function assertCurrentBranchIsNotProtected(workspace: string, input: Nativ
       `The implementation workspace is checked out on protected branch ${current.stdout.trim()}; direct writes are prohibited.`,
       'ProtectedBranchWriteProhibited',
     );
+  }
+  if (current.code === 0 && current.stdout.trim() !== implementationBranch(input.run.jiraKey, input.run.run)) {
+    throw new ImplementationError('Workspace is checked out on a branch outside this Run.', 'ImplementationBranchInvalid');
   }
 }
 
@@ -559,7 +565,7 @@ function usageSummary(existing: Record<string, unknown> | undefined): {
   const contextWindowTokens = typeof existing?.contextWindowTokens === 'number' ? existing.contextWindowTokens : 0;
   const costUsd = typeof existing?.costUsd === 'number' ? existing.costUsd : 0;
   const currency = typeof existing?.currency === 'string' ? existing.currency : null;
-  return { status: 'unreported', latestContextTokens, contextWindowTokens, costUsd, currency, sessions };
+  return { status: existing?.status === 'recorded' ? 'recorded' : 'unreported', latestContextTokens, contextWindowTokens, costUsd, currency, sessions };
 }
 
 function recalculateUsage(usage: ReturnType<typeof usageSummary>): void {
@@ -659,9 +665,13 @@ function checkpoint(
   phase: ImplementationCheckpointPhase,
   evidence: VerificationEvidence,
   now: Date,
+  workspaceRevision: WorkspaceRevision,
+  correctionKey?: string,
 ): ImplementationCheckpoint {
   return {
     phase,
+    workspaceRevision,
+    ...(correctionKey ? { correctionKey } : {}),
     status: phase === 'red' ? 'failing-test-observed' : 'passing-test-observed',
     evidencePath: evidence.evidencePath,
     evidenceSha256: evidence.evidenceSha256,
@@ -1006,8 +1016,51 @@ export async function runNativeImplementation(
   const correctionHeadSha = input.correctionHeadSha
     ? await resolveCorrectionHeadSha(input, input.correctionHeadSha)
     : null;
-  const workspaceRef = correctionHeadSha ?? baseRef;
+  if (input.resume?.branch && input.resume.branch !== implementationBranch(input.run.jiraKey, input.run.run)) {
+    throw new ImplementationError('The saved implementation branch does not belong to this Run.', 'ImplementationBranchInvalid');
+  }
+  const checkpointScope = (phase: ImplementationCheckpointPhase): WorkspaceCheckpointScope => ({
+    ...input.run, repository: input.github.repository, planSha256: input.plan.planSha256,
+    step: phase === 'red' ? 'implement-red' : 'implement-green',
+  });
+  const checkpoints: Partial<Record<ImplementationCheckpointPhase, ImplementationCheckpoint>> = {
+    ...(input.resume?.checkpoints ?? {}),
+  };
+  if (checkpoints.green && !checkpoints.red) throw new ImplementationError('Missing red workspace checkpoint.');
+  // A later normal implementation activity may reuse an already delivered
+  // correction when its plan is unchanged (e.g. a Jira edit triggers renewed
+  // approval). Only inherit a round marker when its exact delivered revision
+  // and PR are recorded. An incomplete correction must resume explicitly.
+  const deliveredGreen = checkpoints.green;
+  const deliveredCorrectionKey = deliveredGreen?.delivery
+    && deliveredGreen.delivery.commitSha === deliveredGreen.workspaceRevision?.commitSha
+    && deliveredGreen.delivery.pullRequestNumber === input.resume?.pullRequest?.number
+    ? deliveredGreen.correctionKey : undefined;
+  const correctionKey = input.correctionHeadSha
+    ? input.correctionKey ?? `head:${input.correctionHeadSha}`
+    : deliveredCorrectionKey;
+  let savedRevision: WorkspaceRevision | undefined;
+  for (const phase of ['red', 'green'] as const) {
+    if (!checkpoints[phase]) continue;
+    if (checkpoints[phase].correctionKey !== correctionKey) {
+      throw new ImplementationError('Workspace checkpoint belongs to a different correction round.');
+    }
+    const revision = await assertWorkspaceRevision(input.repositoryPath, checkpointScope(phase), checkpoints[phase].workspaceRevision);
+    const ancestry = await git(input.repositoryPath, ['merge-base', '--is-ancestor', savedRevision?.commitSha ?? correctionHeadSha ?? baseRef, revision.commitSha]);
+    if (ancestry.code !== 0) throw new ImplementationError('Workspace checkpoint ancestry does not match the requested base.');
+    savedRevision = revision;
+  }
+  const workspaceRef = savedRevision?.commitSha ?? correctionHeadSha ?? baseRef;
   const mergeTargetSha = input.mergeTargetBranch ? await fetchMergeTargetHead(input) : undefined;
+  if (savedRevision && mergeTargetSha && mergeTargetSha !== baseRef) {
+    throw new ImplementationError('Workspace checkpoint merge target changed; fresh verification is required.');
+  }
+  // Recover only the exact completed revision. Never silently accept an ahead,
+  // dirty or unrelated worktree; an operator may move it aside and retry.
+  if (savedRevision) {
+    await restoreWorkspaceCheckpoint(input.repositoryPath, workspacePaths(input).worktree,
+      checkpointScope(checkpoints.green ? 'green' : 'red'), savedRevision);
+  }
   const workspace = await prepareWorkspace(input, baseRef, branch, workspaceRef, mergeTargetSha);
   if (input.mergeTargetBranch && mergeTargetSha) {
     await mergeTargetIntoWorkspace(input, workspace, branch, mergeTargetSha);
@@ -1022,9 +1075,6 @@ export async function runNativeImplementation(
   });
   await assertCurrentBranchIsNotProtected(workspace, input);
 
-  const checkpoints: Partial<Record<ImplementationCheckpointPhase, ImplementationCheckpoint>> = {
-    ...(input.resume?.checkpoints ?? {}),
-  };
   const usage = usageSummary(input.resume?.modelUsage);
   const verifier = options.verificationRunner
     ?? ((phase, currentWorkspace, currentInput) => defaultVerificationRunner(phase, currentWorkspace, currentInput, options));
@@ -1034,10 +1084,33 @@ export async function runNativeImplementation(
     .map((phase) => ({ phase, text: prompts[phase] }));
 
   async function verifyAndCheckpoint(phase: ImplementationCheckpointPhase): Promise<void> {
+    await assertCurrentBranchIsNotProtected(workspace, input);
     await assertWriteScope(workspace, input.plan.plan, scopeComparisonRef);
+    // Commit on the local worktree only; do not push or open a PR before gates.
+    const changed = await changedProjectPaths(workspace);
+    const allowed = new Set(input.plan.plan.intendedFiles.map(normalizeProjectPath));
+    const toStage = changed.filter((path) => allowed.has(path));
+    if (toStage.length) {
+      await gitOutput(workspace, ['add', '-A', '--', ...toStage.map((path) => `:(literal)${path}`)], 'Could not stage workspace checkpoint');
+    }
+    const stagedPaths = await gitOutput(workspace, ['diff', '--cached', '--name-only', '-z', ...(scopeComparisonRef ? [scopeComparisonRef] : []), '--'], 'Could not inspect checkpoint staged paths');
+    if (stagedPaths.split('\0').filter(Boolean).map(normalizeProjectPath).some((path) => !allowed.has(path))) {
+      throw new ImplementationError('Workspace checkpoint contains staged changes outside the planned write scope.', 'ImplementationWriteOutsideScope');
+    }
+    const merge = await git(workspace, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
+    const staged = await git(workspace, ['diff', '--cached', '--quiet', '--']);
+    if (staged.code === 1 || merge.code === 0) {
+      await gitOutput(workspace, ['commit', '-m', phase === 'green' ? `Implement ${input.run.jiraKey} pilot task` : `Checkpoint ${input.run.jiraKey} red`], 'Could not commit workspace checkpoint');
+    } else if (staged.code !== 0) {
+      throw new ImplementationError('Could not inspect workspace checkpoint changes.');
+    }
+    const revision = await readWorkspaceRevision(workspace);
+    await assertWorkspaceClean(workspace, revision);
     const evidence = await verifier(phase, workspace, input);
     verifyCheckpoint(phase, evidence);
-    checkpoints[phase] = checkpoint(phase, evidence, options.now?.() ?? now);
+    await assertWorkspaceClean(workspace, revision);
+    await pinWorkspaceRevision(input.repositoryPath, workspace, checkpointScope(phase));
+    checkpoints[phase] = checkpoint(phase, evidence, options.now?.() ?? now, revision, correctionKey);
     await options.onCheckpoint?.(checkpoints[phase], {
       checkpoints: structuredClone(checkpoints),
       modelUsage: { ...usage, sessions: structuredClone(usage.sessions) },
@@ -1078,14 +1151,14 @@ export async function runNativeImplementation(
   const agentTaskProposals = input.agentTaskProposalsEnabled
     ? implementerPhases.flatMap((phase) => parseImplementerAgentTaskProposals(phase.responseText))
     : [];
-  const changed = await assertWriteScope(workspace, input.plan.plan, scopeComparisonRef);
+  const changed = await assertWriteScope(workspace, input.plan.plan, scopeComparisonRef ?? baseRef);
   const newDependencies = await detectNewDependencies(workspace, baseRef, changed);
-  const fingerprint = dependencyFingerprint(newDependencies);
-  const approval = dependencyDecision(input.dependencyApproval);
+  const dependencyHash = dependencyFingerprint(newDependencies);
+  const fingerprint = dependencyHash && createHash('sha256').update(stableJson([dependencyHash, checkpoints.green.workspaceRevision?.commitSha])).digest('hex');
+  const approval = dependencyDecision(input.dependencyApproval) ?? input.resume?.dependency?.approval;
   const dependency: ImplementationDependencyState = {
-    ...(input.resume?.dependency ?? {}),
     ...(newDependencies.length ? { newDependencies, fingerprint } : { newDependencies: [], fingerprint: undefined }),
-    ...(approval ? { approval } : {}),
+    ...(approval && approval.revision === fingerprint ? { approval } : {}),
   };
 
   if (newDependencies.length && fingerprint) {
@@ -1123,7 +1196,8 @@ export async function runNativeImplementation(
 
   throwIfImplementerCancelled(input.cancellationSignal);
   await assertCurrentBranchIsNotProtected(workspace, input);
-  const commitSha = await commitImplementation(workspace, branch, baseRef, input.plan.plan, input.run.jiraKey, changed, scopeComparisonRef);
+  const commitSha = await commitImplementation(workspace, branch, baseRef, input.plan.plan, input.run.jiraKey, [], scopeComparisonRef);
+  if (commitSha !== checkpoints.green.workspaceRevision?.commitSha) throw new ImplementationError('Delivery revision differs from the verified workspace checkpoint.');
   throwIfImplementerCancelled(input.cancellationSignal);
   const remote = input.github.pushRemote ?? 'origin';
   if (input.projectDelivery) {
@@ -1140,7 +1214,18 @@ export async function runNativeImplementation(
       expectedRepository: input.github.repository,
     });
   }
-  await (options.pushBranch ?? defaultPushBranch)(workspace, branch, remote, input.github.token);
+  const priorDelivery = checkpoints.green.delivery;
+  const deliveryAlreadyRecorded = priorDelivery?.commitSha === commitSha
+    && priorDelivery.pullRequestNumber === input.resume?.pullRequest?.number;
+  if (deliveryAlreadyRecorded && !options.pushBranch) {
+    const observed = await git(workspace, ['ls-remote', '--exit-code', remote, `refs/heads/${branch}`]);
+    if (observed.code !== 0 || observed.stdout.split(/\s+/)[0] !== commitSha) {
+      throw new ImplementationError('Recorded delivery branch no longer matches the verified revision; fresh review is required.');
+    }
+  }
+  if (!deliveryAlreadyRecorded) {
+    await (options.pushBranch ?? defaultPushBranch)(workspace, branch, remote, input.github.token);
+  }
   await options.artifactRegistrar?.({
     run: { jiraKey: input.run.jiraKey, run: input.run.run },
     artifactType: 'branch',
@@ -1162,6 +1247,7 @@ export async function runNativeImplementation(
     base: input.github.baseBranch,
   });
   assertPullRequestRepositoryMatch(input.github.repository, pullRequest.url);
+  checkpoints.green.delivery = { commitSha, pullRequestNumber: pullRequest.number };
 
   return {
     status: 'succeeded',

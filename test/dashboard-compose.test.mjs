@@ -405,6 +405,9 @@ test('project health overview renders real Fastify Task counts, overdue decision
     UPDATE task_plans
     SET created_at = NOW() - INTERVAL '26 hours'
     WHERE jira_key = ${sqlLiteral(overdueKey)} AND run = 1;
+    UPDATE human_decision_requests
+    SET requested_at = NOW() - INTERVAL '26 hours'
+    WHERE jira_key = ${sqlLiteral(overdueKey)} AND run = 1 AND gate = 'plan-approval';
   `);
 
   // Seed an active stalled workflow incident for the same project
@@ -739,4 +742,76 @@ test('run reports and role scorecards endpoint and browser screen serve real Pos
   await untilBrowser(page, `Boolean(document.body?.innerText?.includes('$7.50') && document.body?.innerText?.includes('1h 30m'))`, 'cost and human wait rendered');
   await untilBrowser(page, `Boolean(document.body?.innerText?.includes('PR #91') && document.body?.innerText?.includes('2 rounds'))`, 'PR evidence and review rounds rendered');
   await untilBrowser(page, `Boolean(document.body?.innerText?.includes('Proposed routing change'))`, 'routing proposal rendered');
+});
+
+test('real PostgreSQL queue drops superseded and already-answered revisions before prioritizing rollback', async t => {
+  const project = `QUEUE${String(suffix).slice(0, 6)}`;
+  const key = `${project}-1`;
+  const execution = randomUUID();
+  const rollbackKey = `${project}-2`;
+  const rollbackExecution = randomUUID();
+  const cancelledKey = `${project}-3`;
+  const cancelledExecution = randomUUID();
+  t.after(async () => {
+    await composeSql(`
+      DELETE FROM human_decisions WHERE jira_key IN (${sqlLiteral(key)},${sqlLiteral(rollbackKey)});
+      DELETE FROM human_decision_requests WHERE jira_key IN (${sqlLiteral(key)},${sqlLiteral(rollbackKey)},${sqlLiteral(cancelledKey)});
+      DELETE FROM run_cancellations WHERE jira_key = ${sqlLiteral(cancelledKey)};
+    `).catch(() => undefined);
+  });
+  await composeSql(`
+    INSERT INTO human_decision_requests
+      (jira_key,run,execution_id,gate,revision,decision_round,requested_at,workflow_id,reason,actions)
+    VALUES
+      ('${key}',1,'${execution}','dependency-approval','dep-old',1,now()-interval '2 minutes','jira-lead/${key}/1','Old dependency',ARRAY['approve','reject']),
+      ('${key}',1,'${execution}','dependency-approval','dep-current',2,now()-interval '1 minute','jira-lead/${key}/1','New dependency',ARRAY['approve','reject']),
+      ('${rollbackKey}',1,'${rollbackExecution}','rollback-approval','rollback-current',1,now(),'jira-lead/${rollbackKey}/1','Rollback required',ARRAY['approve','reject']),
+      ('${cancelledKey}',1,'${cancelledExecution}','clarity-gate','cancelled-clarity',1,now(),'jira-lead/${cancelledKey}/1','Cancelled gate',ARRAY['grill','start-as-is']);
+    INSERT INTO run_cancellations (jira_key,run,execution_id,workflow_id,actor,scope)
+    VALUES ('${cancelledKey}',1,'${cancelledExecution}','jira-lead/${cancelledKey}/1','fixture@example.test','run');
+  `);
+  const read = () => request(`/api/dashboard/queue?project=${project}`);
+  const before = await read();
+  assert.equal(before.status, 200, before.text);
+  assert.deepEqual(before.body.items.map(item => item.revision), ['rollback-current', 'dep-current']);
+  assert.equal(before.body.items[1].workflowId, `jira-lead/${key}/1`);
+  assert.equal(before.body.items[1].decisionRound, 2);
+  await composeSql(`
+    INSERT INTO human_decisions
+      (jira_key,run,execution_id,gate,revision,decision_round,actor,action,decided_at,channel)
+    VALUES ('${key}',1,'${execution}','dependency-approval','dep-current',2,'fixture@example.test','approve',now(),'dashboard');
+  `);
+  const after = await read();
+  assert.deepEqual(after.body.items.map(item => item.revision), ['rollback-current'],
+    'answering the newest revision must not resurrect an older pending request');
+});
+
+test('browser answers a real clarity gate using the verified operator while Slack is unconfigured', async t => {
+  const jiraKey = `CLARUI-${suffix}`;
+  const started = await request('/simulated-runs', {
+    jiraKey, run: 1, supervisor: 'dashboard-supervisor',
+    task: {title: 'Synthetic missing-information decision', workType: 'standard-feature'},
+  });
+  assert.equal(started.status, 202);
+  const pending = await until(async () => (await request('/api/dashboard/queue?project=CLARUI')).body,
+    body => body.items?.some(item => item.jiraKey === jiraKey && item.gate === 'clarity-gate'));
+  const item = pending.items.find(item => item.jiraKey === jiraKey);
+  assert.deepEqual(item.actions, ['grill','start-as-is']);
+  const page = await launchAuthenticatedPage();
+  t.after(() => page.close());
+  await page.navigate(`${baseUrl}/dashboard/tasks/${jiraKey}/1`);
+  await untilBrowser(page, `document.body.innerText.includes('Missing information') && !!document.querySelector('input[value="grill"]')`, 'Clarity decision action controls');
+  assert.equal(await page.evaluate(`!!document.querySelector('input[value="approve"]')`), false);
+  await page.evaluate(`
+    (() => {
+      const reason = document.querySelector('.decision-form textarea');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(reason, 'Add a test to prove the readiness queue.');
+      reason.dispatchEvent(new Event('input', {bubbles:true}));
+    })()
+  `);
+  await page.evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent.includes('Submit answers')).click()`);
+  await untilBrowser(page, `document.body.innerText.toLowerCase().includes('decision recorded')`, 'Readiness answer accepted');
+  await until(async () => (await request(`/runs/${jiraKey}/1/plan`)).body,
+    plan => plan.clarity?.answer === 'Add a test to prove the readiness queue.');
 });

@@ -1,4 +1,5 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
+import { pgBackgroundNotifications } from './background-notifications';
 import type {
   StuckWorkDiagnosticLinks,
   StuckWorkIncident,
@@ -67,144 +68,168 @@ function mapRow(row: IncidentRow): StuckWorkIncident {
 }
 
 export function pgStuckWorkStore(pool: Pool): StuckWorkStore {
-  return {
-    async findActiveIncident(key: StuckWorkIncidentKey): Promise<StuckWorkIncident | null> {
-      const { rows } = await pool.query<IncidentRow>(
-        `SELECT * FROM stuck_work_incidents
-         WHERE jira_key = $1 AND run = $2 AND workflow_id = $3 AND step = $4 AND activity_id = $5
-           AND status = 'alerting'
-         LIMIT 1`,
-        [key.jiraKey, key.run, key.workflowId, key.step, key.activityId],
-      );
-      return rows[0] ? mapRow(rows[0]) : null;
-    },
-
-    async openOrUpdateAlertingIncident(input) {
-      const { rows } = await pool.query<IncidentRow>(
-        `INSERT INTO stuck_work_incidents (
-           jira_key, run, workflow_id, execution_id, step, activity_id, activity_type,
-           status, reason, last_heartbeat_at, activity_started_at,
-           heartbeat_age_ms, elapsed_ms, first_detected_at, last_evaluated_at,
-           last_alerted_at, alert_count, suppressed_count, diagnostic_links, detail,
-           created_at, updated_at
-         )
-         VALUES (
-           $1, $2, $3, $4, $5, $6, $7,
-           'alerting', $8, $9::timestamptz(3), $10::timestamptz(3),
-           $11, $12, $13::timestamptz(3), $13::timestamptz(3),
-           $14::timestamptz(3), 1, 0, $15::jsonb, $16,
-           $13::timestamptz(3), $13::timestamptz(3)
-         )
-         ON CONFLICT (jira_key, run, workflow_id, step, activity_id) WHERE status = 'alerting'
-         DO UPDATE SET
-           execution_id = EXCLUDED.execution_id,
-           activity_type = EXCLUDED.activity_type,
-           reason = EXCLUDED.reason,
-           last_heartbeat_at = EXCLUDED.last_heartbeat_at,
-           heartbeat_age_ms = EXCLUDED.heartbeat_age_ms,
-           elapsed_ms = EXCLUDED.elapsed_ms,
-           last_evaluated_at = EXCLUDED.last_evaluated_at,
-           last_alerted_at = EXCLUDED.last_alerted_at,
-           alert_count = stuck_work_incidents.alert_count + 1,
-           diagnostic_links = EXCLUDED.diagnostic_links,
-           detail = EXCLUDED.detail,
-           updated_at = EXCLUDED.updated_at
-         RETURNING *`,
-        [
-          input.jiraKey,
-          input.run,
-          input.workflowId,
-          input.executionId,
-          input.step,
-          input.activityId,
-          input.activityType,
-          input.reason,
-          input.lastHeartbeatAt,
-          input.activityStartedAt,
-          input.heartbeatAgeMs,
-          input.elapsedMs,
-          input.evaluatedAt,
-          input.alertedAt,
-          JSON.stringify(input.diagnosticLinks),
-          input.detail.slice(0, 4000),
-        ],
-      );
-      return mapRow(rows[0]);
-    },
-
-    async incrementSuppressed(incidentId, evaluatedAt, heartbeatAgeMs, elapsedMs) {
-      const { rows } = await pool.query<IncidentRow>(
-        `UPDATE stuck_work_incidents
-         SET suppressed_count = suppressed_count + 1,
-             heartbeat_age_ms = $2,
-             elapsed_ms = $3,
-             last_evaluated_at = $4::timestamptz(3),
-             updated_at = $4::timestamptz(3)
-         WHERE incident_id = $1 AND status = 'alerting'
-         RETURNING *`,
-        [incidentId, heartbeatAgeMs, elapsedMs, evaluatedAt],
-      );
-      if (!rows[0]) throw new Error(`Active stuck-work incident ${incidentId} not found.`);
-      return mapRow(rows[0]);
-    },
-
-    async markRecovered(incidentId, recoveredAt, recoveryDetail) {
-      const { rows } = await pool.query<IncidentRow>(
-        `UPDATE stuck_work_incidents
-         SET status = 'recovered',
-             recovered_at = $2::timestamptz(3),
-             recovery_detail = $3,
-             last_evaluated_at = $2::timestamptz(3),
-             updated_at = $2::timestamptz(3)
-         WHERE incident_id = $1 AND status = 'alerting'
-         RETURNING *`,
-        [incidentId, recoveredAt, recoveryDetail.slice(0, 2000)],
-      );
-      if (!rows[0]) throw new Error(`Active stuck-work incident ${incidentId} not found.`);
-      return mapRow(rows[0]);
-    },
-
-    async listByRun({ jiraKey, run }) {
-      const { rows } = await pool.query<IncidentRow>(
-        `SELECT * FROM stuck_work_incidents
-         WHERE jira_key = $1 AND run = $2
-         ORDER BY updated_at DESC, created_at DESC`,
-        [jiraKey, run],
-      );
-      return rows.map(mapRow);
-    },
-
-    async listActive(limit = 50, offset = 0) {
-      const { rows } = await pool.query<IncidentRow>(
-        `SELECT * FROM stuck_work_incidents
-         WHERE status = 'alerting'
-         ORDER BY updated_at DESC
-         LIMIT $1 OFFSET $2`,
-        [limit, offset],
-      );
-      return rows.map(mapRow);
-    },
-
-    async listRecent(limit = 50, offset = 0, status?: StuckWorkStatus) {
-      if (status) {
-        const { rows } = await pool.query<IncidentRow>(
+  function scoped(db: Pool | PoolClient, locked = false): StuckWorkStore {
+    return {
+      notifications: pgBackgroundNotifications(db),
+      async withObservationLock(key, work) {
+        if (locked) throw new Error('Stuck-work observation locks cannot be nested');
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const lockKey = JSON.stringify(['stuck-work', key.jiraKey, key.run, key.workflowId, key.executionId, key.step, key.activityId]);
+          await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [lockKey]);
+          const result = await work(scoped(client, true));
+          await client.query('COMMIT');
+          return result;
+        } catch (error) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          throw error;
+        } finally {
+          client.release();
+        }
+      },
+      async findActiveIncident(key: StuckWorkIncidentKey): Promise<StuckWorkIncident | null> {
+        const { rows } = await db.query<IncidentRow>(
           `SELECT * FROM stuck_work_incidents
-           WHERE status = $1
-           ORDER BY updated_at DESC
-           LIMIT $2 OFFSET $3`,
-          [status, limit, offset],
+           WHERE jira_key = $1 AND run = $2 AND workflow_id = $3 AND execution_id = $4 AND step = $5 AND activity_id = $6
+             AND status = 'alerting'
+           LIMIT 1`,
+          [key.jiraKey, key.run, key.workflowId, key.executionId, key.step, key.activityId],
+        );
+        return rows[0] ? mapRow(rows[0]) : null;
+      },
+
+      async openOrUpdateAlertingIncident(input) {
+        const { rows } = await db.query<IncidentRow>(
+          `INSERT INTO stuck_work_incidents (
+             jira_key, run, workflow_id, execution_id, step, activity_id, activity_type,
+             status, reason, last_heartbeat_at, activity_started_at,
+             heartbeat_age_ms, elapsed_ms, first_detected_at, last_evaluated_at,
+             last_alerted_at, alert_count, suppressed_count, diagnostic_links, detail,
+             created_at, updated_at
+           )
+           VALUES (
+             $1, $2, $3, $4, $5, $6, $7,
+             'alerting', $8, $9::timestamptz(3), $10::timestamptz(3),
+             $11, $12, $13::timestamptz(3), $13::timestamptz(3),
+             $14::timestamptz(3), 1, 0, $15::jsonb, $16,
+             $13::timestamptz(3), $13::timestamptz(3)
+           )
+           ON CONFLICT (jira_key, run, workflow_id, execution_id, step, activity_id) WHERE status = 'alerting'
+           DO UPDATE SET
+             activity_type = EXCLUDED.activity_type,
+             reason = EXCLUDED.reason,
+             last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+             heartbeat_age_ms = EXCLUDED.heartbeat_age_ms,
+             elapsed_ms = EXCLUDED.elapsed_ms,
+             last_evaluated_at = EXCLUDED.last_evaluated_at,
+             last_alerted_at = EXCLUDED.last_alerted_at,
+             alert_count = stuck_work_incidents.alert_count + 1,
+             diagnostic_links = EXCLUDED.diagnostic_links,
+             detail = EXCLUDED.detail,
+             updated_at = EXCLUDED.updated_at
+           RETURNING *`,
+          [
+            input.jiraKey,
+            input.run,
+            input.workflowId,
+            input.executionId,
+            input.step,
+            input.activityId,
+            input.activityType,
+            input.reason,
+            input.lastHeartbeatAt,
+            input.activityStartedAt,
+            input.heartbeatAgeMs,
+            input.elapsedMs,
+            input.evaluatedAt,
+            input.alertedAt,
+            JSON.stringify(input.diagnosticLinks),
+            input.detail.slice(0, 4000),
+          ],
+        );
+        return mapRow(rows[0]);
+      },
+
+      async incrementSuppressed(incidentId, evaluatedAt, heartbeatAgeMs, elapsedMs) {
+        const { rows } = await db.query<IncidentRow>(
+          `UPDATE stuck_work_incidents
+           SET suppressed_count = suppressed_count + 1,
+               heartbeat_age_ms = $2,
+               elapsed_ms = $3,
+               last_evaluated_at = $4::timestamptz(3),
+               updated_at = $4::timestamptz(3)
+           WHERE incident_id = $1 AND status = 'alerting'
+           RETURNING *`,
+          [incidentId, heartbeatAgeMs, elapsedMs, evaluatedAt],
+        );
+        if (!rows[0]) throw new Error(`Active stuck-work incident ${incidentId} not found.`);
+        return mapRow(rows[0]);
+      },
+
+      async markRecovered(incidentId, recoveredAt, recoveryDetail) {
+        const { rows } = await db.query<IncidentRow>(
+          `UPDATE stuck_work_incidents
+           SET status = 'recovered',
+               recovered_at = $2::timestamptz(3),
+               recovery_detail = $3,
+               last_evaluated_at = $2::timestamptz(3),
+               updated_at = $2::timestamptz(3)
+           WHERE incident_id = $1 AND status = 'alerting'
+           RETURNING *`,
+          [incidentId, recoveredAt, recoveryDetail.slice(0, 2000)],
+        );
+        if (!rows[0]) {
+          const existing = await db.query<IncidentRow>('SELECT * FROM stuck_work_incidents WHERE incident_id = $1', [incidentId]);
+          if (existing.rows[0]) return mapRow(existing.rows[0]);
+          throw new Error('Stuck-work incident not found.');
+        }
+        return mapRow(rows[0]);
+      },
+
+      async listByRun({ jiraKey, run }) {
+        const { rows } = await db.query<IncidentRow>(
+          `SELECT * FROM stuck_work_incidents
+           WHERE jira_key = $1 AND run = $2
+           ORDER BY updated_at DESC, created_at DESC`,
+          [jiraKey, run],
         );
         return rows.map(mapRow);
-      }
-      const { rows } = await pool.query<IncidentRow>(
-        `SELECT * FROM stuck_work_incidents
-         ORDER BY updated_at DESC
-         LIMIT $1 OFFSET $2`,
-        [limit, offset],
-      );
-      return rows.map(mapRow);
-    },
-  };
+      },
+
+      async listActive(limit = 50, offset = 0) {
+        const { rows } = await db.query<IncidentRow>(
+          `SELECT * FROM stuck_work_incidents
+           WHERE status = 'alerting'
+           ORDER BY updated_at DESC
+           LIMIT $1 OFFSET $2`,
+          [limit, offset],
+        );
+        return rows.map(mapRow);
+      },
+
+      async listRecent(limit = 50, offset = 0, status?: StuckWorkStatus) {
+        if (status) {
+          const { rows } = await db.query<IncidentRow>(
+            `SELECT * FROM stuck_work_incidents
+             WHERE status = $1
+             ORDER BY updated_at DESC
+             LIMIT $2 OFFSET $3`,
+            [status, limit, offset],
+          );
+          return rows.map(mapRow);
+        }
+        const { rows } = await db.query<IncidentRow>(
+          `SELECT * FROM stuck_work_incidents
+           ORDER BY updated_at DESC
+           LIMIT $1 OFFSET $2`,
+          [limit, offset],
+        );
+        return rows.map(mapRow);
+      },
+    };
+  }
+  return scoped(pool);
 }
 
 export function pgStuckWorkWaitLookup(pool: Pool): StuckWorkWaitLookup {

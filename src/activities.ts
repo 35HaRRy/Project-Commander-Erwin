@@ -549,8 +549,8 @@ export function createActivities(
               baseRef: state.baseRef,
               branch: state.branch,
               detail: `${checkpoint.phase} TDD checkpoint recorded: ${checkpoint.status}`,
-              checkpoints: { ...(latest?.checkpoints ?? {}), ...state.checkpoints },
-              dependency: latest?.dependency ?? {},
+              checkpoints: state.checkpoints,
+              dependency: {},
               modelUsage: { ...(latest?.modelUsage ?? {}), ...state.modelUsage },
               pullRequest: latest?.pullRequest ?? null,
             });
@@ -718,12 +718,19 @@ export function createActivities(
         || !Number.isInteger(decisionRound) || decisionRound < 1) {
         throw ApplicationFailure.nonRetryable('Human decision request evidence is invalid', 'HumanDecisionRequestInvalid');
       }
+      const evidence = URL.parse(request.evidenceUrl);
+      // A request is evidence for authorized operators, but avoid storing
+      // credential-bearing URLs or query tokens in the append-only metadata.
+      const safeEvidence = evidence && !evidence.username && !evidence.password
+        && !evidence.search && !evidence.hash && ['https:', 'http:'].includes(evidence.protocol)
+        && evidence.href.length <= 2000 ? evidence.href : null;
       await pool.query(
         `INSERT INTO human_decision_requests
-         (jira_key, run, execution_id, gate, revision, decision_round)
-         VALUES ($1, $2, $3, $4, $5, $6)
+         (jira_key, run, execution_id, gate, revision, decision_round, workflow_id, reason, evidence_url, actions)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT DO NOTHING`,
-        [run.jiraKey, run.run, run.executionId, request.gate, request.revision, decisionRound],
+        [run.jiraKey, run.run, run.executionId, request.gate, request.revision, decisionRound,
+          run.workflowId, request.reason.slice(0, 2000), safeEvidence, request.actions],
       );
     },
     async startSimulatedDecision(run: RunIdentity, index: number) {

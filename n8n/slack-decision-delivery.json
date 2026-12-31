@@ -56,7 +56,7 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.4,
       "position": [720, 0],
-      "parameters": { "respondWith": "noData", "options": { "responseCode": "={{ $json.ok === true ? 204 : 502 }}" } }
+      "parameters": { "respondWith": "noData", "options": { "responseCode": "={{ $json.ok === true ? 204 : ['invalid_auth','not_authed','missing_scope','channel_not_found','not_in_channel','is_archived','invalid_blocks','invalid_arguments','ratelimited','no_text','restricted_action'].includes($json.error) ? 422 : 502 }}" } }
     }
   ],
   "connections": {

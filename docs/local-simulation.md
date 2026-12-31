@@ -7,12 +7,17 @@ The local stack contains PostgreSQL, Temporal, a TypeScript worker, a Fastify AP
 Install Docker with Compose v2 and Node.js 24 or later. From the repository root:
 
 ```sh
-docker compose up --build --wait
+# Opt in only for the isolated unsigned Jira edit/recovery fixtures in npm test.
+ERWIN_ALLOW_UNSIGNED_JIRA_EDITS=true docker compose up --build --wait
 docker compose ps
 npm test
 ```
 
 The smoke check uses a fresh synthetic Jira key, submits two concurrent requests for Run 1, and submits another after it finishes. All three resolve to the same Temporal execution. It verifies eleven ordered steps and two events per step, including timings and simulation labels. It then opens Run 2 for the same Task and verifies a separate execution. The check leaves the events in PostgreSQL for inspection.
+
+For ordinary local use, leave `ERWIN_ALLOW_UNSIGNED_JIRA_EDITS` unset and start with
+`docker compose up --build --wait`. The edit fixture requires both explicit development/test mode
+and the opt-in flag; production ignores it. See [HTTP/webhook security](http-webhook-security.md).
 
 The API is at `http://127.0.0.1:3000` and n8n is at `http://127.0.0.1:5678`. PostgreSQL and Temporal have no published host ports. The bundled database credentials are for local use only.
 

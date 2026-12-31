@@ -1,6 +1,6 @@
 # Enable Jira intake for the pilot project
 
-The default [Compose simulation](local-simulation.md) does not enable Jira intake. With the Jira overlay, Jira calls n8n, which forwards the original bytes and signature to the private API. A verified delivery queues a Temporal Lead attempt; HTTP 202 acknowledges delivery, not admission. The Lead checks the current Task, not the event's status or labels. It admits only a matching Run number on a Ready Task in the registered ready project without the `disengaged` label.
+The default [Compose simulation](local-simulation.md) does not enable Jira intake. With the Jira overlay, Jira calls n8n, which forwards the original bytes and signature to the private API. A verified delivery queues a Temporal Lead attempt; HTTP 202 acknowledges delivery, not admission. A completed signed byte-for-byte redelivery is acknowledged with `X-Erwin-Webhook-Replay: true` before entering allocation or edit handlers, using a shared durable receipt. See [HTTP/webhook security](http-webhook-security.md). The Lead checks the current Task, not the event's status or labels. It admits only a matching Run number on a Ready Task in the registered ready project without the `disengaged` label.
 
 ## Jira and Temporal setup
 

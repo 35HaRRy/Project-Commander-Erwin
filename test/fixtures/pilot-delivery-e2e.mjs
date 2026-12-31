@@ -19,6 +19,7 @@ import { createJiraReconciliationActivities } from './dist/jira-reconciliation-a
 import { pgJiraReconciliationStore } from './dist/jira-reconciliation-store.js';
 import { pgTaskSchedulerStore } from './dist/task-scheduler-store.js';
 import { maintenanceTaskQueue } from './dist/maintenance.js';
+import { createBackgroundWorkActivities } from './dist/background-work-activities.js';
 import { buildPilotDeliveryEvidence, renderPilotDeliveryReport } from './dist/pilot-delivery-evidence.js';
 import { createSlackActivities } from './dist/slack-decision.js';
 import { defaultStage1Bundle } from './dist/triage-rules.js';
@@ -870,7 +871,6 @@ const apiProc = spawn(process.execPath, ['dist/api.js'], {
     HOST: '127.0.0.1',
     JIRA_WEBHOOK_SECRET: webhookSecret,
     JIRA_RUN_FIELD: runField,
-    SCHEDULER_POLL_MS: '1000',
     SLACK_SIGNING_SECRET: slackSigningSecret,
     SLACK_TEAM_ID: slackTeamId,
     SLACK_SUPERVISOR_ID: slackSupervisorId,
@@ -1135,7 +1135,11 @@ try {
     connection: nativeConnection,
     taskQueue: maintenanceTaskQueue,
     workflowsPath: '/app/dist/maintenance-workflows.js',
-    activities: { reconcileJiraWithTemporal: reconcileActivities.reconcileJiraWithTemporal },
+    activities: {
+      ...createBackgroundWorkActivities({ pool: maintenancePool, temporal,
+        env: { ...process.env, PC_ERWIN_PUBLIC_API_URL: apiBaseUrl, SLACK_SUPERVISOR_ID: slackSupervisorId } }),
+      reconcileJiraWithTemporal: reconcileActivities.reconcileJiraWithTemporal,
+    },
   });
   maintenancePromise = maintenanceWorker.run();
 
@@ -1171,7 +1175,10 @@ try {
     body: jiraPayload,
   });
   assert.equal(duplicateWebhook.status, 202, `duplicate Jira webhook failed: ${await duplicateWebhook.text()}`);
-  const allocation = await temporal.workflow.getHandle(`jira-intake/${jiraKey}`).result();
+  assert.equal(duplicateWebhook.headers.get('x-erwin-webhook-replay'), 'true');
+  const allocationHandle = temporal.workflow.getHandle(`jira-intake/${jiraKey}`);
+  const allocation = await allocationHandle.result();
+  const allocationRunId = (await allocationHandle.describe()).runId;
   assert.equal(allocation.status, 'succeeded');
   const scheduled = await pgTaskSchedulerStore(maintenancePool).listTasks();
   assert.deepEqual(scheduled.filter(task => task.jiraKey === jiraKey).map(task => task.run), [runNumber]);
@@ -1322,9 +1329,9 @@ try {
     body: jiraPayload,
   });
   assert.equal(postCloseDuplicate.status, 202);
-  const terminalReconciliation = await temporal.workflow.getHandle(`jira-intake/${jiraKey}`).result();
-  assert.equal(terminalReconciliation.status, 'succeeded');
-  assert.equal(terminalReconciliation.summary.intakeStarted, 0, 'A stale Ready delivery cannot dispatch a closed Task');
+  assert.equal(postCloseDuplicate.headers.get('x-erwin-webhook-replay'), 'true');
+  assert.equal((await temporal.workflow.getHandle(`jira-intake/${jiraKey}`).describe()).runId, allocationRunId,
+    'A replayed Ready delivery cannot even start another allocation reconciliation');
 
   // 7. Verify final state across Jira, GitHub, PostgreSQL, and APIs
   assert.equal(jiraState.status, 'Done', `Expected Jira status Done, got ${jiraState.status}`);

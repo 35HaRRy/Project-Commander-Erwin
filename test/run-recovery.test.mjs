@@ -1,3 +1,4 @@
+import { fixtureWebhookDeliveryStore } from '../dist/webhook-delivery.js';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
@@ -187,7 +188,7 @@ test('signed Slack recovery button clicks verify signature, supervisor, duplicat
   const now = 1_766_000_000;
   const submitted = [];
   const app = Fastify();
-  await app.register(registerSlackDecision, {
+  await app.register(registerSlackDecision, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     team: 'T123456',
     supervisor: 'U123456',
@@ -215,7 +216,7 @@ test('signed Slack recovery button clicks verify signature, supervisor, duplicat
     step: 'implement',
   };
 
-  function postSigned(payload, userId = 'U123456', signSecret = secret) {
+  function postSigned(payload, userId = 'U123456', signSecret = secret, timestamp = now) {
     const body = new URLSearchParams({
       payload: JSON.stringify({
         type: 'block_actions',
@@ -225,13 +226,13 @@ test('signed Slack recovery button clicks verify signature, supervisor, duplicat
         ...payload,
       }),
     }).toString();
-    const signature = 'v0=' + createHmac('sha256', signSecret).update(`v0:${now}:${body}`).digest('hex');
+    const signature = 'v0=' + createHmac('sha256', signSecret).update(`v0:${timestamp}:${body}`).digest('hex');
     return app.inject({
       method: 'POST',
       url: '/webhooks/slack/decisions',
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
-        'x-slack-request-timestamp': String(now),
+        'x-slack-request-timestamp': String(timestamp),
         'x-slack-signature': signature,
       },
       payload: body,
@@ -252,8 +253,14 @@ test('signed Slack recovery button clicks verify signature, supervisor, duplicat
     assert.equal(first.statusCode, 200);
     assert.match(first.json().response.text, /Recovery command accepted \(continue\)/);
 
-    // Retry with identical action_ts produces identical commandId -> duplicate
-    const retry = await postSigned({ actions: [{ action_id: 'recovery:continue', value: JSON.stringify(binding), action_ts: '1766000001.0001' }] });
+    // Exact transport retry is acknowledged without another command or feedback.
+    const transportReplay = await postSigned({ actions: [{ action_id: 'recovery:continue', value: JSON.stringify(binding), action_ts: '1766000001.0001' }] });
+    assert.equal(transportReplay.statusCode, 200);
+    assert.equal(transportReplay.headers['x-erwin-webhook-replay'], 'true');
+    assert.deepEqual(transportReplay.json(), { response: {} });
+    assert.equal(submitted.length, 1);
+    // A separately signed provider delivery for the same action retains the domain command ID.
+    const retry = await postSigned({ trigger_id: 'distinct-signed-delivery', actions: [{ action_id: 'recovery:continue', value: JSON.stringify(binding), action_ts: '1766000001.0001' }] }, 'U123456', secret, now + 1);
     assert.equal(retry.statusCode, 200);
     assert.match(retry.json().response.text, /Recovery command already applied \(continue\)/);
     assert.equal(submitted[0].commandId, submitted[1].commandId);
@@ -275,7 +282,7 @@ test('signed Jira webhook routes description edits, cancellations, reopens, and 
   const edits = [];
   const routed = [];
   const app = Fastify();
-  await app.register(registerJiraWebhook, {
+  await app.register(registerJiraWebhook, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     runField: 'customfield_10001',
     async routeRun(run) { routed.push(run); },

@@ -7,6 +7,10 @@ import { createHealthChecks, registerHealthRoutes } from './health';
 import { hasProjectPermission, parseEnvServiceTokenEntries, type UserPrincipal } from './auth';
 import { registerAuthApi } from './auth-api';
 import { registerAuthGuard } from './auth-middleware';
+import { allowUnsignedJiraEditsForTest, registerHttpSecurity, trustedHttpProxies } from './http-security';
+import { pgWebhookDeliveryStore } from './webhook-delivery';
+import { createIngressAudit } from './ingress-observability';
+import { telemetryFromEnv } from './telemetry';
 import { oauthConfigFromEnv } from './auth-oauth';
 import { bootstrapPreauthorizedUsers, pgAuthStore } from './auth-store';
 import { jiraDeliverySignal, workflowIdFor } from './contracts';
@@ -78,7 +82,14 @@ async function main() {
   assertProductionRuntimeConfig('api', process.env);
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
-  const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
+  const app = Fastify({
+    logger: { serializers: { req: (request) => ({ method: request.method, id: request.id }) } },
+    trustProxy: trustedHttpProxies(process.env),
+    ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
+  });
+  const ingressTelemetry = telemetryFromEnv(process.env);
+  const ingressAudit = createIngressAudit(app.log, ingressTelemetry);
+  registerHttpSecurity(app, { audit: ingressAudit });
   const databaseUrl = resolveDatabaseConnectionString(process.env.DATABASE_URL, process.env.DATABASE_PASSWORD);
   const pool = createApiPool(
     databaseUrl,
@@ -92,6 +103,7 @@ async function main() {
   );
 
   const authStore = pgAuthStore(pool);
+  const webhookDeliveryStore = pgWebhookDeliveryStore(pool);
   await bootstrapPreauthorizedUsers(authStore, process.env.ERWIN_PREAUTHORIZED_USERS);
   const envServiceTokens = parseEnvServiceTokenEntries(process.env.ERWIN_SERVICE_TOKENS);
   const oauthConfig = oauthConfigFromEnv(process.env);
@@ -127,7 +139,7 @@ async function main() {
   });
   await app.register(registerRunRecoveryRoutes, {
     controller: recoveryController,
-    allowUnsignedJiraEdits: !JIRA_WEBHOOK_SECRET,
+    allowUnsignedJiraEdits: allowUnsignedJiraEditsForTest(process.env),
   });
   await app.register(registerAgentAssignments, { pool });
   await app.register(registerReviewConsentApi, { pool, temporal });
@@ -169,13 +181,15 @@ async function main() {
     decisionEvidenceBaseUrl,
   });
 
-  if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
-    if (!JIRA_WEBHOOK_SECRET || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
+  if (JIRA_WEBHOOK_SECRET?.trim() || JIRA_RUN_FIELD?.trim()) {
+    if (!JIRA_WEBHOOK_SECRET?.trim() || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
       throw new Error('Set JIRA_WEBHOOK_SECRET and a valid JIRA_RUN_FIELD together to enable Jira intake.');
     }
     await app.register(registerJiraWebhook, {
       secret: JIRA_WEBHOOK_SECRET,
       runField: JIRA_RUN_FIELD,
+      deliveryStore: webhookDeliveryStore,
+      audit: ingressAudit,
       async recordStatus(jiraKey, status, occurredAt, transitionedTo) {
         await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook', occurredAt, transitionedTo);
       },
@@ -231,6 +245,15 @@ async function main() {
           return;
         }
       },
+    });
+  } else {
+    // Explicitly fail closed on unsigned/empty-key deliveries even when Jira is unconfigured.
+    await app.register(registerJiraWebhook, {
+      secret: undefined,
+      runField: 'customfield_10001',
+      deliveryStore: webhookDeliveryStore,
+      audit: ingressAudit,
+      async routeRun() { throw new Error('Jira intake is unconfigured'); },
     });
   }
   const taskSchedulerDispatch = createTaskSchedulerDispatcher({
@@ -295,6 +318,8 @@ async function main() {
     }
     await app.register(registerSlackDecision, {
       secret: SLACK_SIGNING_SECRET,
+      deliveryStore: webhookDeliveryStore,
+      audit: ingressAudit,
       team: SLACK_TEAM_ID,
       supervisor: SLACK_SUPERVISOR_ID,
       async authorizeSlackUser({ teamId, slackUserId: incomingSlackUserId, projectKey }) {
@@ -380,6 +405,7 @@ async function main() {
     'control_holds',
     'paused_runs',
     'intake_hold_queue',
+    'verified_webhook_deliveries',
     ...(JIRA_WEBHOOK_SECRET ? ['jira_runs'] : []),
     ...(SLACK_SIGNING_SECRET ? ['human_decisions'] : []),
   ];

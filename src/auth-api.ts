@@ -50,9 +50,8 @@ export interface AuthApiOptions {
 function isSecureRequest(request: FastifyRequest, oauth: OAuthConfig, explicitSecure?: boolean): boolean {
   if (explicitSecure !== undefined) return explicitSecure;
   if (oauth.publicOrigin.startsWith('https://')) return true;
-  const forwarded = request.headers['x-forwarded-proto'];
-  if (typeof forwarded === 'string' && forwarded.split(',')[0].trim().toLowerCase() === 'https') return true;
-  return false;
+  // Fastify derives the protocol from TLS or an explicitly trusted proxy, never an arbitrary header.
+  return request.protocol === 'https';
 }
 
 const OAUTH_STATE_COOKIE_NAME = 'erwin_oauth_state';

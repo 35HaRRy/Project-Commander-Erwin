@@ -1,3 +1,4 @@
+import { fixtureWebhookDeliveryStore } from '../dist/webhook-delivery.js';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
@@ -553,7 +554,7 @@ test('Slack identity mapping enforces current Project permissions and accepts fi
 
   const secret = 'slack-test-secret';
   const app = Fastify();
-  await app.register(registerSlackDecision, {
+  await app.register(registerSlackDecision, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     team: 'T111',
     supervisor: 'ULEGACY',

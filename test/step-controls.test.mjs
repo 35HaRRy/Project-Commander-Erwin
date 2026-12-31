@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { effectiveStepRestrictions, stepConfirmation } from '../dist/step-controls.js';
 import { canResumeScope } from '../dist/emergency-controls.js';
 import { withWorkerTelemetry } from '../dist/worker-telemetry.js';
+import { createActivities } from '../dist/activities.js';
 import { TelemetryExporter } from '../dist/telemetry.js';
 
 const hold = (scope, scopeKey, type, step = null) => ({ scope, scopeKey, type, step, reason: 'test' });
@@ -67,4 +68,10 @@ test('checkpoint activities record step identity, retries and duration without c
     assert.equal(JSON.stringify(span).includes('cost'),false);
   }
   assert.deepEqual(spans.map(span => span.status.code),[2,1]);
+});
+
+test('custom Lead workers receive real admission activities from the common activity factory', () => {
+  const activities = createActivities({});
+  assert.equal(typeof activities.checkWorkflowStep,'function');
+  assert.equal(typeof activities.abandonWorkflowStep,'function');
 });

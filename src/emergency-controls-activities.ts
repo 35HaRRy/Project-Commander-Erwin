@@ -14,10 +14,9 @@ export interface EmergencyPauseCheckResult {
   reason?: string | null;
 }
 
-export function createEmergencyControlActivities(pool: Pool) {
-  const store = pgEmergencyControlsStore(pool);
+/** Part of the common Lead activity set so custom workers cannot omit admission. */
+export function createWorkflowStepControlActivities(pool: Pool) {
   const stepControls = pgStepControlsStore(pool);
-
   return {
     async checkWorkflowStep(run: RunIdentity, stepNumber: number, step: Step, checkpoint: number) {
       const result = await stepControls.checkpoint(run, stepNumber, step, checkpoint);
@@ -29,6 +28,12 @@ export function createEmergencyControlActivities(pool: Pool) {
     async abandonWorkflowStep(run: RunIdentity, stepNumber: number, step: Step, checkpoint: number) {
       if (await stepControls.abandon(run, checkpoint)) emitTelemetry('lead.step.abandoned', { stepNumber, step, outcome: 'cancelled' });
     },
+  };
+}
+
+export function createEmergencyControlActivities(pool: Pool) {
+  const store = pgEmergencyControlsStore(pool);
+  return {
     async checkEmergencyPauseForRun(run: RunIdentity): Promise<EmergencyPauseCheckResult> {
       const projectKey = projectKeyFromJiraKey(run.jiraKey);
       const active = await store.isEmergencyPauseActiveForProject(projectKey);

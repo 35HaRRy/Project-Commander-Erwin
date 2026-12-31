@@ -68,7 +68,7 @@ const {
   retry: { initialInterval: '1 second', maximumAttempts: 5 },
 });
 
-const { checkWorkflowStep, abandonWorkflowStep } = proxyActivities<ReturnType<typeof createEmergencyControlActivities>>({
+const { checkWorkflowStep, abandonWorkflowStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 seconds',
   scheduleToCloseTimeout: '1 day',
   retry: { initialInterval: '2 seconds', maximumInterval: '1 minute' },

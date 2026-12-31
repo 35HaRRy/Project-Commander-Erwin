@@ -86,11 +86,16 @@ export async function readAdditionalDecisionQueue(pool: Pool, now: Date): Promis
         ORDER BY hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate,
           hdr.requested_at DESC, hdr.decision_round DESC, hdr.revision DESC
       )
-      SELECT hdr.*, COALESCE(hdr.workflow_id, (
-        SELECT e.workflow_id FROM lead_events_with_archive e
-        WHERE e.jira_key = hdr.jira_key AND e.run = hdr.run AND e.execution_id = hdr.execution_id
-        ORDER BY e.occurred_at DESC LIMIT 1
-      )) AS workflow_id FROM latest hdr
+      SELECT hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate, hdr.revision,
+        hdr.decision_round, hdr.requested_at, hdr.reason, hdr.actions,
+        COALESCE(hdr.workflow_id, (
+          SELECT e.workflow_id FROM lead_events_with_archive e
+          WHERE e.jira_key = hdr.jira_key AND e.run = hdr.run AND e.execution_id = hdr.execution_id
+          ORDER BY e.occurred_at DESC LIMIT 1
+        ), (
+          SELECT 'jira-lead/' || j.jira_key || '/' || j.run::text FROM jira_runs j
+          WHERE j.jira_key = hdr.jira_key AND j.run = hdr.run AND j.execution_id = hdr.execution_id
+        )) AS workflow_id FROM latest hdr
       WHERE NOT EXISTS (
         SELECT 1 FROM human_decisions hd
         WHERE hd.jira_key = hdr.jira_key AND hd.run = hdr.run AND hd.execution_id = hdr.execution_id

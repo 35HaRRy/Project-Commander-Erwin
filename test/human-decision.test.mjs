@@ -138,6 +138,7 @@ test('authorized channel submitter uses the persisted owning workflow before int
   const reply = {...choice, verifiedByServer: true, channel: 'dashboard'};
   assert.equal((await submit(reply)).status, 'accepted');
   assert.match(calls[0].sql, /human_decision_requests/);
+  assert.match(calls[0].sql, /FROM jira_runs WHERE jira_key = \$1 AND run = \$2 AND execution_id = \$3/);
   assert.deepEqual(calls[0].values, [identity.jiraKey, identity.run, identity.executionId, choice.gate, choice.revision, 1]);
   assert.equal(submitted[0].workflowId, 'jira-lead/DEMO-7/2');
   assert.equal(submitted[0].executionId, identity.executionId);

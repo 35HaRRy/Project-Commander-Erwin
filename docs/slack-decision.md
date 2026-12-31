@@ -67,6 +67,8 @@ current Project Operator (or higher) permission, including the default recipient
 interaction and modal submission checks the current mapping and rights. The dashboard keeps
 the existing authenticated Project guard and session-bound CSRF checks; HTTP recovery
 requests always record their actual API origin instead of trusting a claimed Slack channel.
+Recovery command IDs are idempotency keys scoped to the Task, Run, checkpoint, command,
+verified actor and channel, not credentials for reading another Project's checkpoint or audit.
 
 Migration 059 extends append-only request evidence with the owning workflow ID, bounded reason,
 evidence link and actions, and persists the winning verified channel in human decision audit.

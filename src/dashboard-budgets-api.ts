@@ -261,7 +261,6 @@ export async function readDashboardBudgets(options: {
     dailySpendRows,
     monthlySpendRows,
     budgetEventRows,
-    openBudgetRequestRows,
     providerPolicyRows,
     providerStepRows,
     notificationRows,
@@ -321,29 +320,6 @@ export async function readDashboardBudgets(options: {
             'increase-approved', 'increase-refused', 'reservation', 'settlement'
           )
         ORDER BY jira_key, run, step_number, occurred_at DESC, event_id DESC`,
-    ),
-    options.pool.query<{ jira_key: string; run: number; requested_at: Date | string }>(
-      `SELECT hdr.jira_key, hdr.run, hdr.requested_at
-         FROM human_decision_requests hdr
-        WHERE hdr.gate = 'task-budget'
-          AND NOT EXISTS (
-            SELECT 1
-              FROM human_decisions hd
-             WHERE hd.execution_id = hdr.execution_id
-               AND hd.gate = hdr.gate
-               AND hd.revision = hdr.revision
-               AND hd.decision_round = hdr.decision_round
-          )
-          AND NOT EXISTS (
-            SELECT 1
-              FROM lead_events_with_archive terminal
-             WHERE terminal.jira_key = hdr.jira_key
-               AND terminal.run = hdr.run
-               AND terminal.execution_id = hdr.execution_id
-               AND terminal.outcome IN ('failed', 'rejected', 'cancelled', 'succeeded')
-               AND terminal.occurred_at >= hdr.requested_at
-          )
-        ORDER BY hdr.requested_at ASC`,
     ),
     options.pool.query<ProviderPolicyRow>(
       `SELECT provider, billing_choice, quota_source,
@@ -497,7 +473,8 @@ export async function readDashboardBudgets(options: {
   });
 
   const openBudgetRequestKeys = new Set(
-    openBudgetRequestRows.rows.map((row) => `${row.jira_key}:${Number(row.run)}`),
+    options.queueItems.filter(item => item.kind === 'budget' || item.kind === 'budget-hold')
+      .map(item => `${item.jiraKey}:${item.run}`),
   );
 
   const allBlockedReservations: DashboardBlockedReservation[] = [];
@@ -507,8 +484,9 @@ export async function readDashboardBudgets(options: {
     const reasonCode = mapBudgetEventReason(row.event_type);
     const detail = row.detail ?? {};
     const taskHref = `/dashboard/tasks/${encodeURIComponent(row.jira_key)}/${row.run}`;
-    const hasOpenApproval = row.event_type === 'approval-required'
-      && openBudgetRequestKeys.has(`${row.jira_key}:${row.run}`);
+    const hasOpenApproval = openBudgetRequestKeys.has(`${row.jira_key}:${row.run}`)
+      && (row.event_type === 'approval-required'
+        || options.queueItems.some(item => item.kind === 'budget-hold' && item.jiraKey === row.jira_key && item.run === row.run));
     allBlockedReservations.push({
       id: `budget-event-${row.event_id}`,
       source: 'budget',
@@ -684,7 +662,8 @@ export async function readDashboardBudgets(options: {
     });
   }
   for (const item of options.queueItems) {
-    if (item.kind === 'budget') continue;
+    if ((item.kind === 'budget' || item.kind === 'budget-hold') && allPendingDecisions.some(decision =>
+      decision.kind === 'budget-approval' && decision.jiraKey === item.jiraKey && decision.run === item.run)) continue;
     allPendingDecisions.push({
       id: `task-gate:${item.jiraKey}:${item.run}:${item.kind}`,
       kind: 'task-gate',

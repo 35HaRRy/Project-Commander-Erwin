@@ -1055,6 +1055,9 @@ test('human decision requests are recorded once with their exact request time', 
   assert.match(writes[0].sql, /INSERT INTO human_decision_requests/);
   assert.match(writes[0].sql, /ON CONFLICT DO NOTHING/);
   assert.deepEqual(writes[0].values.slice(0, 6), [run.jiraKey, run.run, run.executionId, 'plan-approval', 'plan-revision-1', 2]);
+  assert.deepEqual(writes[0].values.slice(6), [run.workflowId, request.reason, request.evidenceUrl, request.actions]);
+  await activities.recordHumanDecisionRequest(run, {...request, evidenceUrl: 'https://erwin.example.test/evidence?secret=PRIVATE'});
+  assert.equal(writes[2].values[8], null, 'do not store a credential-bearing query URL in queue evidence');
 });
 
 test('post-merge Jira close resolves the admitted project site when no static JIRA_BASE_URL is configured', async () => {

@@ -278,11 +278,23 @@ export function createRunRecoveryController({
   async function submitRecoveryCommand(input: RecoveryCommandInput): Promise<RecoveryCommandResult> {
     const prior = await store.readCommand(input.commandId);
     if (prior) {
+      // The command ID is an idempotency key, never a capability to read
+      // another Project's checkpoint or to replay a different operation.
+      const stale = (): RecoveryCommandResult => ({
+        status: 'stale', command: input.command, checkpoint: null,
+        detail: 'Command ID is already bound to a different recovery request',
+      });
+      if (prior.jiraKey !== input.jiraKey || prior.run !== input.run
+        || (input.checkpointId !== undefined && prior.checkpointId !== input.checkpointId)
+        || prior.command !== input.command || prior.actor !== input.actor || prior.channel !== input.channel) {
+        return stale();
+      }
       const checkpoint = prior.checkpointId
-        ? await store.readCheckpoint({ jiraKey: prior.jiraKey, run: prior.run }, prior.checkpointId)
-        : await store.readLatestCheckpoint({ jiraKey: prior.jiraKey, run: prior.run });
+        ? await store.readCheckpoint({ jiraKey: input.jiraKey, run: input.run }, prior.checkpointId)
+        : await store.readLatestCheckpoint({ jiraKey: input.jiraKey, run: input.run });
+      if (input.executionId && checkpoint?.executionId !== input.executionId) return stale();
       return {
-        status: 'duplicate',
+        status: prior.outcome === 'accepted' || prior.outcome === 'duplicate' ? 'duplicate' : prior.outcome,
         command: prior.command,
         checkpoint,
         budgetDecisionId: prior.budgetDecisionId,

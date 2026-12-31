@@ -27,10 +27,14 @@ export function createDecisionSubmitter({pool, connection, temporal}: {
         UNION ALL
         SELECT workflow_id, 1 AS priority FROM lead_events_with_archive
         WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND step_number = 1
+        UNION ALL
+        SELECT 'jira-lead/' || jira_key || '/' || run::text AS workflow_id, 2 AS priority
+        FROM jira_runs WHERE jira_key = $1 AND run = $2 AND execution_id = $3
       ) AS owners ORDER BY priority LIMIT 1`,
       [input.jiraKey, input.run, input.executionId, input.gate, input.revision, input.decisionRound ?? 1]);
     // The persisted request also handles a Jira budget hold before the first
-    // Lead event exists. Always target the exact Temporal Run execution.
+    // Lead event exists; Jira's admitted exact execution covers legacy evidence.
+    // Always target the exact Temporal Run execution.
     const workflowId = recorded.rows[0]?.workflow_id ?? workflowIdFor(input);
     const handle = temporal.workflow.getHandle(workflowId, input.executionId);
     try {

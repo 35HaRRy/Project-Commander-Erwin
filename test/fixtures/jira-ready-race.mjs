@@ -107,9 +107,13 @@ const api = spawn(process.execPath, ['/app/dist/api.js'], {
 });
 const url = 'http://127.0.0.1:3000';
 
+let deliveryTimestamp = 0;
 async function deliver(status, target = run) {
+  // Each invocation represents a distinct Jira update, not a transport retry of
+  // the same signed bytes. Include a monotonically distinct provider event time.
+  deliveryTimestamp = Math.max(Date.now(), deliveryTimestamp + 1);
   const body = JSON.stringify({
-    webhookEvent: 'jira:issue_updated', issue: { key: target.jiraKey, fields: { [runField]: target.run, status: { name: status }, labels: [] } },
+    webhookEvent: 'jira:issue_updated', timestamp: deliveryTimestamp, issue: { key: target.jiraKey, fields: { [runField]: target.run, status: { name: status }, labels: [] } },
   });
   const signature = 'sha256=' + createHmac('sha256', secret).update(body).digest('hex');
   const response = await fetch(url + '/webhooks/jira', {
@@ -117,6 +121,7 @@ async function deliver(status, target = run) {
     signal: AbortSignal.timeout(5_000),
   });
   assert.equal(response.status, status === 'Ready' ? 202 : 204);
+  assert.equal(response.headers.get('x-erwin-webhook-replay'), null, 'a new provider update must not be classified as a transport replay');
   if (status === 'Ready') {
     const result = await temporal.workflow.getHandle(`jira-intake/${target.jiraKey}`).result();
     assert.equal(result.status, 'succeeded');

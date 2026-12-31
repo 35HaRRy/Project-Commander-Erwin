@@ -61,7 +61,10 @@ test('real HTTP: shared PostgreSQL webhook receipts reject forged/replayed deliv
       assert.equal((await send(a.url, body, sign(body, 'wrong'))).status, 401);
       assert.equal(await read(body), undefined, 'forgeries cannot even reserve an authenticated identity');
       firstPending = send(a.url, body);
-      await entered.promise;
+      await Promise.race([
+        entered.promise,
+        firstPending.then(response => { throw new Error('receipt dispatch failed before entering handler: HTTP ' + response.status); }),
+      ]);
       assert.equal((await read(body)).status, 'processing', 'durable claim precedes dispatch');
       const busy = await send(b.url, body, sign(body), 'forged-different-id');
       assert.equal(busy.status, 503);

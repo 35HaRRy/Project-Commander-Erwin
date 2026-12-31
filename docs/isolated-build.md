@@ -119,7 +119,7 @@ A command outside the role policy is denied before Docker starts. This static al
 
 Commands default to `--network none`. With `network: allowlist`, PC Erwin creates a temporary internal Docker network, starts a short-lived egress proxy bound only to the worker address on that network (or the gateway for the non-container simulation path), and injects proxy variables into the command container. Containers have no direct external route.
 
-The proxy permits only configured `allowHosts`: plain HTTP requests to ports 80/443 and CONNECT tunnels (the normal HTTPS path) to those ports. DNS names must resolve to public addresses unless `allowLocalNetwork` is explicitly true. Localhost, loopback, private, link-local and unspecified addresses are otherwise refused. The proxy listens only for the lifetime of the single command and its internal network is removed afterward.
+The proxy permits only configured `allowHosts`: plain HTTP requests to ports 80/443 and CONNECT tunnels (the normal HTTPS path) to those ports. DNS names must resolve to public addresses unless `allowLocalNetwork` is explicitly true. Localhost, loopback, private, link-local and unspecified addresses are otherwise refused. Each plain HTTP request (including keep-alive and pipelined requests) is separately validated against the allowlist, its upstream address is pinned, and its Host header is derived from the validated absolute URI. CONNECT establishes a tunnel only to the validated endpoint. The proxy listens only for the lifetime of the single command and its internal network is removed afterward.
 
 Allowlisting a host therefore permits HTTP(S) egress to that host, not arbitrary TCP or UDP. Builds should declare exactly the hosts they need rather than broad network access.
 

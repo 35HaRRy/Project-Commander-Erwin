@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import fsPromises from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 
 const image = process.env.ERWIN_TEST_SANDBOX_IMAGE ?? 'erwin-simulation:local';
 
@@ -1119,4 +1120,94 @@ test('rootless workspace hard limit rejects a shared ordinary directory', async 
   const fixture = fixtureProject(t);
   const { verifyBoundedWorkspaceFilesystem } = await builder();
   await assert.rejects(verifyBoundedWorkspaceFilesystem(fixture.root, 512 * 1024 * 1024), /dedicated ext4/);
+});
+
+test('HTTP egress proxy checks the allowlist on every request over a reused connection', async (t) => {
+  const observed = [];
+  const upstream = http.createServer((request, response) => {
+    observed.push({ url: request.url, host: request.headers.host });
+    response.end('allowed');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const port = upstream.address().port;
+  const { startEgressProxy } = await builder();
+  const proxy = await startEgressProxy('127.0.0.1', ['127.0.0.1'], true);
+  t.after(() => proxy.close());
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => agent.destroy());
+  const request = (target, headers) => new Promise((resolve, reject) => {
+    const req = http.get({ host: proxy.host, port: proxy.port, path: target, headers, agent }, (response) => {
+      response.resume();
+      response.once('end', () => resolve(response.statusCode));
+    });
+    req.once('error', reject);
+  });
+  assert.equal(await request(`http://127.0.0.1:${port}/allowed`), 200);
+  assert.equal(await request(`http://localhost:${port}/denied`), 403);
+  assert.equal(await request(`http://127.0.0.1:${port}/again`, { Host: 'unlisted.example' }), 200);
+  assert.deepEqual(observed, [
+    { url: '/allowed', host: `127.0.0.1:${port}` },
+    { url: '/again', host: `127.0.0.1:${port}` },
+  ]);
+});
+test('HTTP egress proxy parses pipelined requests independently and streams a framed request body', async (t) => {
+  const observed = [];
+  const upstream = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      observed.push({ url: request.url, body });
+      response.end('allowed');
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const port = upstream.address().port;
+  const { startEgressProxy } = await builder();
+  const proxy = await startEgressProxy('127.0.0.1', ['127.0.0.1'], true);
+  t.after(() => proxy.close());
+  const messages = await new Promise((resolve, reject) => {
+    const socket = net.connect({ host: proxy.host, port: proxy.port });
+    let result = '';
+    socket.setTimeout(5000, () => socket.destroy(new Error('proxy timed out')));
+    socket.once('error', reject);
+    socket.once('end', () => resolve(result));
+    socket.on('data', (chunk) => { result += chunk; });
+    socket.once('connect', () => socket.write(
+      `POST http://127.0.0.1:${port}/upload HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 4\r\n\r\ndata` +
+      `GET http://localhost:${port}/denied HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n`,
+    ));
+  });
+  assert.match(messages, /HTTP\/1\.1 200 OK/);
+  assert.match(messages, /HTTP\/1\.1 403 Forbidden/);
+  assert.deepEqual(observed, [{ url: '/upload', body: 'data' }]);
+});
+
+test('egress CONNECT still tunnels only to an allowlisted endpoint', async (t) => {
+  const upstream = http.createServer((_request, response) => response.end('tunnel-ok'));
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const port = upstream.address().port;
+  const { startEgressProxy } = await builder();
+  const proxy = await startEgressProxy('127.0.0.1', ['127.0.0.1'], true);
+  t.after(() => proxy.close());
+  const tunnel = (target) => new Promise((resolve, reject) => {
+    const socket = net.connect({ host: proxy.host, port: proxy.port });
+    let result = '';
+    let established = false;
+    socket.setTimeout(5000, () => socket.destroy(new Error('proxy timed out')));
+    socket.once('error', reject);
+    socket.once('end', () => resolve(result));
+    socket.on('data', (chunk) => {
+      result += chunk;
+      if (!established && result.includes('200 Connection Established')) {
+        established = true;
+        socket.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+      }
+    });
+    socket.once('connect', () => socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`));
+  });
+  assert.match(await tunnel(`127.0.0.1:${port}`), /tunnel-ok/);
+  assert.match(await tunnel(`localhost:${port}`), /403 Forbidden/);
 });

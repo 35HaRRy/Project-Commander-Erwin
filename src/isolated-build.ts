@@ -2,7 +2,9 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
 import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, stat, statfs, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
+import type { Duplex } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 
@@ -646,39 +648,6 @@ async function connectUpstream(addresses: readonly string[], port: number): Prom
   return null;
 }
 
-async function readHttpHead(socket: net.Socket): Promise<{ head: string; rest: Buffer } | null> {
-  return new Promise((resolvePromise) => {
-    let buffer = Buffer.alloc(0);
-    const timer = setTimeout(() => {
-      socket.destroy();
-      resolvePromise(null);
-    }, 10_000);
-    timer.unref();
-    socket.on('data', function onData(chunk: Buffer) {
-      buffer = Buffer.concat([buffer, chunk]);
-      const end = buffer.indexOf('\r\n\r\n');
-      if (end !== -1) {
-        clearTimeout(timer);
-        socket.pause();
-        socket.off('data', onData);
-        resolvePromise({ head: buffer.subarray(0, end).toString('utf8'), rest: buffer.subarray(end + 4) });
-      } else if (buffer.length > 16_384) {
-        clearTimeout(timer);
-        socket.destroy();
-        resolvePromise(null);
-      }
-    });
-    socket.on('error', () => {
-      clearTimeout(timer);
-      resolvePromise(null);
-    });
-    socket.on('close', () => {
-      clearTimeout(timer);
-      resolvePromise(null);
-    });
-  });
-}
-
 function splitConnectTarget(target: string): { host: string; port: number } | null {
   const match = /^(?:\[([0-9a-f:]+)\]|([^:]+)):(\d+)$/i.exec(target);
   if (!match) return null;
@@ -687,77 +656,97 @@ function splitConnectTarget(target: string): { host: string; port: number } | nu
   return { host: (match[1] ?? match[2]).toLowerCase(), port };
 }
 
-async function handleProxySocket(socket: net.Socket, allowHosts: readonly string[], allowLocalNetwork: boolean) {
-  const request = await readHttpHead(socket);
-  if (!request) {
-    socket.destroy();
+function proxyHeaders(headers: http.IncomingHttpHeaders): http.OutgoingHttpHeaders {
+  // Never forward hop-by-hop headers or headers named by Connection. The HTTP
+  // parser re-frames each message, rather than tunnelling unvalidated bytes.
+  const excluded = new Set([
+    'connection', 'proxy-connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+    'te', 'trailer', 'transfer-encoding', 'upgrade',
+    ...String(headers.connection ?? '').split(',').map((name) => name.trim().toLowerCase()),
+  ]);
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !excluded.has(name)));
+}
+
+async function handleProxyRequest(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  allowHosts: readonly string[],
+  allowLocalNetwork: boolean,
+) {
+  const reject = (status: number) => {
+    request.resume();
+    if (response.destroyed || response.writableEnded) return;
+    if (response.headersSent) response.destroy();
+    else response.writeHead(status, { 'Content-Length': 0 }).end();
+  };
+  request.on('error', () => response.destroy());
+  let url: URL;
+  try {
+    url = new URL(request.url ?? '');
+  } catch {
+    reject(400);
     return;
   }
-  const lines = request.head.split('\r\n');
-  const [method, target, version] = lines[0].split(' ');
-  if (!method || !target || !version?.startsWith('HTTP/')) {
-    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+  if (url.protocol !== 'http:') {
+    reject(403);
     return;
   }
-
-  let host: string;
-  let port: number;
-  if (method.toUpperCase() === 'CONNECT') {
-    const parsed = splitConnectTarget(target);
-    if (!parsed) {
-      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-      return;
-    }
-    ({ host, port } = parsed);
-  } else {
-    let url: URL;
-    try {
-      url = new URL(target);
-    } catch {
-      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-      return;
-    }
-    if (url.protocol !== 'http:') {
-      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      return;
-    }
-    host = url.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
-    port = url.port ? Number(url.port) : 80;
+  const host = url.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  const port = url.port ? Number(url.port) : 80;
+  try {
+    const addresses = await allowedTargetAddresses(host, port, allowHosts, allowLocalNetwork);
+    if (!addresses) { reject(403); return; }
+    const upstream = await connectUpstream(addresses, port);
+    if (!upstream) { reject(502); return; }
+    if (response.destroyed || (request.destroyed && !request.complete)) { upstream.destroy(); return; }
+    response.once('close', () => upstream.destroy());
+    // Pin the validated upstream address. Do not trust a client-supplied Host
+    // which could route a request to a different virtual host on that address.
+    const headers = { ...proxyHeaders(request.headers), host: url.host };
+    const forwarded = http.request({
+      hostname: host, port, method: request.method, path: `${url.pathname || '/'}${url.search}`,
+      headers, createConnection: () => upstream,
+    }, (reply) => {
+      response.writeHead(reply.statusCode ?? 502, proxyHeaders(reply.headers));
+      reply.on('error', () => response.destroy());
+      reply.pipe(response);
+    });
+    forwarded.on('error', () => reject(502));
+    forwarded.on('upgrade', (_reply, socket) => { socket.destroy(); reject(502); });
+    response.once('close', () => forwarded.destroy());
+    request.once('error', () => forwarded.destroy());
+    request.pipe(forwarded);
+  } catch {
+    reject(502);
   }
+}
 
-  const targetAddresses = await allowedTargetAddresses(host, port, allowHosts, allowLocalNetwork);
-  if (!targetAddresses) {
-    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-    return;
-  }
-
-  const upstream = await connectUpstream(targetAddresses, port);
-  if (!upstream) {
-    socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
-    return;
-  }
-  upstream.on('error', () => socket.destroy());
-  socket.once('close', () => upstream.destroy());
-
-  if (method.toUpperCase() === 'CONNECT') {
+async function handleProxyConnect(
+  request: http.IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+  allowHosts: readonly string[],
+  allowLocalNetwork: boolean,
+) {
+  const reject = (status: string) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  const target = splitConnectTarget(request.url ?? '');
+  if (!target) { reject('400 Bad Request'); return; }
+  try {
+    const addresses = await allowedTargetAddresses(target.host, target.port, allowHosts, allowLocalNetwork);
+    if (!addresses) { reject('403 Forbidden'); return; }
+    const upstream = await connectUpstream(addresses, target.port);
+    if (!upstream) { reject('502 Bad Gateway'); return; }
+    if (socket.destroyed) { upstream.destroy(); return; }
+    upstream.on('error', () => socket.destroy());
+    socket.once('error', () => upstream.destroy());
+    socket.once('close', () => upstream.destroy());
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-    if (request.rest.length) upstream.write(request.rest);
+    if (head.length) upstream.write(head);
     socket.pipe(upstream);
     upstream.pipe(socket);
-    return;
-  }
-  let path = target;
-  try {
-    const url = new URL(target);
-    path = `${url.pathname || '/'}${url.search}`;
   } catch {
-    // target was already validated; this is defensive only.
+    reject('502 Bad Gateway');
   }
-  const headers = lines.slice(1).filter((line) => !/^proxy-connection:/i.test(line)).join('\r\n');
-  upstream.write(`${method} ${path} ${version}\r\n${headers}\r\n\r\n`);
-  if (request.rest.length) upstream.write(request.rest);
-  socket.pipe(upstream);
-  upstream.pipe(socket);
 }
 
 interface EgressProxy {
@@ -766,17 +755,23 @@ interface EgressProxy {
   close: () => Promise<void>;
 }
 
-async function startEgressProxy(
+export async function startEgressProxy(
   bindHost: string,
   allowHosts: readonly string[],
   allowLocalNetwork: boolean,
 ): Promise<EgressProxy> {
   const sockets = new Set<net.Socket>();
-  const server = net.createServer((socket) => {
+  const server = http.createServer({ maxHeaderSize: 16_384, headersTimeout: 10_000 }, (request, response) => {
+    void handleProxyRequest(request, response, allowHosts, allowLocalNetwork);
+  });
+  server.on('connection', (socket) => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
-    void handleProxySocket(socket, allowHosts, allowLocalNetwork);
   });
+  server.on('connect', (request, socket, head) => {
+    void handleProxyConnect(request, socket, head, allowHosts, allowLocalNetwork);
+  });
+  server.on('upgrade', (_request, socket) => socket.destroy());
   await new Promise<void>((resolvePromise, reject) => {
     server.once('error', reject);
     server.listen(0, bindHost, () => resolvePromise());

@@ -273,3 +273,71 @@ test('Run-bound internal memory and retro routes reject foreign body Projects be
   }
   assert.deepEqual(reads, []);
 });
+
+test('non-path memory invalidation cannot use own durable evidence to target another Project or global scope', async t => {
+  const { registerRetroMemoryApi } = await import('../dist/retro-memory-api.js');
+  const auth = createInMemoryAuthStore();
+  const tokens = parseEnvServiceTokenEntries(JSON.stringify([
+    { id: 'alpha', name: 'alpha', token: 'synthetic-alpha', role: 'operator', scopes: ['api:read', 'api:write'], projectKeys: ['ALPHA'] },
+    { id: 'global', name: 'global', token: 'synthetic-global', role: 'admin', scopes: ['api:read', 'api:write'] },
+  ]));
+  const reads = [];
+  let proposal;
+  const retro = {
+    async readRetroRun() { reads.push('retro-read'); return { workflowId: 'fixture', executionId: 'fixture' }; },
+    async appendProposals(_identity, proposals) { reads.push('proposal-write'); proposal = proposals[0]; return { insertedCount: 1 }; },
+    async readProposalByFingerprint() { return proposal; },
+  };
+  const pool = { async query() { reads.push('durable-read'); return { rows: [{}] }; } };
+  const app = Fastify({ ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
+  t.after(() => app.close());
+  await registerAuthGuard(app, { store: auth, envServiceTokens: tokens });
+  await app.register(registerRetroMemoryApi, { store: retro, pool });
+  const body = {
+    jiraKey: 'ALPHA-1', run: 1, scope: 'project', projectKey: 'ALPHA',
+    invalidatesEntryId: 'memory/security.md#fixture', targetPath: 'memory/security.md',
+    title: 'Fixture evidence', lesson: 'Synthetic verified regression', sourceKind: 'test-result',
+    evidence: [{ source: 'test-result', ref: 'ci:fixture', summary: 'Durable fixture' }],
+  };
+  await app.register((await import('../dist/memory-consolidation-api.js')).registerMemoryConsolidationApi, { store: {
+    async listConsolidationRuns() { reads.push('unscoped-runs'); return []; },
+    async readConsolidationRun() { reads.push('unscoped-run'); return null; },
+    async listActiveEntries() { reads.push('entries'); return []; },
+    async withSerialLock() { reads.push('consolidation-write'); throw Error('unexpected consolidation'); },
+  } });
+  const service = { authorization: 'Bearer synthetic-alpha' };
+  const submit = (payload, query = '', headers = service) => app.inject({
+    method: 'POST', url: '/memory/proposals/invalidation' + query, headers, payload,
+  });
+  for (const [payload, query] of [
+    [{ ...body, projectKey: 'BETA' }, ''],
+    [{ ...body, projectKey: 'BETA' }, '?project=ALPHA'],
+    [body, '?projectKey=BETA'],
+    [body, '?jiraKey=ALPHA-2'],
+    [{ ...body, scope: 'global', projectKey: null }, ''],
+  ]) assert.equal((await submit(payload, query)).statusCode, 403);
+  for (const request of [
+    { method: 'GET', url: '/memory/consolidation/runs' },
+    { method: 'GET', url: '/memory/consolidation/runs/00000000-0000-0000-0000-000000000001?project=ALPHA' },
+    { method: 'GET', url: '/memory/entries' },
+    { method: 'POST', url: '/memory/consolidation/run?project=ALPHA', payload: { triggerKind: 'weekly' } },
+    { method: 'POST', url: '/memory/consolidation/run', payload: { triggerKind: 'task-close', scope: 'project', projectKey: 'ALPHA', triggeredByJiraKey: 'BETA-1' } },
+    { method: 'POST', url: '/memory/consolidation/run', payload: { triggerKind: 'task-close', projectKey: 'ALPHA' } },
+  ]) assert.equal((await app.inject({ ...request, headers: service })).statusCode, 403, request.url);
+  for (const url of ['/memory/consolidation/runs?project=ALPHA', '/memory/entries?project=ALPHA']) {
+    assert.equal((await app.inject({ method: 'GET', url, headers: service })).statusCode, 400);
+  }
+  assert.deepEqual(reads, [], 'deny before any evidence lookup or proposal write');
+  const own = await submit(body, '?projectKey=ALPHA&jiraKey=ALPHA-1');
+  assert.equal(own.statusCode, 201, own.body);
+  assert.equal(own.json().event.projectKey, 'ALPHA');
+  const global = await submit({ ...body, scope: 'global', projectKey: null }, '', { authorization: 'Bearer synthetic-global' });
+  assert.equal(global.statusCode, 201, global.body);
+  assert.equal(global.json().event.projectKey, null);
+  const isolated = Fastify();
+  t.after(() => isolated.close());
+  await isolated.register(registerRetroMemoryApi, { store: retro, pool });
+  reads.length = 0;
+  assert.equal((await isolated.inject({ method: 'POST', url: '/memory/proposals/invalidation', payload: { ...body, projectKey: 'BETA' } })).statusCode, 403);
+  assert.deepEqual(reads, []);
+});

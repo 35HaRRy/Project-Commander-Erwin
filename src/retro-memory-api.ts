@@ -274,6 +274,10 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
   }, async (request, reply) => {
     const body = request.body;
     const key = { jiraKey: body.jiraKey, run: body.run };
+    const projectKey = deriveProjectKey(key.jiraKey);
+    if (body.projectKey != null && (body.scope !== 'project' || body.projectKey !== projectKey)) {
+      return reply.code(403).send({ message: 'Invalidation destination does not match source Task Project' });
+    }
     if (!isVerifiedInvalidationSource(body.sourceKind)) {
       return reply.code(403).send({
         error: 'UnverifiedInvalidationSourceError',
@@ -293,7 +297,7 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
         identity,
         {
           scope: body.scope,
-          projectKey: body.projectKey,
+          projectKey: body.scope === 'project' ? projectKey : null,
           invalidatesEntryId: body.invalidatesEntryId,
           targetPath: body.targetPath,
           title: body.title,

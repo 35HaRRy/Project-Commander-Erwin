@@ -73,57 +73,53 @@ function pathProject(request: FastifyRequest): string | null | undefined {
   return undefined;
 }
 
-/** Some handlers accept a redundant Project selector for a path-named resource.
- * Merely authorizing the path is insufficient if the handler then consumes a
- * conflicting selector (e.g. memory-context/pin reading the body's Project).
- * Reject ambiguity before any route handler can read or mutate resource state. */
-function hasConflictingPathSelector(request: FastifyRequest): boolean {
+/** Every explicit resource selector must agree. A Task identifies its Project,
+ * but is not permission to select a different source or destination namespace.
+ * Never prefer one body/query selector while a handler consumes another. */
+function inspectProjectSelectors(request: FastifyRequest): { projectKey: string | null; conflict: boolean } {
+  const projects = new Set<string>();
+  const tasks = new Set<string>();
+  let conflict = false;
+  const addProject = (value: unknown) => {
+    const project = validProject(value);
+    if (project) projects.add(project);
+    else conflict = true;
+  };
+  const addTask = (value: unknown) => {
+    const project = validTaskProject(value);
+    if (project && typeof value === 'string') {
+      projects.add(project);
+      tasks.add(value);
+    } else conflict = true;
+  };
   const bound = pathProject(request);
-  if (!bound) return false;
+  if (bound === null) conflict = true;
+  if (bound) projects.add(bound);
   const pathTask = asRecord(request.params)?.jiraKey;
+  if (pathTask !== undefined) addTask(pathTask);
   const query = asRecord(request.query);
   const body = asRecord(request.body);
   for (const selector of [query, body]) {
     if (!selector) continue;
-    if (selector.projectKey !== undefined && selector.projectKey !== null
-      && validProject(selector.projectKey) !== bound) return true;
-    // A body may contain a Project policy object, not an identity. A query
-    // selector (including a repeated/array value) is always an identity.
-    if (selector.project !== undefined && selector.project !== null
-      && (selector === query || typeof selector.project !== 'object' || Array.isArray(selector.project))
-      && validProject(selector.project) !== bound) return true;
-    if (selector.jiraKey !== undefined && selector.jiraKey !== null
-      && (typeof pathTask === 'string' ? selector.jiraKey !== pathTask
-        : validTaskProject(selector.jiraKey) !== bound)) return true;
-    if (selector.scope === 'global') return true;
-    if (selector.scope === 'project' && selector.key !== undefined
-      && validProject(selector.key) !== bound) return true;
-    if (typeof selector.accountId === 'string' && selector.accountId.startsWith('project:')
-      && validProject(selector.accountId.slice('project:'.length)) !== bound) return true;
+    if (selector.projectKey != null) addProject(selector.projectKey);
+    // A body may carry a Project policy object, not an identity.
+    if (selector.project != null
+      && (selector === query || typeof selector.project !== 'object' || Array.isArray(selector.project))) {
+      addProject(selector.project);
+    }
+    if (selector.jiraKey != null) addTask(selector.jiraKey);
+    if (selector.triggeredByJiraKey != null) addTask(selector.triggeredByJiraKey);
+    if (bound && (selector.scope === 'global' || selector.scopeType === 'global')) conflict = true;
+    if (selector.scope === 'project' && selector.key !== undefined) addProject(selector.key);
+    if (typeof selector.accountId === 'string' && selector.accountId.startsWith('project:')) {
+      addProject(selector.accountId.slice('project:'.length));
+    }
   }
-  return false;
+  return { projectKey: projects.values().next().value ?? null, conflict: conflict || projects.size > 1 || tasks.size > 1 };
 }
 
 function extractProjectKey(request: FastifyRequest): string | null {
-  const path = pathProject(request);
-  if (path !== undefined) return path;
-  const query = asRecord(request.query);
-  const body = asRecord(request.body);
-  // Body operations such as a dashboard decision are bound to their own Task/Project.
-  // Only use query selectors if there is no valid body target.
-  if (body) {
-    const direct = validTaskProject(body.jiraKey) ?? validProject(body.projectKey) ?? validProject(body.project);
-    if (direct) return direct;
-    if (body.scope === 'project') {
-      const key = validProject(body.key);
-      if (key) return key;
-    }
-    if (typeof body.accountId === 'string' && body.accountId.startsWith('project:')) {
-      const key = validProject(body.accountId.slice('project:'.length));
-      if (key) return key;
-    }
-  }
-  return validProject(query?.project) ?? validProject(query?.projectKey) ?? validTaskProject(query?.jiraKey);
+  return inspectProjectSelectors(request).projectKey;
 }
 
 function isPublicOrSelfManagedPath(method: string, pathname: string): boolean {
@@ -152,6 +148,21 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
   const method = request.method.toUpperCase();
   const pathname = request.url.split('?', 1)[0];
   const projectKey = extractProjectKey(request);
+  const body = asRecord(request.body);
+  const query = asRecord(request.query);
+  const read = ['GET', 'HEAD', 'OPTIONS'].includes(method);
+  const explicitGlobalWrite = !read && (body?.scope === 'global' || body?.scopeType === 'global');
+  // Internal memory collections and opaque IDs have no Project identity in the
+  // path. Only grant scoped access where the handler actually consumes a filter.
+  if (pathname.startsWith('/memory/') && !pathname.startsWith('/memory/effective/')) {
+    const scopedFilter = read
+      ? ((pathname === '/memory/proposals' && validTaskProject(query?.jiraKey))
+        || (['/memory/proposals', '/memory/entries', '/memory/consolidation/prs', '/memory/consolidation/conflicts'].includes(pathname) && validProject(query?.projectKey)))
+      : (pathname === '/memory/proposals/invalidation' && validTaskProject(body?.jiraKey))
+        || (pathname === '/memory/consolidation/run' && body?.scope === 'project' && validProject(body?.projectKey));
+    return { role: read ? 'viewer' : 'operator', scope: read ? 'api:read' : 'api:write',
+      globalOnly: explicitGlobalWrite || !scopedFilter, projectKey };
+  }
   if (method === 'POST' && (pathname === '/agent-assignment-changes' || pathname === '/agent-assignments/preview')) {
     // These operations choose their scope from the body (including explicit global
     // scope), never from a matching Project in an unrelated query string.
@@ -277,9 +288,9 @@ export async function registerAuthGuard(app: FastifyInstance, options: AuthGuard
       return reply.code(403).send({ message: 'Browser origin, transport or session CSRF token is missing or invalid' });
     }
 
-    if (hasConflictingPathSelector(request)) {
+    if (inspectProjectSelectors(request).conflict) {
       auditDenied(request, reply.elapsedTime);
-      return reply.code(403).send({ message: 'Project or Task selector conflicts with the authorized path' });
+      return reply.code(403).send({ message: 'Project or Task selectors conflict' });
     }
     const policy = resolveRoutePolicy(request);
     if (!hasScope(principal, policy.scope)) {
@@ -287,7 +298,10 @@ export async function registerAuthGuard(app: FastifyInstance, options: AuthGuard
     }
 
     let permitted = false;
-    if (policy.globalOnly) {
+    const body = asRecord(request.body);
+    const explicitGlobalWrite = !['GET', 'HEAD', 'OPTIONS'].includes(method)
+      && (body?.scope === 'global' || body?.scopeType === 'global');
+    if (policy.globalOnly || explicitGlobalWrite) {
       permitted = hasGlobalPermission(principal, policy.role);
     } else if (policy.projectKey) {
       permitted = hasProjectPermission(principal, policy.role, policy.projectKey);
@@ -314,7 +328,6 @@ export async function registerAuthGuard(app: FastifyInstance, options: AuthGuard
     }
 
     // Always derive audit actor from the verified identity — never trust client-supplied actor fields.
-    const body = asRecord(request.body);
     if (body && 'actor' in body) {
       body.actor = principal.actor;
     }

@@ -8,6 +8,7 @@ export type ImplementationCheckpointPhase = 'red' | 'green';
 export interface ImplementationCheckpoint {
   phase: ImplementationCheckpointPhase;
   workspaceRevision?: WorkspaceRevision;
+  correctionKey?: string;
   delivery?: { commitSha: string; pullRequestNumber: number };
   status: 'failing-test-observed' | 'passing-test-observed';
   evidencePath: string | null;
@@ -201,4 +202,16 @@ export function inMemoryImplementationStore(): ImplementationStore {
       return structuredClone(record);
     },
   };
+}
+
+/** Match only this correction round, not a prior green result from the same Run.
+ * The durable checkpoint marker works even if the original checkout was lost.
+ */
+export function resumeCorrectionCheckpoints(record: Pick<ImplementationRunRecord, 'planSha256' | 'checkpoints'>, planSha256: string, correctionKey: string): Partial<Record<ImplementationCheckpointPhase, ImplementationCheckpoint>> {
+  if (record.planSha256 !== planSha256) return {};
+  if (!record.checkpoints.red && record.checkpoints.green?.correctionKey === correctionKey) return record.checkpoints;
+  if (record.checkpoints.red?.correctionKey !== correctionKey) return {};
+  const green = record.checkpoints.green;
+  if (green && green.correctionKey !== correctionKey) return { red: record.checkpoints.red };
+  return record.checkpoints;
 }

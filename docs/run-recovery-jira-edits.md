@@ -47,7 +47,10 @@ not workspace recovery. No Git checkpoint ref is sent to the delivery remote.
 
 On retry the worker verifies the scoped pin and tree, checks repository identity and
 ancestry, restores an absent worktree at the exact commit, and verifies the working
-tree/index before skipping completed work. It must not silently overwrite dirty,
+tree/index before skipping completed work. A recreated worktree invalidates its
+isolated-build initialization marker, so ignored dependencies are initialized again.
+Correction retries select only checkpoints for their exact correction round; the
+independent reviewer restores the verified revision before reading the workspace. It must not silently overwrite dirty,
 ahead, mismatched, or foreign worktrees. If an interrupted uncompleted step leaves
 local changes, move that worktree aside using the existing operator cleanup
 procedure, retain the durable project repository, and retry. Legacy evidence without

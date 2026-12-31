@@ -5,7 +5,7 @@ import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { invokeCredentialBroker } from './credential-broker';
-import { restoreWorkspaceCheckpoint, assertWorkspaceClean, pinWorkspaceRevision, readWorkspaceRevision, type WorkspaceCheckpointScope, type WorkspaceRevision } from './workspace-checkpoint';
+import { restoreWorkspaceCheckpoint, assertWorkspaceClean, pinWorkspaceRevision, invalidateWorkspaceInitialization, readWorkspaceRevision, type WorkspaceCheckpointScope, type WorkspaceRevision } from './workspace-checkpoint';
 import { configuredClaudeAuthorization } from './agent-execution';
 import { runIsolatedBuild, type CredentialScope, type IsolatedBuildInput, type IsolatedRunArtifact } from './isolated-build';
 import type { ProjectDeliveryResolver } from './project-delivery';
@@ -115,6 +115,7 @@ export async function prepareTestWriterWorktree(
     return worktree;
   }
   await mkdir(dirname(worktree), { recursive: true });
+  await invalidateWorkspaceInitialization(worktree);
   const added = await runGit(repository, ['worktree', 'add', '--force', '--detach', worktree, ref]);
   if (added.code !== 0) {
     throw new Error(`git worktree add failed: ${added.stderr.trim() || added.stdout.trim()}`);

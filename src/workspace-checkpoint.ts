@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
-import { dirname, resolve } from 'node:path';
-import { lstat, mkdir, realpath } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
+import { lstat, mkdir, realpath, unlink } from 'node:fs/promises';
 import type { RunKey } from './contracts';
 import { emitTelemetry } from './telemetry';
 
@@ -118,6 +118,19 @@ export async function assertWorkspaceRevision(repository: string, scope: Workspa
   }
 }
 
+// The isolated build's initialization marker lives outside its standard worktree.
+// Git checkout cannot recreate ignored dependency outputs (node_modules, venvs).
+// Drop only this slot's marker before checkout, so a crash between operations
+// cannot cause the next build to skip required initialization.
+export async function invalidateWorkspaceInitialization(worktree: string): Promise<void> {
+  if (basename(worktree) !== 'worktree') return;
+  const slot = dirname(resolve(worktree));
+  if (resolve(await realpath(slot)) !== slot) throw new Error('Workspace checkpoint parent is a symbolic link.');
+  await unlink(join(slot, 'environment-state.json')).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+}
+
 /** Reconstitute a completed sibling in its own worktree without invoking an agent.
  * The caller chooses the previously registered path; never overwrite an existing
  * checkout, even if its recorded revision or repository differs.
@@ -145,6 +158,7 @@ export async function restoreWorkspaceCheckpoint(repository: string, worktree: s
         }
       }
       await mkdir(dirname(worktree), { recursive: true });
+      await invalidateWorkspaceInitialization(worktree);
       await git(repository, ['worktree', 'add', '--force', '--detach', worktree, revision.commitSha]);
     }
     await assertWorkspaceRepository(repository, worktree);

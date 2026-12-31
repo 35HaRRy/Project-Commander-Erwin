@@ -15,7 +15,7 @@ import {
 import { stableJson, type TaskPlan } from './planner';
 import type { TaskPlanRecord } from './planner-store';
 import { implementationBranch } from './implementation-branch';
-import { assertWorkspaceClean, assertWorkspaceRevision, pinWorkspaceRevision, readWorkspaceRevision, restoreWorkspaceCheckpoint, type WorkspaceCheckpointScope, type WorkspaceRevision } from './workspace-checkpoint';
+import { assertWorkspaceClean, assertWorkspaceRevision, pinWorkspaceRevision, invalidateWorkspaceInitialization, readWorkspaceRevision, restoreWorkspaceCheckpoint, type WorkspaceCheckpointScope, type WorkspaceRevision } from './workspace-checkpoint';
 import { assertWorkerCannotWriteSharedMemory } from './shared-memory-guard';
 import type {
   DependencyChange,
@@ -55,6 +55,7 @@ export interface NativeImplementationInput {
   workspaceRoot: string;
   ref?: string;
   correctionHeadSha?: string;
+  correctionKey?: string;
   mergeTargetBranch?: {
     branch: string;
     remote?: string;
@@ -284,6 +285,7 @@ async function prepareWorkspace(
     }
     return worktree;
   }
+  await invalidateWorkspaceInitialization(worktree);
   const added = await git(resolve(input.repositoryPath), ['worktree', 'add', '--force', '--detach', worktree, workspaceRef]);
   if (added.code !== 0) {
     throw new ImplementationError(`git worktree add failed: ${added.stderr.trim() || added.stdout.trim()}`, 'ImplementationWorkspaceInvalid');
@@ -660,10 +662,12 @@ function checkpoint(
   evidence: VerificationEvidence,
   now: Date,
   workspaceRevision: WorkspaceRevision,
+  correctionKey?: string,
 ): ImplementationCheckpoint {
   return {
     phase,
     workspaceRevision,
+    ...(correctionKey ? { correctionKey } : {}),
     status: phase === 'red' ? 'failing-test-observed' : 'passing-test-observed',
     evidencePath: evidence.evidencePath,
     evidenceSha256: evidence.evidenceSha256,
@@ -1011,6 +1015,7 @@ export async function runNativeImplementation(
   if (input.resume?.branch && input.resume.branch !== implementationBranch(input.run.jiraKey, input.run.run)) {
     throw new ImplementationError('The saved implementation branch does not belong to this Run.', 'ImplementationBranchInvalid');
   }
+  const correctionKey = input.correctionHeadSha ? input.correctionKey ?? `head:${input.correctionHeadSha}` : undefined;
   const checkpointScope = (phase: ImplementationCheckpointPhase): WorkspaceCheckpointScope => ({
     ...input.run, repository: input.github.repository, planSha256: input.plan.planSha256,
     step: phase === 'red' ? 'implement-red' : 'implement-green',
@@ -1022,6 +1027,9 @@ export async function runNativeImplementation(
   let savedRevision: WorkspaceRevision | undefined;
   for (const phase of ['red', 'green'] as const) {
     if (!checkpoints[phase]) continue;
+    if (checkpoints[phase].correctionKey !== correctionKey) {
+      throw new ImplementationError('Workspace checkpoint belongs to a different correction round.');
+    }
     const revision = await assertWorkspaceRevision(input.repositoryPath, checkpointScope(phase), checkpoints[phase].workspaceRevision);
     const ancestry = await git(input.repositoryPath, ['merge-base', '--is-ancestor', savedRevision?.commitSha ?? correctionHeadSha ?? baseRef, revision.commitSha]);
     if (ancestry.code !== 0) throw new ImplementationError('Workspace checkpoint ancestry does not match the requested base.');
@@ -1087,7 +1095,7 @@ export async function runNativeImplementation(
     verifyCheckpoint(phase, evidence);
     await assertWorkspaceClean(workspace, revision);
     await pinWorkspaceRevision(input.repositoryPath, workspace, checkpointScope(phase));
-    checkpoints[phase] = checkpoint(phase, evidence, options.now?.() ?? now, revision);
+    checkpoints[phase] = checkpoint(phase, evidence, options.now?.() ?? now, revision, correctionKey);
     await options.onCheckpoint?.(checkpoints[phase], {
       checkpoints: structuredClone(checkpoints),
       modelUsage: { ...usage, sessions: structuredClone(usage.sessions) },

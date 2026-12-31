@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
@@ -685,9 +685,15 @@ test('supervisor retry rebuilds a lost red workspace without rerunning the compl
     },
   }), /simulated worker loss/);
   const worktree = join(workspaceRoot, input.run.jiraKey, String(input.run.run), 'implementer', 'worktree');
+  const initMarker = join(dirname(worktree), 'environment-state.json');
+  await writeFile(initMarker, JSON.stringify({ initialized: true, initializeHash: 'fixture' }));
   await rm(worktree, { recursive: true, force: true });
   const result = await runNativeImplementation({ ...input, resume: saved }, {
-    verificationRunner: verify.runner, pullRequestClient: pr.client, pushBranch: async () => {},
+    verificationRunner: async (phase, ...rest) => {
+      assert.equal(phase, 'green');
+      await assert.rejects(() => readFile(initMarker), { code: 'ENOENT' }, 'restoration must invalidate ignored-output initialization state');
+      return verify.runner(phase, ...rest);
+    }, pullRequestClient: pr.client, pushBranch: async () => {},
   });
   assert.deepEqual(verify.calls, ['red', 'green']);
   assert.deepEqual(result.checkpoints.red, saved.checkpoints.red);
@@ -767,4 +773,42 @@ test('dependency approval cannot be reused for a changed verified Git revision',
   assert.equal(corrected.dependency.approval, undefined);
   assert.equal(pr.state.createAttempts, 1);
   assert.notEqual(corrected.checkpoints.green.workspaceRevision.commitSha, approved.commitSha);
+});
+
+test('a correction round restores its red checkpoint from durable evidence instead of a surviving checkout', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const { resumeCorrectionCheckpoints } = await import('../dist/implementation-store.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-correction-recovery-'));
+  const input = inputFor(repo, workspaceRoot, writes);
+  const verify = verification();
+  const pr = prClient();
+  const opts = { verificationRunner: verify.runner, pullRequestClient: pr.client, pushBranch: async () => {} };
+  const first = await runNativeImplementation(input, opts);
+  const correctionKey = `ci:1:${first.commitSha}`;
+  const changedRed = { ...writes.red, writes: [{ ...writes.red.writes[0], content: writes.red.writes[0].content + '// correction test\n' }] };
+  const correctionInput = {
+    ...input, correctionHeadSha: first.commitSha, correctionKey,
+    acp: { ...input.acp, env: { ...input.acp.env, FAKE_ACP_IMPLEMENTATION: JSON.stringify({
+      red: changedRed, green: { ...writes.green, writes: [{ ...writes.green.writes[0], content: 'export function feature() { return "fixed"; }\n' }] },
+    }) } },
+    resume: { ...first, checkpoints: {} },
+  };
+  let saved;
+  await assert.rejects(() => runNativeImplementation(correctionInput, {
+    ...opts, onCheckpoint: async (checkpoint, state) => {
+      assert.equal(checkpoint.correctionKey, correctionKey);
+      saved = { ...first, ...state, planSha256: input.plan.planSha256 };
+      throw new Error('worker lost after correction red');
+    },
+  }), /worker lost/);
+  await rm(first.workspace, { recursive: true, force: true });
+  assert.deepEqual(resumeCorrectionCheckpoints(saved, input.plan.planSha256, `ci:2:${first.commitSha}`), {});
+  const result = await runNativeImplementation({ ...correctionInput, resume: {
+    ...saved, checkpoints: resumeCorrectionCheckpoints(saved, input.plan.planSha256, correctionKey),
+  } }, opts);
+  assert.equal(result.pullRequest.number, first.pullRequest.number);
+  assert.deepEqual(verify.calls, ['red', 'green', 'red', 'green']);
+  assert.equal(result.checkpoints.red.workspaceRevision.commitSha, saved.checkpoints.red.workspaceRevision.commitSha);
+  assert.notEqual(result.commitSha, first.commitSha);
 });

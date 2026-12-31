@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { emitTelemetry, currentTelemetry } from './telemetry.js';
 import type { Pool, PoolClient } from 'pg';
 import { BudgetInputError, budgetInput } from './budget';
 import type { RunIdentity, SimulationBudget, Step } from './contracts';
@@ -654,7 +655,7 @@ export function pgBudgetStore(pool: Pool) {
         throw new BudgetInputError('attempt must be a positive integer');
       }
       const actualCostMicros = micros(input.actualCostMicros, 'actualCostMicros');
-      return transact(pool, async (client) => {
+      const result = await transact<SettleStepResult>(pool, async (client) => {
         const taskAccount = taskAccountId(input.run.jiraKey);
         const chain = await chainForTask(client, taskAccount);
         const locked = await client.query<ReservationRow>(
@@ -720,6 +721,12 @@ export function pgBudgetStore(pool: Pool) {
           actualCostMicros, releasedCostMicros: release,
         };
       });
+      if (!result.duplicate) emitTelemetry('lead.budget.settlement', {
+        stepNumber: input.stepNumber, step: input.step, costMicros: result.actualCostMicros,
+        inputTokens: result.reservation.inputTokens, outputTokens: result.reservation.outputTokens,
+        outcome: input.terminalOutcome === 'failed' ? 'failure' : 'success',
+      }, currentTelemetry(), JSON.stringify([input.run.jiraKey, input.run.run, result.reservation.reservationId, 'settlement']));
+      return result;
     },
 
     async recordTaskBudgetDecision(input: {

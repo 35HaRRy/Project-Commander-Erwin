@@ -1,5 +1,6 @@
 import type { Pool } from 'pg';
 import { steps, type RunIdentity, type RunKey, type Step } from './contracts';
+import { emitLeadTransition } from './telemetry.js';
 
 export async function findRecordedExecution(pool: Pool, run: RunKey, workflowId: string): Promise<string | undefined> {
   const { rows } = await pool.query<{ executionId: string }>(
@@ -11,32 +12,36 @@ export async function findRecordedExecution(pool: Pool, run: RunKey, workflowId:
   return rows[0]?.executionId;
 }
 
-export function recordStart(pool: Pool, run: RunIdentity, index: number, step: Step, simulated = true) {
-  return pool.query(
+export async function recordStart(pool: Pool, run: RunIdentity, index: number, step: Step, simulated = true) {
+  const result = await pool.query(
     `INSERT INTO lead_events
        (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, simulated, detail)
      VALUES ($1, $2, $3, $4, $5, $6, 'started', clock_timestamp(), $7, $8)
      ON CONFLICT DO NOTHING`,
     [run.jiraKey, run.run, run.workflowId, run.executionId, index, step, simulated, simulated ? 'Simulation started' : 'Real execution started'],
   );
+  if ((result.rowCount ?? 0) > 0) emitLeadTransition(run, index, step, 'started', simulated);
+  return result;
 }
 
 
-export function recordUnstartedFailure(pool: Pool, run: RunIdentity, index: number, step: Step, detail: string) {
-  return pool.query(
+export async function recordUnstartedFailure(pool: Pool, run: RunIdentity, index: number, step: Step, detail: string) {
+  const result = await pool.query(
     `INSERT INTO lead_events
        (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
      VALUES ($1, $2, $3, $4, $5, $6, 'failed', clock_timestamp(), 0, true, $7)
      ON CONFLICT DO NOTHING`,
     [run.jiraKey, run.run, run.workflowId, run.executionId, index, step, detail],
   );
+  if ((result.rowCount ?? 0) > 0) emitLeadTransition(run, index, step, 'failed', true, 0);
+  return result;
 }
 
-export function recordOutcome(
+export async function recordOutcome(
   pool: Pool, run: RunIdentity, index: number, outcome: 'succeeded' | 'failed' | 'cancelled' | 'rejected', detail: string,
   simulated = true,
 ) {
-  return pool.query(
+  const result = await pool.query(
     `INSERT INTO lead_events
        (jira_key, run, workflow_id, execution_id, step_number, step, outcome,
         occurred_at, duration_ms, simulated, detail)
@@ -47,9 +52,14 @@ export function recordOutcome(
        SELECT greatest(occurred_at, clock_timestamp()::timestamptz(3)) AS ended_at
      ) AS timing
      WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND step_number = $4 AND outcome = 'started'
-     ON CONFLICT DO NOTHING`,
+     ON CONFLICT DO NOTHING RETURNING step, duration_ms`,
     [run.jiraKey, run.run, run.executionId, index, outcome, simulated, detail],
   );
+  if ((result.rowCount ?? 0) > 0 && result.rows[0]) {
+    const row = result.rows[0];
+    if (steps.includes(row.step)) emitLeadTransition(run, index, row.step, outcome, simulated, Number(row.duration_ms));
+  }
+  return result;
 }
 
 export async function readTimeline(pool: Pool, run: RunKey) {
@@ -65,7 +75,7 @@ export async function readTimeline(pool: Pool, run: RunKey) {
   return result.rows;
 }
 
-function recordTerminalWithoutStart(
+async function recordTerminalWithoutStart(
   pool: Pool,
   run: RunIdentity,
   index: number,
@@ -73,13 +83,15 @@ function recordTerminalWithoutStart(
   outcome: 'failed' | 'cancelled',
   detail: string,
 ) {
-  return pool.query(
+  const result = await pool.query(
     `INSERT INTO lead_events
        (jira_key, run, workflow_id, execution_id, step_number, step, outcome, occurred_at, duration_ms, simulated, detail)
      VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp(), 0, true, $8)
      ON CONFLICT DO NOTHING`,
     [run.jiraKey, run.run, run.workflowId, run.executionId, index, step, outcome, detail],
   );
+  if ((result.rowCount ?? 0) > 0) emitLeadTransition(run, index, step, outcome, true, 0);
+  return result;
 }
 
 export async function recordCancellationOutcome(

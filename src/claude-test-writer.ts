@@ -131,6 +131,8 @@ export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptio
   let closeSupported = false;
   const filesystem = testWriterFileSystemHandlers(options.cwd, options.jiraKey, () => sessionId);
   const client = AcpClient.start({
+    telemetryRole: 'test-writer',
+    telemetryProvider: 'claude-code',
     command: options.command,
     args: options.args ?? [],
     cwd: options.cwd,

@@ -1438,6 +1438,6 @@ test('pending human decision handlers accept replies before durable request publ
     assert.ok(registered > start, `${declaration} must register its update handler`);
     assert.ok(published > registered, `${declaration} must register before publishing the durable pending request`);
   }
-  const api = await readFile('src/api.ts', 'utf8');
-  assert.match(api, /while \(result\.status === 'stale' && !result\.current/);
+  const submitter = await readFile('src/decision-service.ts', 'utf8');
+  assert.match(submitter, /while \(result\.status === 'stale' && !result\.current/);
 });

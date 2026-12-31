@@ -558,22 +558,7 @@ test('Slack identity mapping enforces current Project permissions and accepts fi
     team: 'T111',
     supervisor: 'ULEGACY',
     now: () => Date.parse('2026-04-01T12:00:00.000Z'),
-    async authorizeSlackUser({ teamId, slackUserId, projectKey }) {
-      const user = await store.findUserBySlack(teamId, slackUserId);
-      if (!user || user.status !== 'active') return null;
-      const principal = {
-        kind: 'user',
-        userId: user.userId,
-        email: user.email,
-        displayName: user.displayName,
-        actor: user.email,
-        globalRole: user.globalRole,
-        projectRoles: user.projectRoles,
-        sessionId: 'slack',
-        authenticatedAt: '2026-04-01T12:00:00.000Z',
-      };
-      return hasProjectPermission(principal, 'operator', projectKey) ? { actor: user.email } : null;
-    },
+    authorizeSlackUser: (await import('../dist/decision-authorization.js')).authorizeLinkedSlackOperator(store),
     async submit(reply) {
       return gate.submit(reply);
     },
@@ -638,6 +623,7 @@ test('Slack identity mapping enforces current Project permissions and accepts fi
   assert.equal(dashSecond.status, 'duplicate');
   assert.equal(dashSecond.current.action, 'approve');
   assert.equal(dashSecond.current.actor, 'slack-op@example.com');
+  assert.equal(dashSecond.current.channel, 'slack');
 
   await app.close();
 });
@@ -808,4 +794,23 @@ test('backlog approval requires a fresh human Project admin, CSRF, exact action 
   assert.deepEqual(calls, [{ projectKey: 'ALPHA', ids: ['1'], actor: 'admin@example.test' }]);
   now += 20 * 60 * 1000;
   assert.equal((await approve('ALPHA', headers(adminSession))).statusCode, 403);
+});
+
+test('decision authorization never treats a configured Slack recipient as granted permission and rechecks revoked Project roles', async () => {
+  const { authorizeLinkedSlackOperator } = await import('../dist/decision-authorization.js');
+  const auth = createInMemoryAuthStore();
+  const authorize = authorizeLinkedSlackOperator(auth);
+  const input = { teamId: 'T123', slackUserId: 'URECIPIENT', projectKey: 'ALPHA' };
+  assert.equal(await authorize(input), null, 'An unlinked notification recipient has no approval authority');
+  const user = await auth.createUser({
+    email: 'linked@example.test', displayName: 'Linked operator',
+    projectRoles: { ALPHA: 'operator' }, slackTeamId: 'T123', slackUserId: 'URECIPIENT',
+  });
+  assert.deepEqual(await authorize(input), { actor: user.email });
+  assert.equal(await authorize({ ...input, projectKey: 'BETA' }), null);
+  await auth.updateUserRoles({ userId: user.userId, projectRoles: { ALPHA: 'viewer' }, grantedBy: 'owner' });
+  assert.equal(await authorize(input), null);
+  await auth.updateUserRoles({ userId: user.userId, projectRoles: { ALPHA: 'operator' }, grantedBy: 'owner' });
+  await auth.disableUser(user.userId, 'owner');
+  assert.equal(await authorize(input), null);
 });

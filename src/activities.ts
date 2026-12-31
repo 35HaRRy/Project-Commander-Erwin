@@ -699,10 +699,11 @@ export function createActivities(
       }
       await pool.query(
         `INSERT INTO human_decision_requests
-         (jira_key, run, execution_id, gate, revision, decision_round)
-         VALUES ($1, $2, $3, $4, $5, $6)
+         (jira_key, run, execution_id, gate, revision, decision_round, workflow_id, reason, evidence_url, actions)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT DO NOTHING`,
-        [run.jiraKey, run.run, run.executionId, request.gate, request.revision, decisionRound],
+        [run.jiraKey, run.run, run.executionId, request.gate, request.revision, decisionRound,
+          run.workflowId, request.reason.slice(0, 2000), request.evidenceUrl.length <= 2000 ? request.evidenceUrl : null, request.actions],
       );
     },
     async startSimulatedDecision(run: RunIdentity, index: number) {

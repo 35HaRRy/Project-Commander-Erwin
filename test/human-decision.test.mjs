@@ -101,3 +101,75 @@ test('the same revision can receive a fresh decision in a later decision round',
   assert.match(inserts[0].sql, /decision_round/);
   assert.equal(inserts[0].values[9], 2);
 });
+
+test('record the verified winning channel without accepting a second channel answer', async () => {
+  const { createDecisionGate } = require('../dist/human-decision');
+  const gate = createDecisionGate(identity, request, actor, () => 1000);
+  const replies = await Promise.all([
+    Promise.resolve().then(() => gate.submit({ ...choice, actor: 'linked@example.test', verifiedByServer: true, channel: 'slack' })),
+    Promise.resolve().then(() => gate.submit({ ...choice, actor: 'operator@example.test', verifiedByServer: true, channel: 'dashboard',
+      action: 'reject', reason: 'Do not merge' })),
+  ]);
+  assert.deepEqual(replies.map(x => x.status), ['accepted', 'duplicate']);
+  assert.equal(replies[0].current.channel, 'slack');
+  assert.deepEqual(replies[1].current, replies[0].current);
+});
+
+test('authorized channel submitter uses the persisted owning workflow before intake events and rejects unverified callers', async () => {
+  const { createDecisionSubmitter } = require('../dist/decision-service');
+  const calls = [];
+  const submitted = [];
+  const pool = { async query(sql, values) {
+    calls.push({sql, values});
+    return {rows: [{workflow_id: 'jira-lead/DEMO-7/2'}]};
+  }};
+  const submit = createDecisionSubmitter({
+    pool, connection: {async withDeadline(_deadline, work) { return work(); }},
+    temporal: {workflow: {getHandle(workflowId, executionId) {
+      submitted.push({workflowId, executionId});
+      return {async executeUpdate(name, opts) {
+        submitted.push({name, reply: opts.args[0]});
+        return {status: 'accepted', current: null};
+      }};
+    }}},
+  });
+  assert.deepEqual(await submit({...choice, channel: 'dashboard'}), {status: 'unauthorized'});
+  assert.equal(calls.length, 0);
+  const reply = {...choice, verifiedByServer: true, channel: 'dashboard'};
+  assert.equal((await submit(reply)).status, 'accepted');
+  assert.match(calls[0].sql, /human_decision_requests/);
+  assert.deepEqual(calls[0].values, [identity.jiraKey, identity.run, identity.executionId, choice.gate, choice.revision, 1]);
+  assert.equal(submitted[0].workflowId, 'jira-lead/DEMO-7/2');
+  assert.equal(submitted[0].executionId, identity.executionId);
+  assert.deepEqual(submitted[1].reply, reply);
+});
+
+test('durable cross-channel outcome emits one sanitized decision span and survives a collector outage', async () => {
+  const { decisionStore } = require('../dist/decision-store');
+  const { TelemetryExporter, withActivityTelemetry } = require('../dist/telemetry');
+  const exported = [];
+  const collector = new TelemetryExporter('http://127.0.0.1:4318/v1/traces', async (_url, options) => {
+    exported.push(JSON.parse(options.body));
+    throw new Error('synthetic collector unavailable');
+  });
+  let rows = 0;
+  const store = decisionStore({async query(sql, values) {
+    assert.match(sql, /ON CONFLICT DO NOTHING/);
+    assert.equal(values[10], 'dashboard');
+    return {rowCount: rows++ === 0 ? 1 : 0};
+  }});
+  const outcome = {gate: 'clarity-gate', revision: 'r1', decisionRound: 1, actor: 'private-actor@example.test',
+    reason: 'PRIVATE_READINESS_ANSWER', action: 'grill', channel: 'dashboard', decidedAt: '2026-12-16T12:00:00.000Z'};
+  for (const attempt of [1, 2]) {
+    await withActivityTelemetry(collector, {...identity, projectKey: 'DEMO', activity: 'recordHumanDecision', attempt}, () =>
+      store.recordHumanDecision(identity, outcome));
+  }
+  await collector.flush();
+  const spans = exported.flatMap(batch => batch.resourceSpans.flatMap(resource => resource.scopeSpans.flatMap(scope => scope.spans)));
+  assert.equal(spans.filter(span => span.name === 'lead.approval.decision').length, 1);
+  assert.equal(spans.filter(span => span.name === 'lead.activity').length, 2);
+  assert.equal(new Set(spans.map(span => span.traceId)).size, 1);
+  assert.equal(JSON.stringify(exported).includes(outcome.reason), false);
+  assert.equal(JSON.stringify(exported).includes(outcome.actor), false);
+  assert.ok(collector.dropped >= 1);
+});

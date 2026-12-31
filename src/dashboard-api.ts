@@ -33,23 +33,9 @@ import { pgTaskPrReportStore, type TaskPrReportStore } from './task-pr-report-st
 import { pgTriageStore } from './triage-store';
 import { pgVerificationStore } from './verification-store';
 
-export interface DashboardQueueItem {
-  kind: 'plan' | 'pr' | 'budget';
-  jiraKey: string;
-  run: number;
-  projectKey: string;
-  workflowId: string;
-  executionId: string;
-  gate: 'plan-approval' | 'pr-approval' | 'task-budget';
-  revision: string;
-  decisionRound: number;
-  reason: string;
-  evidenceUrl: string;
-  requestedAt: string;
-  waitingMs: number;
-  actions: ['approve', 'reject'];
-  title: string;
-}
+import { readAdditionalDecisionQueue, compareDecisionPriority } from './decision-queue';
+import type { DashboardQueueItem } from './dashboard-ui-contract';
+export type { DashboardQueueItem } from './dashboard-ui-contract';
 
 export interface DashboardQueueResponse {
   generatedAt: string;
@@ -82,6 +68,8 @@ interface PlanQueueRow {
   execution_id: string;
   plan_sha256: string;
   created_at: Date | string;
+  requested_at?: Date | string | null;
+  decision_round?: number | null;
   triage_outcome: unknown;
 }
 
@@ -117,7 +105,7 @@ function requiresPlanApproval(outcome: unknown): boolean {
 
 function planQueueItem(row: PlanQueueRow, now: Date): DashboardQueueItem | null {
   if (!requiresPlanApproval(row.triage_outcome)) return null;
-  const requestedAt = iso(row.created_at);
+  const requestedAt = iso(row.requested_at ?? row.created_at);
   return {
     kind: 'plan',
     jiraKey: row.jira_key,
@@ -127,7 +115,7 @@ function planQueueItem(row: PlanQueueRow, now: Date): DashboardQueueItem | null 
     executionId: row.execution_id,
     gate: 'plan-approval',
     revision: row.plan_sha256,
-    decisionRound: 1,
+    decisionRound: row.decision_round ?? 1,
     reason: `Risk-labelled Task plan ${row.plan_sha256.slice(0, 12)} is ready. Approval is required before implementation.`,
     evidenceUrl: `/runs/${encodeURIComponent(row.jira_key)}/${row.run}/plan`,
     requestedAt,
@@ -167,23 +155,37 @@ async function readDashboardQueue(
   now: Date,
   allowedProjects: 'all' | Set<string> = 'all',
 ): Promise<DashboardQueueResponse> {
-  const [planRows, prRows] = await Promise.all([
+  const [planRows, prRows, additional] = await Promise.all([
     pool.query<PlanQueueRow>(
       `SELECT tp.jira_key, tp.run, tp.workflow_id, tp.execution_id, tp.plan_sha256, tp.created_at,
-              td.outcome AS triage_outcome
+              td.outcome AS triage_outcome, pending.requested_at, pending.decision_round
        FROM task_plans tp
        JOIN triage_decisions td
          ON td.jira_key = tp.jira_key AND td.run = tp.run AND td.decision_point = 'triage'
        JOIN lead_events started
          ON started.jira_key = tp.jira_key AND started.run = tp.run
         AND started.execution_id = tp.execution_id AND started.step = 'plan' AND started.outcome = 'started'
+       LEFT JOIN LATERAL (
+         SELECT revision, decision_round, requested_at
+         FROM human_decision_requests hdr
+         WHERE hdr.jira_key = tp.jira_key AND hdr.run = tp.run AND hdr.execution_id = tp.execution_id
+           AND hdr.gate = 'plan-approval'
+         ORDER BY requested_at DESC, decision_round DESC LIMIT 1
+       ) pending ON TRUE
        LEFT JOIN lead_events finished
          ON finished.jira_key = tp.jira_key AND finished.run = tp.run
         AND finished.execution_id = tp.execution_id AND finished.step = 'plan' AND finished.outcome <> 'started'
+        AND finished.occurred_at >= COALESCE(pending.requested_at, tp.created_at)
        LEFT JOIN human_decisions hd
          ON hd.execution_id = tp.execution_id AND hd.gate = 'plan-approval'
-        AND hd.revision = tp.plan_sha256 AND hd.decision_round = 1
+        AND hd.revision = tp.plan_sha256 AND hd.decision_round = COALESCE(pending.decision_round, 1)
        WHERE finished.jira_key IS NULL AND hd.execution_id IS NULL
+         AND (pending.revision IS NULL OR pending.revision = tp.plan_sha256)
+         AND NOT EXISTS (
+           SELECT 1 FROM run_cancellations c
+           WHERE c.jira_key = tp.jira_key AND c.run = tp.run AND c.execution_id = tp.execution_id
+             AND c.recovered_at IS NULL
+         )
        ORDER BY tp.created_at ASC`,
     ),
     pool.query<PrQueueRow>(
@@ -195,6 +197,11 @@ async function readDashboardQueue(
          WHERE (round_data.value->>'round')::integer = pr_approval_runs.current_round
        ) AS current_round
        WHERE status = 'awaiting-decision'
+         AND NOT EXISTS (
+           SELECT 1 FROM run_cancellations c
+           WHERE c.jira_key = pr_approval_runs.jira_key AND c.run = pr_approval_runs.run
+             AND c.execution_id = pr_approval_runs.execution_id AND c.recovered_at IS NULL
+         )
          AND NOT EXISTS (
            SELECT 1
            FROM human_decisions hd
@@ -214,89 +221,19 @@ async function readDashboardQueue(
          )
        ORDER BY updated_at ASC`,
     ),
+    readAdditionalDecisionQueue(pool, now),
   ]);
   const isAllowed = (key: string): boolean => allowedProjects === 'all' || allowedProjects.has(key);
   const items = [
     ...planRows.rows.map((row) => planQueueItem(row, now)),
     ...prRows.rows.map((row) => prQueueItem(row, now)),
+    ...additional,
   ].filter((item): item is DashboardQueueItem => item !== null && isAllowed(item.projectKey))
-    .sort((left, right) => Date.parse(left.requestedAt) - Date.parse(right.requestedAt));
+    .sort(compareDecisionPriority);
   return {
     generatedAt: now.toISOString(),
     projects: [...new Set(items.map((item) => item.projectKey))].sort(),
     items,
-  };
-}
-
-interface TaskBudgetDecisionRequestRow {
-  jira_key: string;
-  run: number;
-  execution_id: string;
-  gate: string;
-  revision: string;
-  decision_round: number;
-  requested_at: Date | string;
-}
-
-async function readPendingTaskBudgetDecision(
-  pool: Pool,
-  key: { jiraKey: string; run: number },
-  now: Date,
-): Promise<DashboardQueueItem | null> {
-  const result = await pool.query<TaskBudgetDecisionRequestRow>(
-    `SELECT hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate, hdr.revision, hdr.decision_round, hdr.requested_at
-       FROM human_decision_requests hdr
-      WHERE hdr.jira_key = $1
-        AND hdr.run = $2
-        AND hdr.gate = 'task-budget'
-        AND NOT EXISTS (
-          SELECT 1
-            FROM human_decisions hd
-           WHERE hd.execution_id = hdr.execution_id
-             AND hd.gate = hdr.gate
-             AND hd.revision = hdr.revision
-             AND hd.decision_round = hdr.decision_round
-        )
-        AND NOT EXISTS (
-          SELECT 1
-            FROM lead_events_with_archive terminal
-           WHERE terminal.jira_key = hdr.jira_key
-             AND terminal.run = hdr.run
-             AND terminal.execution_id = hdr.execution_id
-             AND terminal.outcome IN ('failed', 'rejected', 'cancelled', 'succeeded')
-             AND terminal.occurred_at >= hdr.requested_at
-        )
-      ORDER BY hdr.requested_at DESC
-      LIMIT 1`,
-    [key.jiraKey, key.run],
-  );
-  const row = result.rows[0];
-  if (!row) return null;
-  const requestedAt = new Date(row.requested_at).toISOString();
-  const parts = row.revision.split('-');
-  const increaseMicros = parts.length >= 2 ? Number(parts[1]) : Number.NaN;
-  const formattedIncrease = Number.isFinite(increaseMicros) && increaseMicros > 0
-    ? (increaseMicros % 10_000 === 0
-      ? `$${(increaseMicros / 1_000_000).toFixed(2)}`
-      : `$${(increaseMicros / 1_000_000).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')}`)
-    : null;
-  const increaseText = formattedIncrease ? ` (+${formattedIncrease})` : '';
-  return {
-    kind: 'budget',
-    jiraKey: row.jira_key,
-    run: Number(row.run),
-    projectKey: projectKey(row.jira_key),
-    workflowId: `lead/${row.jira_key}/${row.run}`,
-    executionId: row.execution_id,
-    gate: 'task-budget',
-    revision: row.revision,
-    decisionRound: Number(row.decision_round),
-    reason: `Task budget limit reached; approve the requested increase${increaseText} or refuse it.`,
-    evidenceUrl: `/dashboard/budgets?project=${encodeURIComponent(projectKey(row.jira_key))}`,
-    requestedAt,
-    waitingMs: Math.max(0, now.getTime() - Date.parse(requestedAt)),
-    actions: ['approve', 'reject'],
-    title: `Task budget increase approval${increaseText}`,
   };
 }
 
@@ -315,7 +252,7 @@ function latestTimelineStatus(
   return { status: 'In Progress', currentStep: terminal.step };
 }
 
-const QUEUE_TRACKED_GATES = new Set(['plan-approval', 'pr-approval']);
+const QUEUE_TRACKED_GATES = new Set(['plan-approval', 'pr-approval', 'clarity-gate', 'dependency-approval', 'task-budget', 'rollback-approval']);
 
 function unansweredHumanDecision(evidence: RunEvidenceInput): { gate: string } | null {
   if (!evidence.humanDecisionRequests.length) return null;
@@ -352,7 +289,8 @@ function resolveCanonicalRunStatus(
   if (pendingDecision) {
     return {
       status: 'Awaiting Human',
-      currentStep: pendingDecision.kind === 'pr' ? 'human-approval' : 'plan',
+      currentStep: pendingDecision.kind === 'pr' ? 'human-approval' : pendingDecision.kind === 'plan' ? 'plan'
+        : baseStatus.currentStep ?? pendingDecision.gate,
     };
   }
   const doneOrCancelled = baseStatus.status === 'Done' || baseStatus.status === 'Cancelled';
@@ -436,7 +374,7 @@ async function readDashboardHealth(
   ]);
 
   const evidences = await Promise.all(runKeys.map((key) => options.reportStore.readRunEvidence(key)));
-  const pendingByRun = new Map(queue.items.map((item) => [`${item.jiraKey}#${item.run}`, item]));
+  const pendingByRun = new Map([...queue.items].reverse().map((item) => [`${item.jiraKey}#${item.run}`, item]));
 
   const allDecisions: DashboardHealthDecisionItem[] = queue.items
     .map((item) => ({
@@ -444,7 +382,7 @@ async function readDashboardHealth(
       overdue: item.waitingMs >= OVERDUE_DECISION_THRESHOLD_MS,
       taskHref: taskDetailHref(item.jiraKey, item.run),
     }))
-    .sort((left, right) => right.waitingMs - left.waitingMs);
+    .sort(compareDecisionPriority);
 
   const allStalledRuns: DashboardStalledRun[] = activeIncidents
     .map((incident) => ({
@@ -744,7 +682,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
     }
     const key = { jiraKey: request.params.jiraKey, run: runNumber };
     const currentNow = now();
-    const [timeline, plan, triage, implementation, verification, independentReview, prApproval, queue, pendingBudget] = await Promise.all([
+    const [timeline, plan, triage, implementation, verification, independentReview, prApproval, queue] = await Promise.all([
       readTimeline(options.pool, key),
       pgTaskPlanStore(options.pool).readPlan(key),
       pgTriageStore(options.pool).readRunTriage(key),
@@ -753,14 +691,11 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       pgIndependentReviewStore(options.pool).read(key),
       pgPrApprovalStore(options.pool).read(key),
       readDashboardQueue(options.pool, currentNow, allowedProjectsForRequest(request)),
-      readPendingTaskBudgetDecision(options.pool, key, currentNow),
     ]);
-    if (!timeline.length && !plan && !prApproval && !pendingBudget) {
+    const pendingDecision = queue.items.find((item) => item.jiraKey === key.jiraKey && item.run === key.run) ?? null;
+    if (!timeline.length && !plan && !prApproval && !pendingDecision) {
       return reply.code(404).send({ message: 'No dashboard Task detail found for this Run' });
     }
-    const pendingDecision = queue.items.find((item) => item.jiraKey === key.jiraKey && item.run === key.run)
-      ?? pendingBudget
-      ?? null;
     const baseStatus = latestTimelineStatus(timeline);
     const terminalBase = ['Done', 'Cancelled', 'Failed'].includes(baseStatus.status);
     const blocked = verification?.status === 'blocked' || independentReview?.status === 'blocked';
@@ -769,7 +704,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       : blocked ? 'Blocked'
       : waiting ? 'Waiting'
       : baseStatus.status;
-    const firstIdentity = plan ?? prApproval ?? timeline[0] ?? pendingBudget;
+    const firstIdentity = plan ?? prApproval ?? timeline[0] ?? pendingDecision;
     return {
       jiraKey: key.jiraKey,
       run: key.run,
@@ -781,8 +716,8 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
         ? 'human-approval'
         : pendingDecision?.kind === 'plan'
           ? 'plan'
-          : pendingDecision?.kind === 'budget'
-            ? (baseStatus.currentStep ?? 'budget-approval')
+          : pendingDecision
+            ? (baseStatus.currentStep ?? (pendingDecision.gate === 'task-budget' ? 'budget-approval' : pendingDecision.gate))
             : baseStatus.currentStep,
       generatedAt: currentNow.toISOString(),
       pendingDecision,
@@ -796,7 +731,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
     };
   });
 
-  app.post<{ Body: Omit<DecisionReply, 'actor'> & { actor?: string } }>('/api/dashboard/decisions', {
+  app.post<{ Body: Omit<DecisionReply, 'actor' | 'channel' | 'verifiedByServer'> & { actor?: string } }>('/api/dashboard/decisions', {
     schema: {
       body: {
         type: 'object',
@@ -828,6 +763,7 @@ export async function registerDashboardApi(app: FastifyInstance, options: Dashbo
       actor: verifiedActor(request, request.body.actor?.trim()),
       decisionRound: request.body.decisionRound ?? 1,
       ...(reason ? { reason } : {}),
+      ...(request.auth ? { channel: request.auth.kind === 'user' ? 'dashboard' : 'api' } : {}),
     };
     const result = await options.submitDecision(decisionReply);
     if (result.status === 'unauthorized') return reply.code(403).send(result);

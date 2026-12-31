@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import type { DashboardQueueItem } from './dashboard-ui-contract';
 import {
   BUDGETS_STALE_THRESHOLD_MS,
   formatUsdFromMicros,
@@ -102,7 +103,7 @@ interface ProviderNotificationRow {
 }
 
 export interface DashboardQueueSummaryItem {
-  kind: 'plan' | 'pr' | 'budget';
+  kind: DashboardQueueItem['kind'];
   jiraKey: string;
   run: number;
   projectKey: string;
@@ -683,6 +684,7 @@ export async function readDashboardBudgets(options: {
     });
   }
   for (const item of options.queueItems) {
+    if (item.kind === 'budget') continue;
     allPendingDecisions.push({
       id: `task-gate:${item.jiraKey}:${item.run}:${item.kind}`,
       kind: 'task-gate',

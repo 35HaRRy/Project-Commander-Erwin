@@ -679,7 +679,9 @@ export const registerRunRecoveryRoutes: FastifyPluginAsync<{
       run: runNumber,
       command: request.body.command,
       actor,
-      channel: request.body.channel ?? 'api',
+      // Signed Slack and Jira callbacks use their own authenticated adapters.
+      // An HTTP caller cannot declare an audit channel on their behalf.
+      channel: 'api',
       commandId,
       ...(request.body.checkpointId ? { checkpointId: request.body.checkpointId } : {}),
       ...(request.body.executionId ? { executionId: request.body.executionId } : {}),

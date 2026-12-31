@@ -22,6 +22,20 @@ try {
     pgTaskIdentityStore(a).ensure(ref,'12345'), pgTaskIdentityStore(b).ensure(ref,'12345'),
   ]);
   assert.equal(first.taskId,second.taskId);
+  // Exercise both unique indexes in repeated true two-pool races rather than
+  // relying on one scheduler interleaving; a conflicting reference must fail.
+  for(let n=2;n<=12;n++){
+    const refN=jiraTaskReference(project+'-'+n), idN='fixture-'+n;
+    const [left,right]=await Promise.all([pgTaskIdentityStore(a).ensure(refN,idN),pgTaskIdentityStore(b).ensure(refN,idN)]);
+    assert.equal(left.taskId,right.taskId);
+  }
+  await assert.rejects(()=>pgTaskIdentityStore(b).ensure(jiraTaskReference(project+'-99'),'12345'),/identity changed/);
+  assert.equal(await pgTaskIdentityStore(a).find(jiraTaskReference(project+'-99')),null);
+  const unbound=jiraTaskReference(project+'-98');
+  const stableUnbound=await pgTaskIdentityStore(a).ensure(unbound);
+  await assert.rejects(()=>pgTaskIdentityStore(b).ensure(unbound,'12345'),/identity changed/);
+  assert.equal((await pgTaskIdentityStore(a).find(unbound)).taskId,stableUnbound.taskId);
+  assert.equal((await pgTaskIdentityStore(a).find(unbound)).externalId,null);
   // Repository rename changes mutable Project routing metadata only.
   await owner.query(`INSERT INTO project_lifecycle(project_key,repository,lifecycle_status,intake_enabled,settings,workspace_root,credential_namespace,readiness)
     VALUES ($1,$2,'retired',false,$3,$4,$5,'{"canAcceptWork":false}')`,

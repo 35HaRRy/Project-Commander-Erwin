@@ -34,18 +34,28 @@ export function pgTaskIdentityStore(pool: Pick<Pool, 'query'>) {
         || (externalId !== undefined && !/^[A-Za-z0-9_-]{1,100}$/.test(externalId))) {
         throw new Error('Invalid Task identity observation');
       }
-      // Preserve legacy UUID on the first verified external-ID observation. Never
-      // rebind an existing reference to a different immutable tracker issue.
-      const { rows } = await pool.query<{ taskId: string; externalId: string | null }>(
+      // An insert can race on either the reference index or immutable-ID
+      // index. DO NOTHING covers both; the following conditional UPDATE
+      // serializes on the existing reference row and rechecks identity after
+      // any concurrent change. A different reference with the same immutable
+      // external ID remains a conflict, not a silent rebind.
+      const values = [ref.projectKey, ref.tracker, ref.reference, externalId ?? null];
+      await pool.query(
         `INSERT INTO task_tracker_identities(project_key, tracker, reference, external_id, external_bound_at)
          VALUES ($1,$2,$3,$4,CASE WHEN $4::text IS NOT NULL THEN clock_timestamp() END)
-         ON CONFLICT (project_key, tracker, reference) DO UPDATE
-           SET external_id = COALESCE(task_tracker_identities.external_id, EXCLUDED.external_id),
-               external_bound_at = COALESCE(task_tracker_identities.external_bound_at, EXCLUDED.external_bound_at)
-         WHERE task_tracker_identities.external_id IS NULL OR EXCLUDED.external_id IS NULL
-           OR task_tracker_identities.external_id = EXCLUDED.external_id
-         RETURNING task_id AS "taskId", external_id AS "externalId"`,
-        [ref.projectKey, ref.tracker, ref.reference, externalId ?? null]);
+         ON CONFLICT DO NOTHING`, values);
+      const { rows } = await pool.query<{ taskId: string; externalId: string | null }>(
+        `UPDATE task_tracker_identities
+         SET external_id=COALESCE(external_id,$4),
+             external_bound_at=COALESCE(external_bound_at,CASE WHEN $4::text IS NOT NULL THEN clock_timestamp() END)
+         WHERE project_key=$1 AND tracker=$2 AND reference=$3
+           AND (external_id IS NULL OR $4::text IS NULL OR external_id=$4)
+         RETURNING task_id AS "taskId", external_id AS "externalId"`, values).catch((error: unknown) => {
+        if ((error as {code?: string})?.code === '23505') {
+          throw new Error('Tracker Task identity changed; operator reconciliation required');
+        }
+        throw error;
+      });
       if (!rows[0]) throw new Error('Tracker Task identity changed; operator reconciliation required');
       return { ...ref, ...rows[0] };
     },

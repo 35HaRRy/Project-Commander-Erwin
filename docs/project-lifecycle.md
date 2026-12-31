@@ -120,3 +120,28 @@ It must revoke or disable every short-lived credential issuance path in that nam
 ## Intake behavior
 
 The worker first looks for a lifecycle row matching the Jira key prefix. A managed project is admitted only when that row is `ready`, has `intake_enabled=true`, and has passing readiness; offboarding, blocked, scaffolding, and retired rows never fall back to another pilot record. The final Jira Run claim applies the same lifecycle predicate in PostgreSQL, so an issue lookup already in flight cannot register new work after offboarding stops intake. Managed projects route Jira API calls to the cloud ID discovered during readiness, or directly to their configured site when direct authentication succeeded. If no lifecycle row exists for the key, the legacy single-pilot record remains supported as a fallback.
+
+### Global and Project review standards
+
+The orchestrator ships trusted defaults for workflow, coding, security, review and approval
+in src/review-standards.ts. Onboarding scaffolds the five corresponding files under
+docs/standards/ (including REVIEW.md and APPROVAL_POLICY.md), creating only missing
+files. Existing Project files, including customized ones, are preserved.
+
+Independent native review reads the five Project files directly from the pinned PR target
+commit, not from the Implementer's working tree or proposed changes. Missing files fall
+back to global defaults. Invalid, non-regular or oversized files fail review rather than
+silently relaxing a check. Local criteria supplement global standards; conflicts cannot
+waive global requirements, add privileges, grant provider access or issue approvals. Markdown
+is review context only. The existing workflow and control-plane authorization checks enforce
+mandatory human gates, including risk-labelled plans, dependency approval and PR approval;
+a Reviewer approval is not human approval.
+
+The Reviewer receives the global defaults, Project criteria and effective revision in its
+read-only prompt. Each completed review round stores the revision (global SHA-256, effective
+SHA-256, pinned base commit and per-file digests or null for missing files) alongside the
+reviewer's existing evidence. Raw Project standards are not copied to the review evidence
+or telemetry. A changed target commit or standards revision cannot reuse a cached native
+review; existing round evidence is preserved. Standard collection executes inside the
+existing native-review Activity and uses its existing transition/duration and ACP telemetry;
+no extra usage or cost is attributed to standards hashing.

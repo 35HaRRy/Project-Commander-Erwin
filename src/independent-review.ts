@@ -1,3 +1,4 @@
+import type { EffectiveReviewStandards, ReviewStandardsRevision } from './review-standards';
 import type { Tier } from './triage-rules';
 import type { VerificationTarget } from './verification';
 import type { ReviewAuthorization } from './review-consent';
@@ -21,6 +22,7 @@ export interface IndependentReviewContext {
   acceptanceCriteria: string[];
   ciEvidence: Record<string, unknown>;
   changeEvidence?: Record<string, unknown>;
+  standardsRevision?: ReviewStandardsRevision;
 }
 
 export interface IndependentReviewRequest extends IndependentReviewContext {
@@ -31,11 +33,13 @@ export interface IndependentReviewRequest extends IndependentReviewContext {
   implementationProvider?: string;
   reviewerProvider?: string;
   securitySensitive: boolean;
+  effectiveStandards?: EffectiveReviewStandards;
 }
 
 export interface IndependentReviewEvidence {
   ciEvidence: Record<string, unknown>;
   changeEvidence?: Record<string, unknown>;
+  standardsRevision?: ReviewStandardsRevision;
 }
 
 export interface IndependentReviewResult {
@@ -96,6 +100,7 @@ export interface IndependentReviewRoundRecord {
   review: IndependentReviewResult;
   /** The model and authorization at the time of this particular completed session. */
   reviewerModel?: string | null;
+  standardsRevision?: ReviewStandardsRevision;
   reviewAuthorization?: ReviewAuthorization;
   blockingFindings: ReviewFinding[];
   handoff: string | null;
@@ -221,6 +226,7 @@ function baseRecord(input: IndependentReviewLoopInput, reviewerTier: Tier): Inde
       specification: input.specification,
       acceptanceCriteria: input.acceptanceCriteria,
       ciEvidence: input.ciEvidence,
+      ...(input.standardsRevision ? { standardsRevision: input.standardsRevision } : {}),
       ...(input.changeEvidence ? { changeEvidence: input.changeEvidence } : {}),
     },
     rounds: [],
@@ -312,6 +318,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     specification: input.specification,
     acceptanceCriteria: input.acceptanceCriteria,
     ciEvidence: input.ciEvidence,
+    ...(input.standardsRevision ? { standardsRevision: input.standardsRevision } : {}),
     ...(input.changeEvidence ? { changeEvidence: input.changeEvidence } : {}),
   };
 
@@ -386,6 +393,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
       specification: input.specification,
       acceptanceCriteria: input.acceptanceCriteria,
       ciEvidence: input.ciEvidence,
+      ...(input.standardsRevision ? { standardsRevision: input.standardsRevision } : {}),
       ...(input.changeEvidence ? { changeEvidence: input.changeEvidence } : {}),
     });
     if (review.provider.trim().toLowerCase() !== input.reviewerProvider.trim().toLowerCase()) {
@@ -398,6 +406,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
       record.context = {
         ...record.context,
         ciEvidence: review.evidence.ciEvidence,
+        ...(review.evidence.standardsRevision ? { standardsRevision: review.evidence.standardsRevision } : {}),
         ...(review.evidence.changeEvidence ? { changeEvidence: review.evidence.changeEvidence } : {}),
       };
     }
@@ -409,6 +418,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
       implementationTier,
       reviewerTier,
       review,
+      ...(review.evidence?.standardsRevision ? { standardsRevision: review.evidence.standardsRevision } : {}),
       blockingFindings: blocking,
       handoff: null,
       correction: null,

@@ -1418,7 +1418,13 @@ test('every native PR approval loop records decision waits for post-merge eviden
   };
   visit(source);
   assert.equal(calls.length, 3);
-  assert.deepEqual(calls.map((call) => call.arguments.length), [8, 8, 8]);
+  // Verify the decision-request recording flag directly, not the total
+  // argument count. Step admission is an independent optional ninth flag,
+  // and only the top-level approval step has already reserved/admitted work.
+  assert.deepEqual(calls.map(call => call.arguments[7]?.getText(source)),
+    ['postMergeCloseEnabled', 'postMergeCloseEnabled', 'postMergeCloseEnabled']);
+  assert.deepEqual(calls.map(call => call.arguments[8]?.getText(source) ?? null),
+    ['true', null, null]);
 });
 
 test('pending human decision handlers accept replies before durable request publication', async () => {

@@ -16,7 +16,7 @@ function object(value: unknown): Record<string, unknown> | undefined {
 }
 
 /** Wrap only Run-scoped server activities; never serialize activity arguments or results. */
-export function withWorkerTelemetry<T extends Record<string, unknown>>(activities: T, exporter: TelemetryExporter, readInfo: () => Pick<ReturnType<typeof activityInfo>, 'activityId' | 'attempt'> = activityInfo): T {
+export function withWorkerTelemetry<T extends Record<string, unknown>>(activities: T, exporter: TelemetryExporter, readInfo: () => Pick<ReturnType<typeof activityInfo>, 'activityId' | 'attempt'> = activityInfo, resolveTaskId?: (reference: string) => Promise<string | undefined>): T {
   if (!exporter.enabled) return activities;
   const wrapped = Object.fromEntries(Object.entries(activities).map(([name, fn]) => {
     if (typeof fn !== 'function') return [name, fn];
@@ -30,9 +30,11 @@ export function withWorkerTelemetry<T extends Record<string, unknown>>(activitie
       try { info = readInfo(); } catch { return work(); }
       let projectKey: string | undefined;
       try { projectKey = projectKeyFromRun(run.jiraKey); } catch { /* No explicit Project identity for this legacy Run. */ }
+      let taskId: string | undefined;
+      try { taskId = await resolveTaskId?.(run.jiraKey); } catch { /* Optional correlation must not interrupt execution. */ }
       const fields: RunTelemetryContext = {
         jiraKey: run.jiraKey, run: run.run, workflowId: run.workflowId, executionId: run.executionId,
-        projectKey, activity: name, activityId: info.activityId, attempt: info.attempt,
+        projectKey, taskId, activity: name, activityId: info.activityId, attempt: info.attempt,
         stepNumber: name === 'correctMergeQueueConflict' ? 9 : numberedActivities.has(name) && typeof args[1] === 'number' && Number.isInteger(args[1]) && args[1] >= 1 && args[1] <= 11
           ? args[1] : undefined,
       };

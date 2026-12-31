@@ -50,3 +50,10 @@ test('compose: a changed backlog Run requires fresh scoped approval while retain
     { input: fixture, encoding: 'utf8', timeout: 60_000 });
   assert.match(output, /JIRA_BACKLOG_REAPPROVAL_OK/);
 });
+
+test('compose: stable Task identities, independent-pool proposal and step/report comment lost acknowledgement', async () => {
+  const fixture = await readFile(new URL('./fixtures/task-tracker-pg.mjs', import.meta.url));
+  const output = execFileSync('docker', ['compose', 'exec', '-T', 'worker', 'node', '--input-type=module', '-'],
+    { input: fixture, encoding: 'utf8', timeout: 60_000 });
+  assert.match(output, /TRACKER_PG_OK/);
+});

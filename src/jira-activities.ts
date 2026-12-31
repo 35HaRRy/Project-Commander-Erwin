@@ -1,3 +1,4 @@
+import { jiraIssueTracker, trackerCommentProperty } from './task-tracker';
 import { createHash } from 'node:crypto';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
@@ -35,6 +36,7 @@ function registeredPolicy(record: unknown): SimulatedTaskInput['project'] {
 }
 
 interface Issue {
+  id?: string;
   key?: string;
   fields?: {
     project?: { key?: string };
@@ -116,10 +118,10 @@ export function createJiraActivities(
   function issueApi(pilot: JiraPilot, jiraKey: string) {
     const cloudId = pilot.cloudId === null ? undefined : pilot.cloudId ?? config.cloudId;
     const root = cloudId ? `https://api.atlassian.com/ex/jira/${cloudId}` : pilot.baseUrl;
-    return async <T = unknown>(
+    const tracker = jiraIssueTracker(async <T = unknown>(
       path: string, method = 'GET', body?: unknown, allowMissing = false,
     ): Promise<T> => {
-      const url = new URL(`${root}/rest/api/3/issue/${encodeURIComponent(jiraKey)}${path}`);
+      const url = new URL(`${root}${path}`);
       let response: Response;
       try {
         response = await send(url, {
@@ -140,7 +142,8 @@ export function createJiraActivities(
       if (allowMissing && response.status === 404) return null as T;
       if (!response.ok) throw new JiraHttpError(response.status, response.headers.get('retry-after'));
       return (method === 'GET' ? await response.json() : undefined) as T;
-    };
+    });
+    return tracker.issueRequest(jiraKey);
   }
 
   type IssueApi = ReturnType<typeof issueApi>;
@@ -159,12 +162,14 @@ export function createJiraActivities(
     for (let startAt = 0;;) {
       const page = await jira<CommentPage>(`/comment?expand=properties&maxResults=100&startAt=${startAt}`);
       const match = page.comments.find(({ properties }) => properties?.some(({ key, value }) =>
-        key === commentProperty && value !== null && typeof value === 'object'
-        && 'workflowId' in value && value.workflowId === run.workflowId,
+        value !== null && typeof value === 'object'
+        && 'workflowId' in value && value.workflowId === run.workflowId
+        && (key === commentProperty || (key === trackerCommentProperty
+          && 'stepNumber' in value && value.stepNumber === 1
+          && 'executionId' in value && value.executionId === run.executionId)),
       ));
       if (match) {
-        await jira(`/comment/${encodeURIComponent(match.id)}`, 'PUT', comment);
-        return;
+        return; // Preserve the historical intake comment; progress uses separate step markers.
       }
       startAt += page.comments.length;
       if (startAt >= page.total) break;
@@ -198,6 +203,7 @@ export function createJiraActivities(
           || (pilot.triggerLabel && !labels.includes(pilot.triggerLabel))) {
           return null;
         }
+        await store.observeIdentity?.(run.jiraKey, issue?.id);
         const task = extractJiraTaskInput(issue);
         return await store.claim(run) ? (task ? { ...pilot, task: { ...task, project: registeredPolicy(record) } } : pilot) : null;
       } catch (error) {
@@ -210,6 +216,8 @@ export function createJiraActivities(
         if (!pilot) return { status: 'unavailable' };
         const issue = await readIssue(issueApi(pilot, run.jiraKey));
         if (issue?.key !== run.jiraKey || issue.fields?.[config.runField] !== run.run) return { status: 'unavailable' };
+        if (issue.fields.project?.key !== pilot.projectKey) return { status: 'unavailable' };
+        await store.observeIdentity?.(run.jiraKey, issue.id);
         const live = descriptionToText(issue.fields.description);
         const labels = Array.isArray(issue.fields.labels)
           ? issue.fields.labels.filter((label): label is string => typeof label === 'string')
@@ -232,6 +240,7 @@ export function createJiraActivities(
         if (!belongsToRun(issue, pilot, run, config.runField) || !['Ready', 'In Progress'].includes(status ?? '')) {
           return;
         }
+        await store.observeIdentity?.(run.jiraKey, issue?.id);
         if (status === 'Ready') {
           const { transitions } = await jira<{ transitions: { id: string; to: { name: string } }[] }>('/transitions');
           const target = transitions.find(({ to }) => to.name === 'In Progress');
@@ -262,9 +271,10 @@ export function createJiraActivities(
       try {
         const jira = issueApi(pilot, run.jiraKey);
         const issue = await readIssue(jira);
-        if (!issue) {
+        if (!issue || issue.key !== run.jiraKey || issue.fields?.project?.key !== pilot.projectKey || issue.fields?.[config.runField] !== run.run) {
           return { available: false, description: null, descriptionSha256: null, cancelled: false };
         }
+        await store.observeIdentity?.(run.jiraKey, issue.id);
         const description = descriptionToText(issue.fields?.description) ?? '';
         const descriptionSha256 = createHash('sha256').update(description, 'utf8').digest('hex');
         const statusName = typeof issue.fields?.status?.name === 'string' ? issue.fields.status.name : '';

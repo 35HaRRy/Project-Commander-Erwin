@@ -64,10 +64,12 @@ export async function recordOutcome(
 
 export async function readTimeline(pool: Pool, run: RunKey) {
   const result = await pool.query(
-    `SELECT jira_key AS "jiraKey", run, workflow_id AS "workflowId", execution_id AS "executionId",
+    `SELECT jira_key AS "jiraKey", task_identity.task_id AS "taskId", run, workflow_id AS "workflowId", execution_id AS "executionId",
             step_number AS "stepNumber", step, outcome, occurred_at AS "occurredAt",
             duration_ms::double precision AS "durationMs", simulated, detail
      FROM lead_events_with_archive
+     LEFT JOIN task_tracker_identities task_identity ON task_identity.project_key=split_part(jira_key, '-', 1)
+       AND task_identity.tracker='jira' AND task_identity.reference=jira_key
      WHERE jira_key = $1 AND run = $2
      ORDER BY step_number, (outcome = 'started') DESC`,
     [run.jiraKey, run.run],

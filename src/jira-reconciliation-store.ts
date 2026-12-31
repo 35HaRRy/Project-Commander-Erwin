@@ -1,3 +1,4 @@
+import { jiraTaskReference, pgTaskIdentityStore, pgTrackerStepCommentStore, type TrackerStepEvidence, type TrackerStepCommentStore } from './task-tracker';
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { projectKeyFromJiraKey } from './auth';
@@ -114,10 +115,11 @@ export interface RunWorkflowVersionRecord {
   recordedAt: string;
 }
 
-export type JiraCorrectionStore = Pick<JiraReconciliationStore, 'recordCorrection' | 'reserveComment' | 'releaseComment'>;
+export type JiraCorrectionStore = Pick<JiraReconciliationStore, 'recordCorrection' | 'reserveComment' | 'releaseComment' | 'trackerProgress'>;
 
 export interface JiraReconciliationStore {
   listManagedProjects(): Promise<ManagedJiraProject[]>;
+  trackerProgress?(run: RunIdentity, externalId?: string): Promise<{taskId: string; evidence: TrackerStepEvidence[]; store: TrackerStepCommentStore; prior: {run: RunIdentity; evidence: TrackerStepEvidence[]}[]}>;
   listBacklogCandidates(projectKey: string): Promise<JiraBacklogCandidate[]>;
   approveBacklogCandidates(projectKey: string, actionIds: string[], actor: string): Promise<JiraBacklogApproval[]>;
   withAllocationLock<T>(jiraKey: string, run: unknown, work: (evidence: JiraAllocationEvidence, reserveRecoveredReopen?: (candidate: RecoveredReopenEvidence) => Promise<boolean>) => Promise<T>): Promise<T>;
@@ -256,6 +258,37 @@ export function deliveryEvidence(row: DeliveryRow | undefined): DeliveryEvidence
 
 function jiraCorrectionStore(connection: Pick<Pool, 'query'>): JiraCorrectionStore {
   return {
+    async trackerProgress(run, externalId) {
+      const { taskId } = await pgTaskIdentityStore(connection).ensure(jiraTaskReference(run.jiraKey), externalId);
+      const { rows } = await connection.query<TrackerStepEvidence & {run: number; workflowId: string; executionId: string}>(
+        `SELECT DISTINCT ON (e.run,e.workflow_id,e.execution_id,e.step_number)
+          e.run,e.workflow_id AS "workflowId",e.execution_id AS "executionId",
+          e.step_number AS "stepNumber", e.step, e.outcome FROM lead_events_with_archive e
+        LEFT JOIN task_tracker_step_comments c ON c.task_id=$5 AND c.run=e.run
+          AND c.workflow_id=e.workflow_id AND c.execution_id=e.execution_id AND c.step_number=e.step_number
+        WHERE e.jira_key=$1 AND c.delivered_at IS NULL AND (
+          (e.run=$2 AND e.workflow_id=$3 AND e.execution_id=$4) OR
+          ($6::text IS NOT NULL AND e.run<$2 AND EXISTS (
+            SELECT 1 FROM jira_runs j JOIN task_tracker_identities t ON t.task_id=$5
+            WHERE j.jira_key=e.jira_key AND j.run=e.run AND j.execution_id=e.execution_id
+              AND j.admitted_at>=t.external_bound_at AND t.external_id=$6)))
+        ORDER BY e.run,e.workflow_id,e.execution_id,e.step_number,(e.outcome='started') DESC`,
+        [run.jiraKey, run.run, run.workflowId, run.executionId, taskId, externalId ?? null]);
+      const evidence: TrackerStepEvidence[] = [];
+      const prior = new Map<string, {run: RunIdentity; evidence: TrackerStepEvidence[]}>();
+      for (const row of rows) {
+        const item = {stepNumber: row.stepNumber, step: row.step, outcome: row.outcome};
+        if (row.run === run.run) evidence.push(item);
+        else {
+          const key = row.run + ':' + row.executionId;
+          const entry = prior.get(key) ?? {run:{jiraKey:run.jiraKey,run:row.run,workflowId:row.workflowId,executionId:row.executionId},evidence:[]};
+          entry.evidence.push(item);
+          prior.set(key, entry);
+        }
+      }
+      return {taskId, evidence, prior: [...prior.values()], store: pgTrackerStepCommentStore(connection, taskId)};
+    },
+
     async reserveComment(run) {
       if (!run.workflowId.startsWith('jira-lead/')) {
         await connection.query(

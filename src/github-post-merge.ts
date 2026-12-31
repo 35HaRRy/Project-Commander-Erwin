@@ -1,3 +1,4 @@
+import { jiraIssueTracker, jiraIssuePath, type TrackerStepCommentStore } from './task-tracker';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { DeliveryJiraStatus } from './post-merge';
 import type { ImplementationGitHubConfig } from './implementation';
@@ -169,6 +170,8 @@ export interface JiraPostMergeCloseInput {
   summaryUrl: string;
   reportSha256: string;
   targetStatus?: DeliveryJiraStatus;
+  /** Internal durable report reservation (step 0 is separate from workflow steps). */
+  commentDelivery?: TrackerStepCommentStore;
 }
 
 export interface JiraPostMergeCloseResult {
@@ -188,6 +191,9 @@ export interface JiraPostMergeHooks {
 }
 
 const closeCommentProperty = 'pc-erwin-post-merge-report';
+/** Transport reports these before a connection existed, so no POST reached Jira. */
+class JiraReportNotConnected extends Error {}
+
 
 interface JiraIssueState {
   key?: string;
@@ -218,7 +224,7 @@ export function jiraPostMergeClient(
     : config.baseUrl.replace(/\/+$/, '');
 
   async function request(jiraKey: string, path: string, method = 'GET', body?: unknown): Promise<unknown> {
-    const url = `${root}/rest/api/3/issue/${encodeURIComponent(jiraKey)}${path}`;
+    const url = root + jiraIssuePath(jiraKey) + path;
     let response: Response;
     hooks.throwIfCancelled?.();
     hooks.progress?.();
@@ -239,7 +245,10 @@ export function jiraPostMergeClient(
       });
     } catch (error) {
       hooks.throwIfCancelled?.();
-      throw new Error(`Jira request failed before a response was received: ${error instanceof Error ? error.message : String(error)}`);
+      const message = `Jira request failed before a response was received: ${error instanceof Error ? error.message : String(error)}`;
+      const code = (error as {cause?: {code?: string}} | null)?.cause?.code;
+      if (code && ['ECONNREFUSED','ENOTFOUND','EAI_AGAIN'].includes(code)) throw new JiraReportNotConnected(message);
+      throw new Error(message);
     }
     if (!response.ok) {
       const message = `Jira request failed (HTTP ${response.status})`;
@@ -263,18 +272,10 @@ export function jiraPostMergeClient(
   }
 
   async function findComment(input: JiraPostMergeCloseInput): Promise<JiraComment | null> {
-    for (let startAt = 0;;) {
-      const page = await request(input.run.jiraKey, `/comment?expand=properties&maxResults=100&startAt=${startAt}`);
-      if (!isObject(page) || !Array.isArray(page.comments) || typeof page.total !== 'number') {
-        throw new Error('Jira did not return a valid post-merge comment page');
-      }
-      const comments = page.comments.filter(isObject).filter((comment): comment is JiraComment & Record<string, unknown> => typeof comment.id === 'string');
-      const match = comments.find((comment) => commentBelongs(comment, input.run.workflowId));
-      if (match) return match;
-      startAt += comments.length;
-      if (startAt >= page.total) return null;
-      if (!comments.length) throw new Error('Jira post-merge comment pagination did not advance');
-    }
+    const prefix = jiraIssuePath(input.run.jiraKey);
+    const tracker = jiraIssueTracker(<T>(path: string, method?: string, body?: unknown) =>
+      request(input.run.jiraKey, path.slice(prefix.length), method, body) as Promise<T>);
+    return (await tracker.listComments(input.run.jiraKey)).find(comment => commentBelongs(comment, input.run.workflowId)) ?? null;
   }
 
   function reportComment(input: JiraPostMergeCloseInput) {
@@ -322,7 +323,20 @@ export function jiraPostMergeClient(
         await request(input.run.jiraKey, `/comment/${encodeURIComponent(existing.id)}`, 'PUT', comment);
         commentId = existing.id;
       } else {
-        const created = await request(input.run.jiraKey, '/comment', 'POST', comment);
+        if (input.commentDelivery && !await input.commentDelivery.reserve(input.run, 0)) {
+          throw new Error('Waiting to reconcile the reserved Jira final report comment');
+        }
+        let created: unknown;
+        try {
+          created = await request(input.run.jiraKey, '/comment', 'POST', comment);
+        } catch (error) {
+          // A definite connection failure or HTTP 429 proves no creation; other failures are
+          // ambiguous, and the durable reservation must remain.
+          if (error instanceof JiraReportNotConnected || error instanceof Error && error.message === 'Jira request failed (HTTP 429)') {
+            await input.commentDelivery?.release(input.run, 0);
+          }
+          throw error;
+        }
         commentId = isObject(created) && typeof created.id === 'string' ? created.id : '';
         if (!commentId) {
           existing = await findComment(input);
@@ -331,6 +345,7 @@ export function jiraPostMergeClient(
         }
       }
 
+      await input.commentDelivery?.delivered(input.run, 0);
       const currentIssue = await request(input.run.jiraKey, '') as JiraIssueState | null;
       assertOwnership(currentIssue);
       const targetStatus = input.targetStatus ?? (input.outcome === 'failed' ? 'Failed' : 'Done');

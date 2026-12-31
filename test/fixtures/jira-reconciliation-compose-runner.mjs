@@ -40,6 +40,7 @@ function startMockJiraServer(initialState) {
     transitions: [],
     commentPosts: 0,
     commentPuts: 0,
+    loseOneComment: Boolean(initialState.loseOneComment),
   };
 
   const server = createServer(async (req, res) => {
@@ -132,6 +133,7 @@ function startMockJiraServer(initialState) {
         const list = state.commentsByIssue.get(key) ?? [];
         list.push({ id, body: body.body, properties: body.properties ?? [] });
         state.commentsByIssue.set(key, list);
+        if (state.loseOneComment) { state.loseOneComment=false; res.destroy(); return; }
         res.writeHead(201, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ id }));
         return;
@@ -221,6 +223,7 @@ async function runReconciliationTest() {
             key: driftedKey,
             fields: {
               summary: 'Drifted Active Run',
+              project: { key: projectKey },
               description: '',
               status: { name: 'Ready' },
               labels: [],
@@ -254,6 +257,7 @@ async function runReconciliationTest() {
         ]],
       ]),
       outageQueue: [{ status: 503 }],
+      loseOneComment: true,
     });
 
     pool = new Pool({ connectionString: databaseUrl });
@@ -348,12 +352,21 @@ async function runReconciliationTest() {
 
     assert.equal(first.status, 'succeeded');
     assert.equal(second.status, 'succeeded');
+    assert.equal(mockJira.state.loseOneComment,false,'one synthetic committed comment lost its acknowledgement');
+    const progressAudits = await Promise.all([store.getRunWithActions(first.reconciliationId),store.getRunWithActions(second.reconciliationId)]);
+    assert.ok(progressAudits.some(entry => entry?.actions.some(action=>action.action==='tracker-progress-pending')),
+      'PostgreSQL persists the new ancillary progress audit value');
     const allocatedIssue = mockJira.state.issuesByProject.get(projectKey).find(i => i.key === readyKey);
     assert.equal(allocatedIssue.fields[RUN_FIELD], 1);
 
     const driftedIssue = mockJira.state.issuesByProject.get(projectKey).find((i) => i.key === driftedKey);
     assert.ok(['In Progress', 'Awaiting Human'].includes(driftedIssue.fields.status.name));
-    assert.equal((mockJira.state.commentsByIssue.get(driftedKey) ?? []).length, 1);
+    const progress = mockJira.state.commentsByIssue.get(driftedKey) ?? [];
+    const markers = progress.map(c => c.properties.find(p => p.key === 'pc-erwin-step-v1')?.value);
+    assert.ok(markers.length > 1, 'Every reached workflow step receives distinct history');
+    assert.ok(markers.every(m => m?.workflowId === `lead/${driftedKey}/1`));
+    assert.equal(new Set(markers.map(m => m.stepNumber)).size, markers.length);
+    assert.equal(new Set(markers.map(m => m.taskId)).size, 1);
 
     const originalBacklog = mockJira.state.issuesByProject.get(projectKey).find(i => i.key === backlogKey);
     assert.equal(originalBacklog.fields[RUN_FIELD], null, 'Unapproved existing backlog must stay unnumbered');

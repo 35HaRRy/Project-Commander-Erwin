@@ -15,6 +15,8 @@ import {
 } from './auth';
 import { authenticateRequest, verifyCsrfForPrincipal } from './auth-api';
 import type { AuthStore } from './auth-store';
+import { configuredPublicOrigin, localPublicOrigin } from './public-origin';
+import { auditIngress, type IngressAudit } from './webhook-delivery';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -27,6 +29,9 @@ export interface AuthGuardOptions {
   envServiceTokens?: readonly EnvServiceTokenEntry[];
   now?: () => Date;
   freshWindowMs?: number;
+  publicOrigin?: string;
+  requireCanonicalTransport?: boolean;
+  audit?: IngressAudit;
 }
 
 interface RoutePolicy {
@@ -43,29 +48,47 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function extractProjectKey(request: FastifyRequest): string | null {
+const projectPattern = /^[A-Z][A-Z0-9_]{0,39}$/;
+const taskPattern = /^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/;
+
+function validProject(value: unknown): string | null {
+  return typeof value === 'string' && projectPattern.test(value) ? value : null;
+}
+
+function validTaskProject(value: unknown): string | null {
+  return typeof value === 'string' && taskPattern.test(value) ? projectKeyFromJiraKey(value) : null;
+}
+
+/** Path parameters name the resource. A query or body must never choose which Project
+ * authorizes access to that resource. Undefined means there is no path-bound identity;
+ * null means a path identity is invalid and must fail closed. */
+function pathProject(request: FastifyRequest): string | null | undefined {
   const params = asRecord(request.params);
+  if (params && 'projectKey' in params) return validProject(params.projectKey);
+  if (params && 'jiraKey' in params) return validTaskProject(params.jiraKey);
+  return undefined;
+}
+
+function extractProjectKey(request: FastifyRequest): string | null {
+  const path = pathProject(request);
+  if (path !== undefined) return path;
   const query = asRecord(request.query);
   const body = asRecord(request.body);
-
-  const directProject = [params?.projectKey, query?.project, query?.projectKey, body?.projectKey, body?.project]
-    .find((val): val is string => typeof val === 'string' && /^[A-Z][A-Z0-9_]{0,39}$/.test(val.trim()));
-  if (directProject) return directProject.trim();
-
-  if (body?.scope === 'project' && typeof body.key === 'string' && /^[A-Z][A-Z0-9_]{0,39}$/.test(body.key.trim())) {
-    return body.key.trim();
+  // Body operations such as a dashboard decision are bound to their own Task/Project.
+  // Only use query selectors if there is no valid body target.
+  if (body) {
+    const direct = validTaskProject(body.jiraKey) ?? validProject(body.projectKey) ?? validProject(body.project);
+    if (direct) return direct;
+    if (body.scope === 'project') {
+      const key = validProject(body.key);
+      if (key) return key;
+    }
+    if (typeof body.accountId === 'string' && body.accountId.startsWith('project:')) {
+      const key = validProject(body.accountId.slice('project:'.length));
+      if (key) return key;
+    }
   }
-
-  const jiraKey = [params?.jiraKey, query?.jiraKey, body?.jiraKey]
-    .find((val): val is string => typeof val === 'string' && /^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/.test(val.trim()));
-  if (jiraKey) return projectKeyFromJiraKey(jiraKey.trim());
-
-  if (typeof body?.accountId === 'string' && body.accountId.startsWith('project:')) {
-    const key = body.accountId.slice('project:'.length).trim();
-    if (/^[A-Z][A-Z0-9_]{0,39}$/.test(key)) return key;
-  }
-
-  return null;
+  return validProject(query?.project) ?? validProject(query?.projectKey) ?? validTaskProject(query?.jiraKey);
 }
 
 function isPublicOrSelfManagedPath(method: string, pathname: string): boolean {
@@ -93,14 +116,14 @@ function isPublicOrSelfManagedPath(method: string, pathname: string): boolean {
 export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
   const method = request.method.toUpperCase();
   const pathname = request.url.split('?', 1)[0];
-  // These Run-scoped routes read or mutate the resource named by the path.
-  // Query/body selectors must never redirect authorization to another Project.
-  const stuckWorkPath = request.routeOptions?.url === '/runs/:jiraKey/:run/stuck-work'
-    || request.routeOptions?.url === '/runs/:jiraKey/:run/stuck-work/notifications/:notificationId/reconcile';
-  const pathJiraKey = asRecord(request.params)?.jiraKey;
-  const projectKey = stuckWorkPath
-    ? (typeof pathJiraKey === 'string' ? projectKeyFromJiraKey(pathJiraKey) : null)
-    : extractProjectKey(request);
+  const projectKey = extractProjectKey(request);
+  if (method === 'POST' && (pathname === '/agent-assignment-changes' || pathname === '/agent-assignments/preview')) {
+    // These operations choose their scope from the body (including explicit global
+    // scope), never from a matching Project in an unrelated query string.
+    const body = asRecord(request.body);
+    const project = body?.scopeType === 'global' ? null : validProject(body?.projectKey);
+    return { role: 'admin', scope: 'api:write', globalOnly: project === null, projectKey: project, requireFreshAuth: true };
+  }
 
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     if (pathname.startsWith('/subscription-accounts')) {
@@ -192,20 +215,31 @@ export function allowedProjectsForRequest(request: FastifyRequest): 'all' | Set<
 export async function registerAuthGuard(app: FastifyInstance, options: AuthGuardOptions): Promise<void> {
   const now = options.now ?? (() => new Date());
   const freshWindowMs = options.freshWindowMs ?? DEFAULT_FRESH_AUTH_WINDOW_MS;
+  const publicOrigin = configuredPublicOrigin(options.publicOrigin ?? localPublicOrigin);
+  const auditDenied = (request: FastifyRequest, durationMs: number) => {
+    const params = asRecord(request.params);
+    const jiraKey = typeof params?.jiraKey === 'string' ? params.jiraKey : undefined;
+    const run = typeof params?.run === 'string' && /^[1-9][0-9]{0,9}$/.test(params.run) ? Number(params.run) : undefined;
+    auditIngress(options.audit, { endpoint: ['GET', 'HEAD', 'OPTIONS'].includes(request.method) ? 'read' : 'write', outcome: 'unauthorized', jiraKey, run, durationMs });
+  };
 
   app.addHook('preHandler', async (request, reply) => {
     const method = request.method.toUpperCase();
     const pathname = request.url.split('?', 1)[0];
     if (isPublicOrSelfManagedPath(method, pathname)) return;
 
+    reply.header('cache-control', 'no-store');
+    if (pathProject(request) === null) return reply.code(400).send({ message: 'Invalid path resource identity' });
     const principal = await authenticateRequest(request, options);
     if (!principal) {
+      auditDenied(request, reply.elapsedTime);
       return reply.code(401).send({ message: 'Authentication required' });
     }
     request.auth = principal;
 
-    if (!verifyCsrfForPrincipal(request, principal)) {
-      return reply.code(403).send({ message: 'Session CSRF token is missing or invalid' });
+    if (!verifyCsrfForPrincipal(request, principal, publicOrigin, options.requireCanonicalTransport)) {
+      auditDenied(request, reply.elapsedTime);
+      return reply.code(403).send({ message: 'Browser origin, transport or session CSRF token is missing or invalid' });
     }
 
     const policy = resolveRoutePolicy(request);
@@ -223,6 +257,7 @@ export async function registerAuthGuard(app: FastifyInstance, options: AuthGuard
     }
 
     if (!permitted) {
+      auditDenied(request, reply.elapsedTime);
       return reply.code(403).send({
         message: policy.projectKey
           ? `Insufficient permission (${policy.role} required on Project ${policy.projectKey})`

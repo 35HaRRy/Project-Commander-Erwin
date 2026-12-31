@@ -1,0 +1,13 @@
+{
+	admin off
+	skip_install_trust
+	servers {
+		strict_sni_host on
+	}
+}
+import /etc/caddy/erwin-upstream.caddy
+{$PC_ERWIN_PUBLIC_API_URL} {
+	# Only the isolated synthetic test stack uses its private CA.
+	tls internal
+	import /etc/caddy/erwin-routes.caddy
+}

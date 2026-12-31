@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { AuthProvider } from './auth';
+import { configuredPublicOrigin } from './public-origin';
 
 export interface GitHubOAuthProviderConfig {
   clientId: string;
@@ -45,7 +46,7 @@ function pkceChallenge(codeVerifier: string): string {
 }
 
 export function oauthConfigFromEnv(env: NodeJS.ProcessEnv): OAuthConfig {
-  const publicOrigin = (env.PC_ERWIN_PUBLIC_API_URL || 'http://127.0.0.1:3000').replace(/\/+$/, '');
+  const publicOrigin = configuredPublicOrigin(env.PC_ERWIN_PUBLIC_API_URL, env.ERWIN_DEPLOYMENT_MODE?.trim().toLowerCase() === 'production');
   const config: OAuthConfig = { publicOrigin };
   if (env.GITHUB_OAUTH_CLIENT_ID && env.GITHUB_OAUTH_CLIENT_SECRET) {
     config.github = {

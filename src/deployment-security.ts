@@ -1,4 +1,6 @@
 import type { ClientBase } from 'pg';
+import { isIP } from 'node:net';
+import { configuredPublicOrigin } from './public-origin';
 import { hashToken, parseEnvServiceTokenEntries } from './auth';
 import { maintenanceRolePassword } from './maintenance';
 
@@ -145,6 +147,10 @@ export function assertProductionRuntimeConfig(service: DeploymentService, env: N
         'AGENT_ASSIGNMENT_GITHUB_TOKEN',
         env.AGENT_ASSIGNMENT_GITHUB_TOKEN ?? env.GH_TOKEN ?? env.GITHUB_TOKEN,
       );
+      configuredPublicOrigin(env.PC_ERWIN_PUBLIC_API_URL, true);
+      if (!env.ERWIN_TRUSTED_HTTP_PROXIES || !isIP(env.ERWIN_TRUSTED_HTTP_PROXIES)) {
+        throw new Error('Production ERWIN_TRUSTED_HTTP_PROXIES must name the exact immediate HTTPS ingress proxy IP.');
+      }
       return;
 
     case 'worker':
@@ -152,6 +158,7 @@ export function assertProductionRuntimeConfig(service: DeploymentService, env: N
       assertRealGitHubApiUrl('IMPLEMENTATION_GITHUB_API_URL', env.IMPLEMENTATION_GITHUB_API_URL);
       if (env.GH_TOKEN?.trim()) assertNonLegacySecret('GH_TOKEN', env.GH_TOKEN);
       if (env.GITHUB_TOKEN?.trim()) assertNonLegacySecret('GITHUB_TOKEN', env.GITHUB_TOKEN);
+      configuredPublicOrigin(env.PC_ERWIN_PUBLIC_API_URL, true);
       return;
 
     case 'maintenance-worker':
@@ -163,6 +170,7 @@ export function assertProductionRuntimeConfig(service: DeploymentService, env: N
         'MAINTENANCE_READER_PASSWORD',
         maintenanceRolePassword(env, 'MAINTENANCE_READER', 'maintenance_reader'),
       );
+      configuredPublicOrigin(env.PC_ERWIN_PUBLIC_API_URL, true);
       return;
 
     case 'maintenance-api': {

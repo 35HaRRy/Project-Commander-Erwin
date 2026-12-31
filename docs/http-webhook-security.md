@@ -77,8 +77,12 @@ a blanket trust or a user-reachable proxy network. The proxy must strip client-p
 `Forwarded`/`X-Forwarded-*` headers, then supply its own authoritative proto/host/client
 address. Without verified TLS transport there is no HSTS; HTTPS public cookie settings still
 require Secure, and on local HTTP an untrusted forwarded-proto header cannot change cookie
-handling. Keep the internal API and maintenance service private. #137 owns public proxy deployment,
-origin validation and production accessibility; no actual network exposure is changed here.
+handling. Keep the internal API and maintenance service private. For production, Compose manages the
+one exact ingress peer via `ERWIN_INGRESS_PROXY_IP` (not an arbitrary CIDR). It validates the
+canonical HTTPS configured origin, and browser cookie sessions require both verified transport
+and the session CSRF token plus exact Origin for mutations. See [secure dashboard and evidence
+links](secure-dashboard-origin.md) for the private proxy topology, allowed routes and isolated
+HTTPS acceptance tests. No production exposure is performed by the code change.
 
 ## Throttling and observability
 

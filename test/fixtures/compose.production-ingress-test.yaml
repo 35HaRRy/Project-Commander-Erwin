@@ -1,0 +1,4 @@
+services:
+  ingress:
+    volumes:
+      - ./test/fixtures/Caddyfile.internal:/etc/caddy/Caddyfile:ro

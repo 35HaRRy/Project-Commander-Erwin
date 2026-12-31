@@ -1,3 +1,4 @@
+import { taskDetailUrl } from './public-origin';
 import { createHash } from 'node:crypto';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
@@ -11,6 +12,7 @@ interface JiraConfig {
   runField: string;
   stepField: string;
   temporalUi: string;
+  publicOrigin?: string;
   authorization: string;
   cloudId?: string;
 }
@@ -152,7 +154,7 @@ export function createJiraActivities(
     const comment = {
       body: { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [
         { type: 'text', text: `Erwin Run ${run.run} — In Progress | intake | Accepted for processing. ` },
-        { type: 'text', text: 'Lead Run history', marks: [{ type: 'link', attrs: { href: outputUrl } }] },
+        { type: 'text', text: config.publicOrigin ? 'Erwin Task detail' : 'Lead Run history', marks: [{ type: 'link', attrs: { href: outputUrl } }] },
       ] }] },
       properties,
     };
@@ -243,10 +245,11 @@ export function createJiraActivities(
         if (issue?.fields?.[config.stepField] !== 'intake') {
           await jira('', 'PUT', { fields: { [config.stepField]: 'intake' } });
         }
-        const url = `${config.temporalUi}/namespaces/${encodeURIComponent(namespace)}/workflows/`
+        const url = config.publicOrigin ? taskDetailUrl(config.publicOrigin, run)
+          : `${config.temporalUi}/namespaces/${encodeURIComponent(namespace)}/workflows/`
           + `${encodeURIComponent(run.workflowId)}/${encodeURIComponent(run.executionId)}/history`;
         await jira('/remotelink', 'POST', {
-          globalId: `pc-erwin:${run.workflowId}`, object: { title: `Erwin Run ${run.run} history`, url },
+          globalId: `pc-erwin:${run.workflowId}`, object: { title: config.publicOrigin ? `Erwin Task detail (Run ${run.run})` : `Erwin Run ${run.run} history`, url },
         });
         await upsertComment(jira, run, url);
       } catch (error) {

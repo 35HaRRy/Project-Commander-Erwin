@@ -354,7 +354,7 @@ test('OAuth sign-in allows only preauthorized users, rejects unregistered users,
   const revokeOk = await replicaB.inject({
     method: 'DELETE',
     url: `/api/auth/sessions/${sessionBody.sessionId}`,
-    headers: { cookie: cookiePair, 'x-csrf-token': sessionBody.csrfToken },
+    headers: { cookie: cookiePair, origin: 'https://erwin.example.com', 'x-csrf-token': sessionBody.csrfToken },
   });
   assert.equal(revokeOk.statusCode, 200);
 
@@ -406,7 +406,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
 
   // Review consent needs Project admin; naming another Project in the query does not help.
   const consentAs = (rawToken, url) => app.inject({
-    method: 'POST', url, headers: { cookie: `erwin_session=${rawToken}`, 'x-csrf-token': rawToken === adminSession.rawToken ? adminSession.session.csrfToken : alphaSession.session.csrfToken },
+    method: 'POST', url, headers: { cookie: `erwin_session=${rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': rawToken === adminSession.rawToken ? adminSession.session.csrfToken : alphaSession.session.csrfToken },
   });
   assert.equal((await consentAs(alphaSession.rawToken, '/agent-assignments/review-consent/ALPHA')).statusCode, 403);
   assert.equal((await consentAs(alphaSession.rawToken, '/agent-assignments/review-consent/BETA?projectKey=ALPHA')).statusCode, 403);
@@ -446,7 +446,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const betaCancel = await app.inject({
     method: 'POST',
     url: '/runs/BETA-9/1/cancel',
-    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, 'x-csrf-token': alphaSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': alphaSession.session.csrfToken },
     payload: { actor: 'forged-owner@example.com' },
   });
   assert.equal(betaCancel.statusCode, 403);
@@ -455,7 +455,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const alphaCancel = await app.inject({
     method: 'POST',
     url: '/runs/ALPHA-1/1/cancel',
-    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, 'x-csrf-token': alphaSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': alphaSession.session.csrfToken },
     payload: { actor: 'forged-owner@example.com' },
   });
   assert.equal(alphaCancel.statusCode, 200);
@@ -466,7 +466,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const nonGlobalKill = await app.inject({
     method: 'POST',
     url: '/kill-switch',
-    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, 'x-csrf-token': alphaSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': alphaSession.session.csrfToken },
     payload: { actor: 'forged-admin@example.com' },
   });
   assert.equal(nonGlobalKill.statusCode, 403);
@@ -499,7 +499,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const freshCfg = await app.inject({
     method: 'PUT',
     url: '/scheduler/config',
-    headers: { cookie: `erwin_session=${adminSession.rawToken}`, 'x-csrf-token': adminSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${adminSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': adminSession.session.csrfToken },
     payload: { scope: 'global', key: 'global', actor: 'ignored' },
   });
   assert.equal(freshCfg.statusCode, 200);
@@ -510,7 +510,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const staleCfg = await app.inject({
     method: 'PUT',
     url: '/scheduler/config',
-    headers: { cookie: `erwin_session=${adminSession.rawToken}`, 'x-csrf-token': adminSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${adminSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': adminSession.session.csrfToken },
     payload: { scope: 'global', key: 'global', actor: 'ignored' },
   });
   assert.equal(staleCfg.statusCode, 403);
@@ -521,7 +521,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const refreshedCfg = await app.inject({
     method: 'PUT',
     url: '/scheduler/config',
-    headers: { cookie: `erwin_session=${adminSession.rawToken}`, 'x-csrf-token': adminSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${adminSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': adminSession.session.csrfToken },
     payload: { scope: 'global', key: 'global', actor: 'ignored' },
   });
   assert.equal(refreshedCfg.statusCode, 200);
@@ -739,7 +739,7 @@ test('Jira reconciliation repair routes enforce auth, Project isolation, operato
   const viewerApprove = await app.inject({
     method: 'POST',
     url: '/reconciliation/jira/repairs/approve',
-    headers: { cookie: `erwin_session=${viewerSession.rawToken}`, 'x-csrf-token': viewerSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${viewerSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': viewerSession.session.csrfToken },
     payload: { repairIds: [alphaRepairId], actor: 'forged' },
   });
   assert.equal(viewerApprove.statusCode, 403);
@@ -748,7 +748,7 @@ test('Jira reconciliation repair routes enforce auth, Project isolation, operato
   const crossProjectApprove = await app.inject({
     method: 'POST',
     url: '/reconciliation/jira/repairs/approve',
-    headers: { cookie: `erwin_session=${opSession.rawToken}`, 'x-csrf-token': opSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${opSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': opSession.session.csrfToken },
     payload: { repairIds: [betaRepairId], actor: 'forged' },
   });
   assert.equal(crossProjectApprove.statusCode, 403);
@@ -757,7 +757,7 @@ test('Jira reconciliation repair routes enforce auth, Project isolation, operato
   const validApprove = await app.inject({
     method: 'POST',
     url: '/reconciliation/jira/repairs/approve',
-    headers: { cookie: `erwin_session=${opSession.rawToken}`, 'x-csrf-token': opSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${opSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': opSession.session.csrfToken },
     payload: { repairIds: [alphaRepairId], actor: 'forged-owner@example.com' },
   });
   assert.equal(validApprove.statusCode, 200);
@@ -795,7 +795,7 @@ test('backlog approval requires a fresh human Project admin, CSRF, exact action 
   });
   const headers = (session, csrf = true) => ({
     cookie: `erwin_session=${session.rawToken}`,
-    ...(csrf ? { 'x-csrf-token': session.session.csrfToken } : {}),
+    ...(csrf ? { origin: 'http://127.0.0.1:3000', 'x-csrf-token': session.session.csrfToken } : {}),
   });
   const approve = (project = 'ALPHA', h = {}, payload = { actionIds: ['1'] }) =>
     app.inject({ method: 'POST', url: `/reconciliation/jira/backlog/${project}/approve`, headers: h, payload });
@@ -843,7 +843,7 @@ test('uncertain stuck-work delivery reconciliation requires scoped admin, CSRF, 
   await app.register(registerStuckWorkApi, { store, config: defaultStuckWorkConfig });
   const headers = (s, csrf = true) => ({
     cookie: `erwin_session=${s.rawToken}`,
-    ...(csrf ? { 'x-csrf-token': s.session.csrfToken } : {}),
+    ...(csrf ? { origin: 'http://127.0.0.1:3000', 'x-csrf-token': s.session.csrfToken } : {}),
   });
   const reconcile = (h = {}, payload = { delivered: true, reason: 'Verified alert reference' }, query = '') => app.inject({
     method: 'POST', url: '/runs/ALPHA-1/1/stuck-work/notifications/' + notificationId + '/reconcile' + query, headers: h, payload,

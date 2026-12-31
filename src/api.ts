@@ -16,7 +16,7 @@ import { bootstrapPreauthorizedUsers, pgAuthStore } from './auth-store';
 import { jiraDeliverySignal, workflowIdFor } from './contracts';
 import { maintenanceTaskQueue } from './maintenance';
 import { decisionStore } from './decision-store';
-import { assertProductionRuntimeConfig, resolveDatabaseConnectionString } from './deployment-security';
+import { assertProductionRuntimeConfig, isProductionMode, resolveDatabaseConnectionString } from './deployment-security';
 import { decisionUpdateName, type DecisionReply, type DecisionResult } from './human-decision';
 import { findJiraExecution } from './jira-runs';
 import { enqueueJiraRun } from './jira-scheduler-intake';
@@ -107,8 +107,9 @@ async function main() {
   await bootstrapPreauthorizedUsers(authStore, process.env.ERWIN_PREAUTHORIZED_USERS);
   const envServiceTokens = parseEnvServiceTokenEntries(process.env.ERWIN_SERVICE_TOKENS);
   const oauthConfig = oauthConfigFromEnv(process.env);
-  await registerAuthGuard(app, { store: authStore, envServiceTokens });
-  await registerAuthApi(app, { store: authStore, oauth: oauthConfig, envServiceTokens });
+  const browserSecurity = { requireCanonicalTransport: isProductionMode(process.env), audit: ingressAudit };
+  await registerAuthGuard(app, { store: authStore, envServiceTokens, publicOrigin: oauthConfig.publicOrigin, ...browserSecurity });
+  await registerAuthApi(app, { store: authStore, oauth: oauthConfig, envServiceTokens, ...browserSecurity });
 
   const triageStore = pgTriageStore(pool);
   const taskPlanStore = pgTaskPlanStore(pool);

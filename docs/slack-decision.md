@@ -6,6 +6,8 @@ The Lead writes the actor, outcome, decision time and any rejection reason to th
 
 An unanswered request stays pending indefinitely. The Lead reminds at 24 hours and every seven days after that. If Slack delivery fails, Temporal retries it without deciding or cancelling the Run. An interrupted response after Slack posts a DM can leave two copies; both are bound to the same decision and cannot advance the Lead twice.
 
+In production, use the [single HTTPS ingress and authenticated evidence links](secure-dashboard-origin.md). Slack Interactivity posts directly to `/webhooks/slack/decisions`; only the private n8n delivery workflow is needed. Run notifications link to the canonical authenticated Task detail, without changing their persisted gate/revision bindings.
+
 ## Configure an authorized test workspace
 
 1. Install a Slack app in the test workspace with the bot scopes `im:write` and `chat:write`, and enable Interactivity. Identify the workspace ID and the supervisor's Slack user ID.

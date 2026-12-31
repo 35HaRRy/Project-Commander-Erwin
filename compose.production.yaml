@@ -4,6 +4,29 @@ include:
   - compose.acceptance-tests.yaml
 
 services:
+  ingress:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    # Bind deliberately; the shipped loopback default never opens host access.
+    # Set public interfaces only after DNS/firewall review.
+    ports:
+      - "${ERWIN_HTTP_BIND:-127.0.0.1:80}:80"
+      - "${ERWIN_HTTPS_BIND:-127.0.0.1:443}:443"
+    environment:
+      PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:?Set the canonical production HTTPS DNS origin}
+    volumes:
+      - ./ingress/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./ingress/erwin-upstream.caddy:/etc/caddy/erwin-upstream.caddy:ro
+      - ./ingress/erwin-routes.caddy:/etc/caddy/erwin-routes.caddy:ro
+      - ingress-certificates:/data
+      - ingress-config:/config
+    networks:
+      ingress:
+        ipv4_address: ${ERWIN_INGRESS_PROXY_IP:-172.30.137.2}
+    depends_on:
+      api:
+        condition: service_healthy
+
   postgres:
     image: postgres:18
     restart: unless-stopped
@@ -150,6 +173,7 @@ services:
       JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
       JIRA_CLOUD_ID: ${JIRA_CLOUD_ID:-}
       JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:-}
+      JIRA_STEP_FIELD: ${JIRA_STEP_FIELD:-}
       N8N_DECISION_URL: ${N8N_DECISION_URL:-}
       N8N_DECISION_TOKEN: ${N8N_DECISION_TOKEN:-}
       GH_TOKEN: ${GH_TOKEN:-}
@@ -174,11 +198,12 @@ services:
     image: ${ERWIN_IMAGE:-erwin-production:local}
     restart: unless-stopped
     command: ["node", "dist/api.js"]
-    ports:
-      - "${ERWIN_API_BIND:-127.0.0.1:3000}:3000"
+    networks:
+      default: {}
+      ingress: {}
     environment:
       ERWIN_DEPLOYMENT_MODE: production
-      ERWIN_TRUSTED_HTTP_PROXIES: ${ERWIN_TRUSTED_HTTP_PROXIES:-}
+      ERWIN_TRUSTED_HTTP_PROXIES: ${ERWIN_INGRESS_PROXY_IP:-172.30.137.2}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
       OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
@@ -195,6 +220,12 @@ services:
       AGENT_ASSIGNMENT_GITHUB_API_URL: ${AGENT_ASSIGNMENT_GITHUB_API_URL:-https://api.github.com}
       AGENT_ASSIGNMENT_GITHUB_TOKEN: ${AGENT_ASSIGNMENT_GITHUB_TOKEN:?Set AGENT_ASSIGNMENT_GITHUB_TOKEN for real GitHub API access}
       AGENT_ASSIGNMENT_GITHUB_REPOSITORY: ${AGENT_ASSIGNMENT_GITHUB_REPOSITORY:?Set AGENT_ASSIGNMENT_GITHUB_REPOSITORY (owner/repo)}
+      JIRA_WEBHOOK_SECRET: ${JIRA_WEBHOOK_SECRET:-}
+      JIRA_RUN_FIELD: ${JIRA_RUN_FIELD:-}
+      JIRA_SUPERVISOR_ACTORS: ${JIRA_SUPERVISOR_ACTORS:-}
+      SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:-}
+      SLACK_TEAM_ID: ${SLACK_TEAM_ID:-}
+      SLACK_SUPERVISOR_ID: ${SLACK_SUPERVISOR_ID:-}
       JIRA_BASE_URL: ${JIRA_BASE_URL:-}
       JIRA_PROPOSAL_PROJECT_KEY: ${JIRA_PROPOSAL_PROJECT_KEY:-}
       JIRA_EMAIL: ${JIRA_EMAIL:-}
@@ -275,8 +306,6 @@ services:
     image: ${ERWIN_IMAGE:-erwin-production:local}
     restart: unless-stopped
     command: ["node", "dist/maintenance-api.js"]
-    ports:
-      - "${ERWIN_MAINTENANCE_API_BIND:-127.0.0.1:3001}:3001"
     environment:
       ERWIN_DEPLOYMENT_MODE: production
       TEMPORAL_ADDRESS: temporal:7233
@@ -306,8 +335,6 @@ services:
   n8n:
     image: ghcr.io/n8n-io/n8n:2.50.11
     restart: unless-stopped
-    ports:
-      - "${ERWIN_N8N_BIND:-127.0.0.1:5678}:5678"
     environment:
       N8N_DIAGNOSTICS_ENABLED: "false"
       N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
@@ -321,7 +348,18 @@ services:
       timeout: 5s
       retries: 30
 
+networks:
+  ingress:
+    # Only ingress and API attach here. All other services retain the private
+    # Compose network and have no published host ports.
+    ipam:
+      config:
+        - subnet: ${ERWIN_INGRESS_SUBNET:-172.30.137.0/24}
+          ip_range: ${ERWIN_INGRESS_API_RANGE:-172.30.137.128/25}
+
 volumes:
+  ingress-certificates:
+  ingress-config:
   postgres-data:
   n8n-data:
   maintenance-backups:

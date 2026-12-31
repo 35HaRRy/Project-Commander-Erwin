@@ -1,3 +1,4 @@
+import { rolePrompt } from './agent-content-boundary';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -185,7 +186,7 @@ export function createSimulatedAcceptanceTestCatalog(jiraKey: string, plan: Task
 
 export function createTestWriterPrompt(jiraKey: string, plan: TaskPlan): string {
   const scope = acceptanceTestWriteScope(jiraKey);
-  return [
+  return rolePrompt([
     `Write independent acceptance tests for Jira Task ${jiraKey} before any implementation exists.`,
     'Use only the planner specification and acceptance criteria below. Do not inspect or infer implementation state.',
     `You may write only acceptance test files below ${scope}. Each filename must end in .test.mjs, .test.js, .test.cjs, .test.ts or .test.tsx.`,
@@ -193,7 +194,5 @@ export function createTestWriterPrompt(jiraKey: string, plan: TaskPlan): string 
     'Write the tests through the host filesystem, then return exactly one JSON object and no Markdown fence or commentary.',
     'The object must contain exactly one key, failingTests, an array of objects with name, file, criterion and detail.',
     'Every failingTests entry must reference a file you wrote. The tests are expected to fail now because implementation has not started.',
-    `Specification:\n${plan.specification}`,
-    `Acceptance criteria:\n${plan.acceptanceCriteria.map((item, index) => `${index + 1}. ${item}`).join('\n')}`,
-  ].join('\n\n');
+  ], { specification: plan.specification, acceptanceCriteria: plan.acceptanceCriteria });
 }

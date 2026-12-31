@@ -3,6 +3,7 @@ import type { RunIdentity, RunKey } from './contracts';
 export const decisionActions = ['approve', 'reject', 'grill', 'start-as-is'] as const;
 export type DecisionAction = (typeof decisionActions)[number];
 export const decisionUpdateName = 'submitHumanDecision';
+export type DecisionChannel = 'slack' | 'dashboard' | 'api';
 
 export interface DecisionRequest {
   gate: string;
@@ -32,6 +33,8 @@ export interface DecisionReply extends DecisionBinding {
   action: DecisionAction;
   reason?: string;
   verifiedByServer?: boolean;
+  /** Stamped by the authenticated channel adapter, never a browser field. */
+  channel?: DecisionChannel;
 }
 
 export interface DecisionOutcome {
@@ -42,6 +45,7 @@ export interface DecisionOutcome {
   action: DecisionAction;
   reason?: string;
   decidedAt: string;
+  channel?: DecisionChannel;
 }
 
 export type DecisionResult =
@@ -69,6 +73,7 @@ export function createDecisionGate(run: RunIdentity, request: DecisionRequest, s
         ...(request.decisionRound !== undefined ? { decisionRound: request.decisionRound } : {}),
         actor: reply.actor, action: reply.action, decidedAt: new Date(now()).toISOString(),
         ...(reasonRequired && { reason }),
+        ...(reply.verifiedByServer && reply.channel ? { channel: reply.channel } : {}),
       };
       return { status: 'accepted', current };
     },

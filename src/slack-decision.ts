@@ -429,7 +429,7 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
             ...binding,
             actor: authorized.actor,
             action,
-            ...(authorized.verifiedByServer ? { verifiedByServer: true } : {}),
+            ...(authorized.verifiedByServer ? { verifiedByServer: true, channel: 'slack' as const } : {}),
           });
           return {
             responseUrl: responseUrl.href,
@@ -475,7 +475,7 @@ export const registerSlackDecision: FastifyPluginAsync<SlackDecisionOptions> = a
             actor: authorized.actor,
             action: submittedAction,
             reason: rawReason.trim(),
-            ...(authorized.verifiedByServer ? { verifiedByServer: true } : {}),
+            ...(authorized.verifiedByServer ? { verifiedByServer: true, channel: 'slack' as const } : {}),
           });
           if (result.status === 'accepted') return { response: { response_action: 'clear' } };
           return { response: { response_action: 'update', view: {

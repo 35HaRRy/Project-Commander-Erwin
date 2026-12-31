@@ -208,7 +208,7 @@ export function roleSessionMetadata(definition: RoleContract, provider: Provider
       } },
     } : {
       codex: { sandbox: readOnly ? 'read-only' : 'workspace-write', approvalPolicy: 'never', ephemeral: true,
-        config: { features: { multi_agent: false }, web_search: 'disabled', sandbox_workspace_write: { network_access: false }, ...(effort ? { model_reasoning_effort: effort } : {}) } },
+        config: { features: { multi_agent: false }, web_search: 'disabled', project_doc_max_bytes: 0, project_doc_fallback_filenames: [], sandbox_workspace_write: { network_access: false }, ...(effort ? { model_reasoning_effort: effort } : {}) } },
     }),
   };
 }

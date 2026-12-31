@@ -95,6 +95,17 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
   const pathname = request.url.split('?', 1)[0];
   const projectKey = extractProjectKey(request);
 
+  // These Task-scoped paid routes are not global provider administration.
+  // Scope comes exclusively from the exact Jira key, never an unrelated
+  // project field supplied alongside it; handler additionally requires a human.
+  if (pathname === '/provider-capacity/task-paid-estimate' || pathname === '/provider-capacity/task-paid-consents') {
+    const input=asRecord(pathname.endsWith('/task-paid-estimate') ? request.query : request.body);
+    const jiraKey=typeof input?.jiraKey==='string' && /^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/.test(input.jiraKey) ? input.jiraKey : null;
+    const taskProject=jiraKey ? projectKeyFromJiraKey(jiraKey) : null;
+    const write=pathname.endsWith('/task-paid-consents');
+    return {role:'admin',scope:write?'api:write':'api:read',projectKey:taskProject,globalOnly:taskProject===null,...(write?{requireFreshAuth:true}:{})};
+  }
+
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     if (pathname.startsWith('/subscription-accounts')) {
       return {
@@ -132,8 +143,6 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
       requireFreshAuth: true,
     };
   }
-
-  if (pathname === '/provider-capacity/task-paid-consents') return { role:'admin', scope:'api:write', projectKey, requireFreshAuth:true };
 
   if (
     pathname === '/api/dashboard/budgets/pace-decision'

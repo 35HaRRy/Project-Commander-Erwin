@@ -500,8 +500,9 @@ async function runningReservedTokensFor(
     assigned_provider: string;
     estimated_tokens: string;
     started_at: Date;
+    native_call_id: string | null;
   }>(
-    `SELECT assigned_provider, estimated_tokens::text, started_at
+    `SELECT assigned_provider, estimated_tokens::text, started_at, native_call_id
      FROM provider_capacity_steps
      WHERE assigned_provider = ANY($1::text[]) AND lifecycle_status = 'running'`,
     [providers],
@@ -511,10 +512,10 @@ async function runningReservedTokensFor(
     if (!policy) continue;
     const tokens = Number(row.estimated_tokens);
     const current = reserved.get(row.assigned_provider) ?? { fiveHourReserved: 0, weeklyReserved: 0 };
-    if (row.started_at.getTime() >= policy.five_hour_window_started_at.getTime()) {
+    if (row.native_call_id || row.started_at.getTime() >= policy.five_hour_window_started_at.getTime()) {
       current.fiveHourReserved += tokens;
     }
-    if (row.started_at.getTime() >= policy.week_started_at.getTime()) {
+    if (row.native_call_id || row.started_at.getTime() >= policy.week_started_at.getTime()) {
       current.weeklyReserved += tokens;
     }
     reserved.set(row.assigned_provider, current);
@@ -532,11 +533,31 @@ function toPolicyWithReserved(row: PolicyRow, reserved?: RunningReservedTokens):
   };
 }
 
+/** Read-only projected rollovers use the same window boundaries as the durable
+ * worker transition. Apply the rollover before adding in-flight reservations:
+ * evaluateProviderCapacity otherwise zeros both old usage and reserved tokens. */
+function projectQuotaWindows(row:PolicyRow,now:Date):PolicyRow {
+  let effective=row;
+  if (now >= row.five_hour_reset_at) {
+    const start=new Date(+row.five_hour_reset_at+Math.floor((+now-+row.five_hour_reset_at)/FIVE_HOUR_WINDOW_MS)*FIVE_HOUR_WINDOW_MS);
+    effective={...effective,five_hour_used_tokens:'0',five_hour_window_started_at:start,five_hour_reset_at:new Date(+start+FIVE_HOUR_WINDOW_MS),
+      five_hour_full_until:row.five_hour_full_until && now<row.five_hour_full_until?row.five_hour_full_until:null};
+  }
+  if (now >= row.weekly_reset_at) {
+    const start=new Date(+row.weekly_reset_at+Math.floor((+now-+row.weekly_reset_at)/WEEK_WINDOW_MS)*WEEK_WINDOW_MS);
+    effective={...effective,weekly_used_tokens:'0',week_started_at:start,weekly_reset_at:new Date(+start+WEEK_WINDOW_MS),
+      weekly_full_until:row.weekly_full_until && now<row.weekly_full_until?row.weekly_full_until:null,
+      pace_status:'within-pace',active_pace_decision:null,pace_decision_actor:null,pace_decision_reason:null,pace_decided_at:null};
+  }
+  return effective;
+}
+
 /** Non-reserving scheduler/reviewer preflight; native admission still locks the budget and capacity rows. */
 export async function readCapacityForAdmission(db: Pick<PoolClient,'query'>, provider: string, now: Date, priority: WorkPriority = 'normal') {
   const found = await db.query<PolicyRow>('SELECT * FROM provider_capacity_policies WHERE provider = $1', [provider]);
-  const row = found.rows[0];
-  if (!row) return null;
+  const persisted = found.rows[0];
+  if (!persisted) return null;
+  const row=projectQuotaWindows(persisted,now);
   const reserved = await runningReservedTokensFor(db, new Map([[provider,row]]));
   return evaluateProviderCapacity({policy: toPolicyWithReserved(row,reserved.get(provider)), estimatedTokens:1, now, priority});
 }
@@ -570,8 +591,8 @@ export async function observeSchedulerCapacity(client: PoolClient,provider:strin
   const observed=await readCapacityForAdmission(client,provider,now,priority);
   if (observed?.status !== 'paused-for-pace-decision' || observed.weeklyResetElapsed) return observed;
   const {rows}=await client.query<PolicyRow>('SELECT * FROM provider_capacity_policies WHERE provider = $1 FOR UPDATE',[provider]);
-  const row=rows[0];
-  if (!row) return null;
+  if (!rows[0]) return null;
+  const row=await rollOverExpiredWeeklyWindow(client,await rollOverExpiredFiveHourWindow(client,rows[0],now),now);
   const reserved=await runningReservedTokensFor(client,new Map([[provider,row]]));
   const evaluated=evaluateProviderCapacity({policy:toPolicyWithReserved(row,reserved.get(provider)),estimatedTokens:1,now,priority});
   await persistWeeklyPaceHold(client,row,evaluated,1,now,{source:'scheduler-admission',jiraKey:run.jiraKey,run:run.run});

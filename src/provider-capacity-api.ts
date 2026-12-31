@@ -64,7 +64,7 @@ export async function registerProviderCapacityApi(
       },
     } },
   }, async (request, reply) => {
-    // Global admin route auth and fresh session/CSRF are required by registerAuthGuard.
+    // Task Project admin route auth and fresh session/CSRF are required by registerAuthGuard.
     // Service tokens and client-supplied actor strings can never approve paid usage.
     if (request.auth?.kind !== 'user') return reply.code(403).send({message:'Fresh verified human consent required'});
     const grant = await grantTaskPaidConsent(options.pool, request.body, request.auth);

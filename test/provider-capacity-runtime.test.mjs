@@ -105,3 +105,22 @@ test('scheduler pace hold persists one operator decision notification without a 
   for(let tick=0;tick<2;tick++)assert.equal((await observeSchedulerCapacity(client,'openai',now,'high',{jiraKey:'FIX-1',run:1})).status,'paused-for-pace-decision');
   assert.equal(row.pace_status,'awaiting-decision');assert.equal(transitions,1);assert.equal(notifications,1);
 });
+
+test('read-only admission carries native in-flight reservations through both virtual quota rollovers', async () => {
+  const {readCapacityForAdmission}=await import('../dist/provider-capacity-store.js');
+  const row={provider:'openai',billing_choice:'subscription',quota_source:'token-estimate',reliable_local_usage:true,
+    five_hour_limit_tokens:'100',five_hour_used_tokens:'90',five_hour_window_started_at:before(301),five_hour_reset_at:before(1),
+    weekly_limit_tokens:'75',weekly_used_tokens:'50',week_started_at:before(7*24*60+1),weekly_reset_at:before(1),
+    pace_buffer_percent:5,pace_status:'within-pace',active_pace_decision:null,last_reading_at:now,updated_at:now};
+  const inFlight={assigned_provider:'openai',estimated_tokens:'100',started_at:before(10),native_call_id:'native'};
+  const db={async query(sql){
+    if(sql.startsWith('SELECT * FROM provider_capacity_policies'))return {rows:[row]};
+    if(sql.includes('FROM provider_capacity_steps'))return {rows:[inFlight]};
+    throw Error('Read-only preflight must not mutate policy');
+  }};
+  assert.equal((await readCapacityForAdmission(db,'openai',now)).reason,'five-hour-window-full');
+  inFlight.estimated_tokens='60';
+  assert.equal((await readCapacityForAdmission(db,'openai',now)).reason,'interactive-reserve-reached');
+  inFlight.native_call_id=null;
+  assert.equal((await readCapacityForAdmission(db,'openai',now)).status,'allowed');
+});

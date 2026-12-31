@@ -833,6 +833,7 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
   const budget=await createBudgetScope(suffix,projectKey); const reservationId=await budget.reserve(4);
   const deniedReservationId=await budget.reserve(4,2);
   const writerReservationId=await budget.reserve(5,3);
+  const rolloverReservation=await budget.reserve(5,5), nextReservation=await budget.reserve(5,6);
   const {status} = await api('/provider-capacity/task-paid-consents',{method:'POST',body:JSON.stringify({jiraKey:budget.jiraKey,run:1,adapter:'codex',model:'gpt-5.1-codex',accountAlias:'forged',approvedAdditionalCostMicros:10000})});
   assert.equal(status,403,'service credential cannot grant paid consent');
   const script = `
@@ -953,6 +954,29 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
       pace=await pgProviderCapacityStore(control).readOverview(provider);
       assert.equal(pace.providers[0].paceStatus,'decided');
       assert.equal(pace.notifications.filter(n=>n.eventType==='weekly-pace-exceeded').length,1);
+      // An in-flight native prompt spanning both windows still consumes its estimate
+      // from the new windows until completion replaces that reservation exactly once.
+      const beforeReset=new Date(), resetAt=new Date(+beforeReset+60000), afterReset=new Date(+resetAt+60000);
+      await pgProviderCapacityStore(control).configureProvider({provider:writerProvider,billingChoice:'paid-api',quotaSource:'token-estimate',
+        fiveHourLimitTokens:100,fiveHourUsedTokens:0,weeklyLimitTokens:100,weeklyUsedTokens:0,
+        fiveHourWindowStartedAt:new Date(+resetAt-5*3600000).toISOString(),fiveHourResetAt:resetAt.toISOString(),
+        weekStartedAt:new Date(+resetAt-7*86400000).toISOString(),weeklyResetAt:resetAt.toISOString(),now:beforeReset.toISOString()});
+      for(const n of [5,6]){
+        await writer.query(\`INSERT INTO run_policy_pins(jira_key,run,project_key,policy_missing,confidential,permitted_providers) VALUES ($1,$2,$3,false,false,ARRAY['anthropic'])\`,[run.jiraKey,n,${JSON.stringify(projectKey)}]);
+        const request={...writerInput,run:n};
+        const estimate=await previewTaskPaidCost(control,request,actor);assert.ok(estimate?.estimatedAdditionalCostMicros>0);
+        assert.ok(await grantTaskPaidConsent(control,{...request,approvedAdditionalCostMicros:estimate.estimatedAdditionalCostMicros},actor));
+      }
+      const capacityStore=pgProviderCapacityStore(writer);
+      const native=()=>({callId:randomUUID(),adapter:'claude-code',accountId:writerAccountId,accountAlias:writerAlias,connectionRevision:writerRevision,validationId:writerValidation,estimatedAdditionalCostMicros:10000});
+      const check=(reservationId,runNumber,estimatedTokens,at)=>capacityStore.checkStepCapacity({budgetReservationId:reservationId,jiraKey:run.jiraKey,run:runNumber,stepNumber:5,provider:writerProvider,model:'Sonnet',
+        billingChoice:'paid-api',estimatedTokens,priority:'high',now:at.toISOString()},native());
+      const inFlight=await check(${JSON.stringify(rolloverReservation)},5,60,beforeReset);assert.equal(inFlight.status,'allowed');
+      const nextHour=await check(${JSON.stringify(nextReservation)},6,60,afterReset);assert.equal(nextHour.reason,'five-hour-window-full');
+      const nextWeek=await check(${JSON.stringify(nextReservation)},6,30,afterReset);assert.equal(nextWeek.reason,'interactive-reserve-reached');
+      const terminal=await capacityStore.completeStepUsage({stepCheckId:inFlight.stepCheckId,actualTokens:60,now:afterReset.toISOString()});
+      assert.equal(terminal.provider.fiveHourUsedTokens,60);assert.equal(terminal.provider.weeklyUsedTokens,60);
+      assert.equal((await check(${JSON.stringify(nextReservation)},6,30,afterReset)).reason,'interactive-reserve-reached');
       console.log('native paid admission fixture passed');
     } finally {
       await client?.shutdown();

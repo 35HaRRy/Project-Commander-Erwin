@@ -809,3 +809,34 @@ test('backlog approval requires a fresh human Project admin, CSRF, exact action 
   now += 20 * 60 * 1000;
   assert.equal((await approve('ALPHA', headers(adminSession))).statusCode, 403);
 });
+
+test('Task paid-cost estimate is scoped to a verified Project admin, not a global admin or another Project', async (t) => {
+  const {registerProviderCapacityApi}=await import('../dist/provider-capacity-api.js');
+  const auth=createInMemoryAuthStore();
+  const admin=await auth.createUser({email:'paid-alpha@example.test',displayName:'Alpha Admin',projectRoles:{ALPHA:'admin'}});
+  const operator=await auth.createUser({email:'paid-operator@example.test',displayName:'Operator',projectRoles:{ALPHA:'operator'}});
+  const adminSession=await auth.createSession({userId:admin.userId,provider:'github'});
+  const operatorSession=await auth.createSession({userId:operator.userId,provider:'github'});
+  let inspected=0;
+  const pool={async query(sql){
+    inspected++;
+    if(sql.includes('FROM subscription_accounts a JOIN'))return {rows:[{account_id:'account',connection_revision:'revision',validation_id:'validation',billing:{choice:'paid-api',paidApiOptIn:true},evidence:{
+      accountId:'account',provider:'codex',accountAlias:'fixture',connectionState:'available',validationStatus:'available',
+      capabilities:{authentication:{status:'verified'},acp:{protocolVersion:1,modelSelection:'verified',availableModels:[{value:'gpt-5.1-codex'}]}},
+      validationSample:{sessionCreated:true,modelSelectionVerified:true}}}]};
+    if(sql.includes('FROM provider_routing_models'))return {rows:[{provider:'openai',is_free:false,trains_on_customer_data:false,input_price_micro_usd_per_million:'10',output_price_micro_usd_per_million:'40'}]};
+    if(sql.includes('FROM run_policy_pins'))return {rows:[{policy_missing:false,confidential:false,permitted_providers:['openai']}]};
+    if(sql.includes('FROM agent_assignment_versions'))return {rows:[]};
+    if(sql.includes('SELECT GREATEST'))return {rows:[{estimate:'10000'}]};
+    throw Error('Unexpected quote query');
+  }};
+  const app=Fastify();t.after(()=>app.close());
+  await registerAuthGuard(app,{store:auth,envServiceTokens:[]});
+  await registerProviderCapacityApi(app,{pool});
+  const request=(session,jiraKey)=>app.inject({method:'GET',url:'/provider-capacity/task-paid-estimate?jiraKey='+jiraKey+'&run=1&adapter=codex&model=gpt-5.1-codex&accountAlias=fixture',headers:{cookie:'erwin_session='+session.rawToken}});
+  assert.equal((await request(operatorSession,'ALPHA-1')).statusCode,403);
+  assert.equal((await request(adminSession,'BETA-1')).statusCode,403);
+  assert.equal(inspected,0);
+  const quote=await request(adminSession,'ALPHA-1');
+  assert.equal(quote.statusCode,200);assert.deepEqual(quote.json(),{estimatedAdditionalCostMicros:10000});
+});

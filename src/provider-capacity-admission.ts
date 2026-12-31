@@ -10,7 +10,7 @@ import { resolveRunPolicy } from './project-policy-store.js';
 import { estimateCapacityTokens, quotaLimitError, readingFreshness, refreshQuotaReading, type CapacityAccountBinding } from './provider-capacity-runtime.js';
 import { pgAgentAssignmentStore } from './agent-assignment-store.js';
 import { isJiraDispatchPayload, type SchedulerTask } from './task-scheduler.js';
-import { pgProviderCapacityStore, readCapacityForAdmission } from './provider-capacity-store.js';
+import { pgProviderCapacityStore, observeSchedulerCapacity } from './provider-capacity-store.js';
 import { emitTelemetry } from './telemetry.js';
 import type { WorkPriority } from './provider-capacity.js';
 
@@ -130,6 +130,7 @@ export async function schedulerProviderHolds(pool: Pool, client: PoolClient, tas
   if (!configured.length && fixtureAllowsMissingPolicy(env)) return held;
   const assignments = pgAgentAssignmentStore(pool);
   const planners = new Map<string, Awaited<ReturnType<typeof assignments.resolveExecutableEffective>>['effective']['planner']>();
+  const candidates: {task:SchedulerTask;provider:string}[]=[];
   for (const task of queued) {
     let planner = planners.get(task.projectKey);
     if (!planner) {
@@ -143,11 +144,19 @@ export async function schedulerProviderHolds(pool: Pool, client: PoolClient, tas
       continue;
     }
     if (!account || !accountSupportsModel(account.evidence,planner.model)) {held.add(`${task.jiraKey}/${task.run}`);continue;}
-    const status = await readCapacityForAdmission(client, policy.provider, now, priorityFor(task.priority));
     const model = await readEligibleModel(client, planner.agent, planner.model, account.billing.choice);
     const project = await resolveRunPolicy(client,task);
     if (!model || modelPolicyViolation(project,{provider:model.provider,model:planner.model,free:model.is_free}) ||
-      (project.confidential && model.trains_on_customer_data) || !status || status.status !== 'allowed') held.add(`${task.jiraKey}/${task.run}`);
+      (project.confidential && model.trains_on_customer_data)) held.add(`${task.jiraKey}/${task.run}`);
+    else candidates.push({task,provider:policy.provider});
+  }
+  // Worker capacity checks also lock multiple policies in ascending provider order.
+  // Keep that order inside the scheduler transaction; only a genuine pending pace
+  // decision takes a lock, and no budget or provider step is reserved at intake.
+  candidates.sort((a,b)=>a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : 0);
+  for (const {task,provider} of candidates) {
+    const status=await observeSchedulerCapacity(client,provider,now,priorityFor(task.priority),task);
+    if(!status || status.status !== 'allowed') held.add(`${task.jiraKey}/${task.run}`);
   }
   return held;
 }

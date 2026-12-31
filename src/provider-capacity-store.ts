@@ -20,6 +20,7 @@ import {
   validateWorkPriority,
   WEEK_WINDOW_MS,
   weeklyPaceDecisions,
+  type ProviderCapacityEvaluation,
   type CapacityBillingChoice,
   type CapacitySource,
   type FallbackCandidate,
@@ -538,6 +539,43 @@ export async function readCapacityForAdmission(db: Pick<PoolClient,'query'>, pro
   if (!row) return null;
   const reserved = await runningReservedTokensFor(db, new Map([[provider,row]]));
   return evaluateProviderCapacity({policy: toPolicyWithReserved(row,reserved.get(provider)), estimatedTokens:1, now, priority});
+}
+
+/** Persist the shared weekly pace transition once, under the caller's provider row
+ * lock. No Task budget is reserved and no model prompt is implied by the notice. */
+async function persistWeeklyPaceHold(
+  client: PoolClient, row: PolicyRow, evaluation: ProviderCapacityEvaluation, estimatedTokens: number, now: Date,
+  detail: Record<string,unknown> = {},
+): Promise<{row:PolicyRow;notification:ProviderCapacityNotificationRecord} | null> {
+  if (evaluation.status !== 'paused-for-pace-decision' || row.pace_status !== 'within-pace' || evaluation.weeklyResetElapsed) return null;
+  const updated=await client.query<PolicyRow>(
+    `UPDATE provider_capacity_policies SET pace_status='awaiting-decision', updated_at=$2
+     WHERE provider=$1 AND pace_status='within-pace' AND weekly_reset_at > $2 RETURNING *`, [row.provider,now],
+  );
+  if (!updated.rows[0]) return null;
+  const notification=await insertNotification(client,{
+    provider:row.provider,eventType:'weekly-pace-exceeded',billingChoice:row.billing_choice,
+    reason:`Weekly spending pace exceeded on ${row.provider}; pausing new starts until the operator chooses a pace decision.`,
+    resetAt:evaluation.resetAt??null,
+    details:{weeklyUsedTokens:evaluation.effectiveWeeklyUsedTokens,estimatedTokens,allowedPaceTokens:evaluation.allowedPaceTokens,
+      availableDecisions:weeklyPaceDecisions,...detail},createdAt:now,
+  });
+  return {row:updated.rows[0],notification};
+}
+
+/** Scheduler-only observation. Review candidate discovery stays read-only; the
+ * scheduler records the operator decision before withholding new starts. Recheck
+ * under a row lock, because a refresh/another worker may have changed the policy. */
+export async function observeSchedulerCapacity(client: PoolClient,provider:string,now:Date,priority:WorkPriority,run:{jiraKey:string;run:number}) {
+  const observed=await readCapacityForAdmission(client,provider,now,priority);
+  if (observed?.status !== 'paused-for-pace-decision' || observed.weeklyResetElapsed) return observed;
+  const {rows}=await client.query<PolicyRow>('SELECT * FROM provider_capacity_policies WHERE provider = $1 FOR UPDATE',[provider]);
+  const row=rows[0];
+  if (!row) return null;
+  const reserved=await runningReservedTokensFor(client,new Map([[provider,row]]));
+  const evaluated=evaluateProviderCapacity({policy:toPolicyWithReserved(row,reserved.get(provider)),estimatedTokens:1,now,priority});
+  await persistWeeklyPaceHold(client,row,evaluated,1,now,{source:'scheduler-admission',jiraKey:run.jiraKey,run:run.run});
+  return evaluated;
 }
 
 async function insertNotification(
@@ -1336,32 +1374,10 @@ export function pgProviderCapacityStore(pool: Pool) {
 
         // 4. Handle weekly pace exceeded / awaiting operator decision
         if (evaluation.status === 'paused-for-pace-decision') {
-          if (primaryRow.pace_status === 'within-pace') {
-            const updated = await client.query<PolicyRow>(
-              `UPDATE provider_capacity_policies
-               SET pace_status = 'awaiting-decision',
-                   updated_at = $2
-               WHERE provider = $1
-               RETURNING *`,
-              [primaryProvider, now],
-            );
-            primaryRow = updated.rows[0];
-            notifications.push(
-              await insertNotification(client, {
-                provider: primaryProvider,
-                eventType: 'weekly-pace-exceeded',
-                billingChoice: requestedBillingChoice,
-                reason: `Weekly spending pace exceeded on ${primaryProvider}; pausing new starts until the operator chooses a pace decision.`,
-                resetAt: evaluation.resetAt ?? null,
-                details: {
-                  weeklyUsedTokens: evaluation.effectiveWeeklyUsedTokens,
-                  estimatedTokens,
-                  allowedPaceTokens: evaluation.allowedPaceTokens,
-                  availableDecisions: weeklyPaceDecisions,
-                },
-                createdAt: now,
-              }),
-            );
+          const transition = await persistWeeklyPaceHold(client,primaryRow,evaluation,estimatedTokens,now);
+          if (transition) {
+            primaryRow=transition.row;
+            notifications.push(transition.notification);
           }
           await recordStep({
             assignedProvider: primaryProvider,

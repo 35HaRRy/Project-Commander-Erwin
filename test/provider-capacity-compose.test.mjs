@@ -849,11 +849,14 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
     const {AcpClient}=require('./dist/acp-client.js');
     const {resolveConfiguredTestWriterExecution}=require('./dist/agent-execution.js');
     const {runClaudeCodeTestWriter}=require('./dist/claude-test-writer.js');
+    const {pgTaskSchedulerStore}=require('./dist/task-scheduler-store.js');
+    const {enqueueJiraRun}=require('./dist/jira-scheduler-intake.js');
     const writer=new Pool({connectionString:'postgresql://event_writer:local-event-writer@postgres:5432/erwin'});
     const control=new Pool({connectionString:'postgresql://control_writer:local-control-writer@postgres:5432/erwin'});
     const run={jiraKey:${JSON.stringify(budget.jiraKey)},run:1,workflowId:'fixture',executionId:randomUUID()};
     const reservationId=${JSON.stringify(reservationId)}, alias='zz-paid-capacity-${suffix}@example.test', accountId=randomUUID(), revision=randomUUID(), validationId=randomUUID();
     const writerAccountId=randomUUID(), writerRevision=randomUUID(), writerValidation=randomUUID(), writerAlias='zz-paid-writer-${suffix}@example.test';
+    const scheduler=pgTaskSchedulerStore(control), paceVersionId=randomUUID(), paceRun={...run,run:4};
     let client;
     try {
       const source=(await control.query("SELECT * FROM subscription_accounts WHERE provider='codex' AND validation_status='available' AND account_alias LIKE 'test-bootstrap-%' LIMIT 1")).rows[0];
@@ -925,9 +928,36 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
       assert.equal(writerOutput.writes.length,1);assert.equal(writerOutput.writes[0].path,'test/acceptance/'+run.jiraKey+'/webhook.test.mjs');
       const writerQuota=await pgProviderCapacityStore(writer).readOverview(writerProvider);assert.equal(writerQuota.providers[0].fiveHourUsedTokens,5);
       assert.equal((await writer.query("SELECT 1 FROM model_call_costs WHERE reservation_id=$1 AND billing_mode='api' AND role='test-writer'",[${JSON.stringify(writerReservationId)}])).rowCount,1);
+      // The actual scheduler must expose a pace decision even when the held Run
+      // never reaches the worker's budget/capacity transaction. Two ticks = one notice.
+      await control.query(\`INSERT INTO agent_assignment_versions (version_id,scope_type,project_key,status,assignments,project_policy,pull_request,created_by,activated_at,activated_by)
+        VALUES ($1,'project',$2,'active',$3,$4,'{}','synthetic',clock_timestamp(),'synthetic')\`,
+        [paceVersionId,${JSON.stringify(projectKey)},JSON.stringify({planner:{agent:'codex',model:'gpt-5.1-codex',accountAlias:alias}}),JSON.stringify({confidential:false,permittedProviders:['openai','anthropic']})]);
+      await pgProviderCapacityStore(control).configureProvider({provider,billingChoice:'paid-api',quotaSource:'token-estimate',fiveHourLimitTokens:100000,weeklyLimitTokens:1000000,weeklyUsedTokens:500000,
+        fiveHourWindowStartedAt:new Date(now-60*60000).toISOString(),fiveHourResetAt:new Date(now+240*60000).toISOString(),weekStartedAt:new Date(now-3*86400000).toISOString(),weeklyResetAt:new Date(now+4*86400000).toISOString()});
+      await enqueueJiraRun(scheduler,{jiraKey:paceRun.jiraKey,run:4,projectKey:${JSON.stringify(projectKey)},priority:'highest',readyAt:new Date(now-1000).toISOString()});
+      for(let tick=0;tick<2;tick++) {
+        const leases=await scheduler.leaseEligible({batchSize:5});
+        assert.equal(leases.some(task=>task.jiraKey===paceRun.jiraKey && task.run===4),false);
+      }
+      let pace=await pgProviderCapacityStore(control).readOverview(provider);
+      assert.equal(pace.providers[0].paceStatus,'awaiting-decision');
+      assert.equal(pace.notifications.filter(n=>n.eventType==='weekly-pace-exceeded').length,1);
+      assert.equal((await control.query('SELECT 1 FROM provider_capacity_steps WHERE jira_key=$1 AND run=4',[paceRun.jiraKey])).rowCount,0);
+      assert.equal((await control.query('SELECT 1 FROM step_budget_reservations WHERE jira_key=$1 AND run=4',[paceRun.jiraKey])).rowCount,0);
+      await pgProviderCapacityStore(control).recordPaceDecision({provider,decision:'continue-past-pace',actor:'synthetic-operator'});
+      await scheduler.configureLimit({scope:'project',key:${JSON.stringify(projectKey)},limit:0,actor:'synthetic-operator'});
+      assert.equal((await scheduler.leaseEligible({batchSize:5})).some(task=>task.jiraKey===paceRun.jiraKey && task.run===4),false);
+      await scheduler.configureLimit({scope:'project',key:${JSON.stringify(projectKey)},limit:1,actor:'synthetic-operator'});
+      assert.ok((await scheduler.leaseEligible({batchSize:5})).some(task=>task.jiraKey===paceRun.jiraKey && task.run===4));
+      pace=await pgProviderCapacityStore(control).readOverview(provider);
+      assert.equal(pace.providers[0].paceStatus,'decided');
+      assert.equal(pace.notifications.filter(n=>n.eventType==='weekly-pace-exceeded').length,1);
       console.log('native paid admission fixture passed');
     } finally {
       await client?.shutdown();
+      await scheduler.finish(paceRun,'cancelled','synthetic pace test cleanup').catch(()=>undefined);
+      await control.query("UPDATE agent_assignment_versions SET status='superseded',superseded_at=clock_timestamp() WHERE version_id=$1",[paceVersionId]).catch(()=>undefined);
       await control.query("UPDATE subscription_accounts SET connection_state='disconnected', disconnected_at=clock_timestamp() WHERE account_id = ANY($1::uuid[])",[[accountId,writerAccountId]]).catch(()=>undefined);
       await writer.end();await control.end();
     }

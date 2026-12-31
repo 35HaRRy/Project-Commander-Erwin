@@ -87,3 +87,21 @@ test('configured production policy does not authorize an unbound subscription pr
   }};
   await assert.rejects(()=>admitNativeCapacity(pool,{callId:'fixture',run:{jiraKey:'FIX-1',run:1},reservationId:'fixture',stepNumber:4,reservedMicros:10000,adapter:'codex',model:'gpt-5.1-codex',billingMode:'subscription'},{ERWIN_DEPLOYMENT_MODE:'production'}),/account-binding-required/);
 });
+
+test('scheduler pace hold persists one operator decision notification without a step reservation', async () => {
+  const {observeSchedulerCapacity}=await import('../dist/provider-capacity-store.js');
+  const row={provider:'openai',billing_choice:'subscription',quota_source:'token-estimate',reliable_local_usage:true,
+    five_hour_limit_tokens:'100000',five_hour_used_tokens:'0',five_hour_window_started_at:before(60),five_hour_reset_at:new Date(+now+240*60000),
+    weekly_limit_tokens:'1000000',weekly_used_tokens:'300000',week_started_at:before(24*60),weekly_reset_at:new Date(+now+6*24*60*60000),
+    pace_buffer_percent:5,pace_status:'within-pace',active_pace_decision:null,last_reading_at:now,updated_at:now};
+  let transitions=0,notifications=0;
+  const client={async query(sql){
+    if(sql.startsWith('SELECT * FROM provider_capacity_policies'))return {rows:[row]};
+    if(sql.includes('FROM provider_capacity_steps'))return {rows:[]};
+    if(sql.includes('UPDATE provider_capacity_policies')){transitions++;row.pace_status='awaiting-decision';return {rows:[row]};}
+    if(sql.includes('INSERT INTO provider_capacity_notifications')){notifications++;return {rows:[{notification_id:'notification',provider:row.provider,event_type:'weekly-pace-exceeded',billing_choice:'subscription',reason:'hold',reset_at:row.weekly_reset_at,fallback_provider:null,details:{},created_at:now}]};}
+    throw Error('Unexpected preflight database mutation: '+sql);
+  }};
+  for(let tick=0;tick<2;tick++)assert.equal((await observeSchedulerCapacity(client,'openai',now,'high',{jiraKey:'FIX-1',run:1})).status,'paused-for-pace-decision');
+  assert.equal(row.pace_status,'awaiting-decision');assert.equal(transitions,1);assert.equal(notifications,1);
+});

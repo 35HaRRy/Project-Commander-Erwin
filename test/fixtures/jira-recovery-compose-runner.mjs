@@ -8,6 +8,7 @@ import { Context } from '@temporalio/activity';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { Pool } from 'pg';
 import { createRunRecoveryActivities } from '/app/dist/run-recovery-activities.js';
+import { createWorkflowStepControlActivities } from '/app/dist/emergency-controls-activities.js';
 import { jiraRunStore } from '/app/dist/jira-runs.js';
 import { createTaskPlan, taskPlanSha256 } from '/app/dist/planner.js';
 import { decisionUpdateName } from '/app/dist/human-decision.js';
@@ -81,6 +82,7 @@ const standards = {
 };
 
 const activities = {
+  ...createWorkflowStepControlActivities(pool),
   ...recoveryActivities,
   async admitJiraRun(run) {
     await jiraRuns.claim(run);

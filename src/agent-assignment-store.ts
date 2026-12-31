@@ -1,3 +1,4 @@
+import { roleContractVersion, resolvePinnedRoleVersion, type RoleContractVersion } from './role-contract.js';
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { AgentProvider } from './acp-validation.js';
@@ -58,6 +59,7 @@ export interface AgentAssignmentChange {
 
 export interface AssignmentPin {
   role: AssignmentRole;
+  roleContractVersion: RoleContractVersion;
   agent: string;
   model: string;
   accountAlias: string | null;
@@ -91,6 +93,7 @@ interface VersionRow {
 
 interface PinRow {
   role: AssignmentRole;
+  assignment: unknown;
   agent: string;
   model: string;
   account_alias: string | null;
@@ -154,6 +157,7 @@ function publicVersion(row: VersionRow): AgentAssignmentChange {
 function publicPin(row: PinRow): AssignmentPin {
   return {
     role: row.role,
+    roleContractVersion: resolvePinnedRoleVersion(row.assignment, row.role),
     agent: row.agent,
     model: row.model,
     accountAlias: row.account_alias,
@@ -468,7 +472,7 @@ export function pgAgentAssignmentStore(pool: Pool) {
               assignment.modelProvider,
               assignment.source,
               assignment.sourceVersionId,
-              JSON.stringify(assignment),
+              JSON.stringify({ ...assignment, roleContractVersion }),
               JSON.stringify(validation),
             ],
           );
@@ -488,7 +492,7 @@ export function pgAgentAssignmentStore(pool: Pool) {
 
     async readRunPins(run: RunKey): Promise<AssignmentPin[]> {
       const { rows } = await pool.query<PinRow>(
-        `SELECT role, agent, model, account_alias, model_provider, source, source_version_id, validation, pinned_at
+        `SELECT role, agent, model, account_alias, model_provider, source, source_version_id, assignment, validation, pinned_at
          FROM run_agent_assignment_pins
          WHERE jira_key = $1 AND run = $2
          ORDER BY role`,

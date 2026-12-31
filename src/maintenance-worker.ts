@@ -19,6 +19,9 @@ import { createJiraReconciliationActivities, type JiraReconciliationConfig } fro
 import { pgJiraReconciliationStore } from './jira-reconciliation-store';
 import { jiraFieldPattern } from './jira-webhook';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
+import { ensureBackgroundSchedules } from './background-schedules';
+import { createBackgroundWorkActivities } from './background-work-activities';
+import { telemetryFromEnv } from './telemetry';
 
 function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
   if (!env.MAINTENANCE_MEMORY_REPOSITORIES) return [];
@@ -159,13 +162,18 @@ async function main(): Promise<void> {
   const connection = await Connection.connect({ address: temporalAddress });
   const temporal = new Client({ connection });
   const scheduleClient = new ScheduleClient({ connection });
+  const telemetry = telemetryFromEnv(process.env);
   try {
-    if (process.env.MAINTENANCE_SCHEDULES_DISABLED !== '1') await ensureSchedules(scheduleClient);
+    if (process.env.MAINTENANCE_SCHEDULES_DISABLED !== '1') {
+      await ensureSchedules(scheduleClient);
+      await ensureBackgroundSchedules(scheduleClient, process.env);
+    }
     const worker = await Worker.create({
       connection: nativeConnection,
       taskQueue: maintenanceTaskQueue,
       workflowsPath: require.resolve('./maintenance-workflows'),
       activities: {
+        ...createBackgroundWorkActivities({ pool: writerPool, temporal, env: process.env, telemetry }),
         ...createMaintenanceActivities({
           writerPool,
           readerPool,
@@ -185,6 +193,7 @@ async function main(): Promise<void> {
     });
     await worker.run();
   } finally {
+    await telemetry.flush();
     await Promise.all([writerPool.end(), readerPool.end(), nativeConnection.close(), connection.close()]);
   }
 }

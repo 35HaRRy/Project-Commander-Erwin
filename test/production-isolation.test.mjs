@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -392,6 +393,32 @@ test('compose.production.yaml boots fresh, rejects legacy tokens, and restarts w
 
   const apiHealth = await fetch('http://127.0.0.1:13000/health', { signal: AbortSignal.timeout(5_000) });
   assert.equal(apiHealth.status, 200);
+  assert.equal(apiHealth.headers.get('x-content-type-options'), 'nosniff');
+  const syntheticEdit = JSON.stringify({
+    webhookEvent: 'jira:issue_updated', issue: { key: 'TEST-123', fields: { customfield_10001: 1, description: 'new' } },
+    changelog: { id: 'forged-edit', items: [{ field: 'description', fromString: 'old', toString: 'new' }] },
+  });
+  const emptySecretSignature = 'sha256=' + createHmac('sha256', '').update(syntheticEdit).digest('hex');
+  for (const signature of [undefined, emptySecretSignature]) {
+    const forged = await fetch('http://127.0.0.1:13000/webhooks/jira', {
+      method: 'POST', body: syntheticEdit, signal: AbortSignal.timeout(5_000),
+      headers: { 'content-type': 'application/json', ...(signature ? { 'x-hub-signature': signature } : {}) },
+    });
+    assert.equal(forged.status, 401, 'missing production Jira secret cannot enable unsigned or empty-key webhooks');
+  }
+  const fakeEdit = await fetch('http://127.0.0.1:13000/tasks/TEST-123/jira-edits', {
+    method: 'POST', body: syntheticEdit, signal: AbortSignal.timeout(5_000),
+    headers: { 'content-type': 'application/json', authorization: 'Bearer prod-service-token-08' },
+  });
+  assert.equal(fakeEdit.status, 401, 'even authenticated production API callers cannot submit unsigned Jira edits');
+  const spoofedTransport = await fetch('http://127.0.0.1:13000/dashboard/', {
+    headers: { 'x-forwarded-proto': 'https' }, signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(spoofedTransport.status, 200);
+  assert.equal(spoofedTransport.headers.get('strict-transport-security'), null);
+  assert.equal(spoofedTransport.headers.get('x-frame-options'), 'DENY');
+  assert.match(spoofedTransport.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+
 
   const legacyMaint = await fetch('http://127.0.0.1:13001/maintenance/health', {
     signal: AbortSignal.timeout(5_000),

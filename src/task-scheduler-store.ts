@@ -72,6 +72,7 @@ export interface TaskSchedulerStore {
   leaseEligible(options?: SchedulerLeaseOptions): Promise<SchedulerTask[]>;
   markStarted(key: RunKey, leaseToken: string, executionId: string, startedAt?: Date): Promise<boolean>;
   abortLease(key: RunKey, leaseToken: string, reason: string): Promise<boolean>;
+  recordUncertainDispatch(key: RunKey, leaseToken: string): Promise<void>;
   finish(key: RunKey, outcome: SchedulerTerminalOutcome, reason?: string, finishedAt?: Date): Promise<SchedulerFinishResult>;
   finishLease(key: RunKey, leaseToken: string, outcome: SchedulerTerminalOutcome, reason?: string, finishedAt?: Date): Promise<'finished' | 'stale' | 'duplicate'>;
   readTask(key: RunKey): Promise<SchedulerTask | null>;
@@ -380,6 +381,13 @@ export function inMemoryTaskSchedulerStore(options: { clock?: () => Date } = {})
         readyWaitMs: Math.max(0, startedAt.getTime() - Date.parse(task.readyAt)),
       });
       return true;
+    },
+
+    async recordUncertainDispatch(key, leaseToken) {
+      const task = read(key);
+      if (task.status === 'leased' && task.leaseToken === leaseToken) {
+        append(task, 'dispatch-uncertain', { leaseToken });
+      }
     },
 
     async abortLease(key, leaseToken, reason) {
@@ -939,6 +947,22 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
           readyWaitMs: Math.max(0, startedAt.getTime() - Date.parse(current.readyAt)),
         });
         return true;
+      });
+    },
+
+    async recordUncertainDispatch(key, leaseToken) {
+      await transact(pool, async (client) => {
+        const { rows } = await client.query<SchedulerTaskRow>(
+          `SELECT ${schedulerTaskColumns} FROM task_scheduler_tasks
+           WHERE jira_key = $1 AND run = $2 FOR UPDATE`,
+          [key.jiraKey, key.run],
+        );
+        if (rows[0]) {
+          const task = rowToTask(rows[0]);
+          if (task.status === 'leased' && task.leaseToken === leaseToken) {
+            await insertSchedulerEvent(client, key, 'dispatch-uncertain', { leaseToken });
+          }
+        }
       });
     },
 

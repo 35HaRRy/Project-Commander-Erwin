@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHmac, randomInt, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Client, Connection } from '@temporalio/client';
+import { Client, Connection, ScheduleOverlapPolicy } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { Pool } from 'pg';
 import { taskQueue } from './dist/contracts.js';
@@ -14,6 +14,8 @@ import { createJiraReconciliationActivities } from './dist/jira-reconciliation-a
 import { pgJiraReconciliationStore } from './dist/jira-reconciliation-store.js';
 import { pgTaskSchedulerStore } from './dist/task-scheduler-store.js';
 import { maintenanceTaskQueue } from './dist/maintenance.js';
+import { createBackgroundWorkActivities } from './dist/background-work-activities.js';
+import { TASK_SCHEDULER_SCHEDULE_ID } from './dist/background-schedules.js';
 
 const firstRead = Promise.withResolvers();
 const finishFirstRead = Promise.withResolvers();
@@ -55,7 +57,10 @@ const reconcileActivities = createJiraReconciliationActivities({
 const maintenanceWorker = await Worker.create({
   connection: nativeConnection, taskQueue: maintenanceTaskQueue,
   workflowsPath: '/app/dist/maintenance-workflows.js',
-  activities: { reconcileJiraWithTemporal: reconcileActivities.reconcileJiraWithTemporal },
+  activities: {
+    ...createBackgroundWorkActivities({ pool: maintenancePool, temporal, env: process.env }),
+    reconcileJiraWithTemporal: reconcileActivities.reconcileJiraWithTemporal,
+  },
 });
 let reads = 0;
 let projections = 0;
@@ -93,7 +98,6 @@ const api = spawn(process.execPath, ['/app/dist/api.js'], {
     DATABASE_URL: 'postgresql://control_writer:local-control-writer@postgres:5432/erwin',
     JIRA_WEBHOOK_SECRET: secret,
     JIRA_RUN_FIELD: runField,
-    SCHEDULER_POLL_MS: '1000',
     ERWIN_SERVICE_TOKENS: JSON.stringify([{
       id: 'race-test',
       name: 'race-test',
@@ -107,9 +111,13 @@ const api = spawn(process.execPath, ['/app/dist/api.js'], {
 });
 const url = 'http://127.0.0.1:3000';
 
+let deliveryTimestamp = 0;
 async function deliver(status, target = run) {
+  // Each invocation represents a distinct Jira update, not a transport retry of
+  // the same signed bytes. Include a monotonically distinct provider event time.
+  deliveryTimestamp = Math.max(Date.now(), deliveryTimestamp + 1);
   const body = JSON.stringify({
-    webhookEvent: 'jira:issue_updated', issue: { key: target.jiraKey, fields: { [runField]: target.run, status: { name: status }, labels: [] } },
+    webhookEvent: 'jira:issue_updated', timestamp: deliveryTimestamp, issue: { key: target.jiraKey, fields: { [runField]: target.run, status: { name: status }, labels: [] } },
   });
   const signature = 'sha256=' + createHmac('sha256', secret).update(body).digest('hex');
   const response = await fetch(url + '/webhooks/jira', {
@@ -117,9 +125,11 @@ async function deliver(status, target = run) {
     signal: AbortSignal.timeout(5_000),
   });
   assert.equal(response.status, status === 'Ready' ? 202 : 204);
+  assert.equal(response.headers.get('x-erwin-webhook-replay'), null, 'a new provider update must not be classified as a transport replay');
   if (status === 'Ready') {
     const result = await temporal.workflow.getHandle(`jira-intake/${target.jiraKey}`).result();
     assert.equal(result.status, 'succeeded');
+    await temporal.schedule.getHandle(TASK_SCHEDULER_SCHEDULE_ID).trigger(ScheduleOverlapPolicy.BUFFER_ONE);
   }
 }
 
@@ -139,7 +149,7 @@ try {
     await deliver('Open');
     assert.equal(reads, 0, 'Open must not dispatch new work');
     await deliver('Ready');
-    await Promise.race([firstRead.promise, delay(5_000, null, { ref: false }).then(() => assert.fail('No admission check'))]);
+    await Promise.race([firstRead.promise, delay(15_000, null, { ref: false }).then(() => assert.fail('No admission check'))]);
     try {
       await deliver('Ready');
     } finally {
@@ -166,7 +176,7 @@ try {
     const delivery = deliver('Ready', waiting);
     await Promise.race([
       heldReadStarted.promise,
-      delay(5_000, null, { ref: false }).then(() => assert.fail('Waiting intake admission did not start')),
+      delay(15_000, null, { ref: false }).then(() => assert.fail('Waiting intake admission did not start')),
     ]);
     const cancel = await fetch(`${url}/runs/${waiting.jiraKey}/1/cancel`, {
       method: 'POST',

@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { slackUserId } from './slack-decision';
+import { verifiedActor } from './auth-middleware';
 import {
   stuckWorkWaitKinds,
   type StuckWorkConfig,
@@ -7,6 +8,7 @@ import {
 } from './stuck-work';
 import {
   createStuckWorkMonitor,
+  stuckWorkNotificationScope, STUCK_WORK_NOTIFICATION_KIND,
   type StuckWorkNotifier,
   type StuckWorkStore,
 } from './stuck-work-monitor';
@@ -100,9 +102,48 @@ export const registerStuckWorkApi: FastifyPluginAsync<StuckWorkApiOptions> = asy
         run: runNumber,
         activeIncident,
         incidents,
+        notifications: await options.store.notifications.list(
+          STUCK_WORK_NOTIFICATION_KIND, stuckWorkNotificationScope({ jiraKey: request.params.jiraKey, run: runNumber }),
+        ),
       };
     },
   );
+
+  app.post<{
+    Params: { jiraKey: string; run: string; notificationId: string };
+    Body: { delivered: boolean; reason: string };
+  }>('/runs/:jiraKey/:run/stuck-work/notifications/:notificationId/reconcile', {
+    schema: {
+      params: { type: 'object', properties: { jiraKey, run: runParam,
+        notificationId: { type: 'string', pattern: '^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$' } } },
+      body: { type: 'object', required: ['delivered', 'reason'], additionalProperties: false,
+        properties: { delivered: { type: 'boolean' }, reason: { type: 'string', minLength: 1, maxLength: 1000, pattern: '\\S' } } },
+    },
+  }, async (request, reply) => {
+    if (!request.auth) return reply.code(401).send({ message: 'Verified operator required' });
+    const runNumber = Number(request.params.run);
+    if (runNumber > 2_147_483_647) return reply.code(400).send({ message: 'Run number is out of range' });
+    const key = { jiraKey: request.params.jiraKey, run: runNumber };
+    const scopeKey = stuckWorkNotificationScope(key);
+    const notification = (await options.store.notifications.list(STUCK_WORK_NOTIFICATION_KIND, scopeKey))
+      .find(row => row.notificationId === request.params.notificationId);
+    const incidentId = notification?.eventKey.split(':')[1];
+    const incident = (await options.store.listByRun(key)).find(row => row.incidentId === incidentId);
+    if (!notification || !incident) return reply.code(409).send({ message: 'Notification is not bound to an incident in the specified Run' });
+    const state = await options.store.withObservationLock(incident, async (locked) => {
+      const active = await locked.findActiveIncident(incident);
+      const cancelIfUndelivered = !active || active.incidentId !== incident.incidentId;
+      const changed = await locked.notifications.reconcile({
+        kind: STUCK_WORK_NOTIFICATION_KIND, scopeKey,
+        notificationId: request.params.notificationId,
+        delivered: request.body.delivered, cancelIfUndelivered,
+        actor: verifiedActor(request), reason: request.body.reason.trim(),
+      });
+      return !changed ? null : request.body.delivered ? 'delivered' : cancelIfUndelivered ? 'cancelled' : 'pending';
+    });
+    if (!state) return reply.code(409).send({ message: 'Notification is not an uncertain delivery in the specified Run' });
+    return { state };
+  });
 
   app.post<{ Body: WorkObservation & { evaluatedAt?: string; supervisor?: string } }>(
     '/stuck-work/evaluate',

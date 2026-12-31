@@ -311,7 +311,7 @@ export function createActivities(
       let plannerAgent: AgentProvider = 'claude-code';
       if (plannerConfig.command) {
         try {
-          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner', { ...process.env, ...plannerConfig.env }, task);
+          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner', { ...process.env, ...plannerConfig.env }, task, index);
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           await recordOutcome(pool, run, index, 'failed', detail);
@@ -370,6 +370,8 @@ export function createActivities(
               costBillingMode: pinnedPlanner.costBillingMode,
               modelConfigId: pinnedPlanner.modelConfigId,
               modelSelectionMode: pinnedPlanner.agent === 'codex' ? 'exact' : 'family',
+              roleContractVersion: pinnedPlanner.roleContractVersion,
+              reservedCostMicros: pinnedPlanner.reservedCostMicros,
               authorize: pinnedPlanner.authorize,
               cancellationSignal,
             })).output;
@@ -448,7 +450,7 @@ export function createActivities(
       if (!repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
       let pinnedImplementer: PinnedAgentExecution;
       try {
-        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task);
+        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task, index);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         await recordStart(pool, run, index, 'implement', false);
@@ -492,6 +494,8 @@ export function createActivities(
             costBillingMode: pinnedImplementer.costBillingMode,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
+            roleContractVersion: pinnedImplementer.roleContractVersion,
+            reservedCostMicros: pinnedImplementer.reservedCostMicros,
             modelProvider: pinnedImplementer.modelProvider,
             authorize: pinnedImplementer.authorize,
           },
@@ -528,8 +532,8 @@ export function createActivities(
               baseRef: state.baseRef,
               branch: state.branch,
               detail: `${checkpoint.phase} TDD checkpoint recorded: ${checkpoint.status}`,
-              checkpoints: { ...(latest?.checkpoints ?? {}), ...state.checkpoints },
-              dependency: latest?.dependency ?? {},
+              checkpoints: state.checkpoints,
+              dependency: {},
               modelUsage: { ...(latest?.modelUsage ?? {}), ...state.modelUsage },
               pullRequest: latest?.pullRequest ?? null,
             });

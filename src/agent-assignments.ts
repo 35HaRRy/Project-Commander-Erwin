@@ -1,3 +1,4 @@
+import { getRoleContract } from './role-contract.js';
 import type { AgentProvider } from './acp-validation.js';
 import { combineModelPolicies, modelPolicyViolations } from './provider-policy.js';
 import type { ReviewAuthorization } from './review-consent.js';
@@ -174,9 +175,9 @@ export const defaultRoleAssignments: RoleAssignmentMap = Object.freeze({
 });
 
 const minimumRoleTier: Record<AssignmentRole, ModelTier> = {
-  planner: 'mid',
-  implementer: 'cheap',
-  reviewer: 'mid',
+  planner: getRoleContract('planner').model.minimumTier,
+  implementer: getRoleContract('implementer').model.minimumTier,
+  reviewer: getRoleContract('reviewer').model.minimumTier,
 };
 
 function cloneAssignment(assignment: RoleAssignment): RoleAssignment {

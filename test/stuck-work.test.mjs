@@ -1,4 +1,5 @@
 import './fixtures/test-auth-preload.mjs';
+import { withMemoryNotifications } from './fixtures/memory-background-notifications.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
@@ -30,7 +31,7 @@ function baseObservation(overrides = {}) {
 function memoryStore() {
   const incidents = [];
   let seq = 0;
-  return {
+  return withMemoryNotifications({
     incidents,
     async findActiveIncident(key) {
       return incidents.find((item) =>
@@ -38,6 +39,7 @@ function memoryStore() {
         && item.jiraKey === key.jiraKey
         && item.run === key.run
         && item.workflowId === key.workflowId
+        && item.executionId === key.executionId
         && item.step === key.step
         && item.activityId === key.activityId) ?? null;
     },
@@ -118,7 +120,7 @@ function memoryStore() {
     async listRecent(limit = 50, offset = 0) {
       return incidents.slice(offset, offset + limit).map((item) => ({ ...item }));
     },
-  };
+  });
 }
 
 test('stuckWorkConfigFromEnv uses documented defaults, accepts valid overrides, and rejects invalid values', () => {
@@ -348,37 +350,43 @@ test('monitor handles delayed heartbeat alert, repeat suppression, timeout escal
   assert.equal(sent.length, 4);
 });
 
-test('failed Slack delivery does not suppress the next alert attempt', async () => {
+test('definite rejection reserves one durable alert and retry delivers the same reference', async () => {
   const { defaultStuckWorkConfig } = require('../dist/stuck-work');
-  const { createStuckWorkMonitor } = require('../dist/stuck-work-monitor');
-
-  let clock = 6 * MINUTE;
-  let attempts = 0;
+  const { createStuckWorkMonitor, recoverStuckWorkNotifications } = require('../dist/stuck-work-monitor');
+  const { NotificationRejected } = require('../dist/background-notifications');
   const store = memoryStore();
+  const attempts = [];
+  const notifier = { async notifyStuckWork(input) {
+    attempts.push(input.notificationId);
+    if (attempts.length === 1) throw new NotificationRejected('n8n rejected');
+  } };
   const monitor = createStuckWorkMonitor({
-    store,
-    config: defaultStuckWorkConfig,
-    supervisor: 'U123456',
-    now: () => clock,
-    notifier: {
-      async notifyStuckWork() {
-        attempts += 1;
-        if (attempts === 1) throw new Error('n8n unavailable');
-      },
-    },
+    store, config: defaultStuckWorkConfig, supervisor: 'U123456', now: () => 6 * MINUTE, notifier,
   });
+  const first = await monitor.evaluateObservation(baseObservation());
+  assert.equal(first.alertSent, false);
+  assert.equal(store.incidents.length, 1);
+  assert.equal(store.notifications.messages[0].state, 'pending');
+  store.notifications.messages[0].availableAt = 0;
+  assert.equal(await recoverStuckWorkNotifications(store, notifier), 1);
+  assert.equal(store.notifications.messages[0].state, 'delivered');
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+  assert.equal(store.incidents[0].alertCount, 1);
+});
 
-  await assert.rejects(
-    monitor.evaluateObservation(baseObservation({ lastHeartbeatAt: new Date(0).toISOString() })),
-    /n8n unavailable/,
-  );
-  assert.equal(store.incidents.length, 0);
-
-  clock = 7 * MINUTE;
-  const retry = await monitor.evaluateObservation(baseObservation({ lastHeartbeatAt: new Date(0).toISOString() }));
-  assert.equal(retry.action, 'alert');
-  assert.equal(retry.alertSent, true);
-  assert.equal(attempts, 2);
+test('ambiguous delivery remains uncertain and is not blindly resent after restart', async () => {
+  const { defaultStuckWorkConfig } = require('../dist/stuck-work');
+  const { createStuckWorkMonitor, recoverStuckWorkNotifications } = require('../dist/stuck-work-monitor');
+  const store = memoryStore();
+  let visible = 0;
+  const notifier = { async notifyStuckWork() { visible++; throw new Error('response lost after send'); } };
+  const monitor = createStuckWorkMonitor({ store, config: defaultStuckWorkConfig,
+    supervisor: 'U123456', now: () => 6 * MINUTE, notifier });
+  assert.equal((await monitor.evaluateObservation(baseObservation())).alertSent, false);
+  assert.equal(store.notifications.messages[0].state, 'uncertain');
+  assert.equal(await recoverStuckWorkNotifications(store, notifier), 0);
+  assert.equal(visible, 1);
 });
 
 test('Slack alert payload includes Task, workflow, step, reason, and validated diagnostic links', async () => {
@@ -449,9 +457,13 @@ test('Slack alert payload includes Task, workflow, step, reason, and validated d
       detail: 'No heartbeat for 6m',
     },
     supervisor: 'U123456',
+    notificationId: 'fixture-alert-reference',
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].init.headers.authorization, 'Bearer tok-44');
+  assert.match(JSON.parse(calls[0].init.body).message.text, /Alert reference: fixture-alert-reference/);
+  assert.ok(JSON.parse(calls[0].init.body).message.blocks.some(block => block.type === 'context'
+    && block.elements.some(element => element.text.includes('fixture-alert-reference'))));
 });
 
 test('human reminders stay on their own 24h and 7d schedule while stuck-work checks never alert during human waits', async () => {
@@ -706,5 +718,76 @@ test('pollTemporalStuckWork detects stalled running workflows, skips deliberate 
   });
   assert.equal(errors.length, 1);
   assert.equal(third.recovered, 1);
-  assert.equal((await store.listActive()).length, 0);
+  assert.equal((await store.listActive()).length, 1);
+  assert.equal(store.notifications.messages.at(-1).state, 'uncertain');
+});
+
+test('two monitor replicas reserve a stuck-work alert once before sending', async () => {
+  const { defaultStuckWorkConfig } = require('../dist/stuck-work');
+  const { createStuckWorkMonitor } = require('../dist/stuck-work-monitor');
+  const store = memoryStore();
+  const deliveries = [];
+  const notifier = {
+    async notifyStuckWork(alert) {
+      deliveries.push(alert);
+      assert.equal(store.incidents.length, 1, 'incident must be committed before delivery');
+    },
+  };
+  const replica = () => createStuckWorkMonitor({
+    store, config: defaultStuckWorkConfig, supervisor: 'U123456', now: () => 6 * MINUTE, notifier,
+  });
+  const results = await Promise.all([replica().evaluateObservation(baseObservation()), replica().evaluateObservation(baseObservation())]);
+  assert.equal(results.filter(result => result.alertSent).length, 1);
+  assert.equal(deliveries.length, 1);
+  assert.equal(store.incidents[0].alertCount, 1);
+});
+
+test('a replacement execution with the same activity ID reserves a different alert', async () => {
+  const { defaultStuckWorkConfig } = require('../dist/stuck-work');
+  const { createStuckWorkMonitor } = require('../dist/stuck-work-monitor');
+  const store = memoryStore();
+  const visible = [];
+  const monitor = createStuckWorkMonitor({ store, config: defaultStuckWorkConfig, supervisor: 'U123456',
+    now: () => 6 * MINUTE, notifier: { async notifyStuckWork(input) { visible.push(input.notificationId); } } });
+  await monitor.evaluateObservation(baseObservation());
+  await monitor.evaluateObservation(baseObservation({ executionId: 'replacement-execution' }));
+  assert.equal(new Set(visible).size, 2);
+  assert.equal(store.incidents.length, 2);
+});
+
+test('healthy or deliberate wait cancels a rejected pending alert before recovery can send it', async () => {
+  const { defaultStuckWorkConfig } = require('../dist/stuck-work');
+  const { createStuckWorkMonitor, recoverStuckWorkNotifications } = require('../dist/stuck-work-monitor');
+  const { NotificationRejected } = require('../dist/background-notifications');
+  const store = memoryStore();
+  let sends = 0;
+  const notifier = { async notifyStuckWork() { sends++; throw new NotificationRejected(); } };
+  const monitor = createStuckWorkMonitor({ store, config: defaultStuckWorkConfig, supervisor: 'U123456',
+    now: () => 6 * MINUTE, notifier });
+  await monitor.evaluateObservation(baseObservation());
+  await monitor.evaluateObservation(baseObservation({ waitKind: 'awaiting-human' }));
+  assert.equal(store.notifications.messages[0].state, 'cancelled');
+  assert.equal(await recoverStuckWorkNotifications(store, notifier), 0);
+  assert.equal(sends, 1);
+});
+
+test('a rejected in-flight alert that recovered during delivery is cancelled instead of retried', async () => {
+  const { defaultStuckWorkConfig } = require('../dist/stuck-work');
+  const { createStuckWorkMonitor, recoverStuckWorkNotifications } = require('../dist/stuck-work-monitor');
+  const { NotificationRejected } = require('../dist/background-notifications');
+  const store = memoryStore();
+  let started;
+  let rejected;
+  const sending = new Promise(resolve => { started = resolve; });
+  const finish = new Promise(resolve => { rejected = resolve; });
+  const notifier = { async notifyStuckWork() { started(); await finish; throw new NotificationRejected(); } };
+  const monitor = createStuckWorkMonitor({ store, config: defaultStuckWorkConfig, supervisor: 'U123456',
+    now: () => 6 * MINUTE, notifier });
+  const alert = monitor.evaluateObservation(baseObservation());
+  await sending;
+  await monitor.evaluateObservation(baseObservation({ waitKind: 'awaiting-human' }));
+  rejected();
+  await alert;
+  assert.equal(store.notifications.messages[0].state, 'cancelled');
+  assert.equal(await recoverStuckWorkNotifications(store, notifier), 0);
 });

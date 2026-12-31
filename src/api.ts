@@ -7,6 +7,10 @@ import { parseEnvServiceTokenEntries } from './auth';
 import { authorizeLinkedSlackOperator } from './decision-authorization';
 import { registerAuthApi } from './auth-api';
 import { registerAuthGuard } from './auth-middleware';
+import { allowUnsignedJiraEditsForTest, registerHttpSecurity, trustedHttpProxies } from './http-security';
+import { pgWebhookDeliveryStore } from './webhook-delivery';
+import { createIngressAudit } from './ingress-observability';
+import { telemetryFromEnv } from './telemetry';
 import { oauthConfigFromEnv } from './auth-oauth';
 import { bootstrapPreauthorizedUsers, pgAuthStore } from './auth-store';
 import { jiraDeliverySignal, workflowIdFor } from './contracts';
@@ -38,8 +42,8 @@ import { pgSubagentExecutionStore } from './subagent-execution-store';
 import { registerDashboardApi } from './dashboard-api';
 import { registerDashboardStatic } from './dashboard-static';
 import { pgAgentTaskProposalStore } from './agent-task-proposals';
-import { evaluateSchedulerTasks, registerTaskScheduler } from './task-scheduler-api';
-import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe } from './task-scheduler-dispatch';
+import { registerTaskScheduler } from './task-scheduler-api';
+import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe, createTaskSchedulerLeaseProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import { registerAgentAssignments } from './agent-assignment-api';
 import { registerReviewConsentApi } from './review-consent-api';
@@ -54,8 +58,8 @@ import { registerMemoryConsolidationApi } from './memory-consolidation-api';
 import { registerIncidentTriageApi } from './incident-triage-api';
 import { stuckWorkConfigFromEnv } from './stuck-work';
 import { registerStuckWorkApi } from './stuck-work-api';
-import { createStuckWorkSlackNotifier, pollTemporalStuckWork } from './stuck-work-monitor';
-import { pgStuckWorkStore, pgStuckWorkWaitLookup } from './stuck-work-store';
+import { createStuckWorkSlackNotifier } from './stuck-work-monitor';
+import { pgStuckWorkStore } from './stuck-work-store';
 import { registerRoleScorecardApi } from './role-scorecard-api';
 import { registerTaskPrReportApi } from './task-pr-report-api';
 import { pgJiraReconciliationStore } from './jira-reconciliation-store';
@@ -77,7 +81,14 @@ async function main() {
   assertProductionRuntimeConfig('api', process.env);
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
-  const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
+  const app = Fastify({
+    logger: { serializers: { req: (request) => ({ method: request.method, id: request.id }) } },
+    trustProxy: trustedHttpProxies(process.env),
+    ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
+  });
+  const ingressTelemetry = telemetryFromEnv(process.env);
+  const ingressAudit = createIngressAudit(app.log, ingressTelemetry);
+  registerHttpSecurity(app, { audit: ingressAudit });
   const databaseUrl = resolveDatabaseConnectionString(process.env.DATABASE_URL, process.env.DATABASE_PASSWORD);
   const pool = createApiPool(
     databaseUrl,
@@ -91,6 +102,7 @@ async function main() {
   );
 
   const authStore = pgAuthStore(pool);
+  const webhookDeliveryStore = pgWebhookDeliveryStore(pool);
   await bootstrapPreauthorizedUsers(authStore, process.env.ERWIN_PREAUTHORIZED_USERS);
   const envServiceTokens = parseEnvServiceTokenEntries(process.env.ERWIN_SERVICE_TOKENS);
   const oauthConfig = oauthConfigFromEnv(process.env);
@@ -126,7 +138,7 @@ async function main() {
   });
   await app.register(registerRunRecoveryRoutes, {
     controller: recoveryController,
-    allowUnsignedJiraEdits: !JIRA_WEBHOOK_SECRET,
+    allowUnsignedJiraEdits: allowUnsignedJiraEditsForTest(process.env),
   });
   await app.register(registerAgentAssignments, { pool });
   await app.register(registerReviewConsentApi, { pool, temporal });
@@ -137,7 +149,6 @@ async function main() {
   await app.register(registerIncidentTriageApi, { pool });
   const stuckWorkConfig = stuckWorkConfigFromEnv(process.env);
   const stuckWorkStore = pgStuckWorkStore(pool);
-  const stuckWorkWaitLookup = pgStuckWorkWaitLookup(pool);
   const stuckWorkSupervisor = process.env.STUCK_WORK_SUPERVISOR_ID || process.env.SLACK_SUPERVISOR_ID;
   const stuckWorkNotifier = process.env.N8N_DECISION_URL && process.env.N8N_DECISION_TOKEN
     ? createStuckWorkSlackNotifier({ url: process.env.N8N_DECISION_URL, token: process.env.N8N_DECISION_TOKEN })
@@ -148,27 +159,6 @@ async function main() {
     supervisor: stuckWorkSupervisor,
     notifier: stuckWorkNotifier,
   });
-  let stuckWorkPollRunning = false;
-  const stuckWorkTimer = setInterval(() => {
-    if (stuckWorkPollRunning) return;
-    stuckWorkPollRunning = true;
-    void pollTemporalStuckWork({
-      temporal,
-      store: stuckWorkStore,
-      config: stuckWorkConfig,
-      lookupWaitKind: stuckWorkWaitLookup,
-      supervisor: stuckWorkSupervisor,
-      notifier: stuckWorkNotifier,
-      onError: (error) => {
-        app.log.error({ err: error }, 'Stuck-work workflow evaluation failed');
-      },
-    })
-      .catch((error: unknown) => {
-        app.log.error({ err: error }, 'Stuck-work Temporal poll failed');
-      })
-      .finally(() => { stuckWorkPollRunning = false; });
-  }, stuckWorkConfig.checkIntervalMs);
-  app.addHook('onClose', async () => clearInterval(stuckWorkTimer));
   await app.register(registerTaskPrReportApi, { pool: reportPool });
   await app.register(registerRoleScorecardApi, { pool, evidencePool: reportPool });
   await app.register(registerJiraReconciliationRoutes, {
@@ -190,13 +180,15 @@ async function main() {
     decisionEvidenceBaseUrl,
   });
 
-  if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
-    if (!JIRA_WEBHOOK_SECRET || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
+  if (JIRA_WEBHOOK_SECRET?.trim() || JIRA_RUN_FIELD?.trim()) {
+    if (!JIRA_WEBHOOK_SECRET?.trim() || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
       throw new Error('Set JIRA_WEBHOOK_SECRET and a valid JIRA_RUN_FIELD together to enable Jira intake.');
     }
     await app.register(registerJiraWebhook, {
       secret: JIRA_WEBHOOK_SECRET,
       runField: JIRA_RUN_FIELD,
+      deliveryStore: webhookDeliveryStore,
+      audit: ingressAudit,
       async recordStatus(jiraKey, status, occurredAt, transitionedTo) {
         await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook', occurredAt, transitionedTo);
       },
@@ -251,10 +243,16 @@ async function main() {
           }
           return;
         }
-        if (task.status === 'queued') {
-          triggerSchedulerEvaluation();
-        }
       },
+    });
+  } else {
+    // Explicitly fail closed on unsigned/empty-key deliveries even when Jira is unconfigured.
+    await app.register(registerJiraWebhook, {
+      secret: undefined,
+      runField: 'customfield_10001',
+      deliveryStore: webhookDeliveryStore,
+      audit: ingressAudit,
+      async routeRun() { throw new Error('Jira intake is unconfigured'); },
     });
   }
   const taskSchedulerDispatch = createTaskSchedulerDispatcher({
@@ -269,34 +267,9 @@ async function main() {
     store: taskSchedulerStore,
     dispatch: taskSchedulerDispatch,
     executionProbe: createTaskSchedulerExecutionProbe({ temporal }),
+    leaseProbe: createTaskSchedulerLeaseProbe({ temporal, cancellationStore }),
     allowSimulatedWrites: simulationPolicy.allowSimulatedWrites,
   });
-  const schedulerPollMs = Number(process.env.SCHEDULER_POLL_MS ?? '5000');
-  if (!Number.isInteger(schedulerPollMs) || schedulerPollMs < 1000 || schedulerPollMs > 60_000) {
-    throw new Error('SCHEDULER_POLL_MS must be an integer between 1000 and 60000.');
-  }
-  let schedulerEvaluationRunning = false;
-  let schedulerEvaluationPending = false;
-  const triggerSchedulerEvaluation = () => {
-    if (schedulerEvaluationRunning) {
-      schedulerEvaluationPending = true;
-      return;
-    }
-    schedulerEvaluationRunning = true;
-    void evaluateSchedulerTasks(taskSchedulerStore, taskSchedulerDispatch)
-      .catch((error: unknown) => {
-        app.log.error({ err: error }, 'Scheduled Task evaluation failed');
-      })
-      .finally(() => {
-        schedulerEvaluationRunning = false;
-        if (schedulerEvaluationPending) {
-          schedulerEvaluationPending = false;
-          triggerSchedulerEvaluation();
-        }
-      });
-  };
-  const schedulerTimer = setInterval(triggerSchedulerEvaluation, schedulerPollMs);
-  app.addHook('onClose', async () => clearInterval(schedulerTimer));
   const submitLeadDecision = createDecisionSubmitter({pool, connection, temporal});
   await registerDashboardApi(app, {
     pool,
@@ -315,6 +288,8 @@ async function main() {
     }
     await app.register(registerSlackDecision, {
       secret: SLACK_SIGNING_SECRET,
+      deliveryStore: webhookDeliveryStore,
+      audit: ingressAudit,
       team: SLACK_TEAM_ID,
       supervisor: SLACK_SUPERVISOR_ID,
       authorizeSlackUser: authorizeLinkedSlackOperator(authStore),
@@ -375,9 +350,11 @@ async function main() {
     'agent_assignment_decision_options',
     'run_agent_assignment_pins',
     'stuck_work_incidents',
+    'background_notifications',
     'control_holds',
     'paused_runs',
     'intake_hold_queue',
+    'verified_webhook_deliveries',
     ...(JIRA_WEBHOOK_SECRET ? ['jira_runs'] : []),
     'human_decisions',
   ];

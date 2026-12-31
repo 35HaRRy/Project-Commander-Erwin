@@ -28,7 +28,12 @@ createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: body.users === 'U123456', channel: { id: 'D123456' } }));
       break;
     case '/chat.postMessage':
+      if (body.text === 'fixture definite stuck-work rejection') {
+        res.end(JSON.stringify({ ok: false, error: 'invalid_blocks' }));
+        break;
+      }
       deliveries.push(body);
+      if (body.text === 'fixture uncertain stuck-work response') { res.destroy(); break; }
       if (deliveries.length === 1) res.destroy();
       else res.end(JSON.stringify({ ok: true }));
       break;

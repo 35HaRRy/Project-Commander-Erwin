@@ -1,3 +1,4 @@
+import { getRoleContract, resolvePinnedRoleVersion, validateRoleLaunch, RoleContractError, type AgentRole, type RoleContractVersion } from './role-contract.js';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import {
@@ -25,6 +26,8 @@ import { evaluateRunReviewer } from './review-consent-store.js';
 
 export interface PinnedAgentExecution {
   role: AssignmentRole;
+  roleContractVersion: RoleContractVersion;
+  reservedCostMicros?: number;
   agent: AgentProvider;
   model: string;
   costModel: string;
@@ -57,6 +60,7 @@ export class AgentExecutionError extends Error {
 
 interface ExecutionRow {
   role: AssignmentRole;
+  assignment?: unknown;
   agent: AgentProvider;
   model: string;
   account_alias: string | null;
@@ -104,13 +108,21 @@ const executionColumns = `account.account_id,
        decision.tier,
        decision.execution`;
 
+/** Deterministic role contract failures are never a reason to launch another
+ * model session automatically; the Lead's recovery/human path owns escalation. */
+export function roleContractFailure(error: unknown): ApplicationFailure | undefined {
+  return error instanceof RoleContractError
+    ? ApplicationFailure.nonRetryable(error.message, 'RoleContractRejected', { code: error.reason })
+    : undefined;
+}
+
 function nonRetryableAuthorization(check: () => Promise<unknown>): () => Promise<void> {
   return async () => {
     try {
       await check();
     } catch (error) {
-      if (error instanceof AgentExecutionError) {
-        throw ApplicationFailure.nonRetryable(error.message, 'ModelCallNotAuthorized', { code: error.code });
+      if (error instanceof AgentExecutionError || error instanceof RoleContractError) {
+        throw ApplicationFailure.nonRetryable(error.message, 'ModelCallNotAuthorized', { code: error instanceof AgentExecutionError ? error.code : error.reason });
       }
       throw error;
     }
@@ -124,6 +136,53 @@ async function assertRunPolicy(pool: Pool, run: RunKey, row: ExecutionRow, task?
     free: catalogEntry(row.model)?.free ?? true,
   });
   if (violation) fail(violation.code, `The pinned ${row.role} model call is not permitted. ${violation.detail}`);
+}
+
+export interface RoleContext {
+  roleContractVersion: RoleContractVersion;
+  reservedCostMicros?: number;
+}
+
+/** The existing per-step reservation is the authoritative monetary admission
+ * decision. New pins must have an active reservation when Lead dispatches a
+ * native role. Historical pre-contract pins retain their v1 baseline without
+ * introducing an incompatible replay requirement. */
+export async function resolveRoleContext(
+  pool: Pool, run: RunKey, role: AgentRole, assignment: unknown, stepNumber?: number,
+): Promise<RoleContext> {
+  const roleContractVersion = resolvePinnedRoleVersion(assignment, role);
+  const explicitlyPinned = assignment !== null && typeof assignment === 'object' && Object.hasOwn(assignment, 'roleContractVersion');
+  if (!explicitlyPinned) return { roleContractVersion };
+  // Verification/review/human reapproval can be explicitly repeated by the
+  // Lead as part of a later approval or merge correction. Only those known
+  // gate transitions can use the active later step reservation, never a
+  // settled attempt or another Run's balance.
+  const roleSteps: Record<AgentRole, number[]> = { planner: [4], implementer: [5, 6, 7, 8, 9], reviewer: [7], 'test-writer': [5] };
+  const allowedSteps = stepNumber !== undefined && roleSteps[role].includes(stepNumber)
+    ? [stepNumber, ...(stepNumber === 6 || stepNumber === 7 ? [8, 9] : stepNumber === 8 ? [9] : [])]
+    : [];
+  const { rows } = await pool.query<{ reserved_cost_micros: string | number }>(
+    `SELECT reserved_cost_micros FROM step_budget_reservations
+       WHERE jira_key = $1 AND run = $2 AND step_number = ANY($3::smallint[]) AND status = 'reserved'
+       ORDER BY step_number DESC, attempt DESC LIMIT 2`,
+    [run.jiraKey, run.run, allowedSteps],
+  );
+  const reservedCostMicros = rows.length === 1 ? Number(rows[0].reserved_cost_micros) : undefined;
+  validateRoleLaunch(getRoleContract(role, roleContractVersion), {
+    provider: 'claude-code', promptCount: 1, reservedCostMicros, requireReservation: true,
+  });
+  return { roleContractVersion, reservedCostMicros };
+}
+
+/** The configured Test writer inherits the Run's contract registry version
+ * from the Planner pin, including its fixed configured model family. */
+export async function resolveConfiguredRoleContext(pool: Pool | null, run: RunKey, role: 'test-writer', stepNumber: number): Promise<RoleContext> {
+  if (!pool) return { roleContractVersion: resolvePinnedRoleVersion(undefined, role) };
+  const { rows } = await pool.query<{ assignment: unknown }>(
+    'SELECT assignment FROM run_agent_assignment_pins WHERE jira_key = $1 AND run = $2 AND role = $3',
+    [run.jiraKey, run.run, 'planner'],
+  );
+  return resolveRoleContext(pool, run, role, rows[0]?.assignment, stepNumber);
 }
 
 /** Authorizes a call that uses the worker's configured Claude Code adapter instead of a pinned account. */
@@ -141,10 +200,12 @@ export async function resolvePinnedAgentExecution(
   role: AssignmentRole,
   env: NodeJS.ProcessEnv = process.env,
   task?: SimulatedTaskInput,
+  stepNumber?: number,
 ): Promise<PinnedAgentExecution> {
   const { rows } = await pool.query<ExecutionRow>(
     `SELECT
        pin.role,
+       pin.assignment,
        pin.agent,
        pin.model,
        pin.account_alias,
@@ -160,11 +221,12 @@ export async function resolvePinnedAgentExecution(
   );
   const row = rows[0];
   if (!row) fail('assignment-pin-missing', `No ${role} assignment pin exists for ${run.jiraKey} Run ${run.run}.`);
-  const execution = await executionFromRow(row, env);
+  const roleContext = await resolveRoleContext(pool, run, role, row.assignment, stepNumber);
+  const execution = await executionFromRow(row, env, roleContext);
   await assertRunPolicy(pool, run, row, task);
   return {
     ...execution,
-    authorize: nonRetryableAuthorization(() => resolvePinnedAgentExecution(pool, run, role, env, task)),
+    authorize: nonRetryableAuthorization(() => resolvePinnedAgentExecution(pool, run, role, env, task, stepNumber)),
   };
 }
 
@@ -175,9 +237,10 @@ export async function resolveReviewerExecution(
   minimumTier: 'mid' | 'top',
   env: NodeJS.ProcessEnv = process.env,
   task?: SimulatedTaskInput,
+  stepNumber?: number,
 ): Promise<ReviewerExecution> {
-  const { rows: pins } = await pool.query<{ role: AssignmentRole; agent: AgentProvider; model: string; account_alias: string | null; model_provider: string; configured: RoleAssignment | null }>(
-    `SELECT role, agent, model, account_alias, model_provider, assignment -> 'configured' AS configured FROM run_agent_assignment_pins
+  const { rows: pins } = await pool.query<{ role: AssignmentRole; agent: AgentProvider; model: string; account_alias: string | null; model_provider: string; configured: RoleAssignment | null; assignment?: unknown }>(
+    `SELECT role, agent, model, account_alias, model_provider, assignment, assignment -> 'configured' AS configured FROM run_agent_assignment_pins
       WHERE jira_key = $1 AND run = $2 AND role IN ('implementer', 'reviewer')`,
     [run.jiraKey, run.run],
   );
@@ -197,7 +260,7 @@ export async function resolveReviewerExecution(
     minimumTier,
   });
   if (selection.status === 'held') return { status: 'held', hold: selection };
-  const resolve = () => resolveReviewerCandidate(pool, run, selection.candidate, env, task);
+  const resolve = () => resolveReviewerCandidate(pool, run, selection.candidate, reviewer.assignment, env, task, stepNumber);
   return {
     status: 'ready',
     execution: { ...await resolve(), authorize: nonRetryableAuthorization(resolve) },
@@ -210,8 +273,10 @@ async function resolveReviewerCandidate(
   pool: Pool,
   run: RunKey,
   candidate: ReviewerCandidate,
+  assignment: unknown,
   env: NodeJS.ProcessEnv,
   task?: SimulatedTaskInput,
+  stepNumber?: number,
 ): Promise<Omit<PinnedAgentExecution, 'authorize'>> {
   const { rows } = await pool.query<ExecutionRow>(
     `SELECT
@@ -227,7 +292,8 @@ async function resolveReviewerCandidate(
     [candidate.agent, candidate.model, candidate.accountAlias],
   );
   if (!rows[0]) fail('assignment-account-missing', `The reviewer account alias '${candidate.accountAlias}' is not connected.`);
-  const execution = await executionFromRow(rows[0], env);
+  const roleContext = await resolveRoleContext(pool, run, 'reviewer', assignment, stepNumber);
+  const execution = await executionFromRow(rows[0], env, roleContext);
   await assertRunPolicy(pool, run, rows[0], task);
   const row = rows[0];
   return {
@@ -243,7 +309,7 @@ async function resolveReviewerCandidate(
   };
 }
 
-async function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv): Promise<Omit<PinnedAgentExecution, 'authorize'>> {
+async function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv, roleContext: RoleContext): Promise<Omit<PinnedAgentExecution, 'authorize'>> {
   const { role } = row;
   if (!row.account_alias) fail('assignment-account-missing', `The pinned ${role} assignment has no connected account alias.`);
   if (!row.account_id || !row.provider || !row.billing || !row.connection_config) {
@@ -278,6 +344,10 @@ async function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv): Prom
   if (!row.decision_key || !row.tier || row.execution?.protocol !== 'acp' || typeof modelConfigId !== 'string' || !modelConfigId.trim()) {
     fail('assignment-not-in-decision-table', `The pinned ${role} assignment is not executable from the assignment decision table.`);
   }
+  validateRoleLaunch(getRoleContract(role, roleContext.roleContractVersion), {
+    provider: row.agent, model: executableModel, tier: row.tier, promptCount: 1,
+    reservedCostMicros: roleContext.reservedCostMicros,
+  });
   const launchPolicy = adapterLaunchPolicyFromEnv(env);
   let validatedLaunch;
   try {
@@ -299,6 +369,7 @@ async function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv): Prom
   }
   return {
     role,
+    ...roleContext,
     agent: row.agent,
     model: executableModel,
     costModel: row.model,

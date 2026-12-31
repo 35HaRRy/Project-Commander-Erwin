@@ -422,6 +422,7 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   assert.equal(firstPins.body.assignments.implementer.model, 'Opus');
   assert.equal(firstPins.body.assignments.implementer.source, 'project');
   assert.equal(firstPins.body.assignments.implementer.accountAlias, claudeAlias);
+  for (const role of ['planner', 'implementer', 'reviewer']) assert.equal(firstPins.body.assignments[role].roleContractVersion, '1.0.0');
   assert.equal(psql(`SELECT count(*) FROM run_subscription_account_references WHERE jira_key = '${firstRunKey}' AND run = 1`), '3');
 
   const projectRoutingPr = pullRequest(27_800 + (suffix % 1_000));
@@ -479,11 +480,13 @@ test('agent assignment defaults, validation, PR activation, inheritance and run 
   assert.equal(firstPinsAfter.status, 200);
   assert.equal(firstPinsAfter.body.assignments.implementer.model, 'Opus');
   assert.equal(firstPinsAfter.body.assignments.implementer.source, 'project');
+  assert.equal(firstPinsAfter.body.assignments.implementer.roleContractVersion, '1.0.0');
   const secondPins = await waitForPins(firstRunKey, 2);
   assert.equal(secondPins.status, 200, JSON.stringify(secondPins.body));
   assert.equal(secondPins.body.assignments.implementer.model, 'Sonnet');
   assert.equal(secondPins.body.assignments.implementer.source, 'global');
   assert.equal(secondPins.body.assignments.implementer.sourceVersionId, createdGlobal.body.versionId);
+  assert.equal(secondPins.body.assignments.implementer.roleContractVersion, '1.0.0');
 
   const changes = await request(`/agent-assignment-changes?projectKey=${projectKey}`);
   assert.equal(changes.status, 200);

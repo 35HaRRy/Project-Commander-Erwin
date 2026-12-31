@@ -145,7 +145,7 @@ export interface EventFields {
   adapterSessionId?: string;
   role?: 'planner' | 'implementer' | 'reviewer' | 'test-writer' | 'validation' | 'subscription-auth';
   roleVersion?: '1.0.0';
-  roleReason?: 'version-invalid' | 'model-invalid' | 'tool-denied' | 'nesting-denied' | 'input-schema-invalid' | 'output-schema-invalid' | 'budget-unavailable' | 'prompt-limit' | 'tool-limit' | 'context-limit' | 'output-limit' | 'cost-limit' | 'stop-limit';
+  roleReason?: 'version-invalid' | 'definition-invalid' | 'model-invalid' | 'tool-denied' | 'nesting-denied' | 'input-schema-invalid' | 'output-schema-invalid' | 'budget-unavailable' | 'prompt-limit' | 'tool-limit' | 'context-limit' | 'output-limit' | 'cost-limit' | 'stop-limit' | 'time-limit';
   provider?: 'claude-code' | 'codex';
   promptId?: string;
   toolId?: string;

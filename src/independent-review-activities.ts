@@ -23,7 +23,7 @@ import {
   type IndependentReviewLoopRecord,
 } from './independent-review';
 import { pgIndependentReviewStore } from './independent-review-store';
-import { resolvePinnedAgentExecution, resolveReviewerExecution, type PinnedAgentExecution } from './agent-execution';
+import { resolvePinnedAgentExecution, resolveReviewerExecution, roleContractFailure, type PinnedAgentExecution } from './agent-execution';
 import type { ReviewAuthorization } from './review-consent';
 import { readActiveReviewConsent, recordReviewHold, releaseReviewHold } from './review-consent-store';
 import { projectKeyFromJiraKey } from './auth';
@@ -790,7 +790,9 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           }).catch(() => undefined);
         }
         await recordOutcome(pool, run, index, 'failed', `Independent review failed: ${message.slice(0, 500)}`, false);
-        throw error;
+        // An exhausted role ceiling/invalid output is not an infrastructure
+        // fault. Do not start a fresh model session by automatically retrying it.
+        throw roleContractFailure(error) ?? error;
       } finally {
         clearInterval(heartbeats);
       }

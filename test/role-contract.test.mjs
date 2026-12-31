@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { getRoleContract, resolvePinnedRoleVersion, validateRoleLaunch, RoleSessionGuard, roleSessionMetadata, roleAllowsAction } from '../dist/role-contract.js';
-import { resolveRoleContext } from '../dist/agent-execution.js';
+import { getRoleContract, resolvePinnedRoleVersion, validateRoleLaunch, RoleSessionGuard, roleSessionMetadata, roleAllowsAction, validateRoleDefinition, RoleContractError } from '../dist/role-contract.js';
+import { roleContractFailure, resolveRoleContext } from '../dist/agent-execution.js';
 import { runClaudeCodePlanner } from '../dist/claude-planner.js';
 import { runReadOnlyReviewer } from '../dist/codex-reviewer.js';
 import { TelemetryExporter, withActivityTelemetry } from '../dist/telemetry.js';
@@ -17,6 +17,10 @@ const request = { target: { number: 1, url: 'https://github.com/example/repo/pul
 test('a portable pinned definition cannot be widened by role overrides', () => {
   const contract = getRoleContract('planner');
   assert.equal(contract.version, '1.0.0');
+  assert.equal(validateRoleDefinition(JSON.parse(JSON.stringify(contract))), contract);
+  assert.throws(() => validateRoleLaunch({ ...contract, tools: [...contract.tools, 'terminal/create'] }, { provider: 'claude-code', model: 'Opus', tier: 'top', promptCount: 1 }), /definition-invalid/);
+  assert.throws(() => new RoleSessionGuard({ ...contract, acceptanceChecks: [] }), /definition-invalid/);
+  assert.throws(() => new RoleSessionGuard({ ...contract, stop: { success: 'max_tokens' } }), /definition-invalid/);
   assert.equal(contract.maxNestingDepth, 0);
   assert.equal(resolvePinnedRoleVersion({ roleContractVersion: '1.0.0', role: 'planner', tools: ['Bash'] }), '1.0.0');
   assert.throws(() => resolvePinnedRoleVersion({ roleContractVersion: '99.0.0' }), /version/);
@@ -26,6 +30,7 @@ test('a portable pinned definition cannot be widened by role overrides', () => {
   assert.equal(roleSessionMetadata(contract, 'claude-code').claudeCode.options.settingSources.length, 0);
   assert.ok(roleSessionMetadata(contract, 'claude-code').claudeCode.options.disallowedTools.includes('Edit'));
   assert.equal(roleSessionMetadata(getRoleContract('reviewer'), 'codex').codex.sandbox, 'read-only');
+  assert.equal(roleSessionMetadata(getRoleContract('reviewer'), 'codex').codex.config.web_search, 'disabled');
   assert.ok(Object.isFrozen(contract.budget));
   assert.equal(roleAllowsAction(getRoleContract('reviewer'), 'Write'), false);
   assert.equal(roleAllowsAction(contract, 'Exec'), false);
@@ -51,6 +56,8 @@ test('runtime rejects exhausted prompt, token, response and stop limits with sta
   assert.throws(() => output.observeUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x'.repeat(contract.budget.maxOutputChars + 1) } }), /output-limit/);
   const stop = new RoleSessionGuard(contract);
   assert.throws(() => stop.finishPrompt({ stopReason: 'max_tokens' }), /stop-limit/);
+  const timeout = new RoleSessionGuard(contract);
+  assert.throws(() => timeout.promptTimedOut(), /time-limit/);
 });
 
 test('planner adapter receives fixed native read-only options even if project prompt and env ask for code writes', async () => {
@@ -143,4 +150,25 @@ test('invalid version or malformed role input is rejected before an ACP process 
   await assert.rejects(runClaudeCodePlanner({ ...options, roleContractVersion: 'unknown' }), /version-invalid/);
   await assert.rejects(runClaudeCodePlanner({ ...options, jiraKey: '../other' }), /input-schema-invalid/);
   await assert.rejects(stat(capture));
+});
+
+test('deterministic role rejection is non-retryable, including Test writer preflight', async () => {
+  const failure = roleContractFailure(new RoleContractError('cost-limit'));
+  assert.equal(failure.nonRetryable, true);
+  assert.equal(failure.type, 'RoleContractRejected');
+  assert.deepEqual(failure.details, [{ code: 'cost-limit' }]);
+  assert.equal(roleContractFailure(new Error('connection interrupted')), undefined);
+  const { createTestWriterActivities } = await import('../dist/test-writer-activities.js');
+  const { inMemoryAcceptanceTestStore } = await import('../dist/test-writer-store.js');
+  const pool = { query: async sql => {
+    if (sql.includes('run_policy_pins')) return { rows: [{ policy_missing: false, confidential: true, permitted_providers: ['anthropic'] }] };
+    if (sql.includes('project_lifecycle')) return { rows: [] };
+    if (sql.includes('run_agent_assignment_pins')) return { rows: [{ assignment: { roleContractVersion: '1.0.0' } }] };
+    if (sql.includes('step_budget_reservations')) return { rows: [] };
+    assert.fail('unexpected database query');
+  } };
+  const activities = createTestWriterActivities(pool, { command: '/must-not-start' }, inMemoryAcceptanceTestStore());
+  await assert.rejects(activities.writeAcceptanceTests({ jiraKey: 'PILOT-11', run: 1, workflowId: 'wf', executionId: 'exec' }, 5,
+    { record: { planSha256: 'a'.repeat(64), plan } }), error => error.nonRetryable === true
+    && error.type === 'RoleContractRejected' && error.details[0].code === 'budget-unavailable');
 });

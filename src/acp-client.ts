@@ -167,7 +167,10 @@ export class AcpClient {
         const pending = this.pending.get(id);
         this.pending.delete(id);
         if (pending) this.traceRequest(pending, true);
-        reject(new Error(`ACP request ${method} timed out after ${timeoutMs}ms.`));
+        if (method === 'session/prompt' && this.options.roleGuard) {
+          try { this.options.roleGuard.promptTimedOut(); }
+          catch (error) { reject(error instanceof Error ? error : new Error('Role prompt timed out.')); }
+        } else reject(new Error(`ACP request ${method} timed out after ${timeoutMs}ms.`));
       }, timeoutMs);
       timer.unref();
       this.pending.set(id, { method, resolve, reject, timer, startedAt, promptId });

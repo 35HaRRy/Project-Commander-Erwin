@@ -16,7 +16,9 @@ the model/account assignment. The Run pins API exposes the version. Existing
 pre-contract assignment pins without the field resolve to the original
 `1.0.0` baseline; future registry releases must retain that definition, not
 reinterpret old Runs as the latest version. An explicit unknown version is
-rejected. The configured risk Test writer inherits the registry version from
+rejected. Portable serialized definitions must exactly match the released
+registry snapshot; a modified tool list, schema, acceptance check or stop policy
+is rejected even if it carries a known version. The configured risk Test writer inherits the registry version from
 the Run's Planner pin; its v1 model is the Sonnet family, which must be advertised
 and confirmed by the adapter before prompting.
 
@@ -48,7 +50,7 @@ The ACP host exposes only the role's fixed filesystem RPCs and a
 permission-denial control method. It does not expose a terminal or MCP servers.
 Planner and Reviewer native provider sessions are configured read-only
 (Claude's restricted Read/Glob/Grep tool set, no Project setting source; Codex's
-read-only sandbox, no approval and multi-agent disabled). The Lead itself
+read-only sandbox, no approval, no web search, network access disabled for workspace-write, and multi-agent disabled). The Lead itself
 materializes the validated plan artifacts. Native agent spawning/nesting is
 disabled; only the Lead can schedule child work. Provider/Project tool overrides
 cannot expand these permissions. The trusted adapter allowlist and existing
@@ -79,7 +81,9 @@ Unknown versions, invalid launch/input, denied tools, exhausted role/session
 limits and invalid output have stable reason codes. A failed session cannot
 deliver its output. Output-schema failures record a sanitized reason instead
 of the rejected provider payload. Existing activity outcome and escalation
-paths handle rejected dispatches.
+paths handle rejected dispatches. A deterministic role rejection is not an
+automatically retryable infrastructure fault, including Reviewer and Test
+writer dispatch.
 
 The #175 telemetry envelope adds the pinned `erwin.role.version` on role ACP
 and linked Claude native events, and records `lead.role.validated` and

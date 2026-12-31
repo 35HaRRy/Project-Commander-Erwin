@@ -10,8 +10,8 @@ type Provider = 'claude-code' | 'codex';
 type Tier = 'cheap' | 'mid' | 'top';
 export type RoleToolAction = 'Read' | 'Write' | 'Exec' | 'Fetch';
 type HostTool = 'fs/read_text_file' | 'fs/write_text_file' | 'session/request_permission';
-type Reason = 'version-invalid' | 'model-invalid' | 'tool-denied' | 'nesting-denied' | 'input-schema-invalid'
-  | 'output-schema-invalid' | 'budget-unavailable' | 'prompt-limit' | 'tool-limit' | 'context-limit' | 'output-limit' | 'cost-limit' | 'stop-limit';
+type Reason = 'version-invalid' | 'definition-invalid' | 'model-invalid' | 'tool-denied' | 'nesting-denied' | 'input-schema-invalid'
+  | 'output-schema-invalid' | 'budget-unavailable' | 'prompt-limit' | 'tool-limit' | 'context-limit' | 'output-limit' | 'cost-limit' | 'stop-limit' | 'time-limit';
 
 export interface RoleContract {
   readonly version: RoleContractVersion;
@@ -99,7 +99,7 @@ export class RoleContractError extends Error {
   }
 }
 
-function reject(role: AgentRole, reason: Reason): never {
+function reject(role: AgentRole | undefined, reason: Reason): never {
   emitTelemetry('lead.role.rejected', { role, roleVersion: roleContractVersion, roleReason: reason, outcome: 'rejected' });
   throw new RoleContractError(reason);
 }
@@ -113,8 +113,32 @@ export function resolvePinnedRoleVersion(assignment: unknown, role: AgentRole = 
 }
 
 export function getRoleContract(role: AgentRole, version: unknown = roleContractVersion): RoleContract {
-  if (version !== roleContractVersion || !Object.hasOwn(definitions, role)) reject(role, 'version-invalid');
+  if (!Object.hasOwn(definitions, role)) reject(undefined, 'definition-invalid');
+  if (version !== roleContractVersion) reject(role, 'version-invalid');
   return definitions[role];
+}
+
+// A portable snapshot read back from JSON must match every field of the exact
+// released definition. Compare against the bounded trusted shape (not an
+// unbounded recursive walk of attacker-supplied data), then use the frozen
+// registry object rather than caller-owned mutable properties.
+function matchesDefinition(observed: unknown, expected: unknown): boolean {
+  if (Array.isArray(expected)) {
+    return Array.isArray(observed) && observed.length === expected.length
+      && expected.every((item, index) => matchesDefinition(observed[index], item));
+  }
+  if (isObject(expected)) {
+    return isObject(observed) && Object.keys(observed).length === Object.keys(expected).length
+      && Object.entries(expected).every(([key, value]) => Object.hasOwn(observed, key) && matchesDefinition(observed[key], value));
+  }
+  return observed === expected;
+}
+
+export function validateRoleDefinition(candidate: unknown): RoleContract {
+  if (!isObject(candidate) || typeof candidate.role !== 'string' || !Object.hasOwn(definitions, candidate.role)) reject(undefined, 'definition-invalid');
+  const canonical = getRoleContract(candidate.role as AgentRole, candidate.version);
+  if (!Object.is(candidate, canonical) && !matchesDefinition(candidate, canonical)) reject(canonical.role, 'definition-invalid');
+  return canonical;
 }
 
 const tiers: readonly Tier[] = ['cheap', 'mid', 'top'];
@@ -132,6 +156,7 @@ export interface RoleLaunchRequest {
 /** Used by the Lead's account resolver and runner before spawn. Actual selected
  * model is separately verified through ACP by ensureAcpModelSelection. */
 export function validateRoleLaunch(definition: RoleContract, request: RoleLaunchRequest): void {
+  definition = validateRoleDefinition(definition);
   const { role } = definition;
   if (!definition.model.providers.includes(request.provider)
     || (request.model !== undefined && (typeof request.model !== 'string' || !request.model.trim() || request.model.length > 500))
@@ -148,6 +173,7 @@ function text(value: unknown): value is string {
 }
 
 export function validateRoleInput(definition: RoleContract, input: unknown): void {
+  definition = validateRoleDefinition(definition);
   const { role } = definition;
   if (!isObject(input)) reject(role, 'input-schema-invalid');
   if (role === 'planner' || role === 'test-writer') {
@@ -156,6 +182,7 @@ export function validateRoleInput(definition: RoleContract, input: unknown): voi
     if (!Array.isArray(input.prompts) || !input.prompts.length || input.prompts.length > definition.budget.maxPrompts
       || input.prompts.some(p => !isObject(p) || !['red', 'green'].includes(String(p.phase)) || !text(p.text))
       || new Set(input.prompts.map(p => p.phase)).size !== input.prompts.length
+      || (input.prompts.length === 2 && (input.prompts[0].phase !== 'red' || input.prompts[1].phase !== 'green'))
       || !Array.isArray(input.writeScope) || !input.writeScope.length || input.writeScope.some(p => !text(p))) reject(role, 'input-schema-invalid');
   } else if (role === 'reviewer') {
     const request = input.request;
@@ -170,6 +197,7 @@ export function validateRoleInput(definition: RoleContract, input: unknown): voi
  * Read-only native tools prevent direct writes; scoped Planner artifact writes
  * are serviced/staged by the host ACP handler instead. */
 export function roleSessionMetadata(definition: RoleContract, provider: Provider, effort?: 'medium' | 'high') {
+  definition = validateRoleDefinition(definition);
   const readOnly = definition.role === 'planner' || definition.role === 'reviewer';
   const forbidden = ['Bash', 'NotebookEdit', 'Task', 'Agent', 'WebFetch', 'WebSearch', ...(readOnly ? ['Edit', 'MultiEdit', 'Write'] : [])];
   return {
@@ -180,7 +208,7 @@ export function roleSessionMetadata(definition: RoleContract, provider: Provider
       } },
     } : {
       codex: { sandbox: readOnly ? 'read-only' : 'workspace-write', approvalPolicy: 'never', ephemeral: true,
-        config: { features: { multi_agent: false }, ...(effort ? { model_reasoning_effort: effort } : {}) } },
+        config: { features: { multi_agent: false }, web_search: 'disabled', sandbox_workspace_write: { network_access: false }, ...(effort ? { model_reasoning_effort: effort } : {}) } },
     }),
   };
 }
@@ -189,10 +217,12 @@ export function roleSessionMetadata(definition: RoleContract, provider: Provider
  * immutable ceiling before considering Project allow/ask rules. Write is still
  * limited to the definition's path scope. Unknown actions fail closed. */
 export function roleAllowsAction(definition: RoleContract, action: unknown): boolean {
+  definition = validateRoleDefinition(definition);
   return typeof action === 'string' && definition.allowedActions.includes(action as RoleToolAction);
 }
 
 export function roleClientCapabilities(definition: RoleContract) {
+  definition = validateRoleDefinition(definition);
   return { fs: { readTextFile: definition.tools.includes('fs/read_text_file'), writeTextFile: definition.tools.includes('fs/write_text_file') }, terminal: false };
 }
 
@@ -203,7 +233,10 @@ export class RoleSessionGuard {
   private tools = 0;
   private outputChars = 0;
   private failure?: RoleContractError;
-  constructor(readonly contract: RoleContract, readonly reservedCostMicros?: number) {}
+  readonly contract: RoleContract;
+  constructor(contract: RoleContract, readonly reservedCostMicros?: number) {
+    this.contract = validateRoleDefinition(contract);
+  }
 
   private fail(reason: Reason): never {
     if (!this.failure) {
@@ -249,6 +282,8 @@ export class RoleSessionGuard {
         && (!Number.isFinite(cost.amount) || cost.amount < 0 || Math.ceil(cost.amount * 1_000_000) > this.reservedCostMicros)) this.fail('cost-limit');
     }
   }
+
+  promptTimedOut(): never { return this.fail('time-limit'); }
 
   finishPrompt(result: unknown): void {
     this.assertActive();

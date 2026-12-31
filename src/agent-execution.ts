@@ -106,6 +106,14 @@ const executionColumns = `account.account_id,
        decision.tier,
        decision.execution`;
 
+/** Deterministic role contract failures are never a reason to launch another
+ * model session automatically; the Lead's recovery/human path owns escalation. */
+export function roleContractFailure(error: unknown): ApplicationFailure | undefined {
+  return error instanceof RoleContractError
+    ? ApplicationFailure.nonRetryable(error.message, 'RoleContractRejected', { code: error.reason })
+    : undefined;
+}
+
 function nonRetryableAuthorization(check: () => Promise<unknown>): () => Promise<void> {
   return async () => {
     try {

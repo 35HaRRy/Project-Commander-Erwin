@@ -258,7 +258,7 @@ export function createClaudePlannerPrompt(input: CreateTaskPlanInput): string {
     'Return exactly one JSON object and no Markdown fence or commentary.',
     'The object must contain exactly these keys: specification, acceptanceCriteria, subtasks, intendedFiles.',
     'Project code is read-only except for the scoped plan artifacts. Do not inspect credentials or run commands.',
-    `Write exactly the four scoped planning artifacts before returning: specs/${input.jiraKey}/specification.md, specs/${input.jiraKey}/acceptance-criteria.md, specs/${input.jiraKey}/subtasks.md and specs/${input.jiraKey}/intended-files.json. Do not edit any other file.`,
+    `If the host exposes staged file writes, write exactly the four scoped planning artifacts before returning (the Lead materializes them from validated JSON): specs/${input.jiraKey}/specification.md, specs/${input.jiraKey}/acceptance-criteria.md, specs/${input.jiraKey}/subtasks.md and specs/${input.jiraKey}/intended-files.json. Do not edit any other file.`,
     'The specification must include every required section named in standards.requiredSpecificationSections.',
     `Standards: ${stableJson(input.standards)}`,
     `Task: ${stableJson({

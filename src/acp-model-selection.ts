@@ -33,6 +33,16 @@ function confirmedSelection(
       || (!exact && modelMentionedIn(entry.currentValue, model))));
 }
 
+export function advertisedAcpFamilyModel(created: unknown, family: string, configId = 'model'): string | undefined {
+  const entry = configEntries(created).find(item => item.id === configId);
+  if (!entry) return undefined;
+  if (typeof entry.currentValue === 'string' && modelMentionedIn(entry.currentValue, family)) return entry.currentValue;
+  const options = Array.isArray(entry.options) ? entry.options.filter(isObject) : [];
+  const candidate = options.find(option => typeof option.value === 'string' && option.value.toLowerCase() === family.toLowerCase())
+    ?? options.find(option => typeof option.value === 'string' && [option.value, option.name].some(value => typeof value === 'string' && modelMentionedIn(value, family)));
+  return typeof candidate?.value === 'string' ? candidate.value : undefined;
+}
+
 export async function ensureAcpModelSelection(
   client: AcpClient,
   created: unknown,
@@ -41,7 +51,7 @@ export async function ensureAcpModelSelection(
     model?: string;
     modelConfigId?: string;
     modelSelectionMode?: 'exact' | 'family';
-    role: 'planner' | 'implementer' | 'reviewer';
+    role: 'planner' | 'implementer' | 'reviewer' | 'test-writer';
     timeoutMs?: number;
   },
 ): Promise<void> {

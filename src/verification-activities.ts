@@ -169,7 +169,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       };
       const resolveCorrectionImplementer = async (): Promise<PinnedAgentExecution> => {
         try {
-          return await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task);
+          return await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task, index);
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           throw ApplicationFailure.nonRetryable(detail, 'ImplementerAssignmentInvalid');
@@ -252,6 +252,8 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
                 costBillingMode: pinnedImplementer.costBillingMode,
                 modelConfigId: pinnedImplementer.modelConfigId,
                 modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
+                roleContractVersion: pinnedImplementer.roleContractVersion,
+                reservedCostMicros: pinnedImplementer.reservedCostMicros,
                 modelProvider: pinnedImplementer.modelProvider,
                 authorize: pinnedImplementer.authorize,
               },

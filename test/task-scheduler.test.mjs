@@ -535,6 +535,7 @@ test('a duplicate tick adopts the exact workflow accepted before an expired sche
   now = new Date(now.getTime() + 2_000);
   let starts = 0;
   const leaseProbe = async task => {
+    if (task.status === 'running') return null;
     assert.equal(task.leaseToken, original.leaseToken);
     return { executionId: 'accepted-execution', state: 'active', startedAt: new Date(now.getTime() - 1_000) };
   };
@@ -578,11 +579,12 @@ test('ambiguous Temporal start keeps the original lease and restart adopts the a
       return { memo, runId: 'accepted-execution', status: { name: 'RUNNING' }, startTime: now };
     } }; },
   } };
-  const dispatcher = createTaskSchedulerDispatcher({ temporal, allowSimulatedWrites: true, cancellationStore: {
+  const cancellationStore = {
     async readCancellation() { return null; }, async unrecoveredKillSwitchForTask() { return null; },
     async registerLeadDispatch() {}, async deleteLeadDispatch() { assert.fail('Do not erase ambiguous dispatch evidence'); },
-  } });
-  const leaseProbe = createTaskSchedulerLeaseProbe({ temporal });
+  };
+  const dispatcher = createTaskSchedulerDispatcher({ temporal, allowSimulatedWrites: true, cancellationStore });
+  const leaseProbe = createTaskSchedulerLeaseProbe({ temporal, cancellationStore });
   const first = await evaluateSchedulerTasks(store, dispatcher, { now, leaseMs: 1_000, leaseProbe });
   assert.equal(first.dispatchErrors.length, 1);
   const reserved = await store.readTask({ jiraKey: 'ALPHA-1', run: 1 });
@@ -596,4 +598,63 @@ test('ambiguous Temporal start keeps the original lease and restart adopts the a
   const adopted = await store.readTask(reserved);
   assert.equal(adopted.leaseToken, reserved.leaseToken);
   assert.equal(adopted.executionId, 'accepted-execution');
+});
+
+test('restart retries exact accepted execution cancellation including when Lead already marked started', async () => {
+  const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { evaluateSchedulerTasks } = await import('../dist/task-scheduler-api.js');
+  const { createTaskSchedulerDispatcher, createTaskSchedulerLeaseProbe } = await import('../dist/task-scheduler-dispatch.js');
+  for (const alreadyStarted of [false, true]) {
+    let now = new Date('2026-12-15T12:00:00.000Z');
+    const store = inMemoryTaskSchedulerStore({ clock: () => now });
+    await store.enqueue(enqueueInput({ jiraKey: 'ALPHA-1' }));
+    let starts = 0;
+    let memo;
+    let cancellation = null;
+    let cancels = 0;
+    let attached = null;
+    let status = 'RUNNING';
+    const temporal = { workflow: {
+      async start(_type, options) {
+        starts++; memo = options.memo;
+        cancellation = { scope: 'kill-switch', executionId: 'pending-placeholder', cleanupCompletedAt: null, recoveredAt: null };
+        throw new Error('lost acknowledgement');
+      },
+      getHandle(workflowId, exactId) {
+        assert.equal(workflowId, 'lead/ALPHA-1/1');
+        return {
+          async describe() { return { memo, runId: 'accepted-execution', status: { name: status }, startTime: now }; },
+          async cancel() {
+            assert.equal(exactId, 'accepted-execution');
+            assert.equal(attached, exactId);
+            if (++cancels === 1) throw new Error('temporary cancellation transport failure');
+          },
+        };
+      },
+    } };
+    const cancellationStore = {
+      async readCancellation() { return cancellation; }, async unrecoveredKillSwitchForTask() { return null; },
+      async registerLeadDispatch() {}, async attachCancellationExecution(_key, id) { attached = id; },
+    };
+    const dispatcher = createTaskSchedulerDispatcher({ temporal, allowSimulatedWrites: true, cancellationStore });
+    const leaseProbe = createTaskSchedulerLeaseProbe({ temporal, cancellationStore });
+    await evaluateSchedulerTasks(store, dispatcher, { now, leaseMs: 1_000, leaseProbe });
+    const reserved = await store.readTask({ jiraKey: 'ALPHA-1', run: 1 });
+    if (alreadyStarted) await store.markStarted(reserved, reserved.leaseToken, 'accepted-execution');
+    now = new Date(now.getTime() + 2_000);
+    await assert.rejects(() => evaluateSchedulerTasks(store, dispatcher, { now, leaseProbe }), /uncertain/i);
+    const retained = await store.readTask(reserved);
+    assert.equal(retained.leaseToken, reserved.leaseToken);
+    assert.equal(retained.status, alreadyStarted ? 'running' : 'leased');
+    await evaluateSchedulerTasks(store, dispatcher, { now, leaseProbe });
+    assert.equal(cancels, 2);
+    assert.equal(starts, 1);
+    assert.equal((await store.events(reserved)).filter(row => row.event === 'started').length, 1);
+    status = 'CANCELLED';
+    await evaluateSchedulerTasks(store, dispatcher, { now, leaseProbe });
+    assert.equal((await store.readTask(reserved)).status, 'cancelled');
+    assert.equal((await store.events(reserved)).filter(row => row.event === 'capacity-released').length, 1);
+    assert.equal(cancels, 2);
+    assert.equal(starts, 1);
+  }
 });

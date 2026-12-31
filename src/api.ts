@@ -245,7 +245,7 @@ async function main() {
     store: taskSchedulerStore,
     dispatch: taskSchedulerDispatch,
     executionProbe: createTaskSchedulerExecutionProbe({ temporal }),
-    leaseProbe: createTaskSchedulerLeaseProbe({ temporal }),
+    leaseProbe: createTaskSchedulerLeaseProbe({ temporal, cancellationStore }),
     allowSimulatedWrites: simulationPolicy.allowSimulatedWrites,
   });
   const { readHumanDecision } = decisionStore(pool);

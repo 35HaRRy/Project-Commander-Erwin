@@ -90,6 +90,14 @@ export async function evaluateSchedulerTasks(
   const started: SchedulerTask[] = [];
   if (options.leaseProbe) {
     for (const lease of await store.listTasks()) {
+      if (lease.status === 'running' && lease.leaseToken) {
+        // Cancellation can have raced a Lead's own markStarted call.
+        const accepted = await options.leaseProbe(lease);
+        if (accepted && accepted.state !== 'active') {
+          await store.finishLease(lease, lease.leaseToken, accepted.state, 'Reconciled the exact terminal Temporal execution');
+        }
+        continue;
+      }
       if (lease.status !== 'leased' || !lease.leaseToken || !lease.leaseExpiresAt
           || Date.parse(lease.leaseExpiresAt) > now.getTime()) continue;
       const accepted = await options.leaseProbe(lease);

@@ -844,12 +844,18 @@ test('uncertain stuck-work delivery reconciliation requires scoped admin, CSRF, 
     cookie: `erwin_session=${s.rawToken}`,
     ...(csrf ? { 'x-csrf-token': s.session.csrfToken } : {}),
   });
-  const reconcile = (h = {}, payload = { delivered: true, reason: 'Verified alert reference' }) => app.inject({
-    method: 'POST', url: '/runs/ALPHA-1/1/stuck-work/notifications/' + notificationId + '/reconcile', headers: h, payload,
+  const reconcile = (h = {}, payload = { delivered: true, reason: 'Verified alert reference' }, query = '') => app.inject({
+    method: 'POST', url: '/runs/ALPHA-1/1/stuck-work/notifications/' + notificationId + '/reconcile' + query, headers: h, payload,
   });
   assert.equal((await reconcile()).statusCode, 401);
   assert.equal((await reconcile(headers(operatorSession))).statusCode, 403);
   assert.equal((await reconcile(headers(foreignSession))).statusCode, 403);
+  for (const query of ['?project=BETA', '?projectKey=BETA']) {
+    assert.equal((await reconcile(headers(foreignSession), undefined, query)).statusCode, 403);
+    assert.equal((await app.inject({ method: 'GET', url: '/runs/ALPHA-1/1/stuck-work' + query,
+      headers: headers(foreignSession) })).statusCode, 403);
+  }
+  assert.equal(calls.length, 0);
   assert.equal((await reconcile(headers(adminSession, false))).statusCode, 403);
   assert.equal((await reconcile(headers(adminSession), { delivered: true, reason: 'verified', actor: 'spoof' })).statusCode, 400);
   const accepted = await reconcile(headers(adminSession));

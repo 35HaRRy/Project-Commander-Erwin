@@ -93,7 +93,14 @@ function isPublicOrSelfManagedPath(method: string, pathname: string): boolean {
 export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
   const method = request.method.toUpperCase();
   const pathname = request.url.split('?', 1)[0];
-  const projectKey = extractProjectKey(request);
+  // These Run-scoped routes read or mutate the resource named by the path.
+  // Query/body selectors must never redirect authorization to another Project.
+  const stuckWorkPath = request.routeOptions?.url === '/runs/:jiraKey/:run/stuck-work'
+    || request.routeOptions?.url === '/runs/:jiraKey/:run/stuck-work/notifications/:notificationId/reconcile';
+  const pathJiraKey = asRecord(request.params)?.jiraKey;
+  const projectKey = stuckWorkPath
+    ? (typeof pathJiraKey === 'string' ? projectKeyFromJiraKey(pathJiraKey) : null)
+    : extractProjectKey(request);
 
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     if (pathname.startsWith('/subscription-accounts')) {
@@ -150,7 +157,7 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
   }
 
   if (
-    /^\/runs\/[^/]+\/[^/]+\/stuck-work\/notifications\/[^/]+\/reconcile$/.test(pathname)
+    request.routeOptions?.url === '/runs/:jiraKey/:run/stuck-work/notifications/:notificationId/reconcile'
     || pathname === '/scheduler/config'
     || pathname.startsWith('/agent-assignments')
     || pathname.startsWith('/shared-budgets')

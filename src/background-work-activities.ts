@@ -29,9 +29,10 @@ export function createBackgroundWorkActivities(options: {
   if (env.PC_ERWIN_PUBLIC_API_URL && (!publicUrl || publicUrl.search || publicUrl.hash)) {
     throw new Error('PC_ERWIN_PUBLIC_API_URL must be an HTTPS or loopback HTTP URL without credentials, query or fragment.');
   }
+  const cancellationStore = pgCancellationStore(pool);
   const dispatch = createTaskSchedulerDispatcher({
     temporal,
-    cancellationStore: pgCancellationStore(pool),
+    cancellationStore,
     emergencyControlsStore: pgEmergencyControlsStore(pool),
     // The maintenance process must never enable simulation for production.
     allowSimulatedWrites: !isProductionMode(env) && loadSimulationPolicy(env).allowSimulatedWrites,
@@ -60,7 +61,7 @@ export function createBackgroundWorkActivities(options: {
     async scanTaskScheduler() {
       const startedAt = Date.now();
       const info = activityInfo();
-      const result = await evaluateSchedulerTasks(taskSchedulerStore, instrumentedDispatch, { leaseProbe: createTaskSchedulerLeaseProbe({ temporal }) });
+      const result = await evaluateSchedulerTasks(taskSchedulerStore, instrumentedDispatch, { leaseProbe: createTaskSchedulerLeaseProbe({ temporal, cancellationStore }) });
       const summary = { started: result.started.length, dispatchErrors: result.dispatchErrors.length };
       log({ event: 'background.scheduler.completed', ...summary, durationMs: Date.now() - startedAt,
         workflowId: info.workflowExecution?.workflowId, executionId: info.workflowExecution?.runId,

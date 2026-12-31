@@ -114,6 +114,87 @@ test('real Temporal ticks share durable schedules and overlapping dispatches pre
   assert.match(output, /background-ticks-ok/);
 });
 
+test('real Temporal/PG recovery attaches and delivers the kill-switch cancellation for an accepted unacknowledged start', () => {
+  const output = maintenanceNode(`
+    import assert from 'node:assert/strict';
+    import { randomInt, randomUUID } from 'node:crypto';
+    import { Client, Connection, WorkflowNotFoundError } from '@temporalio/client';
+    import { Pool } from 'pg';
+    import { pgTaskSchedulerStore } from './dist/task-scheduler-store.js';
+    import { pgCancellationStore } from './dist/cancellation-store.js';
+    import { pgEmergencyControlsStore } from './dist/emergency-controls-store.js';
+    import { TASK_SCHEDULER_SCHEDULE_ID } from './dist/background-schedules.js';
+    const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
+    const temporal = new Client({ connection });
+    const pool = new Pool({ connectionString: 'postgresql://control_writer:local-control-writer@postgres:5432/erwin' });
+    const store = pgTaskSchedulerStore(pool);
+    const cancellations = pgCancellationStore(pool);
+    const controls = pgEmergencyControlsStore(pool);
+    const scheduler = temporal.schedule.getHandle(TASK_SCHEDULER_SCHEDULE_ID);
+    const suffix = randomInt(100000, 999999);
+    const keys = [];
+    try {
+      await scheduler.pause('fixture controls cancellation race');
+      for (let i = 0; i < 100; i++) {
+        if ((await scheduler.describe()).info.runningActions.length === 0) break;
+        await new Promise(resolve => setTimeout(resolve, 100));
+        if (i === 99) assert.fail('scheduled tick did not drain');
+      }
+      for (const alreadyStarted of [false, true]) {
+        const projectKey = (alreadyStarted ? 'BC' : 'BD') + suffix;
+        const key = { jiraKey: projectKey + '-1', run: 1 };
+        const workflowId = 'lead/' + key.jiraKey + '/1';
+        keys.push({ key, projectKey, workflowId });
+        await store.enqueue({ ...key, projectKey, priority: 'highest', readyAt: new Date(0).toISOString(),
+          payload: { dispatch: { type: 'simulated', input: { ...key,
+            plan: { subtasks: [{ id: 'fixture', files: ['other/' + projectKey + '.ts'] }] } } } } });
+        const lease = (await store.leaseEligible({ batchSize: 1 }))[0];
+        assert.equal(lease.jiraKey, key.jiraKey);
+        await cancellations.registerLeadDispatch({ ...key, workflowId });
+        // Same durable evidence as kill-switch when dispatch intent exists,
+        // but Temporal does not yet describe the in-flight start.
+        await assert.rejects(() => temporal.workflow.getHandle(workflowId).describe(), WorkflowNotFoundError);
+        await controls.activateHold({ scope: 'project', projectKey, holdType: 'emergency-stop', actor: 'fixture' });
+        const placeholder = randomUUID();
+        await cancellations.requestCancellation({ ...key, workflowId, executionId: placeholder,
+          scope: 'kill-switch', actor: 'fixture', reason: 'kill switch during start acknowledgement race' });
+        const accepted = await temporal.workflow.start('lead', {
+          workflowId, taskQueue: 'fixture-unpolled-cancel-' + suffix,
+          args: [{ ...key, schedulerCapacity: { leaseToken: lease.leaseToken } }],
+          memo: { schedulerLeaseToken: lease.leaseToken },
+        });
+        if (alreadyStarted) await store.markStarted(key, lease.leaseToken, accepted.firstExecutionRunId);
+        else await pool.query("UPDATE task_scheduler_tasks SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE jira_key = $1 AND run = 1", [key.jiraKey]);
+        await temporal.workflow.execute('taskSchedulerTickWorkflow', {
+          workflowId: 'fixture-bg-cancel-' + projectKey, taskQueue: 'maintenance', workflowExecutionTimeout: '30 seconds',
+        });
+        const record = await cancellations.readCancellation(key);
+        assert.equal(record.scope, 'kill-switch');
+        assert.equal(record.executionId, accepted.firstExecutionRunId, 'placeholder must be replaced with exact accepted execution');
+        const history = await temporal.workflow.getHandle(workflowId, accepted.firstExecutionRunId).fetchHistory();
+        assert.ok(history.events.some(event => event.workflowExecutionCancelRequestedEventAttributes
+          || event.workflowExecutionCanceledEventAttributes), 'actual Temporal history must record cancellation');
+        const task = await store.readTask(key);
+        assert.equal(task.leaseToken, lease.leaseToken);
+        assert.equal(task.executionId, accepted.firstExecutionRunId);
+        assert.equal((await store.events(key)).filter(row => row.event === 'leased').length, 1);
+        assert.equal((await store.events(key)).filter(row => row.event === 'started').length, 1);
+        assert.equal((await controls.effectiveControlForProject(projectKey)).intakeOpen, false);
+      }
+      console.log('exact-cancellation-recovered');
+    } finally {
+      for (const { key, projectKey, workflowId } of keys) {
+        await temporal.workflow.getHandle(workflowId).terminate('synthetic cancellation race cleanup').catch(() => undefined);
+        await store.finish(key, 'cancelled', 'fixture cleanup').catch(() => undefined);
+        await controls.liftHold({ scope: 'project', projectKey, actor: 'fixture', reason: 'cleanup' }).catch(() => undefined);
+      }
+      await scheduler.unpause('fixture cleanup').catch(() => undefined);
+      await Promise.all([pool.end(), connection.close()]);
+    }
+  `);
+  assert.match(output, /exact-cancellation-recovered/);
+});
+
 test('actual maintenance worker restart retains both schedule definitions and operator pause', () => {
   const script = (action, after = '') => `
     import assert from 'node:assert/strict';

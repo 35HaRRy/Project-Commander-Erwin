@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
-import { isAbsolute, matchesGlob, relative, resolve, sep } from 'node:path';
+import { lstat, realpath } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, matchesGlob, relative, resolve, sep } from 'node:path';
 import { roleAllowsAction, RoleContractError, type AgentRole, type RoleContract, type RoleToolAction } from './role-contract';
 
 export type ToolPermissionEffect = 'deny' | 'ask' | 'allow';
@@ -66,6 +66,29 @@ function protectedPath(target: string) {
   return target.split('/').some(part => /^\.(?:git|env(?:\..*)?|ssh|aws|claude|codex|gnupg)$/i.test(part)
     || /^(?:id_(?:rsa|ed25519|ecdsa)(?:\.pub)?|credentials(?:\.json)?|.*\.(?:pem|key|p12|pfx))$/i.test(part));
 }
+function containedRelative(root: string, path: string): string | null {
+  const rel = relative(root, path).split(sep).join('/');
+  return rel && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel) ? rel : null;
+}
+
+// New/staged files may not exist yet. Resolve their nearest existing ancestor
+// rather than assuming a missing target's lexical path is its canonical path.
+async function canonicalTarget(path: string): Promise<string> {
+  const tail: string[] = [];
+  for (let current = path;; current = dirname(current)) {
+    try { return resolve(await realpath(current), ...tail); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT' || dirname(current) === current) throw new RoleContractError('tool-denied');
+      const existing = await lstat(current).catch((failure: NodeJS.ErrnoException) => {
+        if (failure.code !== 'ENOENT') throw new RoleContractError('tool-denied');
+        return null;
+      });
+      if (existing) throw new RoleContractError('tool-denied'); // dangling link or ambiguous target
+      tail.unshift(basename(current));
+    }
+  }
+}
+
 export async function authorizeMediatedTool(input: {
   policy: ToolPermissionPolicy; role: RoleContract; method: 'fs/read_text_file' | 'fs/write_text_file'; cwd: string;
   sessionId: string; requestId: string | number; params: unknown; isActive: () => boolean;
@@ -77,13 +100,17 @@ export async function authorizeMediatedTool(input: {
   const rules = parseToolPermissionRules(policy.rules);
   const deny = (): never => { throw new RoleContractError('tool-denied'); };
   if (!isActive() || !object(params) || params.sessionId !== input.sessionId || typeof params.path !== 'string' || !isAbsolute(params.path)) deny();
-  const root = await realpath(input.cwd);
+  const lexicalRoot = resolve(input.cwd);
+  const root = await realpath(lexicalRoot);
   const targetPath = resolve((params as {path: string}).path);
-  const relativePath = relative(root, targetPath).split(sep).join('/');
-  if (!relativePath || relativePath === '..' || relativePath.startsWith('../') || isAbsolute(relativePath) || protectedPath(relativePath)) deny();
-  const resolvedTarget = action === 'Read' ? await realpath(targetPath).catch(() => targetPath) : targetPath;
-  const canonical = relative(root, resolvedTarget).split(sep).join('/');
-  if (!canonical || canonical === '..' || canonical.startsWith('../') || isAbsolute(canonical) || protectedPath(canonical)) deny();
+  // A child process may report the canonical cwd even when the operator
+  // supplied a symlinked workspace root. Existing read handlers accept it.
+  const relativePath = containedRelative(lexicalRoot, targetPath)
+    ?? (action === 'Read' ? containedRelative(root, targetPath) : null);
+  if (!relativePath || protectedPath(relativePath)) throw new RoleContractError('tool-denied');
+  const resolvedTarget = await canonicalTarget(targetPath);
+  const canonical = containedRelative(root, resolvedTarget);
+  if (!canonical || protectedPath(canonical) || (action === 'Write' && canonical !== relativePath)) throw new RoleContractError('tool-denied');
   let inScope = action === 'Read';
   if (action === 'Write') {
     try { inScope = input.writeInScope?.(relativePath) === true; } catch { inScope = false; }
@@ -95,11 +122,14 @@ export async function authorizeMediatedTool(input: {
     // A fresh nonce prevents a later RPC, prompt, process or activity retry from
     // inheriting old consent, even when the adapter reuses an id or arguments.
     const revision = createHash('sha256').update(JSON.stringify([randomUUID(), input.sessionId, input.requestId, role.role, method, params])).digest('hex');
-    if (!policy.ask || !await policy.ask({ role: role.role, action, target: canonical, revision, isActive })) deny();
+    let approved = false;
+    try { approved = await policy.ask?.({ role: role.role, action, target: canonical, revision, isActive }) === true; }
+    catch { /* unavailable decision evidence cannot authorize this operation */ }
+    if (!approved) deny();
     // Recheck the current host authorization and the real read target after a
     // human wait. A changed target cannot inherit the original approval.
     await input.authorize?.();
-    if (action === 'Read' && await realpath(targetPath).catch(() => targetPath) !== resolvedTarget) deny();
+    if (await canonicalTarget(targetPath) !== resolvedTarget) deny();
   }
   if (!isActive()) deny();
 }

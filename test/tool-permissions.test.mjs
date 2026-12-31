@@ -105,3 +105,31 @@ test('eligible scoped writes ask; role and protected paths cannot be widened by 
       writeInScope: relative => relative === '.env' }), /tool-denied/);
   }
 });
+
+test('an aliased workspace permits scoped read and new write but does not widen canonical containment', async () => {
+  const { mkdir, symlink } = await import('node:fs/promises');
+  const { authorizeMediatedTool } = await import('../dist/tool-permissions.js');
+  const { getRoleContract } = await import('../dist/role-contract.js');
+  const parent = await mkdtemp(join(tmpdir(), 'erwin-tool-alias-'));
+  const real = join(parent, 'real');
+  const alias = join(parent, 'alias');
+  const external = join(parent, 'external');
+  await mkdir(real); await mkdir(external); await symlink(real, alias, 'dir');
+  await writeFile(join(real, 'safe.txt'), 'safe');
+  await writeFile(join(external, 'secret.txt'), 'outside');
+  await symlink(external, join(real, 'linked'), 'dir');
+  const requests = [];
+  const authorize = (method, target) => authorizeMediatedTool({
+    policy: { rules: [{ action:'Read', target:'safe.txt', effect:'ask' }, { action:'Write',target:'new.txt',effect:'ask' }],
+      ask: async request => { requests.push(request); return true; } },
+    role: getRoleContract('implementer'), method, cwd:alias, sessionId:'session', requestId:1,
+    params:{sessionId:'session',path:target,content:'value'}, isActive:()=>true, writeInScope:()=>true,
+  });
+  await authorize('fs/read_text_file', join(alias,'safe.txt'));
+  await authorize('fs/read_text_file', join(real,'safe.txt'));
+  await authorize('fs/write_text_file', join(alias,'new.txt'));
+  assert.deepEqual(requests.map(r=>r.target), ['safe.txt','safe.txt','new.txt']);
+  for (const [method,target] of [['fs/read_text_file',join(alias,'linked','secret.txt')],['fs/write_text_file',join(alias,'linked','new.txt')]]) {
+    await assert.rejects(authorize(method,target), /tool-denied/);
+  }
+});

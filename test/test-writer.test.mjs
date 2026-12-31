@@ -209,7 +209,7 @@ test('Test writer activity publishes ACP tests before running the test-writer is
   const { createTestWriterActivities } = await import('../dist/test-writer-activities.js');
   const { inMemoryAcceptanceTestStore } = await import('../dist/test-writer-store.js');
   const { fileURLToPath } = await import('node:url');
-  const { mkdtemp, readFile } = await import('node:fs/promises');
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
   const { join } = await import('node:path');
   const { tmpdir } = await import('node:os');
   const { execFileSync } = await import('node:child_process');
@@ -273,9 +273,16 @@ test('Test writer activity publishes ACP tests before running the test-writer is
   assert.equal(record.evidence.testsFailed, 1);
   assert.equal(builds.length, 1);
   assert.equal(builds[0].role, 'test-writer');
-  assert.equal(builds[0].ref, initialHead, 'the build must use the exact writer commit instead of a moving branch');
+  assert.notEqual(builds[0].ref, initialHead, 'the build must include the written tests');
+  assert.equal(builds[0].ref, record.evidence.workspaceRevision.commitSha);
   const written = await readFile(join(workspaceRoot, jiraKey, '2', 'test-writer', 'worktree', 'test/acceptance/RISK-32/webhook.test.mjs'), 'utf8');
   assert.match(written, /acceptance fixture/);
+  const worktree = join(workspaceRoot, jiraKey, '2', 'test-writer', 'worktree');
+  await rm(worktree, { recursive: true, force: true });
+  const recovered = await activities.writeAcceptanceTests(run, 5, produced, { project: { confidential: true, permittedProviders: ['anthropic'] } });
+  assert.deepEqual(recovered, record);
+  assert.equal(builds.length, 1);
+  assert.equal(await readFile(join(worktree, 'test/acceptance/RISK-32/webhook.test.mjs'), 'utf8'), written);
 });
 
 test('the shared activity registry exposes the acceptance Test writer activity', async () => {

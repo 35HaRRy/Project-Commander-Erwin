@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
 import type { RunIdentity, RunKey, Step } from './contracts';
 import type {
+  BudgetHold,
   CheckpointKind,
   RecoveryChannel,
   RecoveryCommand,
@@ -85,6 +86,7 @@ interface CheckpointRow {
   status: 'waiting' | 'resolved';
   detail: string;
   required_budget_increase_micros: string | number | null;
+  budget_hold: BudgetHold | null;
   resolved_command: RecoveryCommand | null;
   resolved_by: string | null;
   resolved_channel: RecoveryChannel | null;
@@ -145,6 +147,7 @@ function mapCheckpoint(row: CheckpointRow): RunCheckpoint {
     requiredBudgetIncreaseMicros: row.required_budget_increase_micros === null
       ? null
       : Number(row.required_budget_increase_micros),
+    ...(row.budget_hold ? { budgetHold: row.budget_hold } : {}),
     resolvedCommand: row.resolved_command,
     resolvedBy: row.resolved_by,
     resolvedChannel: row.resolved_channel,
@@ -222,12 +225,13 @@ export function pgRunRecoveryStore(pool: Pool) {
       step: Step;
       detail: string;
       requiredBudgetIncreaseMicros?: number | null;
+      budgetHold?: BudgetHold;
     }): Promise<{ checkpoint: RunCheckpoint; created: boolean }> {
       return transact(pool, async (client) => {
         const inserted = await client.query<CheckpointRow>(
           `INSERT INTO run_recovery_checkpoints
-             (jira_key, run, checkpoint_id, workflow_id, execution_id, kind, step_number, step, detail, required_budget_increase_micros)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             (jira_key, run, checkpoint_id, workflow_id, execution_id, kind, step_number, step, detail, required_budget_increase_micros, budget_hold)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
            ON CONFLICT (jira_key, run, checkpoint_id) DO NOTHING
            RETURNING *`,
           [
@@ -241,6 +245,7 @@ export function pgRunRecoveryStore(pool: Pool) {
             input.step,
             input.detail,
             input.requiredBudgetIncreaseMicros ?? null,
+            input.budgetHold ? JSON.stringify(input.budgetHold) : null,
           ],
         );
         if (inserted.rows[0]) {

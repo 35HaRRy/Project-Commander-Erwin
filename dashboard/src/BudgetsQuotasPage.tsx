@@ -1,3 +1,4 @@
+import { BudgetHoldControls } from './BudgetHoldControls';
 import { useRetainedSnapshot } from './retained-snapshot';
 import { useVerifiedSession, projectChoices, projectFilterForSession, useVerifiedActor } from './operator-session';
 import { type Navigate, queryValue, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
@@ -1549,6 +1550,9 @@ export function BudgetsQuotasPage({
                         </div>
                       </dl>
 
+                      {!fixture && selectedBlock.source === 'budget' && <BudgetHoldControls key={selectedBlock.id}
+                        jiraKey={selectedBlock.jiraKey} run={selectedBlock.run} projectKey={selectedBlock.projectKey}
+                        stale={stale} refreshKey={data.generatedAt} onChange={() => setReloadTick(value => value + 1)}/>}
                       <div className="budgets-inspector-actions">
                         {selectedBlock.pendingDecisionHref ? (
                           selectedBlock.pendingDecisionHref.startsWith('#') ? (

@@ -40,6 +40,7 @@ import { AgentAssignmentValidationError, pinRunAgentAssignments } from './agent-
 import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 import { createSubagentExecutionActivities } from './subagent-execution-activities';
 import { createRunRecoveryActivities } from './run-recovery-activities';
+import { createWorkflowStepControlActivities } from './emergency-controls-activities';
 import { pgSubagentExecutionStore } from './subagent-execution-store';
 import {
   createAgentTaskProposalNotifier,
@@ -143,6 +144,7 @@ export function createActivities(
   const mergeQueueActivities = createMergeQueueActivities(pool, scopedImplementationConfig);
   const memoryConsolidationActivities = createMemoryConsolidationActivities(pool);
   return {
+    ...createWorkflowStepControlActivities(pool),
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
       projectDelivery: testWriterConfig.projectDelivery ?? projectDelivery,
@@ -234,7 +236,8 @@ export function createActivities(
       for (const reservation of openReservations) {
         const simulatedCostMicros = costForStep(budget, reservation.step, 'actual', scenario, 'failed');
         await budgetStore.settleStep({
-          run, stepNumber: reservation.step_number, attempt: reservation.attempt, step: reservation.step,
+          run, stepNumber: reservation.step_number, attempt: reservation.attempt, step: reservation.step, useModelCalls: true,
+          supplementalCostMicros: reservation.step === 'implement' ? childActualCostMicros : undefined,
           actualCostMicros: reservation.step === 'implement'
             ? Math.max(simulatedCostMicros, childActualCostMicros)
             : simulatedCostMicros,
@@ -308,7 +311,7 @@ export function createActivities(
       let plannerAgent: AgentProvider = 'claude-code';
       if (plannerConfig.command) {
         try {
-          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner', { ...process.env, ...plannerConfig.env }, task);
+          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner', { ...process.env, ...plannerConfig.env }, task, index);
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           await recordOutcome(pool, run, index, 'failed', detail);
@@ -363,8 +366,12 @@ export function createActivities(
               jiraKey: run.jiraKey,
               prompt: createClaudePlannerPrompt(input),
               model: pinnedPlanner.model,
+              costModel: pinnedPlanner.costModel,
+              costBillingMode: pinnedPlanner.costBillingMode,
               modelConfigId: pinnedPlanner.modelConfigId,
               modelSelectionMode: pinnedPlanner.agent === 'codex' ? 'exact' : 'family',
+              roleContractVersion: pinnedPlanner.roleContractVersion,
+              reservedCostMicros: pinnedPlanner.reservedCostMicros,
               authorize: pinnedPlanner.authorize,
               cancellationSignal,
             })).output;
@@ -443,7 +450,7 @@ export function createActivities(
       if (!repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
       let pinnedImplementer: PinnedAgentExecution;
       try {
-        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task);
+        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task, index);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         await recordStart(pool, run, index, 'implement', false);
@@ -483,8 +490,12 @@ export function createActivities(
             args: pinnedImplementer.args,
             env: pinnedImplementer.env,
             model: pinnedImplementer.model,
+            costModel: pinnedImplementer.costModel,
+            costBillingMode: pinnedImplementer.costBillingMode,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
+            roleContractVersion: pinnedImplementer.roleContractVersion,
+            reservedCostMicros: pinnedImplementer.reservedCostMicros,
             modelProvider: pinnedImplementer.modelProvider,
             authorize: pinnedImplementer.authorize,
           },
@@ -521,8 +532,8 @@ export function createActivities(
               baseRef: state.baseRef,
               branch: state.branch,
               detail: `${checkpoint.phase} TDD checkpoint recorded: ${checkpoint.status}`,
-              checkpoints: { ...(latest?.checkpoints ?? {}), ...state.checkpoints },
-              dependency: latest?.dependency ?? {},
+              checkpoints: state.checkpoints,
+              dependency: {},
               modelUsage: { ...(latest?.modelUsage ?? {}), ...state.modelUsage },
               pullRequest: latest?.pullRequest ?? null,
             });
@@ -607,11 +618,35 @@ export function createActivities(
     },
     async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget, attempt?: number) {
       const configuredStep = budget?.steps?.find((item) => item.step === step);
+      // Native model work reserves using the verified price for its already-pinned assignment.
+      // No model is enabled or selected here; unverified/missing prices keep the preexisting
+      // budget reservation amount as the conservative fallback, never claim an actual charge.
+      const roles = step === 'plan' && plannerConfig.command ? ['planner']
+        : implementationConfig.command && (step === 'implement' || step === 'verify') ? ['implementer']
+        : implementationConfig.command && step === 'independent-review' ? ['implementer', 'reviewer'] : [];
+      let estimatedBudget = budget;
+      let modelPrice: {inputMicrosPerMillionTokens: number; outputMicrosPerMillionTokens: number} | undefined;
+      if (roles.length && !budget?.price) {
+        const prices = await pool.query<{input_rate: string | null; output_rate: string | null}>(
+          `SELECT MAX(model.input_price_micro_usd_per_million) AS input_rate, MAX(model.output_price_micro_usd_per_million) AS output_rate
+             FROM run_agent_assignment_pins pin JOIN provider_routing_models model
+               ON model.provider = pin.model_provider AND model.model = pin.model AND model.adapter = pin.agent
+            WHERE pin.jira_key = $1 AND pin.run = $2 AND pin.role = ANY($3::text[]) AND model.pricing_verified
+              AND model.pricing_verified_at IS NOT NULL`, [run.jiraKey, run.run, roles],
+        );
+        const price = prices.rows[0];
+        if (price?.input_rate != null && price.output_rate != null) {
+          modelPrice = {inputMicrosPerMillionTokens: Number(price.input_rate), outputMicrosPerMillionTokens: Number(price.output_rate)};
+          estimatedBudget = {...budget, price: modelPrice};
+        }
+      }
       return runBudgetActivity(() => budgetStore.reserveStep({
         run, stepNumber: index, attempt, step, budget,
-        estimatedCostMicros: costForStep(budget, step, 'estimate'),
-        reservedCostMicros: reservationCostForStep(budget, step),
+        estimatedCostMicros: costForStep(estimatedBudget, step, 'estimate'),
+        reservedCostMicros: reservationCostForStep(estimatedBudget, step),
         billingMode: configuredStep?.billingMode ?? budget?.billingMode,
+        inputPriceMicrosPerMillionTokens: modelPrice?.inputMicrosPerMillionTokens,
+        outputPriceMicrosPerMillionTokens: modelPrice?.outputMicrosPerMillionTokens,
         stepCeilingMicros: budget?.stepCeilingMicros,
       }));
     },
@@ -623,7 +658,7 @@ export function createActivities(
     ) {
       const simulatedCostMicros = costForStep(budget, step, 'actual', scenario, terminalOutcome);
       return runBudgetActivity(() => budgetStore.settleStep({
-        run, stepNumber: index, attempt, step, terminalOutcome,
+        run, stepNumber: index, attempt, step, terminalOutcome, useModelCalls: true, supplementalCostMicros: minimumActualCostMicros,
         actualCostMicros: Math.max(simulatedCostMicros, minimumActualCostMicros ?? 0),
       }));
     },

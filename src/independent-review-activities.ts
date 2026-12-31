@@ -11,7 +11,8 @@ import { pgCancellationStore } from './cancellation-store';
 import { runNativeImplementation, type NativeImplementationOptions } from './implementation';
 import { assertPullRequestRepositoryMatch } from './project-delivery';
 import { ImplementerCancelledError } from './claude-implementer';
-import { pgImplementationStore } from './implementation-store';
+import { pgImplementationStore, resumeCorrectionCheckpoints } from './implementation-store';
+import { restoreWorkspaceCheckpoint } from './workspace-checkpoint';
 import { pgVerificationStore } from './verification-store';
 import { githubCiVerificationProvider } from './github-verification';
 import { defaultRequiredVerificationChecks } from './verification-simulation';
@@ -24,7 +25,7 @@ import {
   type IndependentReviewLoopRecord,
 } from './independent-review';
 import { pgIndependentReviewStore } from './independent-review-store';
-import { resolvePinnedAgentExecution, resolveReviewerExecution, type PinnedAgentExecution } from './agent-execution';
+import { resolvePinnedAgentExecution, resolveReviewerExecution, roleContractFailure, type PinnedAgentExecution } from './agent-execution';
 import type { ReviewAuthorization } from './review-consent';
 import { readActiveReviewConsent, recordReviewHold, releaseReviewHold } from './review-consent-store';
 import { projectKeyFromJiraKey } from './auth';
@@ -390,7 +391,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       let pinnedReviewer: PinnedAgentExecution;
       let reviewAuthorization: ReviewAuthorization;
       try {
-        const reviewer = await resolveReviewerExecution(pool, run, securitySensitive ? 'top' : 'mid', process.env, task);
+        const reviewer = await resolveReviewerExecution(pool, run, securitySensitive ? 'top' : 'mid', process.env, task, index);
         if (reviewer.status === 'held') {
           await recordReviewHold(pool, run, 'independent-review', reviewer.hold);
           return { status: 'held' };
@@ -501,9 +502,10 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           }
         }
         const approval = latest.dependency.approval;
+        const correctionKey = `review:${input.source}:${input.round}:${input.headSha}`;
         // A completed implementation can be reviewed while its account is unavailable.
         // Only an actual correction model call needs current Implementer execution authorization.
-        const pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task);
+        const pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task, index);
         const correction = await runNativeImplementation({
           run,
           task: {
@@ -521,8 +523,12 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
             args: pinnedImplementer.args,
             env: independentCorrectionAcpEnv(pinnedImplementer.env, tierForEffort(input.effort)),
             model: pinnedImplementer.model,
+            costModel: pinnedImplementer.costModel,
+            costBillingMode: pinnedImplementer.costBillingMode,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
+            roleContractVersion: pinnedImplementer.roleContractVersion,
+            reservedCostMicros: pinnedImplementer.reservedCostMicros,
             modelProvider: pinnedImplementer.modelProvider,
             authorize: pinnedImplementer.authorize,
           },
@@ -530,6 +536,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           workspaceRoot,
           ref: implementationConfig.ref,
           correctionHeadSha: input.headSha,
+          correctionKey,
           environmentFile,
           protectedBranches,
           github,
@@ -549,7 +556,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           resume: {
             branch: latest.branch,
             baseRef: latest.baseRef,
-            checkpoints: correctionStarted ? latest.checkpoints : {},
+            checkpoints: resumeCorrectionCheckpoints(latest, produced.record.planSha256, correctionKey),
             dependency: latest.dependency,
             modelUsage: latest.modelUsage,
             pullRequest: latest.pullRequest,
@@ -566,8 +573,8 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               baseRef: state.baseRef,
               branch: state.branch,
               detail: `${input.source} correction ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
-              checkpoints: { ...(current?.checkpoints ?? {}), ...state.checkpoints },
-              dependency: current?.dependency ?? {},
+              checkpoints: state.checkpoints,
+              dependency: {},
               modelUsage: { ...(current?.modelUsage ?? {}), ...state.modelUsage },
               pullRequest: current?.pullRequest ?? null,
             });
@@ -633,7 +640,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           secret: github.token,
         });
         const initialChangeEvidence = await collectIndependentReviewChangeEvidence({
-          workspace,
+          workspace: repositoryPath,
           baseRef: reviewBaseRef,
           headSha: initialHeadSha,
           intendedFiles: produced.record.plan.intendedFiles,
@@ -672,6 +679,13 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 }
               };
               await assertReviewedHeadCurrent();
+              const revision = latestImplementation.checkpoints.green?.workspaceRevision;
+              if (revision?.commitSha !== headSha || latestImplementation.planSha256 !== produced.record.planSha256) {
+                throw new Error('Independent review cannot recover a workspace without the verified Git checkpoint.');
+              }
+              await restoreWorkspaceCheckpoint(repositoryPath, workspace, {
+                ...run, repository: github.repository, planSha256: produced.record.planSha256, step: 'implement-green',
+              }, revision);
               const roundBaseRef = await resolveCurrentReviewBaseRef();
               const effectiveStandards = await collectEffectiveReviewStandards(repositoryPath, roundBaseRef);
               const changeEvidence = await collectIndependentReviewChangeEvidence({
@@ -699,8 +713,12 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 cwd: workspace,
                 env: pinnedReviewer.env,
                 model: pinnedReviewer.model,
+                costModel: pinnedReviewer.costModel,
+                costBillingMode: pinnedReviewer.costBillingMode,
                 modelConfigId: pinnedReviewer.modelConfigId,
                 modelSelectionMode: pinnedReviewer.agent === 'codex' ? 'exact' : 'family',
+                roleContractVersion: pinnedReviewer.roleContractVersion,
+                reservedCostMicros: pinnedReviewer.reservedCostMicros,
                 authorize: async () => {
                   await pinnedReviewer.authorize();
                   await assertReviewStillAuthorized(pool, run, reviewAuthorization);
@@ -822,7 +840,9 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           }).catch(() => undefined);
         }
         await recordOutcome(pool, run, index, 'failed', `Independent review failed: ${message.slice(0, 500)}`, false);
-        throw error;
+        // An exhausted role ceiling/invalid output is not an infrastructure
+        // fault. Do not start a fresh model session by automatically retrying it.
+        throw roleContractFailure(error) ?? error;
       } finally {
         clearInterval(heartbeats);
       }

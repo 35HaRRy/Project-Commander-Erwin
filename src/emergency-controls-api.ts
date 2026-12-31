@@ -7,9 +7,9 @@ import {
   WorkflowNotFoundError,
 } from '@temporalio/client';
 import type { Pool } from 'pg';
-import { jiraDeliverySignal, taskQueue, workflowIdFor, type RunKey, type Simulation } from './contracts';
+import { steps, type Step, jiraDeliverySignal, taskQueue, workflowIdFor, type RunKey, type Simulation } from './contracts';
 import { projectKeyFromJiraKey } from './auth';
-import { allowedProjectsForRequest } from './auth-middleware';
+import { allowedProjectsForRequest, verifiedActor } from './auth-middleware';
 import type { pgCancellationStore } from './cancellation-store';
 import {
   canResumeScope,
@@ -32,6 +32,8 @@ import {
   type ResumeTaskOverride,
 } from './emergency-controls';
 import type { EmergencyControlsStore } from './emergency-controls-store';
+import { pgStepControlsStore } from './step-controls-store';
+import { stepConfirmation } from './step-controls';
 import { SIMULATED_WRITES_DISABLED_MESSAGE } from './simulation-policy';
 import type { JiraTaskStatus } from './task-scheduler';
 import type { jiraLead, lead } from './workflows';
@@ -462,6 +464,42 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
     return { ok: true, scopeKey };
   }
 
+  const stepControls = pgStepControlsStore(pool);
+  app.get<{ Querystring: { projectKey?: string } }>('/api/emergency-controls/steps', {
+    schema: { querystring: {
+      type: 'object', additionalProperties: false,
+      properties: { projectKey: { type: 'string', pattern: projectKeyPattern } },
+    } },
+  }, async (request, reply) => {
+    const allowed = allowedProjectsForRequest(request);
+    const projectKey = request.query.projectKey;
+    if (projectKey && allowed && allowed !== 'all' && !allowed.has(projectKey)) {
+      return reply.code(403).send({ message: 'Project access denied' });
+    }
+    return stepControls.status(projectKey, allowed && allowed !== 'all' ? allowed : undefined);
+  });
+
+  app.post<{ Body: ScopedControlBody & { step: Step; disabled: boolean } }>('/api/emergency-controls/steps', {
+    schema: { body: {
+      ...scopedBodySchema,
+      required: [...scopedBodySchema.required, 'step', 'disabled'],
+      properties: {
+        ...scopedBodySchema.properties,
+        step: { type: 'string', enum: steps },
+        disabled: { type: 'boolean' },
+      },
+    } },
+  }, async (request, reply) => {
+    const { scope, projectKey, step, disabled, confirmation, reason } = request.body;
+    if (scope === 'project' && !projectKey) return reply.code(400).send({ message: 'projectKey is required for Project step controls' });
+    if (scope === 'global' && projectKey) return reply.code(400).send({ message: 'Global step controls must not specify a Project' });
+    const scopeKey = normalizeScopeKey(scope, projectKey);
+    const expected = stepConfirmation(scope, scopeKey, step, disabled);
+    if (confirmation !== expected) return reply.code(400).send({ message: `Exact confirmation required: ${expected}` });
+    return stepControls.change({ scope, scopeKey, step, disabled, actor: verifiedActor(request, request.body.actor),
+      ...(reason?.trim() ? { reason: reason.trim() } : {}) });
+  });
+
   app.get<{ Querystring: { projectKey?: string } }>('/api/emergency-controls/status', {
     schema: {
       querystring: {
@@ -547,6 +585,8 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
       ...(reason ? { reason } : {}),
     });
 
+    if (hold.holdType !== 'pause-intake') return reply.code(409).send({ message: 'A stronger emergency hold remains active', hold });
+
     await emergencyControlsStore.recordControlAction({
       actionId: typeof request.headers['idempotency-key'] === 'string' && request.headers['idempotency-key'].trim()
         ? `pause-intake:${request.headers['idempotency-key'].trim().slice(0, 150)}`
@@ -571,13 +611,15 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
 
     const actor = request.body.actor.trim();
     const reason = request.body.reason?.trim();
-    await emergencyControlsStore.activateHold({
+    const hold = await emergencyControlsStore.activateHold({
       scope: request.body.scope,
       projectKey: request.body.projectKey,
       holdType: 'emergency-pause',
       actor,
       ...(reason ? { reason } : {}),
     });
+
+    if (hold.holdType !== 'emergency-pause') return reply.code(409).send({ message: 'Emergency Stop remains active', hold });
 
     const activeRuns = await discoverActiveRunsInScope(temporal, cancellationStore, request.body.scope, check.scopeKey);
     const requestedAt = new Date().toISOString();
@@ -757,7 +799,7 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
 
     const remainingActiveProjectHoldKeys = new Set<string>();
     for (const hold of await emergencyControlsStore.listActiveHolds()) {
-      if (hold.scope === 'project') {
+      if (hold.scope === 'project' && hold.holdType !== 'pause-intake') {
         remainingActiveProjectHoldKeys.add(hold.scopeKey);
       }
     }
@@ -806,6 +848,11 @@ export const registerEmergencyControlsApi: FastifyPluginAsync<EmergencyControlsA
       }
 
       if (action.choice === 'restart-from-beginning') {
+        const currentHolds = await emergencyControlsStore.listActiveHolds();
+        if (currentHolds.some(hold => hold.scope === 'global' || hold.scopeKey === action.projectKey)) {
+          skippedRestarts.push({ jiraKey: action.jiraKey, run: action.run, reason: 'New Runs remain blocked by an active intake or emergency hold' });
+          continue;
+        }
         const nextRun = action.run + 1;
         const parsed = parseActiveWorkflowIdentity(pausedRow.workflowId);
         const newKey: RunKey = { jiraKey: action.jiraKey, run: nextRun };

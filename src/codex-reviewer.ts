@@ -1,3 +1,5 @@
+import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
+import { emitTelemetry } from './telemetry.js';
 import { globalReviewStandards } from './review-standards';
 import { readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, relative } from 'node:path';
@@ -50,6 +52,8 @@ export interface CodexReviewerOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   model?: string;
+  costModel?: string;
+  costBillingMode?: 'subscription' | 'api';
   modelConfigId?: string;
   modelSelectionMode?: 'exact' | 'family';
   request: IndependentReviewRequest;
@@ -57,6 +61,8 @@ export interface CodexReviewerOptions {
   cancellationSignal?: AbortSignal;
   /** Rechecks Project policy, account and billing immediately before each prompt. */
   authorize?: () => Promise<void>;
+  roleContractVersion?: RoleContractVersion;
+  reservedCostMicros?: number;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -195,7 +201,18 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
   if (reviewerProvider !== 'codex' && reviewerProvider !== 'claude-code') {
     throw new Error(`Pinned reviewer '${reviewerProvider}' is not executable as an enforced read-only reviewer.`);
   }
+  const definition = getRoleContract('reviewer', options.roleContractVersion);
+  const provider = reviewerProvider;
+  validateRoleInput(definition, options);
+  validateRoleLaunch(definition, { provider, model: options.model, tier: options.request.reviewerTier, promptCount: 1, reservedCostMicros: options.reservedCostMicros });
+  await options.authorize?.();
+  throwIfReviewerCancelled(options.cancellationSignal);
+  const roleGuard = new RoleSessionGuard(definition, options.reservedCostMicros);
+  emitTelemetry('lead.role.validated', { role: definition.role, roleVersion: definition.version, outcome: 'success' });
   const client = AcpClient.start({
+    roleGuard,
+    model: options.costModel ?? options.model,
+    costBillingMode: options.costBillingMode,
     telemetryRole: 'reviewer',
     telemetryProvider: reviewerProvider,
     command: options.command,
@@ -225,10 +242,7 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
   try {
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
-      clientCapabilities: {
-        fs: { readTextFile: true, writeTextFile: false },
-        terminal: false,
-      },
+      clientCapabilities: roleClientCapabilities(definition),
       clientInfo: { name: 'pc-erwin', title: 'Project Commander Erwin', version: '0.1.0' },
     }, options.timeoutMs ?? 60_000);
     const capabilities = isObject(initialized) && isObject(initialized.agentCapabilities) ? initialized.agentCapabilities : {};
@@ -242,25 +256,7 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
       ...(options.model && initialModelSelectionSupported
         ? { configOptions: [{ configId: modelConfigId, value: options.model }] }
         : {}),
-      _meta: reviewerProvider === 'claude-code'
-        ? {
-          claudeCode: {
-            options: {
-              tools: ['Read', 'Glob', 'Grep'],
-              disallowedTools: ['Bash', 'Edit', 'MultiEdit', 'NotebookEdit', 'Task', 'WebFetch', 'WebSearch', 'Write'],
-              settingSources: [],
-              persistSession: false,
-            },
-          },
-        }
-        : {
-          codex: {
-            sandbox: 'read-only',
-            approvalPolicy: 'never',
-            ephemeral: true,
-            config: { model_reasoning_effort: reviewerEffortForTier(options.request.reviewerTier) },
-          },
-        },
+      _meta: roleSessionMetadata(definition, provider, reviewerEffortForTier(options.request.reviewerTier)),
     }, options.timeoutMs ?? 60_000);
     if (!isObject(created) || typeof created.sessionId !== 'string' || !created.sessionId) {
       throw new Error('Reviewer did not return an ACP session id.');
@@ -280,7 +276,7 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
       prompt: [{ type: 'text', text: createCodexReviewPrompt(options.request) }],
     }, options.timeoutMs ?? 240_000);
     throwIfReviewerCancelled(options.cancellationSignal);
-    const output = validateCodexReviewOutput(parseJsonObject(responseText));
+    const output = roleGuard.validateOutput(() => validateCodexReviewOutput(parseJsonObject(responseText)));
     throwIfReviewerCancelled(options.cancellationSignal);
     const blocking = output.findings.some(isBlockingFinding);
     return {

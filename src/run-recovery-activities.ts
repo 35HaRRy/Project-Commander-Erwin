@@ -5,6 +5,7 @@ import { pgRunRecoveryStore, type RecoveryEventType } from './run-recovery-store
 import {
   budgetApprovalDecisionId,
   buildRecoverySlackMessage,
+  type BudgetHold,
   type CheckpointKind,
   type RecoveryChannel,
   type RecoveryCommand,
@@ -42,6 +43,7 @@ export function createRunRecoveryActivities(
       step: Step;
       detail: string;
       requiredBudgetIncreaseMicros?: number | null;
+      budgetHold?: BudgetHold;
       supervisor?: string;
     }): Promise<RunCheckpoint> {
       const { checkpoint, created } = await store.openCheckpoint({
@@ -52,6 +54,7 @@ export function createRunRecoveryActivities(
         step: input.step,
         detail: input.detail,
         requiredBudgetIncreaseMicros: input.requiredBudgetIncreaseMicros ?? null,
+        budgetHold: input.budgetHold,
       });
 
       if (created && slackConfig && input.supervisor) {
@@ -64,6 +67,7 @@ export function createRunRecoveryActivities(
             step: checkpoint.step,
             detail: checkpoint.detail,
             requiredBudgetIncreaseMicros: checkpoint.requiredBudgetIncreaseMicros,
+            budgetHold: checkpoint.budgetHold,
           },
           supervisor: input.supervisor,
         });
@@ -115,6 +119,7 @@ export function createRunRecoveryActivities(
           step: input.checkpoint.step,
           detail: input.checkpoint.detail,
           requiredBudgetIncreaseMicros: input.checkpoint.requiredBudgetIncreaseMicros,
+          budgetHold: input.checkpoint.budgetHold,
         },
         supervisor: input.supervisor,
         reminder: input.reminder,

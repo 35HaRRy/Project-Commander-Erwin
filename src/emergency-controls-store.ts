@@ -335,9 +335,18 @@ export function pgEmergencyControlsStore(pool: Pool) {
                  lifted_by = NULL,
                  lift_reason = NULL,
                  updated_at = clock_timestamp()
+           WHERE control_holds.status = 'lifted'
+              OR (CASE control_holds.hold_type WHEN 'emergency-stop' THEN 3 WHEN 'emergency-pause' THEN 2 ELSE 1 END)
+                 <= (CASE EXCLUDED.hold_type WHEN 'emergency-stop' THEN 3 WHEN 'emergency-pause' THEN 2 ELSE 1 END)
            RETURNING *`,
           [input.scope, scopeKey, input.holdType, status, input.actor.trim(), reason],
         );
+        // A lower-severity command must never implicitly lift a stronger hold.
+        if (!rows[0]) {
+          const preserved = await readHoldRow(client, input.scope, scopeKey);
+          if (!preserved) throw new Error('Control hold was not found after a rejected downgrade');
+          return preserved;
+        }
         await client.query(
           `INSERT INTO control_hold_events (scope, scope_key, control_action, actor, reason, detail)
            VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,

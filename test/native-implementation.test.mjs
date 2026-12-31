@@ -803,6 +803,7 @@ test('a correction round restores its red checkpoint from durable evidence inste
     },
   }), /worker lost/);
   await rm(first.workspace, { recursive: true, force: true });
+  await assert.rejects(() => runNativeImplementation({ ...input, resume: saved }, opts), /different correction round/);
   assert.deepEqual(resumeCorrectionCheckpoints(saved, input.plan.planSha256, `ci:2:${first.commitSha}`), {});
   const result = await runNativeImplementation({ ...correctionInput, resume: {
     ...saved, checkpoints: resumeCorrectionCheckpoints(saved, input.plan.planSha256, correctionKey),
@@ -811,4 +812,13 @@ test('a correction round restores its red checkpoint from durable evidence inste
   assert.deepEqual(verify.calls, ['red', 'green', 'red', 'green']);
   assert.equal(result.checkpoints.red.workspaceRevision.commitSha, saved.checkpoints.red.workspaceRevision.commitSha);
   assert.notEqual(result.commitSha, first.commitSha);
+  // A Jira edit can rerun the normal implementation activity with the same
+  // plan. Its already delivered correction is valid, but no phase is replayed.
+  await rm(result.workspace, { recursive: true, force: true });
+  const reused = await runNativeImplementation({
+    ...input, acp: { ...input.acp, command: '/missing-agent' }, resume: result,
+  }, opts);
+  assert.equal(reused.commitSha, result.commitSha);
+  assert.equal(reused.pullRequest.number, result.pullRequest.number);
+  assert.deepEqual(verify.calls, ['red', 'green', 'red', 'green']);
 });

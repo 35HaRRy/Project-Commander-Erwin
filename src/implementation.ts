@@ -1015,7 +1015,6 @@ export async function runNativeImplementation(
   if (input.resume?.branch && input.resume.branch !== implementationBranch(input.run.jiraKey, input.run.run)) {
     throw new ImplementationError('The saved implementation branch does not belong to this Run.', 'ImplementationBranchInvalid');
   }
-  const correctionKey = input.correctionHeadSha ? input.correctionKey ?? `head:${input.correctionHeadSha}` : undefined;
   const checkpointScope = (phase: ImplementationCheckpointPhase): WorkspaceCheckpointScope => ({
     ...input.run, repository: input.github.repository, planSha256: input.plan.planSha256,
     step: phase === 'red' ? 'implement-red' : 'implement-green',
@@ -1024,6 +1023,18 @@ export async function runNativeImplementation(
     ...(input.resume?.checkpoints ?? {}),
   };
   if (checkpoints.green && !checkpoints.red) throw new ImplementationError('Missing red workspace checkpoint.');
+  // A later normal implementation activity may reuse an already delivered
+  // correction when its plan is unchanged (e.g. a Jira edit triggers renewed
+  // approval). Only inherit a round marker when its exact delivered revision
+  // and PR are recorded. An incomplete correction must resume explicitly.
+  const deliveredGreen = checkpoints.green;
+  const deliveredCorrectionKey = deliveredGreen?.delivery
+    && deliveredGreen.delivery.commitSha === deliveredGreen.workspaceRevision?.commitSha
+    && deliveredGreen.delivery.pullRequestNumber === input.resume?.pullRequest?.number
+    ? deliveredGreen.correctionKey : undefined;
+  const correctionKey = input.correctionHeadSha
+    ? input.correctionKey ?? `head:${input.correctionHeadSha}`
+    : deliveredCorrectionKey;
   let savedRevision: WorkspaceRevision | undefined;
   for (const phase of ['red', 'green'] as const) {
     if (!checkpoints[phase]) continue;

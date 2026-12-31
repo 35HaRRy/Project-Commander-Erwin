@@ -42,6 +42,7 @@ import { pgSubagentExecutionStore } from './subagent-execution-store';
 import { registerDashboardApi } from './dashboard-api';
 import { registerDashboardStatic } from './dashboard-static';
 import { pgAgentTaskProposalStore } from './agent-task-proposals';
+import { jiraTaskReference, pgTaskIdentityStore, trackerProposalIdentity } from './task-tracker';
 import { registerTaskScheduler } from './task-scheduler-api';
 import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe, createTaskSchedulerLeaseProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
@@ -625,7 +626,10 @@ async function main() {
     if (!parsed) return reply.code(400).send({ message: 'Run number is out of range' });
     const records = await agentTaskProposalStore.list(parsed);
     if (!records.length) return reply.code(404).send({ message: 'No agent Task proposals found for this Run' });
-    return { proposals: records };
+    const task = await pgTaskIdentityStore(pool).find(jiraTaskReference(parsed.jiraKey));
+    return { taskId: task?.taskId ?? null, proposals: records.map(record => ({
+      ...record, proposalIdentity: task ? trackerProposalIdentity(task.taskId, record.fingerprint) : null,
+    })) };
   });
 
   app.get<{ Params: { jiraKey: string; run: string } }>('/runs/:jiraKey/:run/implementation', {

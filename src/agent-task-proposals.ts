@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { RunIdentity, RunKey } from './contracts';
+import type { Pool, PoolClient } from 'pg';
+import { jiraTaskReference, pgTaskIdentityStore, trackerProposalIdentity } from './task-tracker';
 
 
 export class UncertainAgentTaskJiraError extends Error {
@@ -9,6 +11,8 @@ export class UncertainAgentTaskJiraError extends Error {
   }
 }
 
+/** Only an explicit tracker rejection proves the create did not happen. */
+export class RejectedAgentTaskCreateError extends Error {}
 export const creatableAgentTaskKinds = [
   'unrelated-finding',
   'split',
@@ -33,7 +37,7 @@ export interface AgentTaskProposalInput {
   evidenceUrl?: string;
 }
 
-export type AgentTaskProposalStatus = 'kept-in-run' | 'existing' | 'created' | 'create-uncertain';
+export type AgentTaskProposalStatus = 'kept-in-run' | 'existing' | 'created' | 'create-uncertain' | 'create-rejected';
 
 export interface AgentTaskProposalRecord {
   jiraKey: string;
@@ -56,6 +60,8 @@ export interface AgentTaskProposalStore {
   read(run: RunKey, fingerprint: string): Promise<AgentTaskProposalRecord | null>;
   save(record: Omit<AgentTaskProposalRecord, 'createdAt' | 'updatedAt'>): Promise<AgentTaskProposalRecord>;
   list(run: RunKey): Promise<AgentTaskProposalRecord[]>;
+  readPrior?(run: RunKey, fingerprint: string): Promise<AgentTaskProposalRecord | null>;
+  withProposalIdentity?<T>(run: RunKey, fingerprint: string, work: (scoped: AgentTaskProposalStore) => Promise<T>): Promise<T>;
 }
 
 export interface SimilarAgentTask {
@@ -66,7 +72,7 @@ export interface SimilarAgentTask {
   url?: string;
 }
 
-export interface AgentTaskJiraClient {
+export interface TrackerProposalClient {
   searchSimilar(input: { fingerprint: string; title: string }): Promise<SimilarAgentTask[]>;
   createProposal(input: {
     fingerprint: string;
@@ -77,6 +83,9 @@ export interface AgentTaskJiraClient {
   }): Promise<{ key: string; url?: string }>;
   ensureProposalState(key: string, enforceInactive?: boolean): Promise<{ status: string; labels: string[]; url?: string }>;
 }
+
+/** Jira is the first tracker implementation; GitHub can implement the same contract. */
+export type AgentTaskJiraClient = TrackerProposalClient;
 
 export interface AgentTaskProposalNotifier {
   notify(input: {
@@ -144,6 +153,11 @@ export function inMemoryAgentTaskProposalStore(): AgentTaskProposalStore {
       const record = records.get(key(run, fingerprint));
       return record ? copy(record) : null;
     },
+    async readPrior(run, fingerprint) {
+      const record = [...records.values()].filter(item => item.jiraKey === run.jiraKey
+        && item.run !== run.run && item.fingerprint === fingerprint).sort((a,b) => b.run-a.run)[0];
+      return record ? copy(record) : null;
+    },
     async save(input) {
       const recordKey = key(input, input.fingerprint);
       const existing = records.get(recordKey);
@@ -193,6 +207,12 @@ export async function processAgentTaskProposals(
 ): Promise<{ results: AgentTaskProposalRecord[] }> {
   const results: AgentTaskProposalRecord[] = [];
   for (const proposal of proposals) {
+    if (dependencies.store.withProposalIdentity) {
+      const nested = await dependencies.store.withProposalIdentity(run, proposalFingerprint(proposal), scoped =>
+        processAgentTaskProposals(run, [proposal], {...dependencies, store: scoped}));
+      results.push(...nested.results);
+      continue;
+    }
     if ((keptInRunAgentTaskKinds as readonly string[]).includes(proposal.kind)) {
       const record = await dependencies.store.save(baseRecord(
         run,
@@ -204,13 +224,18 @@ export async function processAgentTaskProposals(
       continue;
     }
     const fingerprint = proposalFingerprint(proposal);
-    const prior = await dependencies.store.read(run, fingerprint);
+    const current = await dependencies.store.read(run, fingerprint);
+    const prior = current && current.status !== 'create-rejected' ? current : await dependencies.store.readPrior?.(run, fingerprint) ?? current;
     if (prior?.status === 'existing' && prior.createdTaskKey && prior.detail.startsWith('Similar existing Task ')) {
-      results.push(prior);
+      results.push(current ?? await dependencies.store.save({
+        ...baseRecord(run, proposal, 'existing', prior.detail),
+        createdTaskKey: prior.createdTaskKey, slackNotifiedAt: prior.slackNotifiedAt,
+      }));
       continue;
     }
     let targetKey = prior?.createdTaskKey ?? null;
     let targetUrl: string | undefined;
+    let newlyCreated = false;
     let status: 'existing' | 'created' = prior?.status === 'existing' ? 'existing' : 'created';
     if (!targetKey) {
       let similar: SimilarAgentTask[] = [];
@@ -244,6 +269,12 @@ export async function processAgentTaskProposals(
         targetUrl = fingerprintMatch.url;
         status = prior?.status === 'create-uncertain' ? 'created' : 'existing';
       } else {
+        // Commit the intent before POST. A process crash/lost acknowledgement
+        // must be reconciled using the tracker fingerprint, not a second POST.
+        await dependencies.store.save({
+          ...baseRecord(run, proposal, 'create-uncertain', 'Proposal creation reserved; reconcile by fingerprint before retry'),
+          fingerprint,
+        });
         try {
           const created = await dependencies.jira.createProposal({
             fingerprint,
@@ -255,8 +286,11 @@ export async function processAgentTaskProposals(
           targetKey = created.key;
           targetUrl = created.url;
           status = 'created';
+          newlyCreated = true;
         } catch (error) {
-          if (error instanceof UncertainAgentTaskJiraError) {
+          if (error instanceof RejectedAgentTaskCreateError) {
+            await dependencies.store.save(baseRecord(run, proposal, 'create-rejected', 'Tracker explicitly rejected proposal creation; safe to reconcile and retry'));
+          } else if (error instanceof UncertainAgentTaskJiraError) {
             await dependencies.store.save({
               ...baseRecord(run, proposal, 'create-uncertain', `Jira create response was uncertain for ${proposal.title}; retry reconciles by fingerprint`),
               fingerprint,
@@ -266,7 +300,7 @@ export async function processAgentTaskProposals(
         }
       }
     }
-    const state = await dependencies.jira.ensureProposalState(targetKey, true);
+    const state = await dependencies.jira.ensureProposalState(targetKey, newlyCreated || !prior || prior.run === run.run || prior.status === 'create-uncertain');
     const inactive = state.status === 'Awaiting Human' && state.labels.includes('disengaged');
     if (!inactive) {
       const activated = await dependencies.store.save({
@@ -371,6 +405,7 @@ export function createJiraAgentTaskClient(config: {
       if (uncertainWrite && (response.status === 408 || response.status >= 500)) {
         throw new UncertainAgentTaskJiraError(message);
       }
+      if (uncertainWrite && response.status >= 400 && response.status < 500) throw new RejectedAgentTaskCreateError(message);
       throw new Error(message);
     }
     if (response.status === 204 || method !== 'GET' && method !== 'POST') return undefined as T;
@@ -497,8 +532,40 @@ const proposalColumns = `workflow_id, execution_id, fingerprint, kind, title, su
 
 export function pgAgentTaskProposalStore(pool: {
   query<T = unknown>(text: string, values?: unknown[]): Promise<{ rows: T[] }>;
-}): AgentTaskProposalStore {
+  connect?: unknown;
+  release?: unknown;
+}, stable = typeof pool.connect === 'function' && typeof pool.release !== 'function'): AgentTaskProposalStore {
   return {
+    ...(stable ? {async readPrior(run: RunKey, fingerprint: string) {
+      const ref = jiraTaskReference(run.jiraKey);
+      const { rows } = await pool.query<AgentTaskProposalRow & {run: number}>(
+        `SELECT ${proposalColumns}, run FROM agent_task_proposals
+         WHERE jira_key=$1 AND run<>$2 AND fingerprint=$3 AND EXISTS (
+           SELECT 1 FROM task_tracker_identities WHERE project_key=$4 AND tracker='jira' AND reference=$1)
+         ORDER BY run DESC LIMIT 1`, [run.jiraKey, run.run, fingerprint, ref.projectKey]);
+      return rows[0] ? proposalRowToRecord(rows[0], {...run, run: rows[0].run}) : null;
+    }} : {}),
+    ...(typeof pool.connect === 'function' && typeof pool.release !== 'function' ? {async withProposalIdentity<T>(run: RunKey, fingerprint: string, work: (scoped: AgentTaskProposalStore) => Promise<T>) {
+      const client: PoolClient = await (pool as unknown as Pool).connect();
+      let lock: string | undefined;
+      let acquired = false;
+      try {
+        const {taskId} = await pgTaskIdentityStore(client).ensure(jiraTaskReference(run.jiraKey));
+        lock = 'tracker-proposal:' + trackerProposalIdentity(taskId, fingerprint);
+        await client.query('SELECT pg_advisory_lock(hashtext($1))', [lock]);
+        acquired = true;
+        return await work(pgAgentTaskProposalStore(client, true));
+      } finally {
+        let discard = !acquired;
+        if (acquired) {
+          try {
+            const {rows} = await client.query<{unlocked:boolean}>('SELECT pg_advisory_unlock(hashtext($1)) AS unlocked', [lock]);
+            discard = rows[0]?.unlocked !== true;
+          } catch { discard = true; }
+        }
+        client.release(discard);
+      }
+    }} : {}),
     async read(run, fingerprint) {
       const { rows } = await pool.query<AgentTaskProposalRow>(
         `SELECT ${proposalColumns} FROM agent_task_proposals WHERE jira_key = $1 AND run = $2 AND fingerprint = $3`,

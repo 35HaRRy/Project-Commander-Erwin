@@ -1,3 +1,4 @@
+import { jiraTaskReference, pgTaskIdentityStore } from './task-tracker';
 import { readFile } from 'node:fs/promises';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import type { Pool } from 'pg';
@@ -304,7 +305,7 @@ async function main() {
         ...createEmergencyControlActivities(pool),
         ...jira, recordHumanDecision,
         ...slackActivities(process.env),
-      }, pool), telemetry),
+      }, pool), telemetry, undefined, async reference => (await pgTaskIdentityStore(pool).find(jiraTaskReference(reference)))?.taskId),
     });
     await worker.run();
   } finally {

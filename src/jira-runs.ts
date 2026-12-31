@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { jiraTaskReference, pgTaskIdentityStore } from './task-tracker';
 import type { RunIdentity, RunKey } from './contracts';
 
 export async function findJiraExecution(pool: Pool, key: RunKey): Promise<string | undefined> {
@@ -10,6 +11,7 @@ export async function findJiraExecution(pool: Pool, key: RunKey): Promise<string
 
 export interface JiraRunStore {
   claim(run: RunIdentity): Promise<boolean>;
+  observeIdentity?(reference: string, externalId?: string): Promise<void>;
   release(run: RunIdentity): Promise<void>;
   reserveComment(run: RunIdentity): Promise<boolean>;
   releaseComment(run: RunIdentity): Promise<void>;
@@ -18,6 +20,7 @@ export interface JiraRunStore {
 export function jiraRunStore(pool: Pool): JiraRunStore {
   const keys = (run: RunIdentity) => [run.jiraKey, run.run, run.executionId];
   return {
+    async observeIdentity(reference, externalId) { await pgTaskIdentityStore(pool).ensure(jiraTaskReference(reference), externalId); },
     async claim(run) {
       const insert = (guardLifecycle: boolean) => pool.query(
         guardLifecycle

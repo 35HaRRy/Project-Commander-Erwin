@@ -148,6 +148,10 @@ for (const [label, initFiles] of [
     assert.deepEqual(await query(url, `SELECT data_type FROM information_schema.columns
       WHERE table_schema = 'public' AND table_name = 'lead_events' AND column_name = 'duration_ms'`), [{ data_type: 'bigint' }]);
     assert.deepEqual(await queryAs(url, 'event_reader', 'SELECT jira_key FROM lead_events_with_archive'), [{ jira_key: 'LEGACY-1' }]);
+    const stable = await queryAs(url, 'event_reader', "SELECT task_id FROM task_tracker_identities WHERE reference='LEGACY-1'");
+    assert.equal(stable.length,1);
+    assert.match(stable[0].task_id,/^[a-f0-9-]{36}$/);
+
     assert.deepEqual(await query(url, `SELECT name FROM unnest(ARRAY[
         'memory_consolidation_runs', 'role_scorecards', 'jira_reconciliation_runs', 'run_workflow_versions']) AS name
       WHERE NOT has_table_privilege('maintenance_writer', 'public.' || name, 'SELECT')
@@ -156,6 +160,7 @@ for (const [label, initFiles] of [
     const again = migrate(url);
     assertSucceeded(again);
     assert.match(again.stdout, summary(0, migrationFiles.length));
+    assert.deepEqual(await queryAs(url, 'event_reader', "SELECT task_id FROM task_tracker_identities WHERE reference='LEGACY-1'"),stable);
   });
 }
 

@@ -1,3 +1,4 @@
+import { jiraIssueTracker, syncTrackerStepComments } from './task-tracker';
 import { ApplicationFailure } from '@temporalio/activity';
 import {
   WorkflowExecutionAlreadyStartedError,
@@ -55,6 +56,7 @@ export interface JiraReconciliationResult {
 }
 
 interface JiraSearchIssue {
+  id?: string;
   key?: string;
   fields?: {
     project?: { key?: string };
@@ -157,7 +159,7 @@ export function createJiraReconciliationActivities(deps: {
     | 'previewRepair'
     | 'settleRepair'
     | 'recordCorrection'
-  > & Partial<Pick<JiraReconciliationStore, 'withAllocationLock' | 'withCorrectionLock'>>;
+  > & Partial<Pick<JiraReconciliationStore, 'withAllocationLock' | 'withCorrectionLock' | 'trackerProgress'>>;
   temporal: Pick<Client, 'workflow'>;
   send?: typeof fetch;
   schedulerStore?: TaskSchedulerStore;
@@ -209,7 +211,7 @@ export function createJiraReconciliationActivities(deps: {
     config: JiraReconciliationConfig,
     jiraKey?: string,
   ): Promise<ReconciliationIssueSnapshot[]> {
-    const request = jiraRequest(project, config);
+    const request = jiraIssueTracker(jiraRequest(project, config));
     const fields = ['project', 'status', 'labels', 'description', 'priority', 'issuelinks', 'created', 'updated', config.runField, config.stepField].join(',');
     const issues: ReconciliationIssueSnapshot[] = [];
     let nextPageToken: string | undefined;
@@ -221,7 +223,7 @@ export function createJiraReconciliationActivities(deps: {
         maxResults: '100',
       });
       if (nextPageToken) params.set('nextPageToken', nextPageToken);
-      const page = await request<JiraSearchPage>(`/rest/api/3/search/jql?${params.toString()}`);
+      const page = await request.search<JiraSearchPage>(params.toString());
       for (const raw of page.issues ?? []) {
         if (typeof raw.key !== 'string') continue;
         const rawFields = raw.fields ?? {};
@@ -354,10 +356,9 @@ export function createJiraReconciliationActivities(deps: {
     return deps.store.withAllocationLock(issue.jiraKey, run, async (evidence, reserve) => {
       if (!reserve || !evidence.projectReady || !evidence.connectedAt || evidence.pendingReopen
           || !evidence.existingNumberedWork || evidence.latestRun !== run) return null;
-      const request = jiraRequest(project, config);
-      const path = `/rest/api/3/issue/${encodeURIComponent(issue.jiraKey)}`;
-      const snapshot = () => request<JiraSearchIssue | null>(
-        `${path}?fields=project,status,labels,updated,${config.runField}`, 'GET', undefined, true,
+      const tracker = jiraIssueTracker(jiraRequest(project, config));
+      const snapshot = () => tracker.read<JiraSearchIssue | null>(
+        issue.jiraKey, `?fields=project,status,labels,updated,${config.runField}`, true,
       );
       const live = await snapshot();
       const matches = (value: JiraSearchIssue | null) => value?.key === issue.jiraKey
@@ -368,7 +369,7 @@ export function createJiraReconciliationActivities(deps: {
       const candidate = await findVerifiedReopen(
         async startAt => {
           try {
-            return await request(`${path}/changelog?startAt=${startAt}&maxResults=50`, 'GET', undefined, true);
+            return await tracker.changelog(issue.jiraKey, `?startAt=${startAt}&maxResults=50`, true);
           } catch (error) {
             // Jira can expose the Task while denying its changelog. Treat that
             // Task's history as unverified, without aborting unrelated Tasks.
@@ -397,10 +398,9 @@ export function createJiraReconciliationActivities(deps: {
       // Legacy explicitly configured pilots retain numbered intake, but never auto-allocate blank Runs.
       if (isRunNumber(issue.run) && !evidence.pendingReopen
           && ((project.legacy && !evidence.connectedAt) || evidence.existingNumberedWork)) return { issue, reason: null };
-      const request = jiraRequest(project, config);
-      const path = `/rest/api/3/issue/${encodeURIComponent(issue.jiraKey)}`;
-      const live = await request<JiraSearchIssue | null>(
-        `${path}?fields=project,status,labels,created,${config.runField}`, 'GET', undefined, true,
+      const tracker = jiraIssueTracker(jiraRequest(project, config));
+      const live = await tracker.read<JiraSearchIssue | null>(
+        issue.jiraKey, `?fields=project,status,labels,created,${config.runField}`, true,
       );
       if (!live || live.key !== issue.jiraKey || live.fields?.project?.key !== project.projectKey) {
         return { issue, reason: 'Live Jira issue no longer belongs to this Project' };
@@ -425,9 +425,9 @@ export function createJiraReconciliationActivities(deps: {
         return { issue: { ...issue, statusName: fields.status?.name ?? '', labels, run: fields[config.runField] }, reason: decision.reason, connectionCreatedAt: evidence.connectedAt };
       }
       if (decision.write) {
-        await request(path, 'PUT', { fields: { [config.runField]: decision.run } });
-        const verified = await request<JiraSearchIssue | null>(
-          `${path}?fields=project,status,labels,${config.runField}`, 'GET', undefined, true,
+        await tracker.edit(issue.jiraKey, { [config.runField]: decision.run });
+        const verified = await tracker.read<JiraSearchIssue | null>(
+          issue.jiraKey, `?fields=project,status,labels,${config.runField}`, true,
         );
         if (verified?.key !== issue.jiraKey || verified.fields?.project?.key !== project.projectKey
           || verified.fields[config.runField] !== decision.run || verified.fields.status?.name !== 'Ready'
@@ -455,12 +455,9 @@ export function createJiraReconciliationActivities(deps: {
     correctionStore: JiraCorrectionStore,
   ): Promise<'corrected' | 'transition-unavailable' | 'status-changed'> {
     const request = jiraRequest(project, config);
-    const issuePath = `/rest/api/3/issue/${encodeURIComponent(input.jiraKey)}`;
-    const live = await request<JiraSearchIssue | null>(
-      `${issuePath}?fields=status,${config.runField},${config.stepField}`,
-      'GET',
-      undefined,
-      true,
+    const tracker = jiraIssueTracker(request);
+    const live = await tracker.read<JiraSearchIssue | null>(
+      input.jiraKey, `?fields=status,${config.runField},${config.stepField}`, true,
     );
     if (!live || live.fields?.[config.runField] !== input.run) return 'status-changed';
 
@@ -468,20 +465,20 @@ export function createJiraReconciliationActivities(deps: {
     const isStatus = (name: string) => currentStatus.trim().toLowerCase() === name.trim().toLowerCase();
     if (!isStatus(input.fromStatus) && !isStatus(input.toStatus)) return 'status-changed';
     if (currentStatus.trim().toLowerCase() !== input.toStatus.toLowerCase()) {
-      const { transitions } = await request<{ transitions: { id: string; to: { name: string } }[] }>(`${issuePath}/transitions`);
+      const { transitions } = await tracker.transitions<{ transitions: { id: string; to: { name: string } }[] }>(input.jiraKey);
       const target = transitions.find(({ to }) => to.name.trim().toLowerCase() === input.toStatus.toLowerCase());
       if (!target) return 'transition-unavailable';
       await correctionStore.recordCorrection({
         jiraKey: input.jiraKey, run: input.run, fromStatus: currentStatus, toStatus: input.toStatus,
       });
-      await request(`${issuePath}/transitions`, 'POST', { transition: { id: target.id } });
+      await tracker.transition(input.jiraKey, target.id);
     }
 
     if (input.targetStep && live.fields?.[config.stepField] !== input.targetStep) {
-      await request(issuePath, 'PUT', { fields: { [config.stepField]: input.targetStep } });
+      await tracker.edit(input.jiraKey, { [config.stepField]: input.targetStep });
     }
 
-    if (input.workflowId && input.executionId) {
+    if (input.workflowId && input.executionId && !deps.store.trackerProgress) {
       await upsertReconciliationComment(
         request,
         {
@@ -597,6 +594,47 @@ export function createJiraReconciliationActivities(deps: {
               }
             }
 
+            // Reconcile each reached step from the durable Run timeline, even
+            // when status/step already agrees. Recheck ownership immediately
+            // before every external write; never mutate an old Run after reopen.
+            if (deps.store.trackerProgress && runNumber !== null
+                && (temporalState?.executionId || dbState.admittedExecutionId)
+                && project.ready && !issue.labels.includes('disengaged')
+                && issue.projectKey === project.projectKey
+                && issue.jiraKey.startsWith(project.projectKey + '-')) {
+              const tracker = jiraIssueTracker(jiraRequest(project, config));
+              const ref = issue.jiraKey;
+              const fields = `?fields=project,status,labels,${config.runField}`;
+              const owns = (live: JiraSearchIssue | null) => live?.key === ref
+                && (live.fields?.project?.key ?? (project.legacy ? project.projectKey : null)) === project.projectKey
+                && live.fields?.[config.runField] === runNumber
+                && Array.isArray(live.fields.labels) && !live.fields.labels.includes('disengaged');
+              const progressSync = async (pendingRun: number | null, progressStore: Pick<JiraCorrectionStore, 'trackerProgress'>) => {
+                if (!progressStore.trackerProgress || pendingRun !== null && pendingRun !== runNumber) return;
+                const live = await tracker.read<JiraSearchIssue | null>(ref, fields, true);
+                if (!owns(live)) return;
+                const run = {jiraKey: ref, run: runNumber, workflowId: temporalState?.workflowId ?? `jira-lead/${ref}/${runNumber}`,
+                  executionId: (temporalState?.executionId ?? dbState.admittedExecutionId)!};
+                const progress = await progressStore.trackerProgress(run, live?.id);
+                for (const item of [{run,evidence:progress.evidence}, ...progress.prior]) {
+                  // Only append immutable evidence for older admitted executions
+                  // following an observed immutable tracker issue ID. Never
+                  // transition or edit an older Run, even when it is now visible.
+                  await syncTrackerStepComments({tracker, run: item.run, evidence: item.evidence, taskId: progress.taskId, store: progress.store,
+                    historyUrl: `${config.temporalUi}/namespaces/${encodeURIComponent(config.namespace ?? 'default')}/workflows/`
+                      + `${encodeURIComponent(item.run.workflowId)}/${encodeURIComponent(item.run.executionId)}/history`,
+                    verifyOwnership: async () => {
+                      const fresh = await tracker.read<JiraSearchIssue | null>(ref, fields, true);
+                      return owns(fresh) && fresh?.id === live?.id;
+                    },
+                    knownNotSent: error => error instanceof JiraConnectionUnavailable
+                      || error instanceof JiraHttpError && error.status === 429,
+                  });
+                }
+              };
+              if (deps.store.withCorrectionLock) await deps.store.withCorrectionLock(ref, progressSync);
+              else await progressSync(null, deps.store);
+            }
             const openRepair = dbState.openRepair ?? null;
             const planned = planIssueReconciliation({
               projectReady: project.ready,

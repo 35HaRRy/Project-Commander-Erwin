@@ -181,6 +181,10 @@ test('agent Task proposals stay in the original Run and expose durable evidence'
   const response = await request(`/runs/${started.jiraKey}/${started.run}/agent-task-proposals`);
   assert.equal(response.status, 200);
   assert.equal(response.body.proposals.length, 3);
+  assert.match(response.body.taskId,/^[a-f0-9-]{36}$/);
+  assert.ok(response.body.proposals.every(p => /^[a-f0-9]{64}$/.test(p.proposalIdentity)));
+  assert.equal(new Set(response.body.proposals.map(p=>p.proposalIdentity)).size,3);
+
   assert.deepEqual(response.body.proposals.map(({ status, createdTaskKey }) => [status, createdTaskKey]), [
     ['kept-in-run', null],
     ['kept-in-run', null],

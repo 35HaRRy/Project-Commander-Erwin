@@ -1,3 +1,4 @@
+import { jiraTaskReference, pgTaskIdentityStore, pgTrackerStepCommentStore } from './task-tracker';
 import { createHash } from 'node:crypto';
 import { ApplicationFailure, CancelledFailure, Context, sleep as activitySleep } from '@temporalio/activity';
 import { Pool, type PoolClient } from 'pg';
@@ -568,6 +569,9 @@ export function createPostMergeActivities(
           if (!closeJira) {
             throw ApplicationFailure.nonRetryable('Jira post-merge close is not configured', 'JiraPostMergeUnavailable');
           }
+          const commentDelivery = pool && !jira && !options.jira && !options.postMergeStore && typeof pool.connect === 'function'
+            ? pgTrackerStepCommentStore(eventPool, (await pgTaskIdentityStore(eventPool).ensure(jiraTaskReference(run.jiraKey))).taskId)
+            : undefined;
           const result = await closeJira.closeRun({
             run,
             outcome: closing.metrics.outcome,
@@ -575,6 +579,7 @@ export function createPostMergeActivities(
             summary: closing.summary,
             summaryUrl: closing.links.summaryUrl,
             reportSha256: closing.reportSha256,
+            ...(commentDelivery ? {commentDelivery} : {}),
           });
           const closed = await closeStore.update(run, (record) => ({
             ...record,

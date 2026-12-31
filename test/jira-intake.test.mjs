@@ -226,7 +226,7 @@ test('a committed transition and comment survive lost responses without duplicat
   assert.deepEqual(state.comments[1].properties, [{ key: 'pc-erwin-run', value: { workflowId: identity.workflowId } }]);
   assert.equal(state.requests.filter(([method, path]) => method === 'POST' && path === 'transitions').length, 1);
   assert.equal(state.requests.filter(([method, path]) => method === 'POST' && path === 'comment').length, 1);
-  assert.ok(state.requests.some(([method, path]) => method === 'PUT' && path === 'comment/2'));
+  assert.equal(state.requests.some(([method, path]) => method === 'PUT' && path === 'comment/2'), false);
 });
 
 test('a refused or rate-limited comment can be retried and an obsolete Run cannot project into a reopened Task', async () => {

@@ -7,7 +7,7 @@ import { runNativeImplementation } from './implementation';
 import { assertPullRequestRepositoryMatch } from './project-delivery';
 import { ImplementerCancelledError } from './claude-implementer';
 import { pgCancellationStore } from './cancellation-store';
-import { pgImplementationStore, type ImplementationStore } from './implementation-store';
+import { pgImplementationStore, resumeCorrectionCheckpoints, type ImplementationStore } from './implementation-store';
 import { pgMergeQueueStore, type MergeQueueAttemptRecord, type MergeQueueLoopRecord, type MergeQueueStore } from './merge-queue-store';
 import { pgPrApprovalStore, type PrApprovalStore } from './pr-approval-store';
 import type { TaskPlanRecord } from './planner-store';
@@ -671,6 +671,8 @@ export function createMergeQueueActivities(
       const heartbeats = setInterval(() => activity?.heartbeat('Merge queue conflict correction'), 1_000);
       heartbeats.unref();
       try {
+        const correctionHeadSha = serializedExisting?.mergeHeadSha ?? input.revision;
+        const correctionKey = `merge:${input.round}:${correctionHeadSha}`;
         const correction = await implementationRunner({
           run,
           task: {
@@ -702,7 +704,8 @@ export function createMergeQueueActivities(
           repositoryPath,
           workspaceRoot,
           ref: implementationConfig.ref,
-          correctionHeadSha: serializedExisting?.mergeHeadSha ?? input.revision,
+          correctionHeadSha,
+          correctionKey,
           environmentFile: delivery.environmentFile,
           protectedBranches: delivery.protectedBranches,
           github,
@@ -725,7 +728,7 @@ export function createMergeQueueActivities(
           resume: {
             branch: implementation.branch,
             baseRef: implementation.baseRef,
-            checkpoints: {},
+            checkpoints: resumeCorrectionCheckpoints(implementation, produced.record.planSha256, correctionKey),
             dependency: implementation.dependency,
             modelUsage: implementation.modelUsage,
             pullRequest: implementation.pullRequest,
@@ -742,8 +745,8 @@ export function createMergeQueueActivities(
               baseRef: state.baseRef,
               branch: state.branch,
               detail: `Merge queue conflict correction ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
-              checkpoints: { ...(current?.checkpoints ?? {}), ...state.checkpoints },
-              dependency: current?.dependency ?? {},
+              checkpoints: state.checkpoints,
+              dependency: {},
               modelUsage: { ...(current?.modelUsage ?? {}), ...state.modelUsage },
               pullRequest: current?.pullRequest ?? null,
             });

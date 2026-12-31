@@ -23,7 +23,7 @@
     "test:subscriptions": "node --test test/subscription-accounts.test.mjs",
     "test:agent-assignments": "npm run build && node --test test/agent-assignments.test.mjs",
     "test:isolated-build": "npm run build && node --test test/isolated-build.test.mjs",
-    "test:native-implementation": "npm run build && node --test test/native-implementation.test.mjs",
+    "test:native-implementation": "npm run build && node --test test/native-implementation.test.mjs test/workspace-checkpoint.test.mjs",
     "test:historical-replay": "npm run build && node --test test/historical-replay.test.mjs",
     "test:replay": "npm run test:historical-replay && REPLAY_CHECK=1 node --test test/compose.test.mjs",
     "test:slack-compose": "node --test test/slack-compose.test.mjs",

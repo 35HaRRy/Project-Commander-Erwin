@@ -134,6 +134,7 @@ function common(run: RunTelemetryContext): Attributes {
   };
 }
 type EventName = 'lead.step.started' | 'lead.step.succeeded' | 'lead.step.failed' | 'lead.step.cancelled' | 'lead.step.rejected'
+  | 'workspace.checkpoint.saved' | 'workspace.checkpoint.validated' | 'workspace.checkpoint.restored'
   | 'lead.role.rejected' | 'lead.role.validated'
   | 'lead.step.held' | 'lead.step.released' | 'lead.step.abandoned'
   | 'lead.approval.decision' | 'lead.budget.settlement' | 'lead.memory.proposal'
@@ -154,6 +155,8 @@ export interface EventFields {
   outcome?: 'success' | 'failure' | 'cancelled' | 'pending' | 'in_progress' | 'completed' | 'failed' | 'rejected' | 'allowed' | 'denied';
   stepNumber?: number;
   step?: Step;
+  workspaceStep?: 'implement-red' | 'implement-green' | 'test-writer' | 'child';
+  workspaceChildId?: string;
   simulated?: boolean;
   durationMs?: number;
   sourceTimeUnixNano?: unknown;
@@ -194,6 +197,7 @@ export function emitTelemetry(name: EventName, fields: EventFields = {}, scope =
       attributes: attributeList({
         ...common(scope.run), 'erwin.step.number': positiveInteger(fields.stepNumber) ?? positiveInteger(scope.run.stepNumber),
         'erwin.step.name': fields.step, 'erwin.simulated': fields.simulated, 'erwin.outcome': fields.outcome,
+        'erwin.workspace.step': fields.workspaceStep, 'erwin.workspace.child.id': opaqueId(fields.workspaceChildId),
         'erwin.duration_ms': metric(fields.durationMs), 'erwin.session.id': opaqueId(fields.sessionId),
         'erwin.adapter_session.id': opaqueId(fields.adapterSessionId),
         'erwin.role': fields.role, 'erwin.role.version': fields.roleVersion, 'erwin.role.reason': fields.roleReason, 'erwin.provider': fields.provider,

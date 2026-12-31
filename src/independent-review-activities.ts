@@ -11,7 +11,8 @@ import { pgCancellationStore } from './cancellation-store';
 import { runNativeImplementation, type NativeImplementationOptions } from './implementation';
 import { assertPullRequestRepositoryMatch } from './project-delivery';
 import { ImplementerCancelledError } from './claude-implementer';
-import { pgImplementationStore } from './implementation-store';
+import { pgImplementationStore, resumeCorrectionCheckpoints } from './implementation-store';
+import { restoreWorkspaceCheckpoint } from './workspace-checkpoint';
 import { pgVerificationStore } from './verification-store';
 import { githubCiVerificationProvider } from './github-verification';
 import { defaultRequiredVerificationChecks } from './verification-simulation';
@@ -501,6 +502,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           }
         }
         const approval = latest.dependency.approval;
+        const correctionKey = `review:${input.source}:${input.round}:${input.headSha}`;
         // A completed implementation can be reviewed while its account is unavailable.
         // Only an actual correction model call needs current Implementer execution authorization.
         const pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task, index);
@@ -534,6 +536,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           workspaceRoot,
           ref: implementationConfig.ref,
           correctionHeadSha: input.headSha,
+          correctionKey,
           environmentFile,
           protectedBranches,
           github,
@@ -553,7 +556,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           resume: {
             branch: latest.branch,
             baseRef: latest.baseRef,
-            checkpoints: correctionStarted ? latest.checkpoints : {},
+            checkpoints: resumeCorrectionCheckpoints(latest, produced.record.planSha256, correctionKey),
             dependency: latest.dependency,
             modelUsage: latest.modelUsage,
             pullRequest: latest.pullRequest,
@@ -570,8 +573,8 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               baseRef: state.baseRef,
               branch: state.branch,
               detail: `${input.source} correction ${checkpoint.phase} checkpoint recorded: ${checkpoint.status}`,
-              checkpoints: { ...(current?.checkpoints ?? {}), ...state.checkpoints },
-              dependency: current?.dependency ?? {},
+              checkpoints: state.checkpoints,
+              dependency: {},
               modelUsage: { ...(current?.modelUsage ?? {}), ...state.modelUsage },
               pullRequest: current?.pullRequest ?? null,
             });
@@ -637,7 +640,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           secret: github.token,
         });
         const initialChangeEvidence = await collectIndependentReviewChangeEvidence({
-          workspace,
+          workspace: repositoryPath,
           baseRef: reviewBaseRef,
           headSha: initialHeadSha,
           intendedFiles: produced.record.plan.intendedFiles,
@@ -676,6 +679,13 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 }
               };
               await assertReviewedHeadCurrent();
+              const revision = latestImplementation.checkpoints.green?.workspaceRevision;
+              if (revision?.commitSha !== headSha || latestImplementation.planSha256 !== produced.record.planSha256) {
+                throw new Error('Independent review cannot recover a workspace without the verified Git checkpoint.');
+              }
+              await restoreWorkspaceCheckpoint(repositoryPath, workspace, {
+                ...run, repository: github.repository, planSha256: produced.record.planSha256, step: 'implement-green',
+              }, revision);
               const roundBaseRef = await resolveCurrentReviewBaseRef();
               const effectiveStandards = await collectEffectiveReviewStandards(repositoryPath, roundBaseRef);
               const changeEvidence = await collectIndependentReviewChangeEvidence({

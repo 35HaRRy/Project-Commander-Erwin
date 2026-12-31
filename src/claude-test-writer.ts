@@ -1,3 +1,6 @@
+import { advertisedAcpFamilyModel, ensureAcpModelSelection } from './acp-model-selection.js';
+import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
+import { emitTelemetry } from './telemetry.js';
 import { readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
@@ -30,6 +33,8 @@ export interface ClaudeCodeTestWriterOptions {
   cancellationSignal?: AbortSignal;
   /** Rechecks Project policy, account and billing immediately before each prompt. */
   authorize?: () => Promise<void>;
+  roleContractVersion?: RoleContractVersion;
+  reservedCostMicros?: number;
 }
 
 export interface ClaudeCodeTestWriterResult {
@@ -126,11 +131,21 @@ function testWriterFileSystemHandlers(cwd: string, jiraKey: string, currentSessi
 
 export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptions): Promise<ClaudeCodeTestWriterResult> {
   throwIfTestWriterCancelled(options.cancellationSignal);
+  const definition = getRoleContract('test-writer', options.roleContractVersion);
+  const provider = 'claude-code';
+  validateRoleInput(definition, options);
+  const configuredModel = definition.model.configuredModel!;
+  validateRoleLaunch(definition, { provider, model: configuredModel, tier: 'mid', promptCount: 1, reservedCostMicros: options.reservedCostMicros });
+  await options.authorize?.();
+  throwIfTestWriterCancelled(options.cancellationSignal);
+  const roleGuard = new RoleSessionGuard(definition, options.reservedCostMicros);
+  emitTelemetry('lead.role.validated', { role: definition.role, roleVersion: definition.version, outcome: 'success' });
   let responseText = '';
   let sessionId = '';
   let closeSupported = false;
   const filesystem = testWriterFileSystemHandlers(options.cwd, options.jiraKey, () => sessionId);
   const client = AcpClient.start({
+    roleGuard,
     telemetryRole: 'test-writer',
     telemetryProvider: 'claude-code',
     command: options.command,
@@ -160,31 +175,33 @@ export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptio
   try {
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
-      clientCapabilities: {
-        fs: { readTextFile: true, writeTextFile: true },
-        terminal: false,
-      },
+      clientCapabilities: roleClientCapabilities(definition),
       clientInfo: { name: 'pc-erwin', title: 'Project Commander Erwin', version: '0.1.0' },
     }, options.timeoutMs ?? 60_000);
     const capabilities = isObject(initialized) && isObject(initialized.agentCapabilities) ? initialized.agentCapabilities : {};
     closeSupported = isObject(capabilities.sessionCapabilities) && capabilities.sessionCapabilities.close !== undefined;
-    const created = await client.request('session/new', { cwd: options.cwd, mcpServers: [] }, options.timeoutMs ?? 60_000);
+    const created = await client.request('session/new', { cwd: options.cwd, mcpServers: [], _meta: roleSessionMetadata(definition, provider) }, options.timeoutMs ?? 60_000);
     if (!isObject(created) || typeof created.sessionId !== 'string' || !created.sessionId) {
       throw new Error('Claude Code Test writer did not return an ACP session id.');
     }
     sessionId = created.sessionId;
+    const model = advertisedAcpFamilyModel(created, configuredModel);
+    if (!model) throw new Error('The configured Test writer adapter does not advertise the required Sonnet model.');
+    await ensureAcpModelSelection(client, created, { sessionId, model, modelSelectionMode: 'exact', role: 'test-writer', timeoutMs: options.timeoutMs });
     await options.authorize?.();
     const prompt = await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: options.prompt }],
     }, options.timeoutMs ?? 120_000);
     throwIfTestWriterCancelled(options.cancellationSignal);
-    const parsed = parseTestWriterJson(responseText);
-    if (!isObject(parsed) || Object.keys(parsed).length !== 1 || !('failingTests' in parsed)) {
-      throw new Error('Claude Code Test writer output must contain exactly the failingTests key.');
-    }
     const writes = [...filesystem.stagedWrites.entries()].map(([path, content]) => ({ path, content }));
-    const catalog = catalogFromWrites(options.jiraKey, writes, parsed.failingTests);
+    const catalog = roleGuard.validateOutput(() => {
+      const parsed = parseTestWriterJson(responseText);
+      if (!isObject(parsed) || Object.keys(parsed).length !== 1 || !('failingTests' in parsed)) {
+        throw new Error('Claude Code Test writer output must contain exactly the failingTests key.');
+      }
+      return catalogFromWrites(options.jiraKey, writes, parsed.failingTests);
+    });
     throwIfTestWriterCancelled(options.cancellationSignal);
     return {
       writes,

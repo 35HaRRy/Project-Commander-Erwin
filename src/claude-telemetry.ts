@@ -38,7 +38,7 @@ function number(value: unknown): number | undefined {
  * Never forward original records, resource attributes, log body, or string payloads.
  * Everything outside the explicit structural fields is discarded.
  */
-export function ingestClaudeLogs(body: unknown, scope: TelemetryScope, role?: EventFields['role'], adapterSessionId?: string): number {
+export function ingestClaudeLogs(body: unknown, scope: TelemetryScope, role?: EventFields['role'], adapterSessionId?: string, roleVersion?: EventFields['roleVersion']): number {
   let count = 0;
   for (const resource of array(object(body)?.resourceLogs)) {
     for (const item of array(object(resource)?.scopeLogs)) {
@@ -52,7 +52,7 @@ export function ingestClaudeLogs(body: unknown, scope: TelemetryScope, role?: Ev
         const success = data.get('success');
         const decision = data.get('decision');
         emitTelemetry(event, {
-          role, provider: 'claude-code', adapterSessionId,
+          role, roleVersion, provider: 'claude-code', adapterSessionId,
           sessionId: text(data.get('session.id')), promptId: text(data.get('prompt.id')), toolId: text(data.get('tool_use_id')),
           sourceTimeUnixNano: record?.timeUnixNano, durationMs: number(data.get('duration_ms')), usageTokens: number(data.get('input_tokens')),
           outputTokenSample: number(data.get('output_tokens')), contextTokens: number(data.get('post_tokens')),
@@ -73,7 +73,7 @@ interface NativeSession {
   close(): void;
 }
 export class ClaudeTelemetryBridge {
-  private readonly sessions = new Map<string, { scope: TelemetryScope; role?: EventFields['role']; correlationId: string }>();
+  private readonly sessions = new Map<string, { scope: TelemetryScope; role?: EventFields['role']; roleVersion?: EventFields['roleVersion']; correlationId: string }>();
   private server: Server | undefined;
   private port: number | undefined;
 
@@ -94,7 +94,7 @@ export class ClaudeTelemetryBridge {
       request.on('error', () => { /* best-effort, never log bodies */ });
       request.on('end', () => {
         try {
-          ingestClaudeLogs(JSON.parse(Buffer.concat(chunks).toString('utf8')), registration.scope, registration.role, registration.correlationId);
+          ingestClaudeLogs(JSON.parse(Buffer.concat(chunks).toString('utf8')), registration.scope, registration.role, registration.correlationId, registration.roleVersion);
           response.setHeader('content-type', 'application/json'); response.end('{}');
         } catch { response.statusCode = 400; response.end(); }
       });
@@ -112,11 +112,11 @@ export class ClaudeTelemetryBridge {
       this.server = server;
     } catch { this.port = undefined; server.close(); }
   }
-  createSession(scope: TelemetryScope | undefined, original: NodeJS.ProcessEnv, role?: EventFields['role']): NativeSession | undefined {
+  createSession(scope: TelemetryScope | undefined, original: NodeJS.ProcessEnv, role?: EventFields['role'], roleVersion?: EventFields['roleVersion']): NativeSession | undefined {
     if (!scope || !this.port || this.sessions.size >= 128) return;
     const token = randomBytes(16).toString('hex');
     const correlationId = randomBytes(16).toString('hex');
-    this.sessions.set(token, { scope, role, correlationId });
+    this.sessions.set(token, { scope, role, roleVersion, correlationId });
     // Do not inherit alternate collectors, content gates, auth headers or beta telemetry.
     const env = Object.fromEntries(Object.entries(original).filter(([key]) => !key.startsWith('OTEL_') && !key.startsWith('CLAUDE_CODE_OTEL_')
       && !key.startsWith('BETA_TRACING_') && !key.startsWith('ENABLE_ENHANCED_TELEMETRY') && !key.startsWith('ENABLE_BETA_TRACING')));
@@ -153,6 +153,6 @@ export class ClaudeTelemetryBridge {
 }
 let activeBridge: ClaudeTelemetryBridge | undefined;
 export function configureClaudeTelemetryBridge(bridge: ClaudeTelemetryBridge | undefined): void { activeBridge = bridge; }
-export function createClaudeTelemetrySession(scope: TelemetryScope | undefined, environment: NodeJS.ProcessEnv, role?: EventFields['role']): NativeSession | undefined {
-  try { return activeBridge?.createSession(scope, environment, role); } catch { return undefined; }
+export function createClaudeTelemetrySession(scope: TelemetryScope | undefined, environment: NodeJS.ProcessEnv, role?: EventFields['role'], roleVersion?: EventFields['roleVersion']): NativeSession | undefined {
+  try { return activeBridge?.createSession(scope, environment, role, roleVersion); } catch { return undefined; }
 }

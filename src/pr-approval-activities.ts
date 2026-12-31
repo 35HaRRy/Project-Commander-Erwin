@@ -1,5 +1,5 @@
 import { Context, sleep as activitySleep } from '@temporalio/activity';
-import { configuredClaudeAuthorization } from './agent-execution';
+import { resolvePinnedAgentExecution } from './agent-execution';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { recordOutcome, recordStart } from './events';
@@ -350,6 +350,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
       heartbeats.unref();
       try {
         const approval = implementation.dependency.approval;
+        const pinned = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task, index);
         const correction = await runNativeImplementation({
           run,
           task: {
@@ -363,10 +364,16 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
           },
           plan: produced.record,
           acp: {
-            command,
-            args: implementationConfig.args,
-            env: correctionAcpEnv(implementationConfig.env, effort),
-            authorize: configuredClaudeAuthorization(pool, run, task),
+            command: pinned.command,
+            args: pinned.args,
+            env: correctionAcpEnv(pinned.env, effort),
+            model: pinned.model,
+            modelConfigId: pinned.modelConfigId,
+            modelProvider: pinned.modelProvider,
+            modelSelectionMode: pinned.agent === 'codex' ? 'exact' : 'family',
+            roleContractVersion: pinned.roleContractVersion,
+            reservedCostMicros: pinned.reservedCostMicros,
+            authorize: pinned.authorize,
           },
           repositoryPath,
           workspaceRoot,

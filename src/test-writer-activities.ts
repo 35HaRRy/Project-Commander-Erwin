@@ -5,7 +5,7 @@ import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { invokeCredentialBroker } from './credential-broker';
-import { configuredClaudeAuthorization } from './agent-execution';
+import { configuredClaudeAuthorization, resolveConfiguredRoleContext } from './agent-execution';
 import { runIsolatedBuild, type CredentialScope, type IsolatedBuildInput, type IsolatedRunArtifact } from './isolated-build';
 import type { ProjectDeliveryResolver } from './project-delivery';
 import type { TaskPlanRecord } from './planner-store';
@@ -197,6 +197,7 @@ export function createTestWriterActivities(
       }
       const authorize = configuredClaudeAuthorization(pool, run, task);
       await authorize();
+      const roleContext = await resolveConfiguredRoleContext(pool, run, 'test-writer', index);
       const resolvedDelivery = config.projectDelivery
         ? await config.projectDelivery.resolveDelivery(run, {
             operation: 'read',
@@ -251,7 +252,11 @@ export function createTestWriterActivities(
             env: config.env ?? {},
             jiraKey: run.jiraKey,
             prompt: createTestWriterPrompt(run.jiraKey, record.plan),
-            authorize,
+            authorize: async () => {
+              await authorize();
+              await resolveConfiguredRoleContext(pool, run, 'test-writer', index);
+            },
+            ...roleContext,
             cancellationSignal,
           });
           throwIfTestWriterCancelled(cancellationSignal);

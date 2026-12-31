@@ -308,7 +308,7 @@ export function createActivities(
       let plannerAgent: AgentProvider = 'claude-code';
       if (plannerConfig.command) {
         try {
-          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner', { ...process.env, ...plannerConfig.env }, task);
+          pinnedPlanner = await resolvePinnedAgentExecution(pool, run, 'planner', { ...process.env, ...plannerConfig.env }, task, index);
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           await recordOutcome(pool, run, index, 'failed', detail);
@@ -365,6 +365,8 @@ export function createActivities(
               model: pinnedPlanner.model,
               modelConfigId: pinnedPlanner.modelConfigId,
               modelSelectionMode: pinnedPlanner.agent === 'codex' ? 'exact' : 'family',
+              roleContractVersion: pinnedPlanner.roleContractVersion,
+              reservedCostMicros: pinnedPlanner.reservedCostMicros,
               authorize: pinnedPlanner.authorize,
               cancellationSignal,
             })).output;
@@ -443,7 +445,7 @@ export function createActivities(
       if (!repositoryPath || !workspaceRoot || !github) return { status: 'unavailable' };
       let pinnedImplementer: PinnedAgentExecution;
       try {
-        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task);
+        pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task, index);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         await recordStart(pool, run, index, 'implement', false);
@@ -485,6 +487,8 @@ export function createActivities(
             model: pinnedImplementer.model,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
+            roleContractVersion: pinnedImplementer.roleContractVersion,
+            reservedCostMicros: pinnedImplementer.reservedCostMicros,
             modelProvider: pinnedImplementer.modelProvider,
             authorize: pinnedImplementer.authorize,
           },

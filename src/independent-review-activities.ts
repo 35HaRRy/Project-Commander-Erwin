@@ -372,7 +372,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       let pinnedReviewer: PinnedAgentExecution;
       let reviewAuthorization: ReviewAuthorization;
       try {
-        const reviewer = await resolveReviewerExecution(pool, run, securitySensitive ? 'top' : 'mid', process.env, task);
+        const reviewer = await resolveReviewerExecution(pool, run, securitySensitive ? 'top' : 'mid', process.env, task, index);
         if (reviewer.status === 'held') {
           await recordReviewHold(pool, run, 'independent-review', reviewer.hold);
           return { status: 'held' };
@@ -486,7 +486,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         const approval = latest.dependency.approval;
         // A completed implementation can be reviewed while its account is unavailable.
         // Only an actual correction model call needs current Implementer execution authorization.
-        const pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task);
+        const pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task, index);
         const correction = await runNativeImplementation({
           run,
           task: {
@@ -506,6 +506,8 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
             model: pinnedImplementer.model,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
+            roleContractVersion: pinnedImplementer.roleContractVersion,
+            reservedCostMicros: pinnedImplementer.reservedCostMicros,
             modelProvider: pinnedImplementer.modelProvider,
             authorize: pinnedImplementer.authorize,
           },
@@ -666,6 +668,8 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 model: pinnedReviewer.model,
                 modelConfigId: pinnedReviewer.modelConfigId,
                 modelSelectionMode: pinnedReviewer.agent === 'codex' ? 'exact' : 'family',
+                roleContractVersion: pinnedReviewer.roleContractVersion,
+                reservedCostMicros: pinnedReviewer.reservedCostMicros,
                 authorize: async () => {
                   await pinnedReviewer.authorize();
                   await assertReviewStillAuthorized(pool, run, reviewAuthorization);

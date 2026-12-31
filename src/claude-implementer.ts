@@ -1,3 +1,5 @@
+import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
+import { emitTelemetry } from './telemetry.js';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
@@ -50,6 +52,8 @@ export interface ClaudeCodeImplementerOptions {
   cancellationSignal?: AbortSignal;
   /** Rechecks Project policy, account and billing immediately before each prompt. */
   authorize?: () => Promise<void>;
+  roleContractVersion?: RoleContractVersion;
+  reservedCostMicros?: number;
 }
 
 export interface ClaudeCodeImplementerResult {
@@ -174,13 +178,21 @@ function usageUpdate(value: unknown): ModelUsageUpdate | null {
 
 export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOptions): Promise<ClaudeCodeImplementerResult> {
   throwIfImplementerCancelled(options.cancellationSignal);
-  if (!options.prompts.length || options.prompts.some((prompt) => !['red', 'green'].includes(prompt.phase))) {
-    throw new Error('The implementer requires red and/or green prompts.');
-  }
+  const definition = getRoleContract('implementer', options.roleContractVersion);
+  const provider = options.modelSelectionMode === 'exact' ? 'codex' : 'claude-code';
+  validateRoleInput(definition, options);
+  validateRoleLaunch(definition, { provider, model: options.model, promptCount: options.prompts.length, reservedCostMicros: options.reservedCostMicros });
+  // Normalize and validate the write scope before launching the process.
+  scopedWritePaths(options.writeScope);
+  await options.authorize?.();
+  throwIfImplementerCancelled(options.cancellationSignal);
+  const roleGuard = new RoleSessionGuard(definition, options.reservedCostMicros);
+  emitTelemetry('lead.role.validated', { role: definition.role, roleVersion: definition.version, outcome: 'success' });
   let sessionId = '';
   let closeSupported = false;
   const phaseResults: ImplementerPhaseResult[] = [];
   const client = AcpClient.start({
+    roleGuard,
     telemetryRole: 'implementer',
     telemetryProvider: options.modelSelectionMode === 'exact' ? 'codex' : 'claude-code',
     command: options.command,
@@ -215,10 +227,7 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
   try {
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
-      clientCapabilities: {
-        fs: { readTextFile: true, writeTextFile: true },
-        terminal: false,
-      },
+      clientCapabilities: roleClientCapabilities(definition),
       clientInfo: { name: 'pc-erwin', title: 'Project Commander Erwin', version: '0.1.0' },
     }, options.timeoutMs ?? 60_000);
     const capabilities = isObject(initialized) && isObject(initialized.agentCapabilities) ? initialized.agentCapabilities : {};
@@ -228,6 +237,7 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
     const created = await client.request('session/new', {
       cwd: options.cwd,
       mcpServers: [],
+      _meta: roleSessionMetadata(definition, provider),
       ...(options.model && initialModelSelectionSupported
         ? { configOptions: [{ configId: modelConfigId, value: options.model }] }
         : {}),

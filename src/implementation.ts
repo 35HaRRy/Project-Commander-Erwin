@@ -1,3 +1,4 @@
+import type { RoleContractVersion } from './role-contract.js';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rm, stat } from 'node:fs/promises';
@@ -35,6 +36,8 @@ export interface ImplementationAcpConfig {
   modelSelectionMode?: 'exact' | 'family';
   modelProvider?: string;
   authorize?: () => Promise<void>;
+  roleContractVersion?: RoleContractVersion;
+  reservedCostMicros?: number;
 }
 
 export interface ImplementationGitHubConfig {
@@ -1053,6 +1056,8 @@ export async function runNativeImplementation(
       modelConfigId: input.acp.modelConfigId,
       modelSelectionMode: input.acp.modelSelectionMode,
       authorize: input.acp.authorize,
+      roleContractVersion: input.acp.roleContractVersion,
+      reservedCostMicros: input.acp.reservedCostMicros,
       writeScope: input.plan.plan.intendedFiles,
       prompts: pendingPrompts,
       cancellationSignal: input.cancellationSignal,

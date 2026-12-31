@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { currentTelemetry, emitTelemetry, type EventFields } from './telemetry.js';
+import { RoleContractError, validateRoleLaunch, type RoleSessionGuard } from './role-contract.js';
 import { createClaudeTelemetrySession } from './claude-telemetry.js';
 
 export interface AcpProcessExit {
@@ -30,6 +31,7 @@ export interface AcpClientOptions {
   args?: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
+  roleGuard?: RoleSessionGuard;
   telemetryRole?: EventFields['role'];
   telemetryProvider?: EventFields['provider'];
   onNotification?: (method: string, params: unknown) => void;
@@ -57,7 +59,7 @@ export class AcpClient {
 
   private emit(name: Parameters<typeof emitTelemetry>[0], fields: EventFields): void {
     if (!this.traceScope?.exporter.enabled) return;
-    emitTelemetry(name, { ...fields, role: this.options.telemetryRole, provider: this.options.telemetryProvider, adapterSessionId: this.adapterSessionId }, this.traceScope);
+    emitTelemetry(name, { ...fields, role: this.options.telemetryRole, roleVersion: this.options.roleGuard?.contract.version, provider: this.options.telemetryProvider, adapterSessionId: this.adapterSessionId }, this.traceScope);
   }
 
   private traceRequest(pending: PendingRequest, failed: boolean): void {
@@ -124,8 +126,15 @@ export class AcpClient {
   }
 
   static start(options: AcpClientOptions): AcpClient {
+    if (options.roleGuard) {
+      validateRoleLaunch(options.roleGuard.contract, {
+        provider: options.telemetryProvider ?? 'claude-code', promptCount: 1,
+        tools: [...Object.keys(options.requestHandlers ?? {}), ...(options.permissionHandler ? ['session/request_permission'] : [])],
+        reservedCostMicros: options.roleGuard.reservedCostMicros,
+      });
+    }
     const native = options.telemetryProvider === 'claude-code'
-      ? createClaudeTelemetrySession(currentTelemetry(), options.env, options.telemetryRole)
+      ? createClaudeTelemetrySession(currentTelemetry(), options.env, options.telemetryRole, options.roleGuard?.contract.version)
       : undefined;
     try {
       const child = spawn(options.command, options.args ?? [], {
@@ -145,6 +154,10 @@ export class AcpClient {
 
   async request(method: string, params: unknown, timeoutMs = 60_000): Promise<unknown> {
     if (this.spawnError) throw this.spawnError;
+    if (method === 'session/prompt' && this.options.roleGuard) {
+      this.options.roleGuard.beginPrompt();
+      timeoutMs = Math.min(timeoutMs, this.options.roleGuard.contract.budget.promptTimeoutMs);
+    }
     const id = this.nextId++;
     const promptId = method === 'session/prompt' ? `${this.traceSession ?? ''}/${id}` : undefined;
     if (promptId !== undefined) this.tracePrompt = promptId;
@@ -231,7 +244,16 @@ export class AcpClient {
     if (typeof message.method === 'string') {
       if ('id' in message) void this.answerRequest(message);
       else {
-        if (message.method === 'session/update') this.traceUpdate(message.params);
+        if (message.method === 'session/update') {
+          if (this.options.roleGuard && (!this.traceSession || !isObject(message.params) || message.params.sessionId !== this.traceSession)) return;
+          this.traceUpdate(message.params);
+          try {
+            if (isObject(message.params)) this.options.roleGuard?.observeUpdate(message.params.update);
+          } catch (error) {
+            this.rejectAll(error instanceof Error ? error : new Error('Role contract rejected an ACP update.'));
+            return;
+          }
+        }
         this.options.onNotification?.(message.method, message.params);
       }
       return;
@@ -252,6 +274,14 @@ export class AcpClient {
         this.traceSession = message.result.sessionId;
         this.emit('acp.session.start', { sessionId: this.traceSession });
       }
+      if (pending.method === 'session/prompt') {
+        try { this.options.roleGuard?.finishPrompt(message.result); }
+        catch (error) {
+          this.traceRequest(pending, true);
+          pending.reject(error instanceof Error ? error : new Error('Role contract rejected ACP stop reason.'));
+          return;
+        }
+      }
       this.traceRequest(pending, false);
       pending.resolve(message.result);
     }
@@ -260,6 +290,9 @@ export class AcpClient {
   private async answerRequest(message: Record<string, unknown>): Promise<void> {
     const id = message.id as string | number;
     try {
+      if (this.options.roleGuard && !this.options.roleGuard.authorizeTool(String(message.method))) {
+        throw new AcpRpcError(-32601, 'Client method is outside the role tool allowlist.');
+      }
       if (message.method === 'session/request_permission' && this.options.permissionHandler) {
         const outcome = await this.options.permissionHandler(message.params);
         const params = isObject(message.params) ? message.params : {};
@@ -268,6 +301,7 @@ export class AcpClient {
         const selected = isObject(outcome) ? choices.find((choice) => choice.optionId === outcome.optionId) : undefined;
         const decision = selected?.kind === 'allow_once' || selected?.kind === 'allow_always' ? 'allowed'
           : selected?.kind === 'reject_once' || selected?.kind === 'reject_always' ? 'denied' : 'cancelled';
+        if (decision !== 'allowed') this.options.roleGuard?.recordDeniedTool();
         this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: this.tracePrompt,
           toolId: typeof tool.toolCallId === 'string' ? tool.toolCallId : undefined, outcome: decision,
           rpcMethod: 'session/request_permission' });
@@ -283,6 +317,8 @@ export class AcpClient {
         rpcMethod: message.method === 'fs/read_text_file' || message.method === 'fs/write_text_file' ? message.method : 'other',
         outcome: 'success' });
     } catch (error) {
+      if (error instanceof RoleContractError) this.rejectAll(error);
+      if (error instanceof AcpRpcError && error.code !== -32601 && message.method === 'fs/write_text_file') this.options.roleGuard?.recordDeniedTool();
       const rpc = error instanceof AcpRpcError ? error : new AcpRpcError(-32603, 'Client method failed.');
       this.emit('acp.tool.result', { sessionId: this.traceSession, promptId: this.tracePrompt,
         rpcMethod: message.method === 'fs/read_text_file' || message.method === 'fs/write_text_file' ? message.method : 'other',

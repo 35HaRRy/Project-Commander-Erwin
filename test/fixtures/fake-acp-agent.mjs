@@ -185,6 +185,7 @@ function handle(message) {
       rpcError(message.id, -32001, 'auth_required');
       return;
     }
+    if (process.env.FAKE_ACP_ROLE_CAPTURE) writeFileSync(process.env.FAKE_ACP_ROLE_CAPTURE, JSON.stringify(message.params));
     if (profile === 'reviewer') {
       const codex = message.params?._meta?.codex;
       if (process.env.FAKE_ACP_SESSION_CAPTURE) writeFileSync(process.env.FAKE_ACP_SESSION_CAPTURE, JSON.stringify(codex));
@@ -257,6 +258,14 @@ function handle(message) {
     const sessionId = message.params.sessionId;
     if (slowValidation && process.argv[4]) writeFileSync(process.argv[4], 'prompt started\n');
     if (profile === 'planner-hang') return;
+    if (process.env.FAKE_ACP_ROLE_USAGE) sessionUpdate(sessionId, { sessionUpdate: 'usage_update', used: Number(process.env.FAKE_ACP_ROLE_USAGE) });
+    if (process.env.FAKE_ACP_ROLE_COST) sessionUpdate(sessionId, { sessionUpdate: 'usage_update', cost: { currency: 'USD', amount: Number(process.env.FAKE_ACP_ROLE_COST) } });
+    if (process.env.FAKE_ACP_ROLE_NESTING) {
+      sendHostRequest(sessionId, message.id, 'terminal/create', { command: 'never-run-this-fixture-command' }, (reply) => {
+        if (!reply.error) rpcError(message.id, -32000, 'role host unexpectedly allowed terminal creation');
+        else writeFileSync(process.env.FAKE_ACP_ROLE_NESTING, 'denied');
+      });
+    }
     if (profile === 'reviewer') {
       const promptText = message.params.prompt?.map((part) => part.text ?? '').join('\n') ?? '';
       if (process.argv[4]) writeFileSync(process.argv[4], promptText);
@@ -265,7 +274,7 @@ function handle(message) {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: process.env.FAKE_ACP_REVIEW_JSON ?? '{"summary":"fixture review","findings":[]}' },
         });
-        result(message.id, { stopReason: 'end_turn' });
+        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn' });
       };
       const fail = (text) => rpcError(message.id, -32000, text);
       sendHostRequest(sessionId, message.id, 'fs/read_text_file', {
@@ -302,7 +311,7 @@ function handle(message) {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: output },
         });
-        result(message.id, { stopReason: 'end_turn' });
+        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn' });
       };
       const fail = (text) => rpcError(message.id, -32000, text);
       sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
@@ -346,7 +355,7 @@ function handle(message) {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: config.text ?? `${phase} phase complete` },
         });
-        result(message.id, { stopReason: 'end_turn' });
+        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn' });
       };
       const fail = (text) => rpcError(message.id, -32000, text);
       const writeNext = (index) => {
@@ -372,7 +381,7 @@ function handle(message) {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: process.argv[6] ?? process.env.FAKE_ACP_PLAN_JSON ?? '{}' },
         });
-        result(message.id, { stopReason: 'end_turn' });
+        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn' });
       };
       const fail = (text) => rpcError(message.id, -32000, text);
       const tryDisallowedWrite = () => sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
@@ -428,7 +437,7 @@ function handle(message) {
     sessionUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'call-1', status: 'pending' });
     if (profile === 'no-permission') {
       sessionUpdate(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });
-      result(message.id, { stopReason: 'end_turn' });
+      result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn' });
       return;
     }
     const permissionId = nextPermissionId++;

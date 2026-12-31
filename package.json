@@ -35,7 +35,7 @@
     "test:cancellation": "node --test test/cancellation.test.mjs test/maintenance.test.mjs test/project-lifecycle-compose.test.mjs",
     "test:emergency-controls": "npm run build && node --test test/emergency-controls.test.mjs",
     "posttest": "npm run test:review-approval",
-    "test:scheduler": "npm run build && node --test test/task-scheduler.test.mjs test/jira-scheduler-intake.test.mjs test/task-scheduler-compose.test.mjs",
+    "test:scheduler": "npm run build && node --test test/task-scheduler.test.mjs test/jira-scheduler-intake.test.mjs test/task-scheduler-compose.test.mjs test/background-schedules.test.mjs && node --test test/background-work-compose.test.mjs",
     "test:merge-queue": "npm run build && node --test test/merge-queue.test.mjs",
     "test:post-merge": "npm run build && node --test test/post-merge.test.mjs",
     "test:deployment": "npm run build && node --test test/deployment.test.mjs test/deployment-compose.test.mjs",

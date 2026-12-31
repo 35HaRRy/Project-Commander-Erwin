@@ -150,7 +150,8 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
   }
 
   if (
-    pathname === '/scheduler/config'
+    /^\/runs\/[^/]+\/[^/]+\/stuck-work\/notifications\/[^/]+\/reconcile$/.test(pathname)
+    || pathname === '/scheduler/config'
     || pathname.startsWith('/agent-assignments')
     || pathname.startsWith('/shared-budgets')
     || pathname.startsWith('/reconciliation/jira/backlog/')

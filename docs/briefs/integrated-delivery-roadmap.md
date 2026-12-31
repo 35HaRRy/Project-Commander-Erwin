@@ -9,7 +9,7 @@ This plan extends the [production decisions](production-readiness-decisions.md) 
 | Decision | Evidence required |
 |---|---|
 | Start the controlled pilot | Complete Phases 1–3, F4 of #129 and F6 of #144. Verify trace correlation, model usage and settlement, tool restrictions, sandbox isolation, eligibility of the selected models, Emergency Stop and recovery. The supervisor records F4 evidence separately because #129 also includes F5. |
-| Complete the pilot (#194) | Follow five distinct low-risk Tasks from Ready to verified closure. Retain PRs, CI, review, human approval, costs and outcomes. Retain failed attempts as evidence and replace them in the successful sample. Simulations do not count. |
+| Complete the pilot (#194) | Follow five distinct low-risk Tasks from Ready to verified closure. Retain PRs, CI, review, human approval, costs and outcomes. Retain failed attempts as evidence and replace them in the successful sample. Simulations do not count. Complete #209 live Claude Code validation before #194. |
 | General availability | Complete Phases 1–5 and #194. Confirm no unresolved critical security or data-integrity defect, a successful backup and isolated restore, and real evidence of human gates and budget enforcement. Phase 6 work other than #194, Phase 7 and optional extensions can follow release. |
 | Calibrate (#196) | Measure at least 30 days starting with the first successful pilot Task. Complete the assessment after #194. Compare model and role success, native and child work, cost per Task and merged PR, CI, reviews, human wait and interventions, quota pressure, retries and escalations. Report sample sizes. Defer unsupported changes and schedule reassessment. Require human review before changing policy. |
 
@@ -36,6 +36,8 @@ flowchart TD
     G --> I
     I --> D["#150 Verified delivery"]
     D --> V["#194 Pilot"]
+    T --> N["#209 live Claude validation"]
+    N --> V
     T --> Q["#141 Capacity"]
     Q --> F["#184 Refusals"]
     F --> V
@@ -45,14 +47,14 @@ flowchart TD
 ```
 
 3. **Prioritize shared prerequisites across milestones.** Phase 3 decision handling (#147) enables Phase 1 permissions (#174). Waiting for an entire milestone to close before starting the next would stall delivery. While those gates progress, work on recovery (#180), holds (#176), scheduling (#126) and the separately authorized tracker migration (#149).
-4. **Prepare pilot evidence in parallel.** Run the restore rehearsal, check F4 and F6, and validate policy and usage evidence. Begin #194 as soon as its release criteria pass. Track the 30-day window immediately. Finish dashboard and GitHub coverage for general availability.
+4. **Prepare pilot evidence in parallel.** Run the restore rehearsal, check F4 and F6, and validate policy and usage evidence. Begin #194 as soon as its release criteria, including #209, pass. Track the 30-day window immediately. Finish dashboard and GitHub coverage for general availability.
 5. **Extend the system without moving release gates.** Weekly updates and stale PR checks can start from #187 once their individual gates pass. CI repair and merged-PR analysis require #188. Goal proposals follow #149. Keep optional work on hold.
 
 ## Ownership and scope boundaries
 
 | Area | Ownership and handoff |
 |---|---|
-| Observability | Temporal owns execution state. Code writes the authoritative append-only event log. #175 correlates Claude Code, ACP and Lead activity through OpenTelemetry, including missing coverage on existing paths. #149 preserves legacy correlation when introducing permanent Task IDs. |
+| Observability | Temporal owns execution state. Code writes the authoritative append-only event log. #175 correlates Claude Code, ACP and Lead activity through OpenTelemetry, including missing coverage on existing paths. #149 preserves legacy correlation when introducing permanent Task IDs. #175 uses offline synthetic ACP/native events through an actual collector; #209 independently requires authorized live Claude Code and managed settings validation before #194 or production activation. #209 is not a development prerequisite. |
 | Permissions | #171 defines role limits. #174 applies deny before ask before allow. #177 protects files and commands inside #120 isolation. #178 treats external content as data. Overrides cannot relax global restrictions. |
 | Decisions | #147 owns authorization, revision checks and the first valid response across Slack, dashboard and T3 Code. #174, #181 and #190 supply requests; #183 adds a channel. Reject stale answers even after reconnect. |
 | Routing | #132 owns provider eligibility and ADR-0013 consent. #141 handles capacity, outages and Task-specific paid API consent. #148 owns grants. #184 handles confirmed capability mismatches only. Stop on safety, policy or ambiguous refusals. #195 gates each new model's activation without blocking policy implementation. |
@@ -164,7 +166,8 @@ The last column lists direct prerequisites, including completed ones. Read each 
 |---|---|---|---|---|
 | [#185](https://github.com/35HaRRy/Project-Commander-Erwin/issues/185) | Maintain semantic memory indexes and retire stale entries | Open | medium | #175 |
 | [#186](https://github.com/35HaRRy/Project-Commander-Erwin/issues/186) | Apply approved retro skills to subsequent Runs and measure reuse | Open | medium | #172 |
-| [#194](https://github.com/35HaRRy/Project-Commander-Erwin/issues/194) | Validate five real Tasks through the complete delivery lifecycle | Human | critical | #124, #125, #126, #128, #142, #143, #144, #150, #172, #173, #176, #179, #181, #182, #184, #195 |
+| [#209](https://github.com/35HaRRy/Project-Commander-Erwin/issues/209) | Validate real Claude Code native telemetry and managed settings | Blocked (authorized real provider access required) | critical | #175 |
+| [#194](https://github.com/35HaRRy/Project-Commander-Erwin/issues/194) | Validate five real Tasks through the complete delivery lifecycle | Human | critical | #124, #125, #126, #128, #142, #143, #144, #150, #172, #173, #176, #179, #181, #182, #184, #195, #209 |
 | [#196](https://github.com/35HaRRy/Project-Commander-Erwin/issues/196) | Calibrate routing, budget and concurrency policies using first-month evidence | Human | medium | #194 |
 
 ### Phase 7 — Automation and Goal workflows

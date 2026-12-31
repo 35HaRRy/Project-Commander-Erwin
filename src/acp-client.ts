@@ -1,5 +1,4 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createInterface } from 'node:readline';
 import { currentTelemetry, emitTelemetry, type EventFields } from './telemetry.js';
 import { RoleContractError, validateRoleLaunch, type RoleSessionGuard } from './role-contract.js';
 import { beginModelCall } from './model-call-accounting';
@@ -119,7 +118,20 @@ export class AcpClient {
     child.stdin.on('error', (error) => {
       this.rejectAll(error instanceof Error ? error : new Error(String(error)));
     });
-    createInterface({ input: child.stdout, terminal: false }).on('line', (line) => this.receive(line));
+    // JSON-RPC is delimited by LF, not Unicode paragraph/line separators.
+    // readline also splits U+2028/U+2029 inside valid JSON strings.
+    let buffered = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buffered += chunk;
+      let end: number;
+      while ((end = buffered.indexOf('\n')) !== -1) {
+        const line = buffered.slice(0, end);
+        buffered = buffered.slice(end + 1);
+        this.receive(line);
+      }
+    });
+    child.stdout.on('end', () => { if (buffered) this.receive(buffered); });
     let stderr = '';
     child.stderr.on('data', (chunk: Buffer | string) => {
       stderr += chunk.toString();
@@ -260,7 +272,7 @@ export class AcpClient {
 
   private send(message: Record<string, unknown>): void {
     if (!this.child.stdin.writable) throw new Error('ACP agent input is closed.');
-    this.child.stdin.write(JSON.stringify(message) + '\n');
+    this.child.stdin.write(JSON.stringify(message).replace(/[\u0085\u2028\u2029]/g, (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0')) + '\n');
   }
 
   private receive(line: string): void {
@@ -322,7 +334,9 @@ export class AcpClient {
         throw new AcpRpcError(-32601, 'Client method is outside the role tool allowlist.');
       }
       if (message.method === 'session/request_permission' && this.options.permissionHandler) {
-        const outcome = await this.options.permissionHandler(message.params);
+        const outcome = this.options.roleGuard
+          ? this.rejectRolePermission(message.params)
+          : await this.options.permissionHandler(message.params);
         const params = isObject(message.params) ? message.params : {};
         const tool = isObject(params.toolCall) ? params.toolCall : {};
         const choices = Array.isArray(params.options) ? params.options.filter(isObject) : [];
@@ -336,6 +350,9 @@ export class AcpClient {
         this.send({ jsonrpc: '2.0', id, result: { outcome } });
         return;
       }
+      if (this.options.roleGuard && (!this.traceSession || !isObject(message.params) || message.params.sessionId !== this.traceSession)) {
+        throw new AcpRpcError(-32000, 'Client request is not bound to the active role session.');
+      }
       const handler = this.options.requestHandlers?.[String(message.method)];
       if (!handler) {
         throw new AcpRpcError(-32601, `Unsupported client method ${String(message.method)}`);
@@ -346,7 +363,7 @@ export class AcpClient {
         outcome: 'success' });
     } catch (error) {
       if (error instanceof RoleContractError) this.rejectAll(error);
-      if (error instanceof AcpRpcError && error.code !== -32601 && message.method === 'fs/write_text_file') this.options.roleGuard?.recordDeniedTool();
+      if (error instanceof AcpRpcError && error.code !== -32601) this.options.roleGuard?.recordDeniedTool();
       const rpc = error instanceof AcpRpcError ? error : new AcpRpcError(-32603, 'Client method failed.');
       this.emit('acp.tool.result', { sessionId: this.traceSession, promptId: this.tracePrompt,
         rpcMethod: message.method === 'fs/read_text_file' || message.method === 'fs/write_text_file' ? message.method : 'other',
@@ -357,6 +374,20 @@ export class AcpClient {
         // The agent may already have exited; its exit rejects any pending client requests.
       }
     }
+  }
+
+  /** All current native roles deny provider-originated permission escalation.
+   * The peer controls choice IDs and session fields, so reject ambiguous or
+   * stale requests without selecting an option. #174 may add a separate
+   * host-authorized policy path; content or a provider callback cannot opt in. */
+  private rejectRolePermission(params: unknown): { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } {
+    if (!this.traceSession || !isObject(params) || params.sessionId !== this.traceSession || !Array.isArray(params.options)) return { outcome: 'cancelled' };
+    const options = params.options;
+    if (options.some(option => !isObject(option) || typeof option.optionId !== 'string' || !option.optionId)) return { outcome: 'cancelled' };
+    const choices = options as Record<string, unknown>[];
+    if (new Set(choices.map(option => option.optionId)).size !== choices.length) return { outcome: 'cancelled' };
+    const reject = choices.find(option => option.kind === 'reject_once') ?? choices.find(option => option.kind === 'reject_always');
+    return reject ? { outcome: 'selected', optionId: reject.optionId as string } : { outcome: 'cancelled' };
   }
 
   private rejectAll(error: Error): void {

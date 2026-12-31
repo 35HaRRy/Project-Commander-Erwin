@@ -1211,3 +1211,54 @@ test('egress CONNECT still tunnels only to an allowlisted endpoint', async (t) =
   assert.match(await tunnel(`127.0.0.1:${port}`), /tunnel-ok/);
   assert.match(await tunnel(`localhost:${port}`), /403 Forbidden/);
 });
+test('HTTP egress proxy re-frames a chunked GET body without losing bytes', async (t) => {
+  const observed = [];
+  const upstream = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      observed.push({ body, method: request.method, transferEncoding: request.headers['transfer-encoding'] });
+      response.end('ok');
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const port = upstream.address().port;
+  const { startEgressProxy } = await builder();
+  const proxy = await startEgressProxy('127.0.0.1', ['127.0.0.1'], true);
+  t.after(() => proxy.close());
+  const response = await new Promise((resolve, reject) => {
+    const socket = net.connect({ host: proxy.host, port: proxy.port });
+    let result = '';
+    socket.setTimeout(5000, () => socket.destroy(new Error('proxy timed out')));
+    socket.once('error', reject);
+    socket.once('end', () => resolve(result));
+    socket.on('data', (chunk) => { result += chunk; });
+    socket.once('connect', () => socket.write(
+      `GET http://127.0.0.1:${port}/get HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\ndata\r\n0\r\n\r\n`,
+    ));
+  });
+  assert.match(response, /HTTP\/1\.1 200 OK/);
+  assert.deepEqual(observed, [{ body: 'data', method: 'GET', transferEncoding: 'chunked' }]);
+});
+
+test('HTTP egress proxy rejects an invalid upstream status without crashing the worker', { timeout: 6000 }, async (t) => {
+  const upstream = net.createServer((socket) => {
+    socket.once('data', () => socket.end('HTTP/1.1 099 Invalid\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const port = upstream.address().port;
+  const { startEgressProxy } = await builder();
+  const proxy = await startEgressProxy('127.0.0.1', ['127.0.0.1'], true);
+  t.after(() => proxy.close());
+  const status = await new Promise((resolve, reject) => {
+    const request = http.get({ host: proxy.host, port: proxy.port, path: `http://127.0.0.1:${port}/`, agent: false, timeout: 3000 }, (response) => {
+      response.resume();
+      response.once('end', () => resolve(response.statusCode));
+    });
+    request.once('error', reject);
+    request.once('timeout', () => request.destroy(new Error('proxy timed out')));
+  });
+  assert.equal(status, 502);
+});

@@ -702,14 +702,36 @@ async function handleProxyRequest(
     response.once('close', () => upstream.destroy());
     // Pin the validated upstream address. Do not trust a client-supplied Host
     // which could route a request to a different virtual host on that address.
-    const headers = { ...proxyHeaders(request.headers), host: url.host };
+    const headers: http.OutgoingHttpHeaders = { ...proxyHeaders(request.headers), host: url.host };
+    // Node has already decoded the incoming chunk framing. Re-establish the
+    // parser-validated framing explicitly, including for GET and other methods
+    // whose outgoing ClientRequest does not default to chunked encoding.
+    const transferEncoding = request.headers['transfer-encoding'];
+    const contentLength = request.headers['content-length'];
+    if (transferEncoding !== undefined) {
+      delete headers['content-length'];
+      headers['transfer-encoding'] = transferEncoding;
+    } else if (contentLength !== undefined) {
+      headers['content-length'] = contentLength;
+    }
     const forwarded = http.request({
       hostname: host, port, method: request.method, path: `${url.pathname || '/'}${url.search}`,
       headers, createConnection: () => upstream,
     }, (reply) => {
-      response.writeHead(reply.statusCode ?? 502, proxyHeaders(reply.headers));
       reply.on('error', () => response.destroy());
-      reply.pipe(response);
+      const status = reply.statusCode;
+      if (status === undefined || !Number.isInteger(status) || status < 200 || status > 599) {
+        reply.destroy();
+        reject(502);
+        return;
+      }
+      try {
+        response.writeHead(status, proxyHeaders(reply.headers));
+        reply.pipe(response);
+      } catch {
+        reply.destroy();
+        reject(502);
+      }
     });
     forwarded.on('error', () => reject(502));
     forwarded.on('upgrade', (_reply, socket) => { socket.destroy(); reject(502); });

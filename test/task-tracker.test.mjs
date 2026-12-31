@@ -107,3 +107,41 @@ test('ownership changing after reservation prevents the external step comment an
   });
   assert.equal(released,true);
 });
+
+test('final report definite connection failures release reservation and retry safely', async () => {
+  const { jiraPostMergeClient } = await import('../dist/github-post-merge.js');
+  for (const code of ['ECONNREFUSED','ENOTFOUND','EAI_AGAIN']) {
+    let reserved=false, delivered=false, attempts=0, status='In Progress';
+    const commentDelivery={
+      async reserve(){if(reserved)return false; reserved=true; return true;},
+      async release(){reserved=false;},async delivered(){delivered=true;},
+    };
+    const client=jiraPostMergeClient({baseUrl:'https://jira.example.invalid',authorization:'Basic synthetic',runField:'customfield_10001'},
+      async(url,opts={})=>{
+        const path=new URL(url).pathname,method=opts.method??'GET';
+        if(path.endsWith('/comment')&&method==='GET')return Response.json({total:0,comments:[]});
+        if(path.endsWith('/comment')&&method==='POST'){
+          if(++attempts===1)throw new TypeError('fetch failed',{cause:{code}});
+          return Response.json({id:'1'},{status:201});
+        }
+        if(path.endsWith('/transitions')&&method==='GET')return Response.json({transitions:[{id:'done',to:{name:'Done'}}]});
+        if(path.endsWith('/transitions')&&method==='POST'){status='Done';return new Response(null,{status:204});}
+        return Response.json({key:run.jiraKey,fields:{customfield_10001:run.run,status:{name:status}}});
+      });
+    const input={run,outcome:'merged',summary:'fixture report',summaryUrl:'https://example.invalid/report',reportSha256:'a'.repeat(64),commentDelivery};
+    await assert.rejects(()=>client.closeRun(input),/response was received/);
+    assert.equal(reserved,false,code);
+    assert.equal((await client.closeRun(input)).commentId,'1');
+    assert.equal(delivered,true);
+    assert.equal(attempts,2);
+  }
+});
+
+test('Jira proposal adapter proves connection refused is an unsent create, not an ambiguous one', async () => {
+  const { createJiraAgentTaskClient, RejectedAgentTaskCreateError } = await import('../dist/agent-task-proposals.js');
+  const client=createJiraAgentTaskClient({baseUrl:'https://jira.example.invalid',projectKey:'ALPHA',
+    authorization:'Basic synthetic',runField:'customfield_10001',
+    send:async()=>{throw new TypeError('connection failed',{cause:{code:'ECONNREFUSED'}});}});
+  await assert.rejects(()=>client.createProposal({fingerprint:'a'.repeat(64),title:'fixture',summary:'fixture',labels:['disengaged']}),
+    error=>error instanceof RejectedAgentTaskCreateError);
+});

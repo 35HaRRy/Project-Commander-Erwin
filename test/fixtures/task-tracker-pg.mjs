@@ -11,6 +11,7 @@ const maintenanceUrl = 'postgresql://maintenance_writer:local-maintenance-writer
 const a = new Pool({ connectionString: writerUrl, max: 1 });
 const b = new Pool({ connectionString: writerUrl, max: 1 });
 const m = new Pool({ connectionString: maintenanceUrl, max: 2 });
+const owner = new Pool({connectionString:'postgresql://erwin:local-postgres@postgres:5432/erwin'});
 const project = 'TRK' + randomUUID().slice(0,8).toUpperCase();
 const reference = project + '-1';
 const ref = jiraTaskReference(reference);
@@ -21,6 +22,12 @@ try {
     pgTaskIdentityStore(a).ensure(ref,'12345'), pgTaskIdentityStore(b).ensure(ref,'12345'),
   ]);
   assert.equal(first.taskId,second.taskId);
+  // Repository rename changes mutable Project routing metadata only.
+  await owner.query(`INSERT INTO project_lifecycle(project_key,repository,lifecycle_status,intake_enabled,settings,workspace_root,credential_namespace,readiness)
+    VALUES ($1,$2,'retired',false,$3,$4,$5,'{"canAcceptWork":false}')`,
+    [project,'org/old-'+project.toLowerCase(),JSON.stringify({jira:{baseUrl:'http://127.0.0.1:1',projectKey:project}}),'/tmp/'+project,project.toLowerCase()]);
+  await owner.query('UPDATE project_lifecycle SET repository=$2 WHERE project_key=$1',[project,'org/renamed-'+project.toLowerCase()]);
+  assert.equal((await pgTaskIdentityStore(a).find(ref)).taskId,first.taskId);
   assert.equal((await pgTaskIdentityStore(m).find(ref)).taskId, first.taskId);
   assert.notEqual((await pgTaskIdentityStore(a).ensure(jiraTaskReference(project+'X-1'),'12345')).taskId, first.taskId);
   await assert.rejects(() => pgTaskIdentityStore(b).ensure(ref,'54321'), /identity changed/);
@@ -113,5 +120,7 @@ try {
   assert.match(JSON.stringify(reports[0].body),/synthetic final report/);
   console.log('TRACKER_PG_OK');
 } finally {
-  await Promise.all([a.end(),b.end(),m.end()]);
+  // Remove synthetic Project routing before later maintenance tests.
+  await owner.query('DELETE FROM project_lifecycle WHERE project_key=$1',[project]);
+  await Promise.all([a.end(),b.end(),m.end(),owner.end()]);
 }

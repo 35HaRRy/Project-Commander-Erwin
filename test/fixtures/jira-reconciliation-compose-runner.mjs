@@ -40,6 +40,7 @@ function startMockJiraServer(initialState) {
     transitions: [],
     commentPosts: 0,
     commentPuts: 0,
+    loseOneComment: Boolean(initialState.loseOneComment),
   };
 
   const server = createServer(async (req, res) => {
@@ -132,6 +133,7 @@ function startMockJiraServer(initialState) {
         const list = state.commentsByIssue.get(key) ?? [];
         list.push({ id, body: body.body, properties: body.properties ?? [] });
         state.commentsByIssue.set(key, list);
+        if (state.loseOneComment) { state.loseOneComment=false; res.destroy(); return; }
         res.writeHead(201, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ id }));
         return;
@@ -255,6 +257,7 @@ async function runReconciliationTest() {
         ]],
       ]),
       outageQueue: [{ status: 503 }],
+      loseOneComment: true,
     });
 
     pool = new Pool({ connectionString: databaseUrl });
@@ -349,6 +352,7 @@ async function runReconciliationTest() {
 
     assert.equal(first.status, 'succeeded');
     assert.equal(second.status, 'succeeded');
+    assert.equal(mockJira.state.loseOneComment,false,'one synthetic committed comment lost its acknowledgement');
     const allocatedIssue = mockJira.state.issuesByProject.get(projectKey).find(i => i.key === readyKey);
     assert.equal(allocatedIssue.fields[RUN_FIELD], 1);
 

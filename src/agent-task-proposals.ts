@@ -396,6 +396,10 @@ export function createJiraAgentTaskClient(config: {
       });
     } catch (error) {
       if (uncertainWrite) {
+        const code = (error as {cause?: {code?:string}} | null)?.cause?.code;
+        if (code && ['ECONNREFUSED','ENOTFOUND','EAI_AGAIN'].includes(code)) {
+          throw new RejectedAgentTaskCreateError('Jira proposal create failed before connecting');
+        }
         throw new UncertainAgentTaskJiraError(`Jira create response was not received: ${error instanceof Error ? error.message : String(error)}`);
       }
       throw error;

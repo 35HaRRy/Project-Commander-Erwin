@@ -47,11 +47,13 @@ no verified issue ID remains intact rather than guessing an association.
 Before writing, the reconciler verifies the current issue's Project/reference,
 Run, immutable tracker identity and engagement state under the existing reopen
 fence. The delivery reservation is committed first; loss of acknowledgement
-or delayed indexing never permits an automatic duplicate. Known connection
-refusal/429 can release an unsent reservation. A separately reserved final
+or delayed indexing never permits an automatic duplicate. Definite connection refusal, DNS resolution failures and HTTP 429 can release
+an unsent reservation. A separately reserved final
 report comment also reconciles lost acknowledgements. If Jira never makes an
 ambiguous marker visible, operator reconciliation is required; no blind resend.
-The final report still uses its existing own marker and closure status.
+The final report still uses its existing own marker and closure status. A step
+projection outage is audited and retried independently of authoritative Jira
+cancellation, status correction and recovery.
 
 Task IDs are included in existing Run-scoped telemetry when known. Lookup and
 collector failures do not prevent business execution; legacy Run trace,

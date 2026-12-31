@@ -609,6 +609,7 @@ export function createJiraReconciliationActivities(deps: {
                 && (live.fields?.project?.key ?? (project.legacy ? project.projectKey : null)) === project.projectKey
                 && live.fields?.[config.runField] === runNumber
                 && Array.isArray(live.fields.labels) && !live.fields.labels.includes('disengaged');
+              let progressPending = false;
               const progressSync = async (pendingRun: number | null, progressStore: Pick<JiraCorrectionStore, 'trackerProgress'>) => {
                 if (!progressStore.trackerProgress || pendingRun !== null && pendingRun !== runNumber) return;
                 const live = await tracker.read<JiraSearchIssue | null>(ref, fields, true);
@@ -620,7 +621,7 @@ export function createJiraReconciliationActivities(deps: {
                   // Only append immutable evidence for older admitted executions
                   // following an observed immutable tracker issue ID. Never
                   // transition or edit an older Run, even when it is now visible.
-                  await syncTrackerStepComments({tracker, run: item.run, evidence: item.evidence, taskId: progress.taskId, store: progress.store,
+                  try { await syncTrackerStepComments({tracker, run: item.run, evidence: item.evidence, taskId: progress.taskId, store: progress.store,
                     historyUrl: `${config.temporalUi}/namespaces/${encodeURIComponent(config.namespace ?? 'default')}/workflows/`
                       + `${encodeURIComponent(item.run.workflowId)}/${encodeURIComponent(item.run.executionId)}/history`,
                     verifyOwnership: async () => {
@@ -629,11 +630,20 @@ export function createJiraReconciliationActivities(deps: {
                     },
                     knownNotSent: error => error instanceof JiraConnectionUnavailable
                       || error instanceof JiraHttpError && error.status === 429,
-                  });
+                  }); } catch {
+                    // Comment delivery is an ancillary projection. Do not let an
+                    // unavailable comment endpoint hold cancellation, recovery,
+                    // or status correction hostage. Reservations stay durable.
+                    progressPending = true;
+                  }
                 }
               };
               if (deps.store.withCorrectionLock) await deps.store.withCorrectionLock(ref, progressSync);
               else await progressSync(null, deps.store);
+              if (progressPending) await deps.store.recordAction(reconciliationId, {
+                projectKey: project.projectKey, jiraKey: ref, run: runNumber,
+                action: 'tracker-progress-pending', detail: {reason: 'Step comment delivery requires reconciliation'},
+              });
             }
             const openRepair = dbState.openRepair ?? null;
             const planned = planIssueReconciliation({

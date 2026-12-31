@@ -191,6 +191,9 @@ export interface JiraPostMergeHooks {
 }
 
 const closeCommentProperty = 'pc-erwin-post-merge-report';
+/** Transport reports these before a connection existed, so no POST reached Jira. */
+class JiraReportNotConnected extends Error {}
+
 
 interface JiraIssueState {
   key?: string;
@@ -242,7 +245,10 @@ export function jiraPostMergeClient(
       });
     } catch (error) {
       hooks.throwIfCancelled?.();
-      throw new Error(`Jira request failed before a response was received: ${error instanceof Error ? error.message : String(error)}`);
+      const message = `Jira request failed before a response was received: ${error instanceof Error ? error.message : String(error)}`;
+      const code = (error as {cause?: {code?: string}} | null)?.cause?.code;
+      if (code && ['ECONNREFUSED','ENOTFOUND','EAI_AGAIN'].includes(code)) throw new JiraReportNotConnected(message);
+      throw new Error(message);
     }
     if (!response.ok) {
       const message = `Jira request failed (HTTP ${response.status})`;
@@ -324,9 +330,9 @@ export function jiraPostMergeClient(
         try {
           created = await request(input.run.jiraKey, '/comment', 'POST', comment);
         } catch (error) {
-          // The generated HTTP 429 proves no creation; other failures are
+          // A definite connection failure or HTTP 429 proves no creation; other failures are
           // ambiguous, and the durable reservation must remain.
-          if (error instanceof Error && error.message === 'Jira request failed (HTTP 429)') {
+          if (error instanceof JiraReportNotConnected || error instanceof Error && error.message === 'Jira request failed (HTTP 429)') {
             await input.commentDelivery?.release(input.run, 0);
           }
           throw error;

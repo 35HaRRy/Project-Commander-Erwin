@@ -375,7 +375,7 @@ test('planIssueReconciliation corrects Jira status drift from Temporal even for 
   assert.equal(planned.targetStep, 'close');
 });
 
-async function reconciliationHarness({ allocation, schedulerStore } = {}) {
+async function reconciliationHarness({ allocation, schedulerStore, trackerProgress } = {}) {
   const { createJiraReconciliationActivities } = await import('../dist/jira-reconciliation-activities.js');
   const { descriptionSha256 } = await import('../dist/jira-reconciliation.js');
   const jiraBase = 'https://pilot.atlassian.net';
@@ -416,6 +416,7 @@ async function reconciliationHarness({ allocation, schedulerStore } = {}) {
   };
 
   const store = {
+    ...(trackerProgress ? {trackerProgress} : {}),
     async listManagedProjects() {
       return state.projects;
     },
@@ -575,6 +576,7 @@ async function reconciliationHarness({ allocation, schedulerStore } = {}) {
         return Response.json({ total: comments.length, comments });
       }
       if (subpath === '/comment' && method === 'POST') {
+        if(state.commentUnavailable) return new Response(null,{status:503});
         state.commentPosts += 1;
         const comments = state.commentsByIssue.get(key) ?? [];
         comments.push({ id: String(comments.length + 1), ...body });
@@ -1018,4 +1020,21 @@ test('disengaged Ready Tasks are audited as excluded without taking an allocatio
   assert.equal(state.recordedActions[0].action, 'skipped-disengaged');
   assert.deepEqual(state.runWrites, []);
   assert.equal(state.workflows.size, 0);
+});
+
+test('unavailable progress comments cannot prevent authoritative Jira cancellation', async () => {
+  const {state,activities}=await reconciliationHarness({
+    trackerProgress:async()=>({taskId:'6f0f6c64-58c2-41db-94a6-59a1b99cb336',
+      evidence:[{stepNumber:5,step:'implement',outcome:'started'}],prior:[],
+      store:{async reserve(){return true;},async release(){},async delivered(){assert.fail('unavailable comment was not delivered');}}}),
+  });
+  state.commentUnavailable=true;
+  state.issuesByProject.set('PILOT',[{key:'PILOT-99',fields:{project:{key:'PILOT'},status:{name:'Cancelled'},
+    labels:[],customfield_10001:1,customfield_10002:'implement',description:'Fixture'}}]);
+  state.workflows.set('jira-lead/PILOT-99/1',{workflowId:'jira-lead/PILOT-99/1',executionId:'exec-99',status:'RUNNING',signals:[],cancelled:false});
+  state.admittedRuns.set('PILOT-99:1','exec-99');
+  const result=await activities.reconcileJiraWithTemporal({trigger:'scheduled-15m'});
+  assert.equal(result.status,'succeeded');
+  assert.equal(state.workflows.get('jira-lead/PILOT-99/1').cancelled,true);
+  assert.ok(state.recordedActions.some(a=>a.action==='tracker-progress-pending'));
 });

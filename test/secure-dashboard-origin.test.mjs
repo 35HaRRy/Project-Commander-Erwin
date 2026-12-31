@@ -215,3 +215,61 @@ test('unfiltered assignment history cannot expose another Project via the newly 
   assert.deepEqual(own.json().changes.map(change => change.projectKey), ['ALPHA']);
   assert.equal((await app.inject({ method: 'GET', url: '/agent-assignment-changes?projectKey=BETA', headers })).statusCode, 403);
 });
+
+test('Run-bound internal memory and retro routes reject foreign body Projects before loading or pinning evidence', async t => {
+  const { registerMemoryConsolidationApi } = await import('../dist/memory-consolidation-api.js');
+  const { registerRetroMemoryApi } = await import('../dist/retro-memory-api.js');
+  const store = createInMemoryAuthStore();
+  const user = await store.createUser({ email: 'memory-operator@example.test', displayName: 'Memory Operator', projectRoles: { ALPHA: 'operator' } });
+  const session = await store.createSession({ userId: user.userId, provider: 'github' });
+  const tokens = parseEnvServiceTokenEntries(JSON.stringify([
+    { id: 'memory-alpha', name: 'memory-alpha', token: 'synthetic-memory-token', role: 'operator',
+      scopes: ['api:read', 'api:write'], projectKeys: ['ALPHA'] },
+  ]));
+  const reads = [];
+  const memory = {
+    async readRunMemoryContextPin() { reads.push('pin-read'); return null; },
+    async listActiveEntries({ projectKey }) { reads.push(projectKey); return []; },
+    async pinRunMemoryContext(_identity, resolved) { reads.push('pin-write'); return resolved; },
+  };
+  const retro = { async readRetroRun() { reads.push('retro-read'); throw Error('foreign retro must not be read'); } };
+  const app = Fastify({ ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
+  t.after(() => app.close());
+  await registerAuthGuard(app, { store, envServiceTokens: tokens });
+  await app.register(registerMemoryConsolidationApi, { store: memory });
+  await app.register(registerRetroMemoryApi, { store: retro });
+  const service = { authorization: 'Bearer synthetic-memory-token' };
+  const browser = { cookie: 'erwin_session=' + session.rawToken, origin: 'http://127.0.0.1:3000', 'x-csrf-token': session.session.csrfToken };
+  for (const headers of [service, browser]) {
+    for (const action of ['memory-context/pin', 'retro']) {
+      for (const query of ['', '?project=ALPHA']) {
+        const response = await app.inject({ method: 'POST', url: '/runs/ALPHA-1/1/' + action + query,
+          headers, payload: { projectKey: 'BETA' } });
+        assert.equal(response.statusCode, 403, action + query);
+      }
+    }
+    assert.equal((await app.inject({ method: 'POST', url: '/runs/BETA-1/1/memory-context/pin',
+      headers, payload: { projectKey: 'ALPHA' } })).statusCode, 403);
+    assert.equal((await app.inject({ method: 'POST', url: '/runs/ALPHA-1/1/memory-context/pin?project=BETA',
+      headers, payload: { projectKey: 'ALPHA' } })).statusCode, 403);
+  }
+  assert.deepEqual(reads, [], 'no foreign memory read, write, or retro lookup');
+  const valid = await app.inject({ method: 'POST', url: '/runs/ALPHA-1/1/memory-context/pin?project=ALPHA',
+    headers: service, payload: { projectKey: 'ALPHA' } });
+  assert.equal(valid.statusCode, 200, valid.body);
+  assert.deepEqual(reads, ['pin-read', 'ALPHA', 'pin-write']);
+  assert.equal(valid.json().projectKey, 'ALPHA');
+
+  // Independently verify the actual handlers derive their Project from the
+  // path even when mounted in a smaller service without the common guard.
+  reads.length = 0;
+  const isolated = Fastify();
+  t.after(() => isolated.close());
+  await isolated.register(registerMemoryConsolidationApi, { store: memory });
+  await isolated.register(registerRetroMemoryApi, { store: retro });
+  for (const action of ['memory-context/pin', 'retro']) {
+    assert.equal((await isolated.inject({ method: 'POST', url: '/runs/ALPHA-1/1/' + action,
+      payload: { projectKey: 'BETA' } })).statusCode, 403);
+  }
+  assert.deepEqual(reads, []);
+});

@@ -35,7 +35,7 @@ exception is needed. Use the authenticated dashboard detail route in notificatio
 approved GitHub/Google identity returns to that route. The shell is not evidence; the
 subsequent API fetch requires a valid session or scoped read token. A trace/workflow/Run
 identifier alone is never authority. Path-named Run/Task/Project identity determines
-authorization, even if the query contains a different Project.
+authorization. A conflicting explicit body or query Project/Task selector is rejected before any protected Run read/write. Memory-context pin and Retro additionally derive their Project from the Task reference rather than trusting body overrides.
 
 Cookie-session operations require the configured HTTPS origin and trusted effective host
 and scheme. POST/PUT/PATCH/DELETE also require an exact nonempty Origin and CSRF token

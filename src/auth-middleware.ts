@@ -64,9 +64,44 @@ function validTaskProject(value: unknown): string | null {
  * null means a path identity is invalid and must fail closed. */
 function pathProject(request: FastifyRequest): string | null | undefined {
   const params = asRecord(request.params);
-  if (params && 'projectKey' in params) return validProject(params.projectKey);
+  if (params && 'projectKey' in params) {
+    const project = validProject(params.projectKey);
+    if ('jiraKey' in params && validTaskProject(params.jiraKey) !== project) return null;
+    return project;
+  }
   if (params && 'jiraKey' in params) return validTaskProject(params.jiraKey);
   return undefined;
+}
+
+/** Some handlers accept a redundant Project selector for a path-named resource.
+ * Merely authorizing the path is insufficient if the handler then consumes a
+ * conflicting selector (e.g. memory-context/pin reading the body's Project).
+ * Reject ambiguity before any route handler can read or mutate resource state. */
+function hasConflictingPathSelector(request: FastifyRequest): boolean {
+  const bound = pathProject(request);
+  if (!bound) return false;
+  const pathTask = asRecord(request.params)?.jiraKey;
+  const query = asRecord(request.query);
+  const body = asRecord(request.body);
+  for (const selector of [query, body]) {
+    if (!selector) continue;
+    if (selector.projectKey !== undefined && selector.projectKey !== null
+      && validProject(selector.projectKey) !== bound) return true;
+    // A body may contain a Project policy object, not an identity. A query
+    // selector (including a repeated/array value) is always an identity.
+    if (selector.project !== undefined && selector.project !== null
+      && (selector === query || typeof selector.project !== 'object' || Array.isArray(selector.project))
+      && validProject(selector.project) !== bound) return true;
+    if (selector.jiraKey !== undefined && selector.jiraKey !== null
+      && (typeof pathTask === 'string' ? selector.jiraKey !== pathTask
+        : validTaskProject(selector.jiraKey) !== bound)) return true;
+    if (selector.scope === 'global') return true;
+    if (selector.scope === 'project' && selector.key !== undefined
+      && validProject(selector.key) !== bound) return true;
+    if (typeof selector.accountId === 'string' && selector.accountId.startsWith('project:')
+      && validProject(selector.accountId.slice('project:'.length)) !== bound) return true;
+  }
+  return false;
 }
 
 function extractProjectKey(request: FastifyRequest): string | null {
@@ -242,6 +277,10 @@ export async function registerAuthGuard(app: FastifyInstance, options: AuthGuard
       return reply.code(403).send({ message: 'Browser origin, transport or session CSRF token is missing or invalid' });
     }
 
+    if (hasConflictingPathSelector(request)) {
+      auditDenied(request, reply.elapsedTime);
+      return reply.code(403).send({ message: 'Project or Task selector conflicts with the authorized path' });
+    }
     const policy = resolveRoutePolicy(request);
     if (!hasScope(principal, policy.scope)) {
       return reply.code(403).send({ message: `Service credential lacks required scope: ${policy.scope}` });

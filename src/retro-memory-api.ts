@@ -3,6 +3,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { Pool } from 'pg';
 import { workflowIdFor, type RunIdentity, type RunKey } from './contracts';
 import {
+  deriveProjectKey,
   isVerifiedInvalidationSource,
   UnverifiedInvalidationSourceError,
   type MemoryProposalKind,
@@ -145,6 +146,10 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
     const run = Number(request.params.run);
     if (run > 2_147_483_647) return reply.code(400).send({ message: 'Run number is out of range' });
     const body = request.body ?? {};
+    const projectKey = deriveProjectKey(request.params.jiraKey);
+    if (body.projectKey !== undefined && body.projectKey !== projectKey) {
+      return reply.code(403).send({ message: 'Retro Project must match the Run Task reference' });
+    }
     const identity = await resolveRunIdentity(
       options.pool,
       store,
@@ -153,7 +158,7 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
     );
     const result = await activities.captureRetroLessons(
       identity,
-      body.projectKey ? { projectKey: body.projectKey } : {},
+      { projectKey },
     );
     return reply.code(200).send(result);
   });

@@ -66,13 +66,13 @@ export interface StuckWorkDiagnosticLinks {
 
 export interface StuckWorkIncidentKey extends RunKey {
   workflowId: string;
+  executionId: string;
   step: string;
   activityId: string;
 }
 
 export interface StuckWorkIncident extends StuckWorkIncidentKey {
   incidentId: string;
-  executionId: string;
   activityType: string;
   status: StuckWorkStatus;
   reason: StuckWorkReason;

@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { TaskSchedulerStore } from './task-scheduler-store';
 import {
-  jiraPriorities, planFilesCoverPayload, SchedulerPermanentDispatchError, schedulerTerminalOutcomes, type SchedulerTask,
+  jiraPriorities, planFilesCoverPayload, SchedulerPermanentDispatchError, SchedulerUncertainDispatchError, schedulerTerminalOutcomes, type SchedulerTask,
 } from './task-scheduler';
 import { SIMULATED_WRITES_DISABLED_MESSAGE } from './simulation-policy';
 
@@ -9,12 +9,18 @@ export type SchedulerDispatchResult = string | { executionId: string };
 export type SchedulerDispatcher = (task: SchedulerTask) => Promise<SchedulerDispatchResult>;
 export type SchedulerExecutionState = 'active' | 'terminal' | 'missing';
 export type SchedulerExecutionProbe = (task: SchedulerTask) => Promise<SchedulerExecutionState>;
+export type SchedulerLeaseProbe = (task: SchedulerTask) => Promise<{
+  executionId: string;
+  state: 'active' | 'completed' | 'failed' | 'cancelled';
+  startedAt: Date;
+} | null>;
 
 export interface TaskSchedulerRoutesOptions {
   store: TaskSchedulerStore;
   dispatch: SchedulerDispatcher;
   defaultLeaseMs?: number;
   executionProbe?: SchedulerExecutionProbe;
+  leaseProbe?: SchedulerLeaseProbe;
   allowSimulatedWrites?: boolean;
 }
 
@@ -64,6 +70,7 @@ export interface SchedulerEvaluationOptions {
   batchSize?: number;
   leaseMs?: number;
   now?: Date;
+  leaseProbe?: SchedulerLeaseProbe;
 }
 
 export interface SchedulerEvaluationResult {
@@ -76,8 +83,36 @@ export async function evaluateSchedulerTasks(
   dispatch: SchedulerDispatcher,
   options: SchedulerEvaluationOptions = {},
 ): Promise<SchedulerEvaluationResult> {
-  const leases = await store.leaseEligible(options);
+  // Use the same time boundary for reconciliation and expiration. Adopt only
+  // a Temporal execution whose memo proves it was started with this exact lease.
+  // A failed/unknown probe aborts the tick before any expired leases are reset.
+  const now = options.now ?? new Date();
   const started: SchedulerTask[] = [];
+  if (options.leaseProbe) {
+    for (const lease of await store.listTasks()) {
+      if (lease.status === 'running' && lease.leaseToken) {
+        // Cancellation can have raced a Lead's own markStarted call.
+        const accepted = await options.leaseProbe(lease);
+        if (accepted && accepted.state !== 'active') {
+          await store.finishLease(lease, lease.leaseToken, accepted.state, 'Reconciled the exact terminal Temporal execution');
+        }
+        continue;
+      }
+      if (lease.status !== 'leased' || !lease.leaseToken || !lease.leaseExpiresAt
+          || Date.parse(lease.leaseExpiresAt) > now.getTime()) continue;
+      const accepted = await options.leaseProbe(lease);
+      if (!accepted) continue;
+      if (accepted.state === 'active') {
+        if (await store.markStarted(lease, lease.leaseToken, accepted.executionId, accepted.startedAt)) {
+          const task = await store.readTask(lease);
+          if (task) started.push(task);
+        }
+      } else {
+        await store.finishLease(lease, lease.leaseToken, accepted.state, 'Reconciled the exact terminal Temporal execution');
+      }
+    }
+  }
+  const leases = await store.leaseEligible(options.leaseProbe ? { ...options, now } : options);
   const dispatchErrors: { jiraKey: string; run: number; message: string }[] = [];
   for (const lease of leases) {
     try {
@@ -86,12 +121,16 @@ export async function evaluateSchedulerTasks(
       const task = await store.readTask(lease);
       const completedBeforeMark = task
         && schedulerTerminalOutcomes.includes(task.status as typeof schedulerTerminalOutcomes[number]);
-      if (!marked && !completedBeforeMark) throw new Error('Scheduler lease expired before dispatch completion');
+      const markedByLead = task?.status === 'running' && task.leaseToken === lease.leaseToken
+        && task.executionId === executionId;
+      if (!marked && !completedBeforeMark && !markedByLead) throw new Error('Scheduler lease expired before dispatch completion');
       if (task) started.push(task);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'dispatch failed';
       if (error instanceof SchedulerPermanentDispatchError) {
         await store.finishLease(lease, lease.leaseToken ?? '', 'failed', message);
+      } else if (error instanceof SchedulerUncertainDispatchError) {
+        await store.recordUncertainDispatch(lease, lease.leaseToken ?? '');
       } else {
         await store.abortLease(lease, lease.leaseToken ?? '', message);
       }
@@ -306,6 +345,7 @@ export async function registerTaskScheduler(
     const result = await evaluateSchedulerTasks(store, options.dispatch, {
       batchSize: request.body?.batchSize,
       leaseMs: request.body?.leaseMs ?? options.defaultLeaseMs,
+      leaseProbe: options.leaseProbe,
     });
     return reply.code(202).send(result);
   });

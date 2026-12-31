@@ -1,4 +1,5 @@
 import { proxyActivities, workflowInfo } from '@temporalio/workflow';
+import type { createBackgroundWorkActivities } from './background-work-activities';
 import type { createMaintenanceActivities, MaintenanceJobInput } from './maintenance';
 import type { createMemoryConsolidationActivities } from './memory-consolidation-activities';
 import type { createRoleScorecardActivities } from './role-scorecard-activities';
@@ -56,4 +57,17 @@ export async function jiraReconciliationWorkflow(input: JiraReconciliationInput 
     ...input,
     workflowId: workflowInfo().workflowId,
   });
+}
+
+const { scanTaskScheduler, scanStuckWork } = proxyActivities<ReturnType<typeof createBackgroundWorkActivities>>({
+  startToCloseTimeout: '5 minutes',
+  retry: { initialInterval: '5 seconds', maximumAttempts: 2 },
+});
+
+export async function taskSchedulerTickWorkflow(): Promise<unknown> {
+  return scanTaskScheduler();
+}
+
+export async function stuckWorkTickWorkflow(): Promise<unknown> {
+  return scanStuckWork();
 }

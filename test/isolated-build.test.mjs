@@ -4,7 +4,9 @@ import { chmodSync, mkdtempSync, existsSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import fsPromises from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 
 const image = process.env.ERWIN_TEST_SANDBOX_IMAGE ?? 'erwin-simulation:local';
 
@@ -100,6 +102,50 @@ if (mode === 'initialize') {
       console.error('sha256 git config missing');
       process.exit(1);
     }
+  } else if (detail === 'identity-and-confinement') {
+    console.log('uid=' + process.getuid() + ' gid=' + process.getgid());
+    writeFileSync('owned-output.txt', 'workspace write ok\\n');
+    let outsideDenied = false;
+    try {
+      writeFileSync('/outside-workspace.txt', 'should fail\\n');
+    } catch (error) {
+      outsideDenied = ['EROFS', 'EACCES', 'EPERM'].includes(error.code);
+    }
+    if (!outsideDenied) {
+      console.error('unexpectedly wrote outside workspace');
+      process.exit(1);
+    }
+    console.log('outside-write-denied');
+    console.log('tests: 1 passed');
+  } else if (detail === 'cross-project') {
+    const forbidden = [
+      process.env.OTHER_PROJECT_WORKSPACE,
+      process.env.OTHER_PROJECT_REPO,
+      '/var/run/docker.sock',
+    ].filter(Boolean);
+    for (const target of forbidden) {
+      if (existsSync(target)) {
+        console.error('forbidden path visible: ' + target);
+        process.exit(1);
+      }
+    }
+    console.log('cross-project-isolated');
+    console.log('tests: 1 passed');
+  } else if (detail === 'resource-limits') {
+    const readTrim = (path) => (existsSync(path) ? readFileSync(path, 'utf8').trim() : 'missing');
+    const cpu = readTrim('/sys/fs/cgroup/cpu.max');
+    const memory = readTrim('/sys/fs/cgroup/memory.max');
+    const pids = readTrim('/sys/fs/cgroup/pids.max');
+    console.log('limits cpu=' + cpu + ' memory=' + memory + ' pids=' + pids);
+    console.log('tests: 1 passed');
+  } else if (detail === 'disk-single-file') {
+    writeFileSync('oversized.bin', Buffer.alloc(256 * 1024, 0x61));
+    console.log('oversized write succeeded');
+  } else if (detail === 'disk-multi-file') {
+    for (let i = 0; i < 5; i++) {
+      writeFileSync('chunk-' + i + '.bin', Buffer.alloc(40 * 1024, 0x62));
+    }
+    console.log('multi-file write succeeded');
   } else if (detail === 'git-metadata') {
     if (existsSync('/pc-erwin-git/HEAD')
       && readFileSync('/workspace/.git', 'utf8').includes('/pc-erwin-git')
@@ -725,4 +771,494 @@ console.log(JSON.stringify({
   assert.equal(run.status, 0, run.stderr + run.stdout);
   assert.equal(JSON.parse(run.stdout).record.status, 'succeeded');
   assert.doesNotMatch(readFileSync(reportPath, 'utf8'), /fixture-short-token/);
+});
+
+test('rootless cgroup preflight requires systemd v2 and every configured controller', async () => {
+  const { rootlessCgroupLimitsEnforced } = await builder();
+  const supported = ['2', 'systemd', true, true, true, true];
+  assert.equal(rootlessCgroupLimitsEnforced(JSON.stringify(supported)), true);
+  for (const [index, value] of [[0, '1'], [1, 'none'], [1, 'cgroupfs'], [2, false], [3, false], [4, false], [5, false]]) {
+    const unsupported = supported.slice();
+    unsupported[index] = value;
+    assert.equal(rootlessCgroupLimitsEnforced(JSON.stringify(unsupported)), false);
+  }
+  for (const invalid of ['', 'not JSON', '{}', '["2","systemd",true]', '["2","systemd","true",true,true,true]']) {
+    assert.equal(rootlessCgroupLimitsEnforced(invalid), false);
+  }
+});
+
+test('blocks when rootless daemon is required and DOCKER_HOST is unset, points to host docker.sock, or daemon is not rootless', async (t) => {
+  const fixture = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+
+  const unsetHost = await runIsolatedBuild(inputFor(fixture, { run: 20 }), {
+    requireRootlessDaemon: true,
+    dockerHost: '',
+  });
+  assert.equal(unsetHost.status, 'blocked');
+  assert.ok(unsetHost.prerequisites.some((item) => item.code === 'host-docker-socket-forbidden'));
+  assert.equal(unsetHost.steps.length, 0);
+
+  const hostSocket = await runIsolatedBuild(inputFor(fixture, { run: 21 }), {
+    requireRootlessDaemon: true,
+    dockerHost: 'unix:///var/run/docker.sock',
+  });
+  assert.equal(hostSocket.status, 'blocked');
+  assert.ok(hostSocket.prerequisites.some((item) => item.code === 'host-docker-socket-forbidden'));
+  assert.equal(hostSocket.steps.length, 0);
+
+  const remoteHost = await runIsolatedBuild(inputFor(fixture, { run: 25 }), {
+    requireRootlessDaemon: true,
+    dockerBinary: 'nonexistent-docker-command',
+    dockerHost: 'ssh://sandbox-builder@10.200.0.10',
+  });
+  assert.equal(remoteHost.status, 'blocked');
+  assert.ok(remoteHost.prerequisites.some((item) => item.code === 'rootless-local-topology-required'));
+  assert.equal(remoteHost.steps.length, 0);
+
+  const fakeNonRootless = join(fixture.root, 'fake-docker-non-rootless.sh');
+  writeFileSync(fakeNonRootless, `#!/usr/bin/env sh
+if [ "$1" = "info" ]; then
+  printf '29.10.0\\n["name=seccomp,profile=builtin"]\\n'
+  exit 0
+fi
+exit 1
+`);
+  chmodSync(fakeNonRootless, 0o700);
+  const nonRootless = await runIsolatedBuild(inputFor(fixture, { run: 22 }), {
+    dockerBinary: fakeNonRootless,
+    requireRootlessDaemon: true,
+    dockerHost: 'unix:///run/erwin-rootless/docker.sock',
+  });
+  assert.equal(nonRootless.status, 'blocked');
+  assert.ok(nonRootless.prerequisites.some((item) => item.code === 'rootless-sandbox-required'));
+  assert.equal(nonRootless.steps.length, 0);
+
+  const fakeUnsupportedCgroup = join(fixture.root, 'fake-docker-rootless-no-cgroup.sh');
+  writeFileSync(fakeUnsupportedCgroup, `#!/usr/bin/env sh
+if [ "$1" = "info" ]; then
+  case "$3" in
+    *CgroupVersion*) printf '["2","none",false,false,false,false]\\n' ;;
+    *) printf '29.10.0\\n["name=rootless"]\\n' ;;
+  esac
+  exit 0
+fi
+exit 1
+`);
+  chmodSync(fakeUnsupportedCgroup, 0o700);
+  const unsupportedCgroup = await runIsolatedBuild(inputFor(fixture, { run: 24 }), {
+    dockerBinary: fakeUnsupportedCgroup,
+    requireRootlessDaemon: true,
+    dockerHost: 'unix:///run/erwin-rootless/docker.sock',
+  });
+  assert.equal(unsupportedCgroup.status, 'blocked');
+  assert.ok(unsupportedCgroup.prerequisites.some((item) => item.code === 'rootless-resource-limits-unavailable'));
+  assert.equal(unsupportedCgroup.steps.length, 0);
+
+  const fakeRootless = join(fixture.root, 'fake-docker-rootless.sh');
+  writeFileSync(fakeRootless, `#!/usr/bin/env sh
+if [ "$1" = "info" ]; then
+  case "$3" in
+    *CgroupVersion*) printf '["2","systemd",true,true,true,true]\\n' ;;
+    *) printf '29.10.0\\n["name=seccomp,profile=builtin","name=rootless"]\\n' ;;
+  esac
+  exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  exit 1
+fi
+exit 1
+`);
+  chmodSync(fakeRootless, 0o700);
+  const rootlessChecked = await runIsolatedBuild(inputFor(fixture, { run: 23 }), {
+    dockerBinary: fakeRootless,
+    requireRootlessDaemon: true,
+    dockerHost: 'unix:///run/erwin-rootless/docker.sock',
+  });
+  assert.equal(rootlessChecked.status, 'blocked');
+  assert.ok(rootlessChecked.prerequisites.some((item) => item.code === 'rootless-local-topology-required'));
+});
+
+test('runs sandbox as a fixed non-root UID/GID, confines writes to workspace, and rejects root identity', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, identity-and-confinement');
+  const { runIsolatedBuild } = await builder();
+
+  const rootRejected = await runIsolatedBuild(inputFor(fixture, { run: 30 }), {
+    sandboxIdentity: { uid: 0, gid: 1000 },
+  });
+  assert.equal(rootRejected.status, 'blocked');
+  assert.ok(rootRejected.prerequisites.some((item) => item.code === 'sandbox-identity-invalid'));
+  assert.equal(rootRejected.steps.length, 0);
+
+  const expectedUid = typeof process.getuid === 'function' && process.getuid() > 0 ? process.getuid() : 1000;
+  const expectedGid = typeof process.getgid === 'function' && process.getgid() > 0 ? process.getgid() : 1000;
+  const report = await runIsolatedBuild(inputFor(fixture, { run: 31 }), {
+    sandboxIdentity: { uid: expectedUid, gid: expectedGid },
+  });
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites) + readFileSync(report.evidence.path, 'utf8'));
+  const buildStep = report.steps.find((step) => step.phase === 'build');
+  assert.equal(buildStep.sandbox.uid, expectedUid);
+  assert.equal(buildStep.sandbox.gid, expectedGid);
+  assert.match(buildStep.stdout, new RegExp(`uid=${expectedUid} gid=${expectedGid}`));
+  assert.match(buildStep.stdout, /outside-write-denied/);
+  const outputStat = statSync(join(report.workspace.path, 'owned-output.txt'));
+  assert.equal(outputStat.uid, expectedUid);
+  assert.equal(outputStat.gid, expectedGid);
+});
+
+test('forbids cross-Project workspace, repository, and host Docker socket access from inside the sandbox', async (t) => {
+  const sharedWorkspaceRoot = mkdtempSync(join(tmpdir(), 'erwin-cross-project-'));
+  t.after(() => rmSync(sharedWorkspaceRoot, { recursive: true, force: true }));
+
+  const beta = fixtureProject(t);
+  const { runIsolatedBuild } = await builder();
+  const betaBuild = await runIsolatedBuild(inputFor(beta, {
+    jiraKey: 'BETA-1',
+    run: 1,
+    workspaceRoot: sharedWorkspaceRoot,
+  }));
+  assert.equal(betaBuild.status, 'succeeded', JSON.stringify(betaBuild.prerequisites));
+  const betaSecretFile = join(betaBuild.workspace.path, 'beta-secret.txt');
+  writeFileSync(betaSecretFile, 'beta-project-only\n');
+
+  const envBlock = `    env:
+      OTHER_PROJECT_WORKSPACE: "${betaSecretFile}"
+      OTHER_PROJECT_REPO: "${beta.repository}"
+`;
+  const alpha = fixtureProject(t, 'node, scripts/environment.mjs, build, cross-project', { network: envBlock });
+  const alphaBuild = await runIsolatedBuild(inputFor(alpha, {
+    jiraKey: 'ALPHA-1',
+    run: 1,
+    workspaceRoot: sharedWorkspaceRoot,
+  }));
+  assert.equal(alphaBuild.status, 'succeeded', JSON.stringify(alphaBuild.prerequisites) + readFileSync(alphaBuild.evidence.path, 'utf8'));
+  assert.match(readFileSync(alphaBuild.evidence.path, 'utf8'), /cross-project-isolated/);
+});
+
+test('enforces CPU, memory, and process limits inside the sandbox container', async (t) => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, resource-limits');
+  const { runIsolatedBuild } = await builder();
+
+  const report = await runIsolatedBuild(inputFor(fixture, { run: 40 }));
+  assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites) + readFileSync(report.evidence.path, 'utf8'));
+  const buildStep = report.steps.find((step) => step.phase === 'build');
+  assert.match(buildStep.stdout, /cpu=100000 100000/);
+  assert.match(buildStep.stdout, /memory=1073741824/);
+  assert.match(buildStep.stdout, /pids=256/);
+});
+
+test('enforces per-file and workspace disk limits and records disk-limit-exceeded prerequisite', async (t) => {
+  const { runIsolatedBuild } = await builder();
+
+  const singleFileFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, disk-single-file');
+  const singleFile = await runIsolatedBuild(inputFor(singleFileFixture, { run: 50 }), {
+    diskLimits: { workspaceBytes: 2 * 1024 * 1024, maxFileBytes: 64 * 1024, tmpfsMb: 16 },
+  });
+  assert.equal(singleFile.status, 'failed');
+  assert.ok(
+    singleFile.prerequisites.some((item) => item.code === 'disk-limit-exceeded'),
+    JSON.stringify(singleFile.prerequisites),
+  );
+  assert.equal(existsSync(singleFile.evidence.path), true);
+
+  const multiFileFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, disk-multi-file');
+  const multiFile = await runIsolatedBuild(inputFor(multiFileFixture, { run: 51 }), {
+    diskLimits: { workspaceBytes: 128 * 1024, maxFileBytes: 64 * 1024, tmpfsMb: 16 },
+  });
+  assert.equal(multiFile.status, 'failed');
+  assert.ok(
+    multiFile.prerequisites.some((item) => item.code === 'disk-limit-exceeded'),
+    JSON.stringify(multiFile.prerequisites),
+  );
+  assert.equal(existsSync(multiFile.evidence.path), true);
+});
+
+test('cleans up workspace on build failure when requested and retains evidence when cleanup fails', async (t) => {
+  const { runIsolatedBuild } = await builder();
+
+  const failingFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, fail');
+  const cleanedOnFailure = await runIsolatedBuild(inputFor(failingFixture, { run: 60, cleanup: true }));
+  assert.equal(cleanedOnFailure.status, 'failed');
+  assert.equal(cleanedOnFailure.workspace.removed, true);
+  assert.equal(cleanedOnFailure.cleanup.status, 'succeeded');
+  assert.equal(existsSync(cleanedOnFailure.workspace.path), false);
+  assert.doesNotMatch(git(failingFixture.repository, 'worktree', 'list'), /PILOT-9\/60\/implementer/);
+
+  const cleanupFailureFixture = fixtureProject(t, 'node, scripts/environment.mjs, build');
+  const worktreesDir = join(cleanupFailureFixture.repository, '.git', 'worktrees');
+  const firstRun = await runIsolatedBuild(inputFor(cleanupFailureFixture, { run: 61, cleanup: false }));
+  assert.equal(firstRun.status, 'succeeded', JSON.stringify(firstRun.prerequisites));
+  chmodSync(worktreesDir, 0o500);
+  let failedCleanup;
+  try {
+    failedCleanup = await runIsolatedBuild(inputFor(cleanupFailureFixture, { run: 61, cleanup: true }));
+  } finally {
+    chmodSync(worktreesDir, 0o700);
+  }
+  assert.equal(failedCleanup.status, 'failed');
+  assert.equal(failedCleanup.workspace.removed, false);
+  assert.equal(failedCleanup.cleanup.status, 'failed');
+  assert.ok(
+    failedCleanup.prerequisites.some((item) => item.code === 'cleanup-failed'),
+    JSON.stringify(failedCleanup.prerequisites),
+  );
+  assert.equal(existsSync(failedCleanup.evidence.path), true);
+  const retainedEvidence = readFileSync(failedCleanup.evidence.path, 'utf8');
+  assert.match(retainedEvidence, /cleanup-failed/);
+  assert.match(retainedEvidence, /tests: 3 passed/);
+});
+
+test('workspace quota scan fails closed on unreadable directories and non-transient file errors', async (t) => {
+  const { directoryBytes } = await builder();
+  const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+  const ioError = Object.assign(new Error('I/O error'), { code: 'EIO' });
+  const missing = Object.assign(new Error('disappeared'), { code: 'ENOENT' });
+  const root = join(tmpdir(), 'quota-fixture');
+  const child = join(root, 'child');
+  const folder = { name: 'child', isDirectory: () => true };
+  const file = { name: 'file', isDirectory: () => false };
+  const scan = t.mock.method(fsPromises, 'readdir', async (path) => {
+    if (path === root) return [folder];
+    assert.equal(path, child);
+    throw denied;
+  });
+  await assert.rejects(directoryBytes(root), /EACCES/);
+  scan.mock.mockImplementation(async () => { throw missing; });
+  await assert.rejects(directoryBytes(root), /ENOENT/);
+  scan.mock.mockImplementation(async (path) => {
+    if (path === root) return [folder, file];
+    throw missing;
+  });
+  const inspect = t.mock.method(fsPromises, 'lstat', async () => { throw ioError; });
+  await assert.rejects(directoryBytes(root), /EIO/);
+  inspect.mock.mockImplementation(async () => { throw missing; });
+  assert.equal(await directoryBytes(root), 0, 'concurrent child deletion is transient');
+});
+
+test('workspace quota scan fails on actual unreadable POSIX directory', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, async (t) => {
+  const { directoryBytes } = await builder();
+  const root = mkdtempSync(join(tmpdir(), 'erwin-quota-posix-'));
+  const output = join(root, 'output');
+  mkdirSync(output);
+  writeFileSync(join(output, 'file.bin'), Buffer.alloc(32));
+  chmodSync(output, 0o300);
+  t.after(() => {
+    chmodSync(output, 0o700);
+    rmSync(root, { recursive: true, force: true });
+  });
+  await assert.rejects(directoryBytes(root), /EACCES/);
+  chmodSync(output, 0o700);
+  assert.equal(await directoryBytes(root), 32);
+});
+test('quota scan failure retains executed step evidence and prevents subsequent commands', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { runIsolatedBuild } = await builder();
+  for (const periodic of [true, false]) {
+    const fixture = fixtureProject(t);
+    const marker = join(fixture.root, 'started');
+    const stopped = join(fixture.root, 'stopped');
+    const runs = join(fixture.root, 'runs');
+    const worktree = join(fixture.workspaceRoot, 'PILOT-9', '1', 'implementer', 'worktree');
+    const dockerBinary = join(fixture.root, 'fake-docker.sh');
+    writeFileSync(dockerBinary, `#!/usr/bin/env sh
+case "$1" in
+  info) printf '29.10.0\\n["name=seccomp"]\\n';;
+  image) printf '[{"Id":"sha256:fixture"}]\\n';;
+  run)
+    printf 'x\\n' >> "${runs}"
+    printf 'captured stdout password=fixture-secret\\n'
+    printf 'captured stderr\\n' >&2
+    touch "${marker}"
+    ${periodic ? 'sleep 1' : ''}
+    exit 7
+    ;;
+  rm) touch "${stopped}";;
+  *) exit 1;;
+esac
+`);
+    chmodSync(dockerBinary, 0o700);
+
+    const originalReadDir = fsPromises.readdir;
+    let failed = false;
+    const scan = t.mock.method(fsPromises, 'readdir', async (path, ...options) => {
+      if (path === worktree && existsSync(marker) && !failed) {
+        failed = true;
+        const code = periodic ? 'EACCES' : 'EIO';
+        throw Object.assign(new Error('quota scan failure'), { code });
+      }
+      return originalReadDir(path, ...options);
+    });
+    try {
+      const report = await runIsolatedBuild(inputFor(fixture), {
+        dockerBinary,
+        requireRootlessDaemon: false,
+      });
+      assert.equal(report.status, 'blocked', JSON.stringify(report.prerequisites));
+      assert.equal(failed, true, 'quota scan failed after execution started');
+      assert.equal(report.steps.length, 1, 'only the executed step is retained');
+      const [step] = report.steps;
+      assert.equal(step.status, 'failed');
+      assert.equal(step.exitCode, 7);
+      assert.match(step.stdout, /captured stdout password=\[redacted\]/);
+      assert.match(step.stderr, /captured stderr/);
+      assert.ok(report.prerequisites.some((item) => item.code === 'sandbox-isolation-failed'));
+      assert.match(report.failure.detail, periodic ? /EACCES/ : /EIO/);
+      assert.equal(lines(runs), 1, 'no subsequent command was started');
+      assert.equal(existsSync(stopped), true);
+      const evidence = readFileSync(report.evidence.path, 'utf8');
+      assert.match(evidence, /captured stdout password=\[redacted\]/);
+      assert.doesNotMatch(evidence, /fixture-secret/);
+    } finally {
+      scan.mock.restore();
+    }
+  }
+});
+test('rootless workspace hard limit rejects a shared ordinary directory', async (t) => {
+  const fixture = fixtureProject(t);
+  const { verifyBoundedWorkspaceFilesystem } = await builder();
+  await assert.rejects(verifyBoundedWorkspaceFilesystem(fixture.root, 512 * 1024 * 1024), /dedicated ext4/);
+});
+
+test('HTTP egress proxy checks the allowlist on every request over a reused connection', async (t) => {
+  const observed = [];
+  const upstream = http.createServer((request, response) => {
+    observed.push({ url: request.url, host: request.headers.host });
+    response.end('allowed');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const port = upstream.address().port;
+  const { startEgressProxy } = await builder();
+  const proxy = await startEgressProxy('127.0.0.1', ['127.0.0.1'], true);
+  t.after(() => proxy.close());
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => agent.destroy());
+  const request = (target, headers) => new Promise((resolve, reject) => {
+    const req = http.get({ host: proxy.host, port: proxy.port, path: target, headers, agent }, (response) => {
+      response.resume();
+      response.once('end', () => resolve(response.statusCode));
+    });
+    req.once('error', reject);
+  });
+  assert.equal(await request(`http://127.0.0.1:${port}/allowed`), 200);
+  assert.equal(await request(`http://localhost:${port}/denied`), 403);
+  assert.equal(await request(`http://127.0.0.1:${port}/again`, { Host: 'unlisted.example' }), 200);
+  assert.deepEqual(observed, [
+    { url: '/allowed', host: `127.0.0.1:${port}` },
+    { url: '/again', host: `127.0.0.1:${port}` },
+  ]);
+});
+test('HTTP egress proxy parses pipelined requests independently and streams a framed request body', async (t) => {
+  const observed = [];
+  const upstream = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      observed.push({ url: request.url, body });
+      response.end('allowed');
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const port = upstream.address().port;
+  const { startEgressProxy } = await builder();
+  const proxy = await startEgressProxy('127.0.0.1', ['127.0.0.1'], true);
+  t.after(() => proxy.close());
+  const messages = await new Promise((resolve, reject) => {
+    const socket = net.connect({ host: proxy.host, port: proxy.port });
+    let result = '';
+    socket.setTimeout(5000, () => socket.destroy(new Error('proxy timed out')));
+    socket.once('error', reject);
+    socket.once('end', () => resolve(result));
+    socket.on('data', (chunk) => { result += chunk; });
+    socket.once('connect', () => socket.write(
+      `POST http://127.0.0.1:${port}/upload HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 4\r\n\r\ndata` +
+      `GET http://localhost:${port}/denied HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n`,
+    ));
+  });
+  assert.match(messages, /HTTP\/1\.1 200 OK/);
+  assert.match(messages, /HTTP\/1\.1 403 Forbidden/);
+  assert.deepEqual(observed, [{ url: '/upload', body: 'data' }]);
+});
+
+test('egress CONNECT still tunnels only to an allowlisted endpoint', async (t) => {
+  const upstream = http.createServer((_request, response) => response.end('tunnel-ok'));
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const port = upstream.address().port;
+  const { startEgressProxy } = await builder();
+  const proxy = await startEgressProxy('127.0.0.1', ['127.0.0.1'], true);
+  t.after(() => proxy.close());
+  const tunnel = (target) => new Promise((resolve, reject) => {
+    const socket = net.connect({ host: proxy.host, port: proxy.port });
+    let result = '';
+    let established = false;
+    socket.setTimeout(5000, () => socket.destroy(new Error('proxy timed out')));
+    socket.once('error', reject);
+    socket.once('end', () => resolve(result));
+    socket.on('data', (chunk) => {
+      result += chunk;
+      if (!established && result.includes('200 Connection Established')) {
+        established = true;
+        socket.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+      }
+    });
+    socket.once('connect', () => socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`));
+  });
+  assert.match(await tunnel(`127.0.0.1:${port}`), /tunnel-ok/);
+  assert.match(await tunnel(`localhost:${port}`), /403 Forbidden/);
+});
+test('HTTP egress proxy re-frames a chunked GET body without losing bytes', async (t) => {
+  const observed = [];
+  const upstream = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      observed.push({ body, method: request.method, transferEncoding: request.headers['transfer-encoding'] });
+      response.end('ok');
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const port = upstream.address().port;
+  const { startEgressProxy } = await builder();
+  const proxy = await startEgressProxy('127.0.0.1', ['127.0.0.1'], true);
+  t.after(() => proxy.close());
+  const response = await new Promise((resolve, reject) => {
+    const socket = net.connect({ host: proxy.host, port: proxy.port });
+    let result = '';
+    socket.setTimeout(5000, () => socket.destroy(new Error('proxy timed out')));
+    socket.once('error', reject);
+    socket.once('end', () => resolve(result));
+    socket.on('data', (chunk) => { result += chunk; });
+    socket.once('connect', () => socket.write(
+      `GET http://127.0.0.1:${port}/get HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\ndata\r\n0\r\n\r\n`,
+    ));
+  });
+  assert.match(response, /HTTP\/1\.1 200 OK/);
+  assert.deepEqual(observed, [{ body: 'data', method: 'GET', transferEncoding: 'chunked' }]);
+});
+
+test('HTTP egress proxy rejects an invalid upstream status without crashing the worker', { timeout: 6000 }, async (t) => {
+  const upstream = net.createServer((socket) => {
+    socket.once('data', () => socket.end('HTTP/1.1 099 Invalid\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const port = upstream.address().port;
+  const { startEgressProxy } = await builder();
+  const proxy = await startEgressProxy('127.0.0.1', ['127.0.0.1'], true);
+  t.after(() => proxy.close());
+  const status = await new Promise((resolve, reject) => {
+    const request = http.get({ host: proxy.host, port: proxy.port, path: `http://127.0.0.1:${port}/`, agent: false, timeout: 3000 }, (response) => {
+      response.resume();
+      response.once('end', () => resolve(response.statusCode));
+    });
+    request.once('error', reject);
+    request.once('timeout', () => request.destroy(new Error('proxy timed out')));
+  });
+  assert.equal(status, 502);
 });

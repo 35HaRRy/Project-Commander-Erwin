@@ -59,12 +59,15 @@ PC_ERWIN_CREDENTIAL_BROKER_COMMAND=/usr/local/bin/pc-erwin-credential-broker
 
 `IMPLEMENTATION_PROTECTED_BRANCHES` is a JSON string array and defaults to the GitHub base branch. The implementer command setting enables the native ACP implementation path, while the executable adapter, arguments, credential-store home and model now come from the Run's pinned assignment and its connected subscription account. Legacy `CLAUDE_CODE_IMPLEMENTER_ACP_ARGS` and `CLAUDE_CODE_IMPLEMENTER_ACP_ENV` values are parsed for compatibility but are not ambient execution credentials; pinned execution deliberately fails closed instead of falling back to them when assignment state is missing or inconsistent.
 
-When the worker runs in Compose, use the opt-in native override. It supplies Docker daemon access and mounts the repository/workspace at identical host and container paths so nested sandbox containers can bind them; the socket is host-Docker control, so it is not mounted by the default simulation stack:
+Run the native stack on a dedicated isolated Linux VM under its own rootless Docker daemon. Do not start this override using the privileged host Docker socket, a remote SSH/TCP endpoint or Docker Desktop. Provision the exclusive bounded workspace filesystems and mapped UID/GID access described in [isolated project builds](isolated-build.md) before starting the stack. The worker and sandbox use the same non-root mapped identity under this daemon.
 
 ```sh
-export IMPLEMENTATION_REPOSITORY_HOST_PATH=/absolute/host/checkout
+# On the dedicated VM, using the rootless daemon account:
+export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"
+export PC_ERWIN_ROOTLESS_SOCKET_HOST_PATH="$XDG_RUNTIME_DIR/docker.sock"
+export IMPLEMENTATION_REPOSITORY_HOST_PATH=/absolute/vm/checkout
 export IMPLEMENTATION_REPOSITORY_PATH="$IMPLEMENTATION_REPOSITORY_HOST_PATH"
-export IMPLEMENTATION_WORKSPACE_HOST_PATH=/absolute/host/native-workspaces
+export IMPLEMENTATION_WORKSPACE_HOST_PATH=/absolute/vm/native-workspaces
 export IMPLEMENTATION_WORKSPACE_ROOT="$IMPLEMENTATION_WORKSPACE_HOST_PATH"
 docker compose -f compose.yaml -f compose.native.yaml up --build --wait
 ```

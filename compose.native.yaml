@@ -1,7 +1,20 @@
 services:
   worker:
-    user: root
+    user: "${PC_ERWIN_SANDBOX_UID:-1000}:${PC_ERWIN_SANDBOX_GID:-1000}"
+    environment:
+      DOCKER_HOST: unix:///run/erwin-rootless/docker.sock
+      DOCKER_TLS_VERIFY: ""
+      DOCKER_CERT_PATH: ""
+      PC_ERWIN_SANDBOX_REQUIRE_ROOTLESS: "true"
+      PC_ERWIN_SANDBOX_UID: ${PC_ERWIN_SANDBOX_UID:-1000}
+      PC_ERWIN_SANDBOX_GID: ${PC_ERWIN_SANDBOX_GID:-1000}
+      PC_ERWIN_SANDBOX_DISK_LIMIT_BYTES: ${PC_ERWIN_SANDBOX_DISK_LIMIT_BYTES:-}
+      PC_ERWIN_SANDBOX_MAX_FILE_BYTES: ${PC_ERWIN_SANDBOX_MAX_FILE_BYTES:-}
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - type: bind
+        source: ${PC_ERWIN_ROOTLESS_SOCKET_HOST_PATH:?Set the local dedicated rootless daemon socket path}
+        target: /run/erwin-rootless/docker.sock
+        bind:
+          create_host_path: false
       - ${IMPLEMENTATION_REPOSITORY_HOST_PATH:?Set IMPLEMENTATION_REPOSITORY_HOST_PATH to the host checkout to implement}:${IMPLEMENTATION_REPOSITORY_HOST_PATH}
       - ${IMPLEMENTATION_WORKSPACE_HOST_PATH:?Set IMPLEMENTATION_WORKSPACE_HOST_PATH to a host directory for native workspaces}:${IMPLEMENTATION_WORKSPACE_HOST_PATH}

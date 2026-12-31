@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
-import { mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, stat, statfs, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
+import type { Duplex } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 
@@ -71,8 +73,36 @@ export interface IsolatedRunArtifact {
   detail: Record<string, unknown>;
 }
 
+export interface SandboxIdentity {
+  uid: number;
+  gid: number;
+}
+
+export interface SandboxDiskLimits {
+  workspaceBytes?: number;
+  maxFileBytes?: number;
+  tmpfsMb?: number;
+}
+
+export interface SandboxResourceLimits {
+  cpus?: string;
+  memory?: string;
+  pidsLimit?: number;
+}
+
+export interface CleanupEvidence {
+  requested: boolean;
+  status: 'not-requested' | 'succeeded' | 'failed';
+  error: string | null;
+}
+
 export interface IsolatedBuildOptions {
   dockerBinary?: string;
+  dockerHost?: string;
+  requireRootlessDaemon?: boolean;
+  sandboxIdentity?: SandboxIdentity;
+  diskLimits?: SandboxDiskLimits;
+  resourceLimits?: SandboxResourceLimits;
   artifactRegistrar?: (artifact: IsolatedRunArtifact) => Promise<void> | void;
   credentialBroker?: (request: CredentialRequest) => Promise<CredentialMaterial>;
   now?: () => Date;
@@ -93,7 +123,7 @@ interface StepEvidence {
   timedOut: boolean;
   durationMs: number;
   network: { mode: 'none' | 'allowlist'; allowHosts: string[] };
-  sandbox: { image: string; writeWorkspace: boolean };
+  sandbox: { image: string; writeWorkspace: boolean; uid: number; gid: number };
   stdout: string;
   stderr: string;
 }
@@ -110,6 +140,7 @@ export interface IsolatedBuildReport {
     head: string | null;
     removed: boolean;
   };
+  cleanup: CleanupEvidence;
   environment: {
     image: string | null;
     initialize: 'run' | 'reused' | 'not-run';
@@ -617,39 +648,6 @@ async function connectUpstream(addresses: readonly string[], port: number): Prom
   return null;
 }
 
-async function readHttpHead(socket: net.Socket): Promise<{ head: string; rest: Buffer } | null> {
-  return new Promise((resolvePromise) => {
-    let buffer = Buffer.alloc(0);
-    const timer = setTimeout(() => {
-      socket.destroy();
-      resolvePromise(null);
-    }, 10_000);
-    timer.unref();
-    socket.on('data', function onData(chunk: Buffer) {
-      buffer = Buffer.concat([buffer, chunk]);
-      const end = buffer.indexOf('\r\n\r\n');
-      if (end !== -1) {
-        clearTimeout(timer);
-        socket.pause();
-        socket.off('data', onData);
-        resolvePromise({ head: buffer.subarray(0, end).toString('utf8'), rest: buffer.subarray(end + 4) });
-      } else if (buffer.length > 16_384) {
-        clearTimeout(timer);
-        socket.destroy();
-        resolvePromise(null);
-      }
-    });
-    socket.on('error', () => {
-      clearTimeout(timer);
-      resolvePromise(null);
-    });
-    socket.on('close', () => {
-      clearTimeout(timer);
-      resolvePromise(null);
-    });
-  });
-}
-
 function splitConnectTarget(target: string): { host: string; port: number } | null {
   const match = /^(?:\[([0-9a-f:]+)\]|([^:]+)):(\d+)$/i.exec(target);
   if (!match) return null;
@@ -658,77 +656,119 @@ function splitConnectTarget(target: string): { host: string; port: number } | nu
   return { host: (match[1] ?? match[2]).toLowerCase(), port };
 }
 
-async function handleProxySocket(socket: net.Socket, allowHosts: readonly string[], allowLocalNetwork: boolean) {
-  const request = await readHttpHead(socket);
-  if (!request) {
-    socket.destroy();
-    return;
-  }
-  const lines = request.head.split('\r\n');
-  const [method, target, version] = lines[0].split(' ');
-  if (!method || !target || !version?.startsWith('HTTP/')) {
-    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-    return;
-  }
+function proxyHeaders(headers: http.IncomingHttpHeaders): http.OutgoingHttpHeaders {
+  // Never forward hop-by-hop headers or headers named by Connection. The HTTP
+  // parser re-frames each message, rather than tunnelling unvalidated bytes.
+  const excluded = new Set([
+    'connection', 'proxy-connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+    'te', 'trailer', 'transfer-encoding', 'upgrade',
+    ...String(headers.connection ?? '').split(',').map((name) => name.trim().toLowerCase()),
+  ]);
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !excluded.has(name)));
+}
 
-  let host: string;
-  let port: number;
-  if (method.toUpperCase() === 'CONNECT') {
-    const parsed = splitConnectTarget(target);
-    if (!parsed) {
-      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-      return;
+async function handleProxyRequest(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  allowHosts: readonly string[],
+  allowLocalNetwork: boolean,
+) {
+  const reject = (status: number) => {
+    request.resume();
+    if (response.destroyed || response.writableEnded) return;
+    if (response.headersSent) response.destroy();
+    else response.writeHead(status, { 'Content-Length': 0 }).end();
+  };
+  request.on('error', () => response.destroy());
+  let url: URL;
+  try {
+    url = new URL(request.url ?? '');
+  } catch {
+    reject(400);
+    return;
+  }
+  if (url.protocol !== 'http:') {
+    reject(403);
+    return;
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  const port = url.port ? Number(url.port) : 80;
+  try {
+    const addresses = await allowedTargetAddresses(host, port, allowHosts, allowLocalNetwork);
+    if (!addresses) { reject(403); return; }
+    const upstream = await connectUpstream(addresses, port);
+    if (!upstream) { reject(502); return; }
+    if (response.destroyed || (request.destroyed && !request.complete)) { upstream.destroy(); return; }
+    response.once('close', () => upstream.destroy());
+    // Pin the validated upstream address. Do not trust a client-supplied Host
+    // which could route a request to a different virtual host on that address.
+    const headers: http.OutgoingHttpHeaders = { ...proxyHeaders(request.headers), host: url.host };
+    // Node has already decoded the incoming chunk framing. Re-establish the
+    // parser-validated framing explicitly, including for GET and other methods
+    // whose outgoing ClientRequest does not default to chunked encoding.
+    const transferEncoding = request.headers['transfer-encoding'];
+    const contentLength = request.headers['content-length'];
+    if (transferEncoding !== undefined) {
+      delete headers['content-length'];
+      headers['transfer-encoding'] = transferEncoding;
+    } else if (contentLength !== undefined) {
+      headers['content-length'] = contentLength;
     }
-    ({ host, port } = parsed);
-  } else {
-    let url: URL;
-    try {
-      url = new URL(target);
-    } catch {
-      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-      return;
-    }
-    if (url.protocol !== 'http:') {
-      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      return;
-    }
-    host = url.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
-    port = url.port ? Number(url.port) : 80;
+    const forwarded = http.request({
+      hostname: host, port, method: request.method, path: `${url.pathname || '/'}${url.search}`,
+      headers, createConnection: () => upstream,
+    }, (reply) => {
+      reply.on('error', () => response.destroy());
+      const status = reply.statusCode;
+      if (status === undefined || !Number.isInteger(status) || status < 200 || status > 599) {
+        reply.destroy();
+        reject(502);
+        return;
+      }
+      try {
+        response.writeHead(status, proxyHeaders(reply.headers));
+        reply.pipe(response);
+      } catch {
+        reply.destroy();
+        reject(502);
+      }
+    });
+    forwarded.on('error', () => reject(502));
+    forwarded.on('upgrade', (_reply, socket) => { socket.destroy(); reject(502); });
+    response.once('close', () => forwarded.destroy());
+    request.once('error', () => forwarded.destroy());
+    request.pipe(forwarded);
+  } catch {
+    reject(502);
   }
+}
 
-  const targetAddresses = await allowedTargetAddresses(host, port, allowHosts, allowLocalNetwork);
-  if (!targetAddresses) {
-    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-    return;
-  }
-
-  const upstream = await connectUpstream(targetAddresses, port);
-  if (!upstream) {
-    socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
-    return;
-  }
-  upstream.on('error', () => socket.destroy());
-  socket.once('close', () => upstream.destroy());
-
-  if (method.toUpperCase() === 'CONNECT') {
+async function handleProxyConnect(
+  request: http.IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+  allowHosts: readonly string[],
+  allowLocalNetwork: boolean,
+) {
+  const reject = (status: string) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  const target = splitConnectTarget(request.url ?? '');
+  if (!target) { reject('400 Bad Request'); return; }
+  try {
+    const addresses = await allowedTargetAddresses(target.host, target.port, allowHosts, allowLocalNetwork);
+    if (!addresses) { reject('403 Forbidden'); return; }
+    const upstream = await connectUpstream(addresses, target.port);
+    if (!upstream) { reject('502 Bad Gateway'); return; }
+    if (socket.destroyed) { upstream.destroy(); return; }
+    upstream.on('error', () => socket.destroy());
+    socket.once('error', () => upstream.destroy());
+    socket.once('close', () => upstream.destroy());
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-    if (request.rest.length) upstream.write(request.rest);
+    if (head.length) upstream.write(head);
     socket.pipe(upstream);
     upstream.pipe(socket);
-    return;
-  }
-  let path = target;
-  try {
-    const url = new URL(target);
-    path = `${url.pathname || '/'}${url.search}`;
   } catch {
-    // target was already validated; this is defensive only.
+    reject('502 Bad Gateway');
   }
-  const headers = lines.slice(1).filter((line) => !/^proxy-connection:/i.test(line)).join('\r\n');
-  upstream.write(`${method} ${path} ${version}\r\n${headers}\r\n\r\n`);
-  if (request.rest.length) upstream.write(request.rest);
-  socket.pipe(upstream);
-  upstream.pipe(socket);
 }
 
 interface EgressProxy {
@@ -737,17 +777,23 @@ interface EgressProxy {
   close: () => Promise<void>;
 }
 
-async function startEgressProxy(
+export async function startEgressProxy(
   bindHost: string,
   allowHosts: readonly string[],
   allowLocalNetwork: boolean,
 ): Promise<EgressProxy> {
   const sockets = new Set<net.Socket>();
-  const server = net.createServer((socket) => {
+  const server = http.createServer({ maxHeaderSize: 16_384, headersTimeout: 10_000 }, (request, response) => {
+    void handleProxyRequest(request, response, allowHosts, allowLocalNetwork);
+  });
+  server.on('connection', (socket) => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
-    void handleProxySocket(socket, allowHosts, allowLocalNetwork);
   });
+  server.on('connect', (request, socket, head) => {
+    void handleProxyConnect(request, socket, head, allowHosts, allowLocalNetwork);
+  });
+  server.on('upgrade', (_request, socket) => socket.destroy());
   await new Promise<void>((resolvePromise, reject) => {
     server.once('error', reject);
     server.listen(0, bindHost, () => resolvePromise());
@@ -778,8 +824,225 @@ interface NetworkContext {
   close: () => Promise<void>;
 }
 
-async function docker(dockerBinary: string, args: string[], timeoutMs = 15_000): Promise<ProcessResult> {
-  return runProcess(dockerBinary, args, { timeoutMs, maxOutput: 100_000 });
+const processUid = typeof process.getuid === 'function' ? process.getuid() : 0;
+const processGid = typeof process.getgid === 'function' ? process.getgid() : 0;
+const defaultSandboxUid = processUid > 0 ? processUid : 1000;
+const defaultSandboxGid = processGid > 0 ? processGid : 1000;
+const defaultWorkspaceDiskLimitBytes = 512 * 1024 * 1024;
+const defaultMaxFileBytes = 128 * 1024 * 1024;
+const defaultTmpfsMb = 128;
+
+function envBoolean(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase();
+  return normalized === 'true' || normalized === '1';
+}
+
+function parseOptionalInt(value: string | undefined, fallback: number): number {
+  if (!value || !value.trim()) return fallback;
+  return Number(value.trim());
+}
+
+function isHostDockerSocket(dockerHost: string | undefined): boolean {
+  const normalized = dockerHost?.trim().toLowerCase() ?? '';
+  if (!normalized) return true;
+  return /^(?:unix:\/\/)?\/(?:var\/)?run\/docker\.sock$/.test(normalized);
+}
+
+function daemonIsRootless(infoOutput: string): boolean {
+  const lines = infoOutput.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const jsonLine = lines.slice(1).join('\n');
+  if (!jsonLine) return false;
+  try {
+    const securityOptions = JSON.parse(jsonLine) as unknown;
+    if (!Array.isArray(securityOptions)) return false;
+    return securityOptions.some((entry) =>
+      typeof entry === 'string' && (entry === 'rootless' || /(?:^|,)name=rootless(?:,|$)/.test(entry)));
+  } catch {
+    return false;
+  }
+}
+
+// Rootless Docker ignores cgroup-related run flags without a v2 systemd
+// cgroup driver. Require daemon-reported memory, CPU quota/period and PID
+// controller support as well; delegation can omit individual controllers.
+export function rootlessCgroupLimitsEnforced(infoOutput: string): boolean {
+  try {
+    const capabilities: unknown = JSON.parse(infoOutput);
+    return Array.isArray(capabilities)
+      && capabilities.length === 6
+      && capabilities[0] === '2'
+      && capabilities[1] === 'systemd'
+      && capabilities.slice(2).every((supported) => supported === true);
+  } catch {
+    return false;
+  }
+}
+
+function resolveSandboxIdentity(input?: SandboxIdentity): SandboxIdentity {
+  const uid = input?.uid ?? parseOptionalInt(process.env.PC_ERWIN_SANDBOX_UID, defaultSandboxUid);
+  const gid = input?.gid ?? parseOptionalInt(process.env.PC_ERWIN_SANDBOX_GID, defaultSandboxGid);
+  if (!Number.isInteger(uid) || uid < 1 || uid > 2_147_483_647 || !Number.isInteger(gid) || gid < 1 || gid > 2_147_483_647) {
+    throw new Error('Sandbox identity must use a fixed non-root UID and GID (integers >= 1).');
+  }
+  return { uid, gid };
+}
+
+function resolveDiskLimits(input?: SandboxDiskLimits): Required<SandboxDiskLimits> {
+  const workspaceBytes = input?.workspaceBytes
+    ?? parseOptionalInt(process.env.PC_ERWIN_SANDBOX_DISK_LIMIT_BYTES, defaultWorkspaceDiskLimitBytes);
+  const maxFileBytes = input?.maxFileBytes
+    ?? parseOptionalInt(process.env.PC_ERWIN_SANDBOX_MAX_FILE_BYTES, Math.min(defaultMaxFileBytes, workspaceBytes));
+  const tmpfsMb = input?.tmpfsMb ?? defaultTmpfsMb;
+  if (!Number.isInteger(workspaceBytes) || workspaceBytes < 1024) {
+    throw new Error('workspaceBytes must be an integer of at least 1024 bytes.');
+  }
+  if (!Number.isInteger(maxFileBytes) || maxFileBytes < 1024 || maxFileBytes > workspaceBytes) {
+    throw new Error('maxFileBytes must be an integer between 1024 and workspaceBytes.');
+  }
+  if (!Number.isInteger(tmpfsMb) || tmpfsMb < 1 || tmpfsMb > 1024) {
+    throw new Error('tmpfsMb must be an integer between 1 and 1024.');
+  }
+  return { workspaceBytes, maxFileBytes, tmpfsMb };
+}
+
+function resolveResourceLimits(input?: SandboxResourceLimits): Required<SandboxResourceLimits> {
+  const cpus = input?.cpus ?? '1';
+  const memory = input?.memory ?? '1g';
+  const pidsLimit = input?.pidsLimit ?? 256;
+  if (!Number.isInteger(pidsLimit) || pidsLimit < 1) {
+    throw new Error('pidsLimit must be a positive integer.');
+  }
+  return { cpus, memory, pidsLimit };
+}
+
+function dockerProcessEnv(dockerHost: string | undefined): NodeJS.ProcessEnv | undefined {
+  if (dockerHost === undefined) return undefined;
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (dockerHost.trim()) env.DOCKER_HOST = dockerHost.trim();
+  else delete env.DOCKER_HOST;
+  return env;
+}
+
+function quotaScanErrorCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) ? code : 'UNKNOWN';
+}
+
+function quotaScanFailure(error: unknown): Error {
+  return new Error(`Workspace disk quota scan failed (${quotaScanErrorCode(error)}).`);
+}
+
+export async function directoryBytes(rootPath: string): Promise<number> {
+  let total = 0;
+  const stack = [rootPath];
+  while (stack.length) {
+    const current = stack.pop()!;
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch (error) {
+      // A child can disappear while a build is writing. An unreadable child,
+      // inaccessible workspace root, or other I/O failure is not zero usage.
+      if (current !== rootPath && quotaScanErrorCode(error) === 'ENOENT') continue;
+      throw quotaScanFailure(error);
+    }
+    for (const entry of entries) {
+      const fullPath = join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else {
+        try {
+          const info = await lstat(fullPath);
+          if (info.isFile()) total += info.size;
+        } catch (error) {
+          // Only ignore files concurrently deleted by the build process.
+          if (quotaScanErrorCode(error) !== 'ENOENT') throw quotaScanFailure(error);
+        }
+      }
+    }
+  }
+  return total;
+}
+
+const localRootlessSocket = '/run/erwin-rootless/docker.sock';
+const hardWorkspaceInodeLimit = 100_000;
+
+function mountPath(value: string): string {
+  return value.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+
+/** A complete, fixed-size ext4 filesystem, not a directory within a shared disk.
+ * ext4 block/inode allocation accounts for open-unlinked files in the kernel.
+ * The administrator must provision one dedicated, non-thin-backed volume per
+ * workspace before the worker starts; the worker never mounts or resizes it.
+ */
+export async function verifyBoundedWorkspaceFilesystem(base: string, maxBytes: number): Promise<void> {
+  const reject = () => new Error('A dedicated ext4 filesystem with a hard block and inode limit is required for this workspace.');
+  if (process.platform !== 'linux') throw reject();
+  try {
+    if (await realpath(base) !== base || await realpath(dirname(base)) !== dirname(base)) throw reject();
+    const [self, parent, fs, mountInfo] = await Promise.all([
+      stat(base), stat(dirname(base)), statfs(base, { bigint: true }), readFile('/proc/self/mountinfo', 'utf8'),
+    ]);
+    if (self.dev === parent.dev || fs.blocks <= 0n || fs.bsize <= 0n
+      || fs.blocks * fs.bsize > BigInt(maxBytes) || fs.files <= 0n || fs.files > BigInt(hardWorkspaceInodeLimit)) throw reject();
+    const mounts = mountInfo.trim().split('\n').map((line) => {
+      const [before, after] = line.split(' - ');
+      const fields = before.split(' ');
+      return { device: fields[2], root: mountPath(fields[3]), path: mountPath(fields[4]),
+        options: fields[5].split(','), type: after?.split(' ')[0], source: after?.split(' ')[1] };
+    });
+    const exact = mounts.filter((mount) => mount.path === base);
+    if (exact.length !== 1) throw reject();
+    const mount = exact[0];
+    if (mount.root !== '/' || mount.type !== 'ext4' || !mount.source?.startsWith('/dev/')
+      || !['rw', 'nosuid', 'nodev'].every((option) => mount.options.includes(option))
+      || mounts.some((other) => other !== mount && (other.device === mount.device || other.path.startsWith(base + sep)))) throw reject();
+  } catch {
+    throw reject();
+  }
+}
+
+interface LocalWorkerMount { Type?: string; Source?: string; Destination?: string; RW?: boolean }
+
+async function verifyLocalRootlessWorker(
+  dockerBinary: string, host: string | undefined, identity: SandboxIdentity,
+  repository: string, workspaceRoot: string, dockerEnv?: NodeJS.ProcessEnv,
+): Promise<void> {
+  const reject = () => new Error('Run the worker and daemon together on the dedicated rootless VM with their identical bind paths and fixed UID/GID.');
+  if (process.platform !== 'linux' || host !== `unix://${localRootlessSocket}`
+    || process.getuid?.() !== identity.uid || process.getgid?.() !== identity.gid
+    || !(await pathExists('/.dockerenv')) || !(await lstat(localRootlessSocket).catch(() => null))?.isSocket()) throw reject();
+  const name = process.env.HOSTNAME ?? '';
+  if (!/^[a-f0-9]{12}$/.test(name)) throw reject();
+  const inspected = await docker(dockerBinary, ['inspect', name], 15_000, dockerEnv);
+  if (inspected.code !== 0 || inspected.error) throw reject();
+  const [self] = JSON.parse(inspected.stdout) as {
+    Id?: string; Config?: { User?: string; Hostname?: string }; HostConfig?: { UsernsMode?: string; Privileged?: boolean };
+    Mounts?: LocalWorkerMount[];
+  }[];
+  if (!self?.Id?.startsWith(name) || self.Config?.Hostname !== name || self.Config.User !== `${identity.uid}:${identity.gid}`
+    || self.HostConfig?.UsernsMode || self.HostConfig?.Privileged || !self.Mounts) throw reject();
+  const localBind = (path: string) => self.Mounts!.some((mount) => mount.Type === 'bind' && mount.RW
+    && mount.Source === mount.Destination && mount.Destination
+    && (path === mount.Destination || path.startsWith(mount.Destination + sep)));
+  if (!self.Mounts.some((mount) => mount.Type === 'bind' && mount.Destination === localRootlessSocket
+    && /^\/run\/user\/[1-9]\d*\/docker\.sock$/.test(mount.Source ?? ''))
+    || !localBind(await realpath(repository)) || !localBind(await realpath(workspaceRoot))) throw reject();
+}
+
+function isDiskLimitError(result: ProcessResult): boolean {
+  if (result.code === 153) return true;
+  return /\b(?:EFBIG|ENOSPC|File too large|No space left on device)\b/i.test(`${result.stdout}\n${result.stderr}`);
+}
+
+async function docker(
+  dockerBinary: string,
+  args: string[],
+  timeoutMs = 15_000,
+  env?: NodeJS.ProcessEnv,
+): Promise<ProcessResult> {
+  return runProcess(dockerBinary, args, { timeoutMs, maxOutput: 100_000, env });
 }
 
 interface ProxyNetworkBinding {
@@ -791,29 +1054,34 @@ async function proxyNetworkBinding(
   dockerBinary: string,
   networkName: string,
   gateway: string,
+  dockerEnv?: NodeJS.ProcessEnv,
 ): Promise<ProxyNetworkBinding> {
-  const hostBinding = { host: gateway, disconnect: async () => undefined };
-  if (!(await pathExists('/.dockerenv'))) return hostBinding;
+  const strict = (dockerEnv?.DOCKER_HOST ?? process.env.DOCKER_HOST) === `unix://${localRootlessSocket}`;
+  const hostBinding = () => {
+    if (strict) throw new Error('Verified co-located worker is not reachable on the rootless daemon network.');
+    return { host: gateway, disconnect: async () => undefined };
+  };
+  if (!(await pathExists('/.dockerenv'))) return hostBinding();
   const containerName = process.env.HOSTNAME;
-  if (!containerName) return hostBinding;
-  const self = await docker(dockerBinary, ['inspect', containerName]);
-  if (self.code !== 0) return hostBinding;
+  if (!containerName) return hostBinding();
+  const self = await docker(dockerBinary, ['inspect', containerName], 15_000, dockerEnv);
+  if (self.code !== 0) return hostBinding();
   let containerId: string | undefined;
   try {
     containerId = (JSON.parse(self.stdout) as { Id?: string }[])[0]?.Id;
   } catch {
-    return hostBinding;
+    return hostBinding();
   }
-  if (!containerId) return hostBinding;
-  const connected = await docker(dockerBinary, ['network', 'connect', networkName, containerId]);
+  if (!containerId) return hostBinding();
+  const connected = await docker(dockerBinary, ['network', 'connect', networkName, containerId], 15_000, dockerEnv);
   if (connected.code !== 0) {
     throw new Error(`Docker could not connect the worker to the sandbox network: ${connected.stderr.trim() || connected.stdout.trim()}`);
   }
   const disconnect = async () => {
-    await docker(dockerBinary, ['network', 'disconnect', '-f', networkName, containerId]).catch(() => undefined);
+    await docker(dockerBinary, ['network', 'disconnect', '-f', networkName, containerId], 15_000, dockerEnv).catch(() => undefined);
   };
   try {
-    const inspected = await docker(dockerBinary, ['network', 'inspect', networkName]);
+    const inspected = await docker(dockerBinary, ['network', 'inspect', networkName], 15_000, dockerEnv);
     if (inspected.code !== 0) throw new Error(inspected.stderr.trim() || 'Docker network inspection failed.');
     const information = JSON.parse(inspected.stdout) as {
       Containers?: Record<string, { IPv4Address?: string }>;
@@ -831,25 +1099,26 @@ async function prepareNetwork(
   dockerBinary: string,
   command: EnvironmentCommand,
   workspaceKey: string,
+  dockerEnv?: NodeJS.ProcessEnv,
 ): Promise<NetworkContext> {
   if (command.network === 'none') {
     return { dockerArgs: ['--network', 'none'], env: {}, close: async () => undefined };
   }
   const suffix = createHash('sha256').update(`${workspaceKey}:${randomUUID()}`).digest('hex').slice(0, 16);
   const networkName = `erwin-build-${suffix}`;
-  const created = await docker(dockerBinary, ['network', 'create', '--internal', networkName]);
+  const created = await docker(dockerBinary, ['network', 'create', '--internal', networkName], 15_000, dockerEnv);
   if (created.code !== 0) {
     throw new Error(`Docker could not create an internal sandbox network: ${created.stderr.trim() || created.stdout.trim()}`);
   }
   let proxy: EgressProxy | undefined;
   let binding: ProxyNetworkBinding | undefined;
   try {
-    const inspected = await docker(dockerBinary, ['network', 'inspect', networkName]);
+    const inspected = await docker(dockerBinary, ['network', 'inspect', networkName], 15_000, dockerEnv);
     if (inspected.code !== 0) throw new Error(inspected.stderr.trim() || 'Docker network inspection failed.');
     const information = JSON.parse(inspected.stdout) as { IPAM?: { Config?: { Gateway?: string }[] } }[];
     const gateway = information[0]?.IPAM?.Config?.[0]?.Gateway;
     if (!gateway) throw new Error('Docker did not provide a sandbox network gateway.');
-    binding = await proxyNetworkBinding(dockerBinary, networkName, gateway);
+    binding = await proxyNetworkBinding(dockerBinary, networkName, gateway, dockerEnv);
     proxy = await startEgressProxy(binding.host, command.allowHosts, command.allowLocalNetwork);
     const proxyUrl = `http://${binding.host}:${proxy.port}`;
     return {
@@ -866,13 +1135,13 @@ async function prepareNetwork(
       close: async () => {
         await proxy?.close();
         await binding?.disconnect();
-        await docker(dockerBinary, ['network', 'rm', networkName]).catch(() => undefined);
+        await docker(dockerBinary, ['network', 'rm', networkName], 15_000, dockerEnv).catch(() => undefined);
       },
     };
   } catch (error) {
     await proxy?.close();
     await binding?.disconnect();
-    await docker(dockerBinary, ['network', 'rm', networkName]).catch(() => undefined);
+    await docker(dockerBinary, ['network', 'rm', networkName], 15_000, dockerEnv).catch(() => undefined);
     throw error;
   }
 }
@@ -1194,6 +1463,13 @@ async function environmentFilePath(worktree: string, environmentFile: string): P
   return canonicalFile;
 }
 
+interface SandboxedStepResult {
+  step: StepEvidence;
+  diskLimitExceeded: boolean;
+  workspaceBytes: number;
+  diskScanFailure?: string;
+}
+
 async function runSandboxedCommand(
   dockerBinary: string,
   image: string,
@@ -1205,13 +1481,39 @@ async function runSandboxedCommand(
   secrets: readonly string[],
   workspaceKey: string,
   gitMetadata: WorktreeGitMetadata,
-): Promise<StepEvidence> {
+  identity: SandboxIdentity,
+  diskLimits: Required<SandboxDiskLimits>,
+  resourceLimits: Required<SandboxResourceLimits>,
+  dockerEnv?: NodeJS.ProcessEnv,
+): Promise<SandboxedStepResult> {
   const started = Date.now();
   let network: NetworkContext | undefined;
   const containerName = `erwin-cmd-${randomUUID().replace(/-/g, '').slice(0, 24)}`;
+  const write = rolePolicies[role].writeWorkspace;
+  if (write) {
+    const initialBytes = await directoryBytes(worktree);
+    if (initialBytes > diskLimits.workspaceBytes) {
+      return {
+        step: {
+          phase,
+          name: command.name,
+          command: command.run.map((part) => redact(part, secrets)),
+          status: 'failed',
+          exitCode: null,
+          timedOut: false,
+          durationMs: Date.now() - started,
+          network: { mode: command.network, allowHosts: command.allowHosts },
+          sandbox: { image, writeWorkspace: write, uid: identity.uid, gid: identity.gid },
+          stdout: '',
+          stderr: `Workspace disk usage (${initialBytes} bytes) already exceeds limit (${diskLimits.workspaceBytes} bytes).`,
+        },
+        diskLimitExceeded: true,
+        workspaceBytes: initialBytes,
+      };
+    }
+  }
   try {
-    network = await prepareNetwork(dockerBinary, command, workspaceKey);
-    const write = rolePolicies[role].writeWorkspace;
+    network = await prepareNetwork(dockerBinary, command, workspaceKey, dockerEnv);
     const env: Record<string, string> = {
       HOME: '/tmp',
       PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
@@ -1232,57 +1534,110 @@ async function runSandboxedCommand(
       const envHandle = await open(envFile, 'r');
       await rm(envFile, { force: true });
       let result: ProcessResult;
+      let diskLimitExceeded = false;
+      let monitoredBytes = 0;
       const gitDirFile = join(dirname(worktree), `.sandbox-gitdir-${randomUUID()}`);
+      let diskMonitor: ReturnType<typeof setInterval> | undefined;
+      let diskScan: Promise<void> | undefined;
+      let diskScanFailure: Error | undefined;
       try {
         await writeFile(gitDirFile, `gitdir: ${gitMetadata.containerGitDir}\n`, { encoding: 'utf8', mode: 0o600 });
         const dockerArgs = [
           'run', '--rm', '--init', '--pull', 'never', '--name', containerName,
           ...network.dockerArgs,
           '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-          '--pids-limit', '256', '--memory', '1g', '--cpus', '1',
-          '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m',
+          '--pids-limit', String(resourceLimits.pidsLimit),
+          '--memory', resourceLimits.memory,
+          '--cpus', resourceLimits.cpus,
+          '--ulimit', `fsize=${diskLimits.maxFileBytes}:${diskLimits.maxFileBytes}`,
+          '--tmpfs', `/tmp:rw,nosuid,nodev,size=${diskLimits.tmpfsMb}m`,
           '--workdir', '/workspace',
           '--mount', `type=bind,source=${worktree},target=/workspace${write ? '' : ',readonly'}`,
           '--mount', `type=bind,source=${gitDirFile},target=/workspace/.git,readonly`,
           '--mount', `type=bind,source=${gitMetadata.directory},target=/pc-erwin-git,readonly`,
-          '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
+          '--user', `${identity.uid}:${identity.gid}`,
           '--env-file', process.platform === 'linux' ? '/proc/self/fd/3' : '/dev/fd/3',
           '--entrypoint', command.run[0],
           image,
           ...command.run.slice(1),
         ];
+        if (write) {
+          const stopContainer = async () => {
+            await runProcess(dockerBinary, ['rm', '-f', containerName], {
+              env: dockerEnv,
+              timeoutMs: 10_000,
+              maxOutput: 10_000,
+            });
+          };
+          diskMonitor = setInterval(() => {
+            if (diskScan || diskLimitExceeded || diskScanFailure) return;
+            diskScan = directoryBytes(worktree).then(async (bytes) => {
+              monitoredBytes = bytes;
+              if (bytes > diskLimits.workspaceBytes) {
+                diskLimitExceeded = true;
+                await stopContainer();
+              }
+            }, async (error: Error) => {
+              // Preserve the first scan failure even if permissions are restored
+              // before the final scan; a command with unknown usage is unsafe.
+              diskScanFailure = error;
+              await stopContainer();
+            }).finally(() => {
+              diskScan = undefined;
+            });
+          }, 200);
+          diskMonitor.unref();
+        }
         result = await runProcess(dockerBinary, dockerArgs, {
+          env: dockerEnv,
           timeoutMs: command.timeoutSeconds * 1000 + 10_000,
           maxOutput: 256_000,
           passThroughFd: envHandle.fd,
         });
       } finally {
+        if (diskMonitor) clearInterval(diskMonitor);
+        await diskScan;
         await envHandle.close().catch(() => undefined);
         await rm(gitDirFile, { force: true }).catch(() => undefined);
       }
+      if (write && !diskScanFailure) {
+        try {
+          monitoredBytes = await directoryBytes(worktree);
+          if (monitoredBytes > diskLimits.workspaceBytes || isDiskLimitError(result)) {
+            diskLimitExceeded = true;
+          }
+        } catch (error) {
+          diskScanFailure = error instanceof Error ? error : quotaScanFailure(error);
+        }
+      }
       const stdout = redact(result.stdout, secrets).slice(-8_000);
       const stderr = redact(result.stderr, secrets).slice(-8_000);
-      if (result.code === 125) {
+      if (result.code === 125 && !diskLimitExceeded && !diskScanFailure) {
         throw new Error(`Docker could not start the isolated command container: ${stderr || stdout}`);
       }
       return {
-        phase,
-        name: command.name,
-        command: command.run.map((part) => redact(part, secrets)),
-        status: result.code === 0 && !result.timedOut ? 'succeeded' : 'failed',
-        exitCode: result.code,
-        timedOut: result.timedOut,
-        durationMs: Date.now() - started,
-        network: { mode: command.network, allowHosts: command.allowHosts },
-        sandbox: { image, writeWorkspace: write },
-        stdout,
-        stderr: result.error ? redact(`${stderr}${stderr ? '\n' : ''}${result.error.message}`, secrets) : stderr,
+        step: {
+          phase,
+          name: command.name,
+          command: command.run.map((part) => redact(part, secrets)),
+          status: result.code === 0 && !result.timedOut && !diskLimitExceeded && !diskScanFailure ? 'succeeded' : 'failed',
+          exitCode: result.code,
+          timedOut: result.timedOut,
+          durationMs: Date.now() - started,
+          network: { mode: command.network, allowHosts: command.allowHosts },
+          sandbox: { image, writeWorkspace: write, uid: identity.uid, gid: identity.gid },
+          stdout,
+          stderr: result.error ? redact(`${stderr}${stderr ? '\n' : ''}${result.error.message}`, secrets) : stderr,
+        },
+        diskLimitExceeded,
+        workspaceBytes: monitoredBytes,
+        diskScanFailure: diskScanFailure?.message,
       };
     } finally {
       await rm(envDirectory, { recursive: true, force: true }).catch(() => undefined);
     }
   } finally {
-    await runProcess(dockerBinary, ['rm', '-f', containerName], { timeoutMs: 10_000, maxOutput: 10_000 }).catch(() => undefined);
+    await runProcess(dockerBinary, ['rm', '-f', containerName], { env: dockerEnv, timeoutMs: 10_000, maxOutput: 10_000 }).catch(() => undefined);
     await network?.close().catch(() => undefined);
   }
 }
@@ -1299,6 +1654,11 @@ function emptyReport(input: IsolatedBuildInput, role: IsolatedBuildRole, paths: 
       isolated: true,
       head: null,
       removed: false,
+    },
+    cleanup: {
+      requested: input.cleanup === true,
+      status: 'not-requested',
+      error: null,
     },
     environment: { image: null, initialize: 'not-run', maintenance: 'not-run' },
     steps: [],
@@ -1321,6 +1681,7 @@ async function finalizeEvidence(
     status: report.status,
     run: report.run,
     workspace: report.workspace,
+    cleanup: report.cleanup,
     environment,
     steps: report.steps,
     prerequisites: report.prerequisites,
@@ -1433,18 +1794,56 @@ export async function runIsolatedBuild(
   const report = emptyReport(input, role, paths);
   const now = options.now?.() ?? new Date();
   const dockerBinary = options.dockerBinary ?? 'docker';
+  const requireRootless = options.requireRootlessDaemon ?? envBoolean(process.env.PC_ERWIN_SANDBOX_REQUIRE_ROOTLESS);
+  const effectiveDockerHost = options.dockerHost !== undefined ? options.dockerHost : process.env.DOCKER_HOST;
+  const dockerEnv = dockerProcessEnv(options.dockerHost);
   let lockClaim: string | false = false;
   let environment: ProjectEnvironment | null = null;
   const cleanupRequested = input.cleanup === true;
+  // Evidence must remain writable even when a sandbox fills its own filesystem.
+  if (requireRootless) {
+    paths.evidenceDirectory = join(paths.root, '.build-evidence', input.jiraKey, String(input.run), role);
+    paths.lock = join(paths.root, '.build-locks', input.jiraKey, String(input.run), role);
+  }
+  const credentialSecrets: string[] = [];
 
   try {
     await mkdir(paths.base, { recursive: true });
+    if (requireRootless) await mkdir(dirname(paths.lock), { recursive: true });
     lockClaim = await acquireWorkspaceLock(paths.lock);
     if (!lockClaim) {
       report.prerequisites.push(prerequisite(
         'workspace-busy',
         'Another build is already using this exact workspace.',
         'Wait for the active build to finish; concurrent work must use a different Run or role workspace.',
+      ));
+      await finalizeEvidence(report, paths.evidenceDirectory, null);
+      return report;
+    }
+
+    let identity: SandboxIdentity;
+    try {
+      identity = resolveSandboxIdentity(options.sandboxIdentity);
+    } catch (error) {
+      report.prerequisites.push(prerequisite(
+        'sandbox-identity-invalid',
+        error instanceof Error ? error.message : String(error),
+        'Configure a fixed non-root sandbox UID and GID (for example 1000:1000) before retrying.',
+      ));
+      await finalizeEvidence(report, paths.evidenceDirectory, null);
+      return report;
+    }
+
+    let diskLimits: Required<SandboxDiskLimits>;
+    let resourceLimits: Required<SandboxResourceLimits>;
+    try {
+      diskLimits = resolveDiskLimits(options.diskLimits);
+      resourceLimits = resolveResourceLimits(options.resourceLimits);
+    } catch (error) {
+      report.prerequisites.push(prerequisite(
+        'sandbox-limits-invalid',
+        error instanceof Error ? error.message : String(error),
+        'Configure valid sandbox disk and resource limits before retrying.',
       ));
       await finalizeEvidence(report, paths.evidenceDirectory, null);
       return report;
@@ -1460,7 +1859,34 @@ export async function runIsolatedBuild(
       return report;
     }
 
-    const dockerCheck = await docker(dockerBinary, ['info', '--format', '{{.ServerVersion}}']);
+    if (requireRootless) {
+      const containerHasHostSocket = (await pathExists('/.dockerenv')) && (await pathExists('/var/run/docker.sock'));
+      if (isHostDockerSocket(effectiveDockerHost) || containerHasHostSocket) {
+        report.prerequisites.push(prerequisite(
+          'host-docker-socket-forbidden',
+          'Privileged host Docker socket access is forbidden when rootless build isolation is required.',
+          'Remove /var/run/docker.sock from the worker and use the dedicated rootless VM local Unix socket.',
+        ));
+        await finalizeEvidence(report, paths.evidenceDirectory, null);
+        return report;
+      }
+      if (effectiveDockerHost !== `unix://${localRootlessSocket}`) {
+        report.prerequisites.push(prerequisite(
+          'rootless-local-topology-required',
+          'Remote or noncanonical Docker endpoints are not supported by the rootless native worker.',
+          'Use the dedicated VM local socket at /run/erwin-rootless/docker.sock.',
+        ));
+        await finalizeEvidence(report, paths.evidenceDirectory, null);
+        return report;
+      }
+    }
+
+    const dockerCheck = await docker(
+      dockerBinary,
+      ['info', '--format', '{{.ServerVersion}}\n{{json .SecurityOptions}}'],
+      15_000,
+      dockerEnv,
+    );
     if (dockerCheck.code !== 0 || dockerCheck.error) {
       report.prerequisites.push(prerequisite(
         'docker-unavailable',
@@ -1470,10 +1896,68 @@ export async function runIsolatedBuild(
       await finalizeEvidence(report, paths.evidenceDirectory, null);
       return report;
     }
+    if (requireRootless && !daemonIsRootless(dockerCheck.stdout)) {
+      report.prerequisites.push(prerequisite(
+        'rootless-sandbox-required',
+        'The configured Docker daemon is not running in rootless mode.',
+        'Point DOCKER_HOST at a separate rootless build VM daemon (without host /var/run/docker.sock access) and retry.',
+      ));
+      await finalizeEvidence(report, paths.evidenceDirectory, null);
+      return report;
+    }
 
+    if (requireRootless) {
+      const cgroups = await docker(
+        dockerBinary,
+        ['info', '--format', '[{{json .CgroupVersion}},{{json .CgroupDriver}},{{json .MemoryLimit}},{{json .CPUCfsPeriod}},{{json .CPUCfsQuota}},{{json .PidsLimit}}]'],
+        15_000,
+        dockerEnv,
+      );
+      if (cgroups.code !== 0 || cgroups.error || !rootlessCgroupLimitsEnforced(cgroups.stdout)) {
+        report.prerequisites.push(prerequisite(
+          'rootless-resource-limits-unavailable',
+          'The rootless Docker daemon cannot verify enforcement of the CPU, memory and process-count resource limits.',
+          'Use cgroup v2 with the systemd cgroup driver and delegate the cpu, memory and pids controllers to the rootless daemon; verify Docker reports CPU quota/period, memory and PID limit support before retrying.',
+        ));
+        await finalizeEvidence(report, paths.evidenceDirectory, null);
+        return report;
+      }
+    }
+
+    if (requireRootless) {
+      try {
+        await verifyLocalRootlessWorker(dockerBinary, effectiveDockerHost, identity, resolve(input.repositoryPath), paths.root, dockerEnv);
+      } catch {
+        report.prerequisites.push(prerequisite(
+          'rootless-local-topology-required',
+          'The worker cannot verify its co-located rootless daemon, matching UID/GID and same-path mounts.',
+          'Run the native Compose worker on the dedicated rootless VM using its local rootless Unix socket and matching bind paths.',
+        ));
+        await finalizeEvidence(report, paths.evidenceDirectory, null);
+        return report;
+      }
+      try {
+        await verifyBoundedWorkspaceFilesystem(paths.base, diskLimits.workspaceBytes);
+      } catch (error) {
+        report.prerequisites.push(prerequisite(
+          'rootless-hard-workspace-quota-unavailable',
+          error instanceof Error ? error.message : String(error),
+          'Provision the exclusive bounded ext4 workspace filesystem before running this build; see docs/isolated-build.md.',
+        ));
+        await finalizeEvidence(report, paths.evidenceDirectory, null);
+        return report;
+      }
+    }
     let worktree: { reused: boolean; head: string; git: WorktreeGitMetadata };
     try {
+      if (requireRootless && await pathExists(paths.worktree)
+        && (await realpath(paths.worktree) !== paths.worktree || (await stat(paths.worktree)).dev !== (await stat(paths.base)).dev)) {
+        throw new Error('The existing worktree does not reside on its dedicated workspace filesystem.');
+      }
       worktree = await ensureWorktree(resolve(input.repositoryPath), paths.worktree, input.ref ?? 'HEAD', paths.gitMetadata);
+      if (requireRootless && (await realpath(paths.worktree) !== paths.worktree || (await stat(paths.worktree)).dev !== (await stat(paths.base)).dev)) {
+        throw new Error('The prepared worktree does not reside on its dedicated workspace filesystem.');
+      }
     } catch (error) {
       const mismatch = error instanceof WorkspaceRefMismatchError;
       report.prerequisites.push(prerequisite(
@@ -1520,7 +2004,7 @@ export async function runIsolatedBuild(
     }
     report.environment.image = environment.image;
 
-    const imageCheck = await docker(dockerBinary, ['image', 'inspect', environment.image], 15_000);
+    const imageCheck = await docker(dockerBinary, ['image', 'inspect', environment.image], 15_000, dockerEnv);
     if (imageCheck.code !== 0) {
       report.prerequisites.push(prerequisite(
         'sandbox-image-unavailable',
@@ -1559,7 +2043,6 @@ export async function runIsolatedBuild(
       }
     }
 
-    const credentialSecrets: string[] = [];
     for (const [commandIndex, { phase, command }] of commands.entries()) {
       const credentialResult = await refreshCredentials(command, options, options.now?.() ?? new Date(), input.credentialScope);
       if (credentialResult.problem) {
@@ -1572,11 +2055,12 @@ export async function runIsolatedBuild(
       for (const request of command.credentials) {
         Object.assign(mergedCredentials, credentialResult.credentials.get(credentialKey(request)) ?? {});
       }
-      let step: StepEvidence;
+      let stepResult: SandboxedStepResult;
       try {
-        step = await runSandboxedCommand(
+        stepResult = await runSandboxedCommand(
           dockerBinary, environment.image, paths.worktree, role, phase, command,
           mergedCredentials, credentialSecrets, `${input.jiraKey}/${input.run}/${role}`, worktree.git,
+          identity, diskLimits, resourceLimits, dockerEnv,
         );
       } catch (error) {
         report.status = 'blocked';
@@ -1589,20 +2073,44 @@ export async function runIsolatedBuild(
         await finalizeEvidence(report, paths.evidenceDirectory, environment);
         return report;
       }
+      const { step, diskLimitExceeded, workspaceBytes, diskScanFailure } = stepResult;
       report.steps.push(step);
+      if (diskScanFailure) {
+        // The command already ran. Keep its redacted output and exit status
+        // but fail closed before any further workspace mutations.
+        report.status = 'blocked';
+        report.prerequisites.push(prerequisite(
+          'sandbox-isolation-failed',
+          diskScanFailure,
+          'Repair workspace quota scan access or storage errors before retrying; the build was blocked.',
+        ));
+        report.failure = { step: phase, exitCode: step.exitCode, detail: diskScanFailure };
+        await finalizeEvidence(report, paths.evidenceDirectory, environment);
+        return report;
+      }
       if (step.status !== 'succeeded') {
         const output = `${step.stdout}\n${step.stderr}`;
-        const found = parseBuildPrerequisites(output);
-        report.prerequisites.push(...(found.length ? found : [prerequisite(
-          `${phase}-failed`,
-          `${command.name} exited ${step.exitCode ?? 'without an exit code'}${step.timedOut ? ' after timing out' : ''}.`,
-          'Inspect the recorded build evidence, fix the project prerequisite or build failure, then retry in the same workspace.',
-        )]));
+        if (diskLimitExceeded) {
+          report.prerequisites.push(prerequisite(
+            'disk-limit-exceeded',
+            `${command.name} exceeded the sandbox disk limit (workspace ${workspaceBytes} bytes, limit ${diskLimits.workspaceBytes} bytes, max file ${diskLimits.maxFileBytes} bytes).`,
+            'Reduce build output size or adjust the operator sandbox disk limits, then retry.',
+          ));
+        } else {
+          const found = parseBuildPrerequisites(output);
+          report.prerequisites.push(...(found.length ? found : [prerequisite(
+            `${phase}-failed`,
+            `${command.name} exited ${step.exitCode ?? 'without an exit code'}${step.timedOut ? ' after timing out' : ''}.`,
+            'Inspect the recorded build evidence, fix the project prerequisite or build failure, then retry in the same workspace.',
+          )]));
+        }
         report.status = 'failed';
         report.failure = {
           step: phase,
           exitCode: step.exitCode,
-          detail: redact(`${step.stdout}\n${step.stderr}`.split('\n').filter(Boolean).slice(-3).join('\n'), credentialSecrets),
+          detail: diskLimitExceeded
+            ? `Sandbox disk limit exceeded (${workspaceBytes} / ${diskLimits.workspaceBytes} bytes).`
+            : redact(`${step.stdout}\n${step.stderr}`.split('\n').filter(Boolean).slice(-3).join('\n'), credentialSecrets),
         };
         await finalizeEvidence(report, paths.evidenceDirectory, environment);
         return report;
@@ -1634,21 +2142,57 @@ export async function runIsolatedBuild(
     await finalizeEvidence(report, paths.evidenceDirectory, environment);
   } finally {
     if (cleanupRequested && report.status !== 'blocked') {
+      const cleanupErrors: string[] = [];
+      let worktreeExitCode: number | null = null;
       const removed = await git(resolve(input.repositoryPath), ['worktree', 'remove', '--force', paths.worktree]);
-      if (removed.code === 0) {
-        await rm(paths.base, { recursive: true, force: true }).catch(() => undefined);
-        await removeEmptyParents(paths.root, paths.base);
-        report.workspace.removed = true;
-      } else {
-        report.status = 'failed';
-        report.failure = {
-          step: 'cleanup',
-          exitCode: removed.code,
-          detail: redact(removed.stderr.trim() || 'git worktree remove failed.', []),
-        };
-        if (report.evidence.path) {
-          await finalizeEvidence(report, paths.evidenceDirectory, environment, report.evidence.path).catch(() => undefined);
+      if (removed.code !== 0) {
+        worktreeExitCode = removed.code;
+        cleanupErrors.push(removed.stderr.trim() || removed.stdout.trim() || 'git worktree remove failed.');
+      }
+      for (const target of [paths.gitMetadata, paths.state]) {
+        try {
+          await rm(target, { recursive: true, force: true });
+        } catch (error) {
+          cleanupErrors.push(error instanceof Error ? error.message : String(error));
         }
+      }
+      if (cleanupErrors.length === 0) {
+        if (lockClaim && !requireRootless) {
+          await releaseWorkspaceLock(paths.lock, lockClaim);
+          lockClaim = false;
+        }
+        try {
+          if (requireRootless) {
+            // The dedicated filesystem is operator-owned and remains mounted.
+            // Never remove its mountpoint or unmount/reallocate it ourselves.
+            const remaining = (await readdir(paths.base)).filter((entry) => entry !== 'lost+found');
+            if (remaining.length) throw new Error('The bounded workspace filesystem still contains unexpected entries.');
+            await rm(paths.evidenceDirectory, { recursive: true, force: true });
+          } else {
+            await rm(paths.base, { recursive: true, force: true });
+            await removeEmptyParents(paths.root, paths.base);
+          }
+        } catch (error) {
+          cleanupErrors.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (cleanupErrors.length === 0) {
+        report.workspace.removed = true;
+        report.cleanup = { requested: true, status: 'succeeded', error: null };
+      } else {
+        const errorDetail = redact(cleanupErrors.join('; '), credentialSecrets);
+        report.workspace.removed = false;
+        report.cleanup = { requested: true, status: 'failed', error: errorDetail };
+        report.status = 'failed';
+        report.prerequisites.push(prerequisite(
+          'cleanup-failed',
+          errorDetail,
+          'Inspect the retained build evidence and remove any remaining workspace files manually before retrying.',
+        ));
+        report.failure = report.failure
+          ? { step: 'cleanup', exitCode: worktreeExitCode, detail: `${report.failure.detail}\ncleanup: ${errorDetail}` }
+          : { step: 'cleanup', exitCode: worktreeExitCode, detail: errorDetail };
+        await finalizeEvidence(report, paths.evidenceDirectory, environment, report.evidence.path || undefined).catch(() => undefined);
       }
     }
     if (lockClaim) await releaseWorkspaceLock(paths.lock, lockClaim);

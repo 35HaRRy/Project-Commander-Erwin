@@ -81,10 +81,29 @@ Every command runs in a fresh container with:
 - a read-only container root filesystem;
 - all Linux capabilities dropped;
 - `no-new-privileges`;
-- CPU, memory and process-count limits;
+- a fixed non-root UID/GID (`1000:1000` by default, configurable via `PC_ERWIN_SANDBOX_UID` / `PC_ERWIN_SANDBOX_GID`; UID/GID `0` is always rejected);
+- CPU, memory, process-count and disk limits (`--ulimit fsize` per-file cap plus workspace disk limits via `PC_ERWIN_SANDBOX_DISK_LIMIT_BYTES` / `PC_ERWIN_SANDBOX_MAX_FILE_BYTES`);
 - a bounded `/tmp` mounted `nosuid,nodev`;
 - the project worktree mounted at `/workspace`, plus a read-only shallow copy of the requested revision's git metadata at `/pc-erwin-git` with repository-local config replaced by a minimal generated format-only config;
 - no inherited host environment variables; only minimal runtime values, declared command `env` values, proxy settings and validated short-lived credentials.
+
+### Dedicated rootless VM (native worker)
+
+The native Compose override sets `PC_ERWIN_SANDBOX_REQUIRE_ROOTLESS=true` and accepts **only a worker container running on its own dedicated Linux VM's rootless daemon**, not SSH/TCP or a remote daemon. The operator starts the native stack using that rootless daemon and mounts its local `/run/user/<daemon-uid>/docker.sock` to `/run/erwin-rootless/docker.sock` in the worker only; the ordinary privileged host socket is forbidden. Do not expose the daemon over TCP or mount either socket into sandbox containers.
+
+The worker and build containers use the same fixed nonzero container UID/GID under the same daemon/default user namespace. The operator must grant the *mapped host subordinate identity* access to the checkout, workspace and dedicated rootless socket (not by making all files or sockets world-writable). The worker creates the worktree and private Git pointer as that identity. Same-path bind mounts of the host checkout and workspace root are mandatory. Runtime verifies the current worker container via the local daemon, its identity, socket and identical bind paths; the proxy uses the verified worker container's address on each internal build network and does not fall back to a remote gateway.
+
+**Hard disk boundary:** before starting the rootless daemon/worker, provision a separate, exclusive, fully allocated ext4 filesystem for every `<workspaceRoot>/<jiraKey>/<run>/<role>` slot intended for execution. Mount that filesystem at the exact slot path with `rw,nosuid,nodev`, finite inode count (at most 100,000), and total allocatable filesystem blocks × block size no greater than `PC_ERWIN_SANDBOX_DISK_LIMIT_BYTES`. Grant the fixed mapped worker identity access. Device backing must not be thin/overcommitted or shared with any other workspace, and no nested mounts or alias of the same filesystem may be visible in the worker. This is a VM administrator provisioning prerequisite, not a privileged mount operation by Erwin. Workspaces remain assigned to their Run/role until an administrator explicitly retires them.
+
+The worker checks the actual Linux mount table, root mount, device identity, ext4 type, block capacity and inode count before worktree preparation. Shared ordinary directories, unverified quota setups, remote filesystems and oversized or unbounded mounts are rejected. Kernel ext4 capacity applies even to open-unlinked files and inode exhaustion; per-file fsize and the existing directory monitor remain additional guards, not the hard boundary. Rootless build evidence is stored outside the bounded slot under `<workspaceRoot>/.build-evidence/<jiraKey>/<run>/<role>`, with the ownership lock under `<workspaceRoot>/.build-locks`, so a full filesystem cannot suppress evidence or prevent recovery locking. Cleanup removes the worktree and metadata and verifies the slot contains no unexpected entries; it leaves the administrator-owned mountpoint in place. No automatic provisioning, resizing or unmounting is performed.
+
+For acceptance validation on a disposable VM, use a fresh mounted synthetic repository parent and a fresh, pre-provisioned workspace slot `PILOTQUOTA-1/1/implementer` with at most 16 MiB allocatable blocks and at most 1,024 inodes, plus the locally built, preloaded Git-equipped sandbox image. Before invoking the pilot, build the reviewed acceptance-only image on the dedicated rootless daemon using `docker build -f test/fixtures/rootless-pilot.Dockerfile -t erwin-rootless-pilot-sandbox:local .`. Verify its Git runtime without pulling or networking using `docker run --rm --pull never --network none --user 1000:1000 --entrypoint git erwin-rootless-pilot-sandbox:local --version`. The pilot uses that exact locally installed tag; no implicit image pull is allowed. Run the opt-in `test/rootless-vm-pilot.test.mjs` inside the verified worker with `ERWIN_ROOTLESS_VM_PILOT=1`, `ERWIN_ROOTLESS_PILOT_REPO_PARENT` and `ERWIN_ROOTLESS_PILOT_WORKSPACE_ROOT` pointing only at disposable same-path mounts. The test writes a synthetic repository, verifies non-root Git/read-write access and socket exclusion, then attempts bounded open-unlinked inode and block exhaustion. It retains evidence for inspection; run it only on the disposable slot. Separate actual-rootless egress/resource and cleanup checks are still required before production acceptance.
+
+Simulation-only callers of `runIsolatedBuild` without rootless enforcement retain existing directory scan and test behavior; the scan alone is **not** a native hard quota.
+
+ The daemon must report cgroup v2, the systemd cgroup driver, and memory, CPU quota/period and PID limit support (delegated `cpu`, `memory` and `pids` controllers); otherwise execution is blocked with `rootless-resource-limits-unavailable` before creating the worktree.
+
+When `cleanup: true` is requested, PC Erwin removes the worktree, git metadata, state and workspace directory after a terminal result. If any cleanup step fails, `workspace.removed` stays `false`, the report records `cleanup.status = "failed"` and a `cleanup-failed` prerequisite, and the evidence file is retained on disk for recovery.
 
 The role controls both workspace writes and executables:
 
@@ -98,9 +117,9 @@ A command outside the role policy is denied before Docker starts. This static al
 
 ## Network policy
 
-Commands default to `--network none`. With `network: allowlist`, PC Erwin creates a temporary internal Docker network, starts a short-lived egress proxy bound only on that network's gateway, and injects proxy variables into the command container. Containers have no direct external route.
+Commands default to `--network none`. With `network: allowlist`, PC Erwin creates a temporary internal Docker network, starts a short-lived egress proxy bound only to the worker address on that network (or the gateway for the non-container simulation path), and injects proxy variables into the command container. Containers have no direct external route.
 
-The proxy permits only configured `allowHosts`: plain HTTP requests to ports 80/443 and CONNECT tunnels (the normal HTTPS path) to those ports. DNS names must resolve to public addresses unless `allowLocalNetwork` is explicitly true. Localhost, loopback, private, link-local and unspecified addresses are otherwise refused. The proxy listens only for the lifetime of the single command and its internal network is removed afterward.
+The proxy permits only configured `allowHosts`: plain HTTP requests to ports 80/443 and CONNECT tunnels (the normal HTTPS path) to those ports. DNS names must resolve to public addresses unless `allowLocalNetwork` is explicitly true. Localhost, loopback, private, link-local and unspecified addresses are otherwise refused. Each plain HTTP request (including keep-alive and pipelined requests) is separately validated against the allowlist, its upstream address is pinned, and its Host header is derived from the validated absolute URI. CONNECT establishes a tunnel only to the validated endpoint. The proxy listens only for the lifetime of the single command and its internal network is removed afterward.
 
 Allowlisting a host therefore permits HTTP(S) egress to that host, not arbitrary TCP or UDP. Builds should declare exactly the hosts they need rather than broad network access.
 

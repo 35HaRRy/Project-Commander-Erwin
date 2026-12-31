@@ -447,3 +447,26 @@ test('blocked routing records the triage decision before rejecting so retrospect
   assert.ok(view.decisions[0].outcome.routing.skippedCandidates.length > 0);
   assert.match(view.decisions[0].outcome.routing.error, /No permitted model available/);
 });
+
+
+test('native proposed scope checks use the pinned path policy without changing previously risk-labelled plans', async () => {
+  const { defaultStage1Bundle } = await import('../dist/triage-rules.js');
+  const { createTriageRunner, inMemoryTriageStore, NativePlanRiskScopeError } = await import('../dist/triage-store.js');
+  let active = defaultStage1Bundle();
+  const runner = createTriageRunner(inMemoryTriageStore(), () => active);
+  const run = { jiraKey: 'RISK-40', run: 1, workflowId: 'wf', executionId: 'exec' };
+  await runner.runTriage(run, { jiraKey: run.jiraKey, title: 'Add report view' });
+  await runner.assertNativePlanRiskScope(run, ['src/report.ts']);
+  active = defaultStage1Bundle();
+  active.rules.riskTriggers = [];
+  await assert.rejects(runner.assertNativePlanRiskScope(run, ['.env.fixture-secret-path']), error =>
+    error instanceof NativePlanRiskScopeError && error.reason === 'risk-scope-expanded' && !error.message.includes('.env.fixture-secret-path'));
+  active = defaultStage1Bundle();
+  const alreadyRisky = { ...run, run: 2 };
+  const triage = await runner.runTriage(alreadyRisky, { jiraKey: run.jiraKey, title: 'Update report view', labels: ['risk'] });
+  assert.equal(triage.outcome.risk.requiresPlanApproval, true);
+  assert.equal(triage.outcome.risk.requiresTestWriter, true);
+  await runner.assertNativePlanRiskScope(alreadyRisky, ['db/migrations/009.sql']);
+  await assert.rejects(runner.assertNativePlanRiskScope({ ...run, run: 99 }, ['src/report.ts']), error =>
+    error instanceof NativePlanRiskScopeError && error.reason === 'risk-scope-unverified');
+});

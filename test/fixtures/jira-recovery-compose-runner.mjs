@@ -116,7 +116,8 @@ const activities = {
     };
   },
   async recordRunWorkflowVersion() {},
-  async pinRunAssignments() {},
+  async pinRunAssignments() { return { status: 'pinned', notices: [] }; },
+  async claimPendingReviewNotices() { return []; },
   async recordJiraIntakeStep() {},
   async reserveStepBudget() {
     return { status: 'reserved', warning: false, warnings: [], reservation: { reservedCostMicros: 100 } };

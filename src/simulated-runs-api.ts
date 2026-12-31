@@ -286,7 +286,7 @@ export async function registerSimulatedRunRoutes(
     let executionId = await findRecordedExecution(pool, input, workflowId);
     if (!executionId) {
       const assignmentPreflight = await validateRunAgentAssignments(pool, input);
-      if (assignmentPreflight.validation.status === 'invalid') {
+      if (assignmentPreflight.validation.status === 'invalid' && !assignmentPreflight.hold) {
         return reply.code(422).send({
           message: 'Agent assignments are not executable from the assignment decision table',
           setup: { action: 'connect-subscription-accounts' },

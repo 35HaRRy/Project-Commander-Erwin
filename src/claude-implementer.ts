@@ -48,6 +48,8 @@ export interface ClaudeCodeImplementerOptions {
   afterPrompt?: (phase: ImplementerPhaseResult) => Promise<void> | void;
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
+  /** Rechecks Project policy, account and billing immediately before each prompt. */
+  authorize?: () => Promise<void>;
 }
 
 export interface ClaudeCodeImplementerResult {
@@ -252,6 +254,7 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
       };
       phaseResults.push(phase);
       phase.sessionId = sessionId;
+      await options.authorize?.();
       const result = await client.request('session/prompt', {
         sessionId,
         prompt: [{ type: 'text', text: prompt.text }],

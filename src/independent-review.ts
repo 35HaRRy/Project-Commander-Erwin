@@ -1,5 +1,6 @@
 import type { Tier } from './triage-rules';
 import type { VerificationTarget } from './verification';
+import type { ReviewAuthorization } from './review-consent';
 
 export const blockingReviewSeverities = ['critical', 'major'] as const;
 export type ReviewSeverity = 'critical' | 'major' | 'minor' | 'note';
@@ -93,6 +94,9 @@ export interface IndependentReviewRoundRecord {
   implementationTier: Tier;
   reviewerTier: Tier;
   review: IndependentReviewResult;
+  /** The model and authorization at the time of this particular completed session. */
+  reviewerModel?: string | null;
+  reviewAuthorization?: ReviewAuthorization;
   blockingFindings: ReviewFinding[];
   handoff: string | null;
   correction: (IndependentReviewCorrection & { tier: Tier }) | null;
@@ -107,6 +111,8 @@ export interface IndependentReviewLoopRecord {
   implementationTier: Tier;
   reviewerProvider: string;
   reviewerTier: Tier;
+  reviewerModel?: string | null;
+  reviewAuthorization?: ReviewAuthorization | null;
   target: VerificationTarget;
   context: IndependentReviewContext;
   rounds: IndependentReviewRoundRecord[];
@@ -118,6 +124,9 @@ export interface IndependentReviewLoopInput extends IndependentReviewContext {
   implementationProvider: string;
   implementationTier: Tier;
   reviewerProvider: string;
+  reviewerModel?: string | null;
+  /** Consent evidence. Required when the Reviewer shares the Implementer's provider. */
+  reviewAuthorization?: ReviewAuthorization | null;
   securitySensitive: boolean;
   target: VerificationTarget;
   reviewer: IndependentReviewer;
@@ -152,17 +161,14 @@ export function reviewerTierForIndependentReview(securitySensitive: boolean): Ti
   return securitySensitive ? 'top' : 'mid';
 }
 
-export function codexReviewerPermitted(permittedProviders: readonly string[] | null | undefined): boolean {
-  if (!permittedProviders) return true;
-  return permittedProviders.some((provider) => provider.trim().toLowerCase() === 'openai');
-}
-
 export function assertIndependentReviewerAssignment(input: {
   implementationProvider: string;
   reviewerProvider: string;
   reviewerTier: Tier;
+  authorization?: ReviewAuthorization | null;
 }): void {
-  if (input.implementationProvider.trim().toLowerCase() === input.reviewerProvider.trim().toLowerCase()) {
+  if (input.implementationProvider.trim().toLowerCase() === input.reviewerProvider.trim().toLowerCase()
+    && !input.authorization?.consentId) {
     throw new Error('The independent reviewer must use a different provider from the implementer.');
   }
   if (!tierAtLeast(input.reviewerTier, 'mid')) {
@@ -258,6 +264,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     implementationProvider: input.implementationProvider,
     reviewerProvider: input.reviewerProvider,
     reviewerTier,
+    authorization: input.reviewAuthorization,
   });
   const maxRounds = input.maxRounds ?? 3;
   if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 3) {
@@ -265,12 +272,25 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
   }
   const isComplete = (round: IndependentReviewRoundRecord) => round.superseded === true
     || (round.correction?.status === 'corrected' && round.verification?.status === 'verified');
-  const preservedRounds = (input.preservedRounds ?? []).map((round) => ({ ...structuredClone(round), superseded: true }));
+  // Legacy records predate same-provider review. Never infer consent for a retained
+  // same-provider session from today's (possibly different) selection.
+  const retain = (round: IndependentReviewRoundRecord): IndependentReviewRoundRecord => {
+    const retained = structuredClone(round);
+    if (!retained.reviewAuthorization) {
+      if (retained.review.provider.trim().toLowerCase() === input.implementationProvider.trim().toLowerCase()) {
+        throw new Error('A retained same-provider review has no recorded session authorization.');
+      }
+      retained.reviewAuthorization = { separation: 'different-provider', consentId: null };
+      retained.reviewerModel = retained.reviewerModel ?? null;
+    }
+    return retained;
+  };
+  const preservedRounds = (input.preservedRounds ?? []).map((round) => ({ ...retain(round), superseded: true }));
   const resumedRounds = input.resume?.rounds ?? [];
   const firstIncomplete = resumedRounds.findIndex((round) => !isComplete(round));
   const completedRounds = (firstIncomplete === -1 ? resumedRounds : resumedRounds.slice(0, firstIncomplete))
-    .map((round) => structuredClone(round));
-  const pendingRound = firstIncomplete === -1 ? null : structuredClone(resumedRounds[firstIncomplete]);
+    .map(retain);
+  const pendingRound = firstIncomplete === -1 ? null : retain(resumedRounds[firstIncomplete]);
   const record = input.resume
     ? {
         ...structuredClone(input.resume),
@@ -285,6 +305,8 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
   record.implementationProvider = input.implementationProvider;
   record.reviewerProvider = input.reviewerProvider;
   record.reviewerTier = reviewerTier;
+  record.reviewerModel = input.reviewerModel ?? null;
+  record.reviewAuthorization = input.reviewAuthorization ?? null;
   record.target = input.target;
   record.context = {
     specification: input.specification,
@@ -382,6 +404,8 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     const blocking = review.findings.filter(isBlockingFinding);
     const roundRecord: IndependentReviewRoundRecord = {
       round,
+      reviewerModel: input.reviewerModel ?? null,
+      reviewAuthorization: structuredClone(input.reviewAuthorization ?? { separation: 'different-provider', consentId: null }),
       implementationTier,
       reviewerTier,
       review,

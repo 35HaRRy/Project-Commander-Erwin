@@ -27,6 +27,8 @@ export interface ClaudeCodePlannerOptions {
   modelSelectionMode?: 'exact' | 'family';
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
+  /** Rechecks Project policy, account and billing immediately before each prompt. */
+  authorize?: () => Promise<void>;
 }
 
 export interface ClaudeCodePlannerResult {
@@ -211,6 +213,7 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
       role: 'planner',
       timeoutMs: options.timeoutMs,
     });
+    await options.authorize?.();
     const prompt = await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: options.prompt }],

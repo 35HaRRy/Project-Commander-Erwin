@@ -44,7 +44,7 @@ test('rerunning migration 014 removes only unexecutable roles from active assign
   psql(`INSERT INTO agent_assignment_decision_options (decision_key, role, agent, model, model_provider, tier, default_rank, execution) VALUES
     ('implementer-codex-gpt-5-1', 'implementer', 'codex', 'gpt-5.1-codex', 'openai', 'top', 90, '{"protocol":"acp","modelConfigId":"model"}'),
     ('reviewer-claude-sonnet', 'reviewer', 'claude-code', 'Sonnet', 'anthropic', 'mid', 90, '{"protocol":"acp","modelConfigId":"model"}')
-  ON CONFLICT (decision_key) DO NOTHING`);
+  ON CONFLICT DO NOTHING`);
   psql(`INSERT INTO agent_assignment_versions (
     version_id, scope_type, project_key, status, assignments, project_policy, pull_request,
     summary, created_by, approved_by, approved_at, activated_at, activated_by

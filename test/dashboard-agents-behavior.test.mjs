@@ -15,6 +15,8 @@ async function startAgentsDashboard(t) {
     effective: structuredClone(initial.effective),
     changes: structuredClone(initial.changes),
     failReads: false,
+    failEffectiveProject: null,
+    holdEffectiveProject: null,
     staleTestConflict: false,
     holdNextPreview: false,
     heldPreviews: [],
@@ -85,9 +87,30 @@ async function startAgentsDashboard(t) {
   });
 
   app.get('/agent-assignments/effective', async (request, reply) => {
+    const project = request.query.projectKey ?? null;
+    if (state.holdEffectiveProject?.key === project) await state.holdEffectiveProject.promise;
+    if (state.failEffectiveProject && state.failEffectiveProject === project) return reply.code(503).send({ message: 'Effective assignments temporarily unavailable' });
     if (state.failReads) return reply.code(500).send({ message: 'Effective assignments unavailable' });
     return { ...state.effective, projectKey: request.query.projectKey ?? null };
   });
+
+  const reviewConsent = (active) => ({
+    projectKey: 'PILOT',
+    policyMissing: false,
+    reviewer: active
+      ? { status: 'selected', agent: 'claude-code', model: 'Opus', separation: 'different-model' }
+      : { status: 'held', reason: 'no-second-provider', continueAvailable: true },
+    activeConsent: active,
+    history: active ? [active] : [],
+    holds: active ? [] : [{ jiraKey: 'PILOT-7', run: 1, stage: 'intake', reason: 'no-second-provider', heldAt: '2026-12-16T12:00:00.000Z' }],
+  });
+  const consent = {
+    consentId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', kind: 'standing', status: 'active',
+    grantedBy: 'supervisor@example.test', grantedAt: '2026-12-16T12:00:00.000Z', endedBy: null, endedAt: null, endReason: null,
+  };
+  app.get('/agent-assignments/review-consent/:projectKey', async () => reviewConsent(null));
+  app.post('/agent-assignments/review-consent/:projectKey', async () => reviewConsent(consent));
+  app.delete('/agent-assignments/review-consent/:projectKey', async () => reviewConsent(null));
 
   app.post('/agent-assignments/preview', async (request) => {
     const body = request.body;
@@ -383,6 +406,26 @@ test('settings screen handles error retry and 409 stale conflict recovery', asyn
   await untilBrowser(page, `!document.querySelector('input[name="operatorActor"]').disabled`, 'unlocked controls after reload');
 });
 
+test('operator continues held work with same-provider review and revokes the consent', async (t) => {
+  const { state, page, baseUrl, sees, click } = await startAgentsDashboard(t);
+  await page.navigate(`${baseUrl}settings/agents?view=roles`);
+  await sees('New work is held');
+  await sees('PILOT-7 Run 1');
+  state.failReads = true;
+  await click('Refresh');
+  await sees('Refresh failed');
+  await sees('New work is held');
+  assert.equal(await page.evaluate(`document.querySelector('[aria-label="Review consent"] button').disabled`), true);
+  state.failReads = false;
+  await click('Load current state');
+  await untilBrowser(page, `document.querySelector('[aria-label="Review consent"] button')?.disabled === false`, 'review consent unlocked after refresh');
+  await click('Continue');
+  await sees('Same-provider review is active');
+  await sees('Granted by supervisor@example.test');
+  await click('Revoke consent');
+  await sees('New work is held');
+});
+
 test('disconnect requires confirmation with current affected pinned Run count and cancellation leaves account intact', async (t) => {
   const { state, page, baseUrl, sees, click } = await startAgentsDashboard(t);
   await page.navigate(`${baseUrl}settings/agents`);
@@ -505,4 +548,37 @@ test('URL deep link, roving keyboard tabs and associated panel survive history o
   assert.equal(await page.evaluate(`document.activeElement.id.endsWith('-history')`), true);
   await page.evaluate('history.back()');
   await untilBrowser(page, `document.querySelector(${JSON.stringify(selected)})?.id.endsWith('-roles')`, 'history restored tab');
+});
+
+test('returning to a discarded Project snapshot shows Retry on transient failure', async (t) => {
+  const { state, page, baseUrl, sees, click, fill } = await startAgentsDashboard(t);
+  await page.navigate(`${baseUrl}settings/agents?project=ALPHA`);
+  await sees('claude-primary@example.test');
+  let releaseBeta;
+  state.holdEffectiveProject = {key: 'BETA', promise: new Promise(resolve => { releaseBeta = resolve; })};
+  try {
+    await fill('#agents-project-input', 'BETA');
+    await click('Load');
+    await sees('Loading agents and subscriptions');
+    assert.equal(await page.evaluate('new URLSearchParams(location.search).get("project")'), 'BETA');
+    state.failEffectiveProject = 'ALPHA';
+    await page.evaluate('history.back()');
+    await sees('Agents and subscriptions unavailable');
+    await sees('Effective assignments temporarily unavailable');
+    assert.equal(await page.evaluate('new URLSearchParams(location.search).get("project")'), 'ALPHA');
+    state.failEffectiveProject = null;
+    await click('Retry');
+    await sees('claude-primary@example.test');
+
+    // A same-scope transient failure really has a retained snapshot.
+    state.failEffectiveProject = 'ALPHA';
+    await click('Refresh agents and subscriptions');
+    await sees('Refresh failed');
+    await sees('claude-primary@example.test');
+    state.failEffectiveProject = null;
+    await click('Load current state');
+    await untilBrowser(page, '!document.body.innerText.includes("Refresh failed")', 'retained snapshot recovered');
+  } finally {
+    releaseBeta();
+  }
 });

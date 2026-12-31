@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { projectKeyFromJiraKey } from './auth.js';
+import { resolveRunPolicy } from './project-policy-store.js';
+import { readActiveReviewConsent } from './review-consent-store.js';
 import {
   DEFAULT_MAX_ESCALATION_ROUNDS,
   normalizeProviderId,
@@ -434,20 +437,20 @@ async function readHealthMap(
   return health;
 }
 
-async function latestImplementerActualProvider(
+async function latestImplementerSession(
   client: PoolClient | Pool,
   jiraKey: string,
   run: number,
-): Promise<string | null> {
-  const result = await client.query<{ provider: string }>(
-    `SELECT provider
+): Promise<{ provider: string; model_key: string } | null> {
+  const result = await client.query<{ provider: string; model_key: string }>(
+    `SELECT provider, model_key
        FROM provider_routing_sessions
       WHERE jira_key = $1 AND run = $2 AND role = 'implementer'
       ORDER BY created_at DESC, attempt_number DESC
       LIMIT 1`,
     [jiraKey, run],
   );
-  return result.rows[0]?.provider ?? null;
+  return result.rows[0] ?? null;
 }
 
 export function pgProviderRoutingStore(pool: Pool) {
@@ -710,13 +713,14 @@ export function pgProviderRoutingStore(pool: Pool) {
         let effectiveImplementerProvider = input.implementerActualProvider
           ? normalizeProviderId(input.implementerActualProvider)
           : null;
-        if (role === 'reviewer' && !effectiveImplementerProvider) {
-          effectiveImplementerProvider = await latestImplementerActualProvider(
-            client,
-            jiraKey,
-            input.run,
-          );
-        }
+        const implementer = role === 'reviewer'
+          ? await latestImplementerSession(client, jiraKey, input.run)
+          : null;
+        effectiveImplementerProvider ??= implementer?.provider ?? null;
+        const policy = await resolveRunPolicy(client, { jiraKey, run: input.run }, input.project);
+        const reviewConsent = role === 'reviewer'
+          ? await readActiveReviewConsent(client, projectKeyFromJiraKey(jiraKey))
+          : null;
 
         const route = resolveStepRoute({
           catalog,
@@ -727,7 +731,9 @@ export function pgProviderRoutingStore(pool: Pool) {
           securitySensitive: input.securitySensitive,
           billingChoice: input.billingChoice,
           implementerActualProvider: effectiveImplementerProvider,
-          project: input.project,
+          implementerModelKey: implementer?.model_key,
+          reviewConsent,
+          project: policy,
           providerHealth,
           excludeProviders: input.excludeProviders,
           excludeModelKeys: input.excludeModelKeys,
@@ -762,10 +768,6 @@ export function pgProviderRoutingStore(pool: Pool) {
         }
 
         const sessionId = `rsess-${randomUUID()}`;
-        const permittedProviders = input.project?.permittedProviders
-          ? input.project.permittedProviders.map((p) => normalizeProviderId(p))
-          : null;
-
         const inserted = await client.query<SessionRow>(
           `INSERT INTO provider_routing_sessions (
              session_id, jira_key, run, step_number, role, attempt_number, round,
@@ -773,14 +775,14 @@ export function pgProviderRoutingStore(pool: Pool) {
              provider, adapter, selection, promoted_from_tier, security_sensitive,
              billing_choice, project_confidential, permitted_providers,
              implementer_actual_provider, status, handoff_summary,
-             skipped_candidates, reasons, created_at
+             skipped_candidates, reasons, created_at, review_consent_id
            ) VALUES (
              $1, $2, $3, $4, $5, 1, 1,
              NULL, $6, $7, $8, $9, $10,
              $11, $12, $13, $14, $15,
              $16, $17, $18,
              $19, 'active', NULL,
-             $20::jsonb, $21::jsonb, $22::timestamptz
+             $20::jsonb, $21::jsonb, $22::timestamptz, $23
            )
            RETURNING *`,
           [
@@ -800,12 +802,13 @@ export function pgProviderRoutingStore(pool: Pool) {
             route.promotedFromTier,
             input.securitySensitive === true,
             input.billingChoice ?? null,
-            input.project?.confidential === true,
-            permittedProviders,
+            policy.confidential,
+            policy.permittedProviders,
             effectiveImplementerProvider,
             JSON.stringify(route.skippedCandidates),
             JSON.stringify(route.reasons),
             nowIso,
+            route.reviewConsentId ?? null,
           ],
         );
         return {
@@ -862,16 +865,15 @@ export function pgProviderRoutingStore(pool: Pool) {
         const providerHealth = await readHealthMap(client);
 
         let implementerProvider = current.implementerActualProvider;
+        let implementer: Awaited<ReturnType<typeof latestImplementerSession>> = null;
         if (current.role === 'reviewer') {
-          const latestProvider = await latestImplementerActualProvider(
-            client,
-            current.jiraKey,
-            current.run,
-          );
-          if (latestProvider) {
-            implementerProvider = latestProvider;
-          }
+          implementer = await latestImplementerSession(client, current.jiraKey, current.run);
+          implementerProvider = implementer?.provider ?? implementerProvider;
         }
+        const policy = await resolveRunPolicy(client, { jiraKey: current.jiraKey, run: current.run }, {
+          confidential: current.projectConfidential,
+          permittedProviders: current.permittedProviders,
+        });
 
         const plan = planEscalation({
           catalog,
@@ -895,10 +897,11 @@ export function pgProviderRoutingStore(pool: Pool) {
           completedWork: input.completedWork,
           nextInstructions: input.nextInstructions,
           maxRounds: input.maxRounds ?? DEFAULT_MAX_ESCALATION_ROUNDS,
-          project: {
-            confidential: current.projectConfidential,
-            permittedProviders: current.permittedProviders,
-          },
+          implementerModelKey: implementer?.model_key,
+          reviewConsent: current.role === 'reviewer'
+            ? await readActiveReviewConsent(client, projectKeyFromJiraKey(current.jiraKey))
+            : null,
+          project: policy,
           providerHealth,
           now,
         });
@@ -963,14 +966,14 @@ export function pgProviderRoutingStore(pool: Pool) {
              provider, adapter, selection, promoted_from_tier, security_sensitive,
              billing_choice, project_confidential, permitted_providers,
              implementer_actual_provider, status, handoff_summary,
-             skipped_candidates, reasons, created_at
+             skipped_candidates, reasons, created_at, review_consent_id
            ) VALUES (
              $1, $2, $3, $4, $5, $6, $7,
              $8, $9, $10, $11, $12, $13,
              $14, $15, $16, $17, $18,
              $19, $20, $21,
              $22, 'active', $23::jsonb,
-             $24::jsonb, $25::jsonb, $26::timestamptz
+             $24::jsonb, $25::jsonb, $26::timestamptz, $27
            )
            RETURNING *`,
           [
@@ -993,13 +996,14 @@ export function pgProviderRoutingStore(pool: Pool) {
             plan.route.promotedFromTier,
             current.securitySensitive,
             current.billingChoice,
-            current.projectConfidential,
-            current.permittedProviders,
+            policy.confidential,
+            policy.permittedProviders,
             implementerProvider,
             JSON.stringify(plan.handoffSummary),
             JSON.stringify(plan.route.skippedCandidates),
             JSON.stringify(plan.route.reasons),
             nowIso,
+            plan.route.reviewConsentId ?? null,
           ],
         );
 

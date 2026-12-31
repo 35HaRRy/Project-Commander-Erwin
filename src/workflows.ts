@@ -42,6 +42,8 @@ import {
   type WorkflowVersionInfo,
 } from './workflow-versioning';
 import { extractAcceptanceCriteria } from './jira-task-input';
+import type { ReviewPolicyNotice } from './review-consent-store';
+import { ReviewHoldRestart, reviewPolicyChangedSignalName, waitForReviewHoldResume } from './review-consent';
 import type { createEmergencyControlActivities } from './emergency-controls-activities';
 import {
   EMERGENCY_PAUSE_PATCH_ID,
@@ -208,6 +210,15 @@ const { notifyIndependentReviewEscalation } = proxyActivities<ReturnType<typeof 
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
 });
 
+const { claimPendingReviewNotices, confirmReviewNotice } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+const { notifyReviewPolicy } = proxyActivities<ReturnType<typeof createSlackActivities>>({
+  startToCloseTimeout: '30 seconds',
+  retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
 const { notifyMergeProtectionEscalation, notifyDeploymentIntervention } = proxyActivities<ReturnType<typeof createSlackActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
@@ -230,6 +241,107 @@ const { notifyHumanDecision } = proxyActivities<{ notifyHumanDecision(input: Dec
   retry: { initialInterval: '2 seconds', maximumInterval: '1 minute' },
 });
 const submitHumanDecision = defineUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName);
+
+interface ReviewHoldController {
+  changes: number;
+  emergencyPause?: EmergencyPauseController;
+}
+
+function installReviewHoldHandler(): ReviewHoldController {
+  const controller: ReviewHoldController = { changes: 0 };
+  setHandler(defineSignal(reviewPolicyChangedSignalName), () => { controller.changes++; });
+  return controller;
+}
+
+async function deliverReviewNotices(
+  notices: ReviewPolicyNotice[],
+  supervisor: string | undefined,
+  evidenceBaseUrl: string | undefined,
+): Promise<void> {
+  if (!supervisor) return;
+  for (const notice of notices) {
+    try {
+      await notifyReviewPolicy({ notice, supervisor, evidenceBaseUrl });
+      await confirmReviewNotice(notice.noticeId);
+    } catch (error) {
+      if (isCancellation(error)) throw error;
+      log.warn('Review policy notice was not delivered; it stays pending', { noticeId: notice.noticeId });
+    }
+  }
+}
+
+/** Repeats an attempt until it is no longer held. Continue wakes it at once; provider restoration is found by polling. */
+async function untilReviewPermitted<T>(
+  controller: ReviewHoldController,
+  attempt: () => Promise<{ held: boolean; result: T; notices: ReviewPolicyNotice[] }>,
+  supervisor: string | undefined,
+  evidenceBaseUrl: string | undefined,
+  interruptOnRestart = false,
+): Promise<T> {
+  for (let waits = 0; ; waits++) {
+    const seen = controller.changes;
+    const { held, result, notices } = await attempt();
+    await deliverReviewNotices(notices, supervisor, evidenceBaseUrl);
+    if (!held) return result;
+    const interrupt = interruptOnRestart && patched('interrupt-held-review-on-emergency-restart');
+    await condition(
+      () => controller.changes !== seen || Boolean(controller.emergencyPause?.isPauseRequested())
+        || (interrupt && Boolean(controller.emergencyPause?.isRestartRequested())),
+      Math.min(2 ** waits, 15) * 60_000,
+    );
+    await waitForReviewHoldResume(controller.emergencyPause, interrupt);
+  }
+}
+
+async function pinUnderPolicy(
+  controller: ReviewHoldController,
+  identity: RunIdentity,
+  task: Simulation['task'],
+  supervisor: string | undefined,
+  evidenceBaseUrl: string | undefined,
+  requirePolicy = false,
+): Promise<void> {
+  if (!patched('scoped-review-consent')) {
+    await pinRunAssignments(identity, task);
+    return;
+  }
+  await untilReviewPermitted(controller, async () => {
+    const pinned = await pinRunAssignments(identity, task, { holdSupported: true, requirePolicy });
+    return { held: pinned.status === 'held', result: undefined, notices: pinned.notices };
+  }, supervisor, evidenceBaseUrl);
+}
+
+type NativeReview = Awaited<ReturnType<typeof reviewNativeChange>>;
+type ReviewWaiting = Extract<NativeReview, { status: 'held' | 'reselect-reviewer' }>;
+
+async function reviewUnderPolicy(
+  controller: ReviewHoldController,
+  supervisor: string | undefined,
+  evidenceBaseUrl: string | undefined,
+  review: () => Promise<NativeReview>,
+  identity: RunIdentity,
+): Promise<Exclude<NativeReview, ReviewWaiting>> {
+  const waiting = (outcome: NativeReview): outcome is ReviewWaiting =>
+    outcome.status === 'held' || outcome.status === 'reselect-reviewer';
+  const first = await review();
+  if (!waiting(first)) {
+    if (patched('scoped-review-consent')) {
+      await deliverReviewNotices(await claimPendingReviewNotices(identity), supervisor, evidenceBaseUrl);
+    }
+    return first;
+  }
+  let pending: NativeReview | null = first;
+  return untilReviewPermitted(controller, async () => {
+    let outcome = pending ?? await review();
+    pending = null;
+    while (outcome.status === 'reselect-reviewer') outcome = await review();
+    return {
+      held: outcome.status === 'held',
+      result: outcome as Exclude<NativeReview, ReviewWaiting>,
+      notices: await claimPendingReviewNotices(identity),
+    };
+  }, supervisor, evidenceBaseUrl, true);
+}
 
 type DecisionGate = ReturnType<typeof createDecisionGate>;
 
@@ -748,6 +860,8 @@ interface EmergencyPauseController {
   registerChild: (childId: string, handle: ChildWorkflowHandle<typeof subagentImplementation>) => void;
   unregisterChild: (childId: string) => void;
   waitIfPaused: (stepNumber: number, step: Step) => Promise<EmergencyResumeSignal | null>;
+  /** Pauses without consuming the resume choice, so a restart still applies before the next step. */
+  waitWithinStep: () => Promise<void>;
 }
 
 function installEmergencyPauseController(identity: RunIdentity): EmergencyPauseController {
@@ -756,6 +870,8 @@ function installEmergencyPauseController(identity: RunIdentity): EmergencyPauseC
   let checkpointStep: string | null = null;
   let checkpointStepNumber: number | null = null;
   let resumeDirective: EmergencyResumeSignal | null = null;
+  let currentStepNumber = 1;
+  let currentStep: Step = 'intake';
   const activeChildren = new Map<string, ChildWorkflowHandle<typeof subagentImplementation>>();
 
   setHandler(emergencyPauseStateQuery, () => ({
@@ -818,7 +934,27 @@ function installEmergencyPauseController(identity: RunIdentity): EmergencyPauseC
     unregisterChild(childId) {
       activeChildren.delete(childId);
     },
+    async waitWithinStep(): Promise<void> {
+      if (!pauseRequested) return;
+      const activeSignal = pauseRequested;
+      paused = true;
+      checkpointStep = currentStep;
+      checkpointStepNumber = currentStepNumber;
+      await recordRunSafeCheckpointPaused({
+        run: identity,
+        checkpointStep: currentStep,
+        checkpointStepNumber: currentStepNumber,
+        checkpointDetail: `Paused safely while step ${currentStepNumber} (${currentStep}) waits for a permitted review; no review will start while paused`,
+        holdScope: activeSignal.scope,
+        holdScopeKey: activeSignal.scopeKey,
+        actor: activeSignal.actor,
+        reason: activeSignal.reason ?? null,
+      });
+      await condition(() => pauseRequested === null);
+    },
     async waitIfPaused(stepNumber: number, step: Step): Promise<EmergencyResumeSignal | null> {
+      currentStepNumber = stepNumber;
+      currentStep = step;
       if (resumeDirective !== null) {
         const directive = resumeDirective;
         resumeDirective = null;
@@ -930,6 +1066,7 @@ async function runSubagentExecution(
 }
 
 interface PlanningState {
+  reviewHolds: ReviewHoldController;
   clarity?: { assessment: ReadinessAssessment; decision?: DecisionOutcome };
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
@@ -956,7 +1093,7 @@ interface PlanningState {
 }
 
 type StepExecution = {
-  status: 'continue' | 'rejected' | 'restart-from-plan' | 'cancelled';
+  status: 'continue' | 'rejected' | 'restart-from-plan' | 'cancelled' | 'emergency-review-restart';
   clarity?: PlanningState['clarity'];
   triageOutcome?: TriageOutcome;
   plan?: ProducedTaskPlan;
@@ -1103,6 +1240,7 @@ async function refreshReviewedNativePr(
   identity: RunIdentity,
   supervisor: string | undefined,
   planning: PlanningState,
+  evidenceBaseUrl: string | undefined,
 ): Promise<{ status: 'approved' | 'rejected'; detail: string }> {
   if (!planning.plan) {
     throw ApplicationFailure.nonRetryable('The Task plan is required to refresh PR approval evidence', 'PrApprovalPlanMissing');
@@ -1126,14 +1264,14 @@ async function refreshReviewedNativePr(
   }
 
   const reviewIndex = steps.indexOf('independent-review') + 1;
-  const review = await reviewNativeChange(
+  const review = await reviewUnderPolicy(planning.reviewHolds, supervisor, evidenceBaseUrl, () => reviewNativeChange(
     identity,
     reviewIndex,
     input.task,
-    planning.plan,
+    planning.plan!,
     planning.triageOutcome?.routing.tier ?? 'mid',
     planning.triageOutcome?.risk.isRisky === true,
-  );
+  ), identity);
   if (review.status === 'unavailable') {
     throw ApplicationFailure.nonRetryable(
       review.detail ?? 'Independent review became unavailable while refreshing PR approval evidence',
@@ -1172,7 +1310,7 @@ async function runNativePrApprovalLoop(
       throw ApplicationFailure.nonRetryable(prepared.detail, 'PrApprovalEvidenceUnavailable');
     }
     if (prepared.status === 'stale') {
-      const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning);
+      const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl);
       if (refreshed.status === 'rejected') return refreshed;
       continue;
     }
@@ -1195,14 +1333,14 @@ async function runNativePrApprovalLoop(
       planning.triageOutcome?.routing.effort ?? 'medium',
     );
     if (correction.status === 'stale') {
-      const staleRefresh = await refreshReviewedNativePr(input, identity, supervisor, planning);
+      const staleRefresh = await refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl);
       if (staleRefresh.status === 'rejected') return staleRefresh;
       continue;
     }
     if (correction.status !== 'corrected') {
       return { status: 'rejected', detail: correction.detail };
     }
-    const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning);
+    const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl);
     if (refreshed.status === 'rejected') return refreshed;
   }
 }
@@ -1495,8 +1633,8 @@ async function runBudgetedStep(
     if (patched('independent-review-loop') && step === 'independent-review' && planning.implementation?.pullRequest) {
       const forceReview = planning.forceReview === true;
       planning.forceReview = false;
-      const review = forceReview
-        ? await reviewNativeChange(
+      const review = await reviewUnderPolicy(planning.reviewHolds, supervisor, evidenceBaseUrl, () => (forceReview
+        ? reviewNativeChange(
           identity,
           index,
           input.task,
@@ -1505,14 +1643,14 @@ async function runBudgetedStep(
           planning.triageOutcome?.risk.isRisky === true,
           true,
         )
-        : await reviewNativeChange(
+        : reviewNativeChange(
           identity,
           index,
           input.task,
           planning.plan!,
           planning.triageOutcome?.routing.tier ?? 'mid',
           planning.triageOutcome?.risk.isRisky === true,
-        );
+        )), identity);
       if (review.status === 'unavailable') {
         const detail = review.detail ?? 'Independent review became unavailable after implementation produced a verified PR';
         await settleCurrentStep('failed');
@@ -1599,7 +1737,7 @@ async function runBudgetedStep(
             request,
             planning.triageOutcome?.routing.effort ?? 'medium',
           ),
-          verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, planning),
+          verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl),
           renewApproval: async () => {
             const renewed = await runNativePrApprovalLoop(
               input,
@@ -1786,6 +1924,7 @@ async function runBudgetedStep(
     return { status: 'continue', triageOutcome: output?.triageOutcome };
   } catch (error) {
     await settleCurrentStep('failed');
+    if (error instanceof ReviewHoldRestart) return { status: 'emergency-review-restart' };
     if (error instanceof DescriptionChangedBeforeMerge) return { status: 'restart-from-plan', descriptionEdit: error.edit };
     throw error;
   }
@@ -1819,7 +1958,10 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const nativeImplementationEnabled = patched('native-implementation-pilot');
   const verificationLoopEnabled = patched('ci-verification-loop');
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
-  const planning: PlanningState = { descriptionRecheck: patched('description-recheck-before-merge') };
+  const planning: PlanningState = {
+    descriptionRecheck: patched('description-recheck-before-merge'),
+    reviewHolds: installReviewHoldHandler(),
+  };
   const prApprovalEnabled = patched('pr-approval-loop');
   const subagentChildWorkflowsEnabled = patched('subagent-child-workflows');
   const postMergeCloseEnabled = patched('post-merge-close');
@@ -1831,6 +1973,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
   const jiraRecoveryAndScopeV1 = patched('jira-run-recovery-and-scope-recheck');
   const emergencyControlsEnabled = patched(EMERGENCY_PAUSE_PATCH_ID);
   const emergencyPause = installEmergencyPauseController(identity);
+  if (emergencyControlsEnabled) planning.reviewHolds.emergencyPause = emergencyPause;
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let currentStepNumber = 1;
   let currentStep: Step = 'intake';
@@ -1846,7 +1989,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
     if (effectiveInput.schedulerCapacity) {
       await startScheduledRun(identity, effectiveInput.schedulerCapacity.leaseToken);
     }
-    if (assignmentPinsEnabled) await pinRunAssignments(identity, effectiveInput.task);
+    if (assignmentPinsEnabled) await pinUnderPolicy(planning.reviewHolds, identity, effectiveInput.task, supervisor, evidenceBaseUrl);
     let stepIdx = 0;
     while (stepIdx < steps.length) {
       const step = steps[stepIdx];
@@ -2059,6 +2202,7 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
         throw error;
       }
 
+      if (execution.status === 'emergency-review-restart') continue;
       if (execution.status === 'restart-from-plan') {
         markReplanRequired();
         const edit = execution.descriptionEdit;
@@ -2269,6 +2413,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
   const identity = { jiraKey: input.jiraKey, run: input.run, workflowId, executionId: runId };
   const registry = installDecisionHandler(identity);
   const recoveryController = installRecoveryAndEditHandlers(identity);
+  const reviewHolds = installReviewHoldHandler();
   const assignmentPinsEnabled = patched('agent-assignment-run-pins');
   const fullDeliveryEnabled = patched('jira-lead-full-delivery');
   const retroMemoryProposalsEnabled = patched('retro-memory-proposals');
@@ -2278,6 +2423,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
   const jiraRecoveryAndScopeV1 = patched('jira-run-recovery-and-scope-recheck');
   const emergencyControlsEnabled = patched(EMERGENCY_PAUSE_PATCH_ID);
   const emergencyPause = installEmergencyPauseController(identity);
+  if (emergencyControlsEnabled) reviewHolds.emergencyPause = emergencyPause;
   setHandler(workflowVersionQuery, () => resolveWorkflowVersionInfo(workflowUpgradeV2));
   let deliveries = 0;
   let currentStepNumber = 1;
@@ -2298,7 +2444,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
         }
         if (assignmentPinsEnabled) {
           try {
-            await pinRunAssignments(identity, pilot.task);
+            await pinUnderPolicy(reviewHolds, identity, pilot.task, supervisor, evidenceBaseUrl, fullDeliveryEnabled && Boolean(pilot.task));
           } catch (error) {
             await releaseJiraRun(identity);
             throw error;
@@ -2318,7 +2464,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
             ? { recovery: { enabled: true, budgetBlockViaRecovery: true, pauseOnFailure: true } }
             : {}),
         };
-        const planning: PlanningState = { descriptionRecheck: patched('description-recheck-before-merge') };
+        const planning: PlanningState = { descriptionRecheck: patched('description-recheck-before-merge'), reviewHolds };
         const stepAttempts = new Map<number, number>();
         const markJiraReplanRequired = (forceNewImplementation = false) => {
           requireReplan(planning);
@@ -2615,6 +2761,7 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
             throw error;
           }
 
+          if (execution.status === 'emergency-review-restart') continue;
           if (execution.status === 'restart-from-plan' && !execution.descriptionEdit) {
             await applyPendingJiraEditBeforeRestart(stepNumber, step);
             markJiraReplanRequired(true);

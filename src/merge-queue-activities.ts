@@ -149,7 +149,7 @@ export function createMergeQueueActivities(
   const serializedMergeStore = options.serializedMergeStore ?? (pool ? pgSerializedMergeStore(pool) : inMemorySerializedMergeStore());
   const implementationRunner = options.implementationRunner ?? runNativeImplementation;
   const resolveImplementer = options.resolveImplementer ?? (pool
-    ? (run: RunIdentity) => resolvePinnedAgentExecution(pool, run, 'implementer')
+    ? (run: RunIdentity, task?: SimulatedTaskInput) => resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task)
     : null);
   const cancellationStore = pool ? pgCancellationStore(pool) : null;
   const recordEvents = options.recordEvents ?? pool !== null;
@@ -662,7 +662,7 @@ export function createMergeQueueActivities(
       let pinnedImplementer: PinnedAgentExecution;
       try {
         if (!resolveImplementer) throw new Error('No pinned implementer resolver is configured');
-        pinnedImplementer = await resolveImplementer(run);
+        pinnedImplementer = await resolveImplementer(run, task);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         return { status: 'unavailable', detail: `Merge queue conflict correction could not resolve the pinned implementer: ${detail}` };
@@ -693,6 +693,7 @@ export function createMergeQueueActivities(
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
             modelProvider: pinnedImplementer.modelProvider,
+            authorize: pinnedImplementer.authorize,
           },
           repositoryPath,
           workspaceRoot,

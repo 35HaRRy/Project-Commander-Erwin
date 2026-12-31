@@ -16,17 +16,18 @@ handle @api {
 }
 
 # Preserve authenticated, path-bound evidence and dashboard recovery controls.
+# Middle globs match one segment each (Task reference and Run are separate).
 # Unscoped/internal orchestration APIs and simulated writes are not public.
 @taskReads {
 	method GET HEAD
-	path /runs/* /tasks/* /reports/* /simulated-runs/*/events
+	path /runs/* /tasks/* /reports/* /simulated-runs/*/*/events
 }
 handle @taskReads {
 	import erwin_upstream
 }
 @taskActions {
 	method POST
-	path /runs/*/recovery /runs/*/cancel /runs/*/stuck-work/notifications/*/reconcile /tasks/*/recover
+	path /runs/*/*/recovery /runs/*/*/cancel /runs/*/*/stuck-work/notifications/*/reconcile /tasks/*/recover
 }
 handle @taskActions {
 	import erwin_upstream

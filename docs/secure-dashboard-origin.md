@@ -91,7 +91,7 @@ contacting an external IdP. The production Compose integration test uses
 the production ACME configuration, runs the **same** Caddy route and forwarding config with
 `tls internal`, tests TLS with its specific trusted CA, authenticated Project evidence,
 signed-only ingress, private services, same PostgreSQL session across API recreation,
-cookie revocation and persistent CA storage. Run via `npm run test:production-isolation`
+cookie revocation, signed-byte/replay behavior and persistent CA storage. An isolated upstream failure verifies Caddy logs do not retain OAuth callback queries or Cookie/CSRF headers. Run via `npm run test:production-isolation`
 and the full CI/replay suite.
 
 The private-CA test verifies the real TLS/route boundary and persistent certificate state,
@@ -99,4 +99,4 @@ not actual public ACME issuance, renewal or external OAuth/Webhook connectivity.
 require the approved production DNS, network and provider configuration; this PR does not
 perform those actions. Ingress denial telemetry emits sanitized endpoint/outcome,
 applicable Task/Run and duration (no headers, cookies, credentials, request body or trace
-payload). It is best effort; collector failure never changes authorization or dispatch.
+payload). It is best effort; collector failure never changes authorization or dispatch. Caddy error logs remove the entire request object and response headers; request access logs are not enabled.

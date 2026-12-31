@@ -1,5 +1,6 @@
 {
 	admin off
+	import /etc/caddy/erwin-log-options.caddy
 	skip_install_trust
 	servers {
 		strict_sni_host on

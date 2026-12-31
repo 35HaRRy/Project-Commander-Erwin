@@ -542,9 +542,21 @@ test('compose.production.yaml boots fresh, rejects legacy tokens, and restarts w
   assert.equal(own.status, 200, own.body);
   assert.equal(own.headers['cache-control'], 'no-store');
   assert.equal(JSON.parse(own.body).jiraKey, 'HTTPS-1');
+  const ownTimeline = await send('/simulated-runs/HTTPS-1/1/events', { headers: browser });
+  assert.equal(ownTimeline.status, 200, ownTimeline.body);
+  assert.equal(JSON.parse(ownTimeline.body)[0].jiraKey, 'HTTPS-1');
   for (const path of ['/api/dashboard/tasks/BETA-1/1', '/simulated-runs/BETA-1/1/events', '/runs/BETA-1/1/plan']) {
     assert.equal((await send(path + '?project=HTTPS', { headers: browser })).status, 403, path);
   }
+  const cancelResponse = await send('/runs/BETA-1/1/cancel?project=HTTPS', {
+    method: 'POST',
+    headers: { ...browser, origin: env.PC_ERWIN_PUBLIC_API_URL, 'content-type': 'application/json' },
+    body: JSON.stringify({ actor: 'synthetic' }),
+  });
+  assert.equal(cancelResponse.status, 403, 'forward the exact scoped action to the authorization guard');
+  // A valid same-Project recovery read also traverses the ingress instead of being dropped by a middle glob.
+  const recovery = await send('/runs/HTTPS-1/1/recovery', { headers: browser });
+  assert.equal(recovery.headers['strict-transport-security'], 'max-age=31536000');
   assert.equal(privateFetch('api', '/api/auth/session', { headers: { ...browser, host: domain, 'x-forwarded-host': domain, 'x-forwarded-proto': 'https' } }).status, 403);
   for (const origin of [undefined, 'https://foreign.example.test', 'null']) {
     assert.equal((await send('/api/auth/logout', { method: 'POST', headers: { ...browser, ...(origin ? { origin } : {}) } })).status, 403);
@@ -572,9 +584,36 @@ test('compose.production.yaml boots fresh, rejects legacy tokens, and restarts w
   );
   assert.equal(firstTimestamps.split('\n').filter(Boolean).length, migrationFiles.length);
 
+  // A failed upstream must not put raw OAuth callback query or session/CSRF headers in Caddy logs.
+  prodCompose('stop', 'api');
+  const outage = await send('/api/auth/callback/github?code=synthetic-oauth-code-not-secret', {
+    headers: { cookie: 'erwin_session=synthetic-cookie-not-secret', 'x-csrf-token': 'synthetic-csrf-not-secret' },
+  });
+  assert.equal(outage.status, 502);
+  const edgeLogs = prodCompose('logs', '--no-color', '--no-log-prefix', 'ingress');
+  assert.match(edgeLogs, /502|connection refused|dial tcp/);
+  for (const marker of ['synthetic-oauth-code-not-secret', 'synthetic-cookie-not-secret', 'synthetic-csrf-not-secret']) {
+    assert.equal(edgeLogs.includes(marker), false, 'proxy error log retained an OAuth/header marker');
+  }
+
+  // Recreate the API with a synthetic Jira secret, verifying real signature bytes through the same TLS edge.
+  // Waiting is deliberately not a Ready transition, so no workflow/provider or tracker call occurs.
   prodCompose('down');
+  env.JIRA_WEBHOOK_SECRET = 'synthetic-ingress-fixture-signature';
+  env.JIRA_RUN_FIELD = 'customfield_10001';
   prodCompose('up', '--wait');
   await waitForIngress();
+  const waitingEvent = JSON.stringify({
+    webhookEvent: 'jira:issue_updated', timestamp: Date.now(),
+    issue: { key: 'HTTPS-7', fields: { customfield_10001: 1, status: { name: 'Waiting' } } },
+  });
+  const signature = 'sha256=' + createHmac('sha256', env.JIRA_WEBHOOK_SECRET).update(waitingEvent).digest('hex');
+  const signedHeaders = { 'content-type': 'application/json', 'x-hub-signature': signature };
+  assert.equal((await send('/webhooks/jira', { method: 'POST', headers: signedHeaders, body: waitingEvent + ' ' })).status, 401);
+  assert.equal((await send('/webhooks/jira', { method: 'POST', headers: signedHeaders, body: waitingEvent })).status, 204);
+  const replay = await send('/webhooks/jira', { method: 'POST', headers: signedHeaders, body: waitingEvent });
+  assert.equal(replay.status, 202);
+  assert.equal(replay.headers['x-erwin-webhook-replay'], 'true');
   assert.equal(ca, firstCa, 'certificate storage persists across container recreation');
   assert.equal((await send(detail, { headers: browser })).status, 200, 'same DB-backed session after API recreation');
   assert.equal((await send('/api/auth/logout', { method: 'POST', headers: { ...browser, origin: env.PC_ERWIN_PUBLIC_API_URL } })).status, 200);

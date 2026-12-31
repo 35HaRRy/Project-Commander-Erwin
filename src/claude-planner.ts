@@ -25,6 +25,8 @@ export interface ClaudeCodePlannerOptions {
   jiraKey: string;
   prompt: string;
   model?: string;
+  costModel?: string;
+  costBillingMode?: 'subscription' | 'api';
   modelConfigId?: string;
   modelSelectionMode?: 'exact' | 'family';
   timeoutMs?: number;
@@ -168,6 +170,8 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
   let closeSupported = false;
   const client = AcpClient.start({
     roleGuard,
+    model: options.costModel ?? options.model,
+    costBillingMode: options.costBillingMode,
     telemetryRole: 'planner',
     telemetryProvider: options.modelSelectionMode === 'exact' ? 'codex' : 'claude-code',
     command: options.command,

@@ -20,6 +20,7 @@ import { createProjectDeliveryResolver, type ProjectDeliveryRepositoryConfig } f
 import { createEmergencyControlActivities } from './emergency-controls-activities';
 import { workerDeploymentOptionsFromEnv } from './workflow-versioning';
 import { telemetryFromEnv } from './telemetry.js';
+import { withModelCallAccounting } from './model-call-accounting';
 import { withWorkerTelemetry } from './worker-telemetry.js';
 import { ClaudeTelemetryBridge, configureClaudeTelemetryBridge } from './claude-telemetry.js';
 
@@ -298,12 +299,12 @@ async function main() {
       taskQueue,
       workflowsPath: require.resolve('./workflows'),
       ...(workerDeploymentOptions ? { workerDeploymentOptions } : {}),
-      activities: withWorkerTelemetry({
+      activities: withWorkerTelemetry(withModelCallAccounting({
         ...createActivities(pool, bundleLoader(process.env), plannerConfig(process.env), implementation, testWriterActivityConfig(process.env, implementation), agentTaskProposalConfig(process.env), postMerge, deployment),
         ...createEmergencyControlActivities(pool),
         ...jira, recordHumanDecision,
         ...slackActivities(process.env),
-      }, telemetry),
+      }, pool), telemetry),
     });
     await worker.run();
   } finally {

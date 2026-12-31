@@ -32,6 +32,8 @@ export interface ImplementationAcpConfig {
   args?: string[];
   env: NodeJS.ProcessEnv;
   model?: string;
+  costModel?: string;
+  costBillingMode?: 'subscription' | 'api';
   modelConfigId?: string;
   modelSelectionMode?: 'exact' | 'family';
   modelProvider?: string;
@@ -1053,6 +1055,8 @@ export async function runNativeImplementation(
       cwd: workspace,
       env: input.acp.env,
       model: input.acp.model,
+      costModel: input.acp.costModel,
+      costBillingMode: input.acp.costBillingMode,
       modelConfigId: input.acp.modelConfigId,
       modelSelectionMode: input.acp.modelSelectionMode,
       authorize: input.acp.authorize,

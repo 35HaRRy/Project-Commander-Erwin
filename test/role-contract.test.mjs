@@ -172,3 +172,52 @@ test('deterministic role rejection is non-retryable, including Test writer prefl
     { record: { planSha256: 'a'.repeat(64), plan } }), error => error.nonRetryable === true
     && error.type === 'RoleContractRejected' && error.details[0].code === 'budget-unavailable');
 });
+
+test('role stop rejection still accounts for actual terminal tokens under the enclosing reservation exactly once', async () => {
+  const { withModelCallAccounting } = await import('../dist/model-call-accounting.js');
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-role-cost-'));
+  await writeFile(join(cwd, 'package.json'), '{"name":"fixture"}');
+  const inserted = [], updated = [];
+  const pool = { async query(sql, values) {
+    if (sql.includes('ORDER BY (status')) return { rows: [{ reservation_id: 'merge-budget', step_number: 9, status: 'reserved' }] };
+    if (sql.includes('FROM provider_routing_models')) return { rows: [{ input_rate: '1000000', output_rate: '2000000' }] };
+    if (sql.includes('INSERT INTO model_call_costs')) { inserted.push(values); return { rows: [{ reservation_id: 'merge-budget' }] }; }
+    if (sql.includes('UPDATE model_call_costs')) { updated.push(values); return { rowCount: 1 }; }
+    if (sql.includes('SELECT status, attempt')) return { rows: [{ status: 'reserved' }] };
+    assert.fail('unexpected cost query');
+  } };
+  const activities = withModelCallAccounting({
+    async reviewNativeChange() {
+      return runReadOnlyReviewer({ command: process.execPath, args: [fixture, 'reviewer'], cwd, request,
+        model: 'gpt-5.1-codex', costModel: 'gpt-5.1-codex', costBillingMode: 'api',
+        env: { ...process.env, FAKE_ACP_ROLE_STOP: 'max_tokens', FAKE_ACP_TERMINAL_USAGE: '{"inputTokens":100,"outputTokens":20}' } });
+    }
+  }, pool, () => ({ activityId: 'review-refresh' }));
+  await assert.rejects(activities.reviewNativeChange({ jiraKey: 'PILOT-11', run: 1, workflowId: 'wf', executionId: 'exec' }, 7), /stop-limit/);
+  assert.equal(inserted.length, 1);
+  assert.deepEqual([inserted[0][4], inserted[0][5], inserted[0][7], inserted[0][10]], ['merge-budget', 'api', 'gpt-5.1-codex', 7]);
+  assert.equal(updated.length, 1);
+  assert.deepEqual(updated[0].slice(1, 5), ['actual-tokens', 140, 100, 20]);
+});
+
+test('exhausted role preflight creates no cost row and sends no ACP prompt', async () => {
+  const { AcpClient } = await import('../dist/acp-client.js');
+  const { withModelCallAccounting } = await import('../dist/model-call-accounting.js');
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-role-no-dispatch-'));
+  const guard = new RoleSessionGuard(getRoleContract('planner'));
+  guard.beginPrompt();
+  const pool = { async query(sql) {
+    if (sql.includes('ORDER BY (status')) return { rows: [{ reservation_id: 'plan-budget', step_number: 4, status: 'reserved' }] };
+    assert.fail('denied launch must never start accounting or query pricing');
+  } };
+  const activities = withModelCallAccounting({
+    async produceTaskPlan() {
+      const client = AcpClient.start({ command: process.execPath, args: [fixture, 'full'], cwd, env: process.env,
+        roleGuard: guard, telemetryRole: 'planner', telemetryProvider: 'claude-code', model: 'Sonnet' });
+      try {
+        await assert.rejects(client.request('session/prompt', { sessionId: 'unused', prompt: [{ type: 'text', text: 'must not dispatch' }] }), /prompt-limit/);
+      } finally { await client.shutdown(); }
+    }
+  }, pool, () => ({ activityId: 'plan' }));
+  await activities.produceTaskPlan({ jiraKey: 'PILOT-11', run: 1, workflowId: 'wf', executionId: 'exec' }, 4);
+});

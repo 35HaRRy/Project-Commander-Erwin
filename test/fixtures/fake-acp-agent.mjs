@@ -274,7 +274,7 @@ function handle(message) {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: process.env.FAKE_ACP_REVIEW_JSON ?? '{"summary":"fixture review","findings":[]}' },
         });
-        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn' });
+        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn', ...(process.env.FAKE_ACP_TERMINAL_USAGE ? { usage: JSON.parse(process.env.FAKE_ACP_TERMINAL_USAGE) } : {}) });
       };
       const fail = (text) => rpcError(message.id, -32000, text);
       sendHostRequest(sessionId, message.id, 'fs/read_text_file', {
@@ -311,7 +311,7 @@ function handle(message) {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: output },
         });
-        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn' });
+        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn', ...(process.env.FAKE_ACP_TERMINAL_USAGE ? { usage: JSON.parse(process.env.FAKE_ACP_TERMINAL_USAGE) } : {}) });
       };
       const fail = (text) => rpcError(message.id, -32000, text);
       sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
@@ -355,7 +355,7 @@ function handle(message) {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: config.text ?? `${phase} phase complete` },
         });
-        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn' });
+        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn', ...(process.env.FAKE_ACP_TERMINAL_USAGE ? { usage: JSON.parse(process.env.FAKE_ACP_TERMINAL_USAGE) } : {}) });
       };
       const fail = (text) => rpcError(message.id, -32000, text);
       const writeNext = (index) => {
@@ -381,7 +381,7 @@ function handle(message) {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: process.argv[6] ?? process.env.FAKE_ACP_PLAN_JSON ?? '{}' },
         });
-        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn' });
+        result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn', ...(process.env.FAKE_ACP_TERMINAL_USAGE ? { usage: JSON.parse(process.env.FAKE_ACP_TERMINAL_USAGE) } : {}) });
       };
       const fail = (text) => rpcError(message.id, -32000, text);
       const tryDisallowedWrite = () => sendHostRequest(sessionId, message.id, 'fs/write_text_file', {
@@ -437,7 +437,7 @@ function handle(message) {
     sessionUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'call-1', status: 'pending' });
     if (profile === 'no-permission') {
       sessionUpdate(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });
-      result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn' });
+      result(message.id, { stopReason: process.env.FAKE_ACP_ROLE_STOP ?? 'end_turn', ...(process.env.FAKE_ACP_TERMINAL_USAGE ? { usage: JSON.parse(process.env.FAKE_ACP_TERMINAL_USAGE) } : {}) });
       return;
     }
     const permissionId = nextPermissionId++;

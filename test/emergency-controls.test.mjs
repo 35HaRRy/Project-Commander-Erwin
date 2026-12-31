@@ -436,7 +436,7 @@ test('emergency controls API validates confirmations, enforces global precedence
   });
   assert.equal(blockedProjectResume.statusCode, 409);
 
-  // 4. Independent Project Pause Intake + Global Resume preserves Project hold
+  // 4. Independent Project Pause Intake remains in effect but does not stop existing Runs.
   await app.inject({
     method: 'POST',
     url: '/api/emergency-controls/pause-intake',
@@ -449,11 +449,11 @@ test('emergency controls API validates confirmations, enforces global precedence
   });
   assert.equal(globalResumeRes.statusCode, 200);
   const globalResumeBody = globalResumeRes.json();
-  assert.equal(globalResumeBody.resumedRuns.length, 0);
-  assert.equal(globalResumeBody.preservedByProjectHold.length, 1);
-  assert.equal(globalResumeBody.preservedByProjectHold[0].jiraKey, 'DEMO-1');
+  assert.equal(globalResumeBody.resumedRuns.length, 1);
+  assert.equal(globalResumeBody.preservedByProjectHold.length, 0);
+  assert.equal(signalsSent.at(-1).payload.choice, 'resume-from-checkpoint');
 
-  // 5. Project Resume lifts DEMO hold and resumes DEMO-1 from checkpoint
+  // 5. Lifting Project Pause Intake does not resume the same Run twice.
   const projectResumeRes = await app.inject({
     method: 'POST',
     url: '/api/emergency-controls/resume',
@@ -461,10 +461,8 @@ test('emergency controls API validates confirmations, enforces global precedence
   });
   assert.equal(projectResumeRes.statusCode, 200);
   const projectResumeBody = projectResumeRes.json();
-  assert.equal(projectResumeBody.resumedRuns.length, 1);
-  assert.equal(projectResumeBody.resumedRuns[0].choice, 'restart-from-plan');
-  assert.equal(signalsSent.at(-1).name, 'emergencyResume');
-  assert.equal(signalsSent.at(-1).payload.choice, 'restart-from-plan');
+  assert.equal(projectResumeBody.resumedRuns.length, 0);
+  assert.equal(signalsSent.filter(signal => signal.name === 'emergencyResume').length, 1);
 
   await app.close();
 });

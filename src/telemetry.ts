@@ -135,6 +135,7 @@ function common(run: RunTelemetryContext): Attributes {
 }
 type EventName = 'lead.step.started' | 'lead.step.succeeded' | 'lead.step.failed' | 'lead.step.cancelled' | 'lead.step.rejected'
   | 'lead.role.rejected' | 'lead.role.validated'
+  | 'lead.step.held' | 'lead.step.released' | 'lead.step.abandoned'
   | 'lead.approval.decision' | 'lead.budget.settlement' | 'lead.memory.proposal'
   | 'acp.session.start' | 'acp.session.end' | 'acp.request' | 'acp.prompt' | 'acp.api_error'
   | 'acp.tool.decision' | 'acp.tool.result' | 'acp.tool.call' | 'acp.compaction' | 'acp.usage'

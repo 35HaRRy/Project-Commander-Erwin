@@ -30,6 +30,8 @@ export interface PinnedAgentExecution {
   reservedCostMicros?: number;
   agent: AgentProvider;
   model: string;
+  costModel: string;
+  costBillingMode: 'subscription' | 'api';
   accountAlias: string;
   modelProvider: string;
   tier: 'cheap' | 'mid' | 'top';
@@ -370,6 +372,8 @@ async function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv, roleC
     ...roleContext,
     agent: row.agent,
     model: executableModel,
+    costModel: row.model,
+    costBillingMode: row.billing.choice === 'paid-api' ? 'api' : 'subscription',
     accountAlias: row.account_alias,
     modelProvider: row.model_provider,
     tier: row.tier,

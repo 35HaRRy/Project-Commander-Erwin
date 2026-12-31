@@ -248,6 +248,8 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
                 args: pinnedImplementer.args,
                 env: correctionAcpEnv(pinnedImplementer.env, request.effort),
                 model: pinnedImplementer.model,
+                costModel: pinnedImplementer.costModel,
+                costBillingMode: pinnedImplementer.costBillingMode,
                 modelConfigId: pinnedImplementer.modelConfigId,
                 modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
                 roleContractVersion: pinnedImplementer.roleContractVersion,

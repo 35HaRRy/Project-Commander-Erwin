@@ -45,6 +45,8 @@ export interface ClaudeCodeImplementerOptions {
   writeScope: string[];
   prompts: ImplementerPrompt[];
   model?: string;
+  costModel?: string;
+  costBillingMode?: 'subscription' | 'api';
   modelConfigId?: string;
   modelSelectionMode?: 'exact' | 'family';
   afterPrompt?: (phase: ImplementerPhaseResult) => Promise<void> | void;
@@ -193,6 +195,8 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
   const phaseResults: ImplementerPhaseResult[] = [];
   const client = AcpClient.start({
     roleGuard,
+    model: options.costModel ?? options.model,
+    costBillingMode: options.costBillingMode,
     telemetryRole: 'implementer',
     telemetryProvider: options.modelSelectionMode === 'exact' ? 'codex' : 'claude-code',
     command: options.command,

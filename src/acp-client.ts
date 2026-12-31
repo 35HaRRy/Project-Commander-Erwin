@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { currentTelemetry, emitTelemetry, type EventFields } from './telemetry.js';
 import { RoleContractError, validateRoleLaunch, type RoleSessionGuard } from './role-contract.js';
+import { beginModelCall } from './model-call-accounting';
 import { createClaudeTelemetrySession } from './claude-telemetry.js';
 
 export interface AcpProcessExit {
@@ -32,6 +33,8 @@ export interface AcpClientOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   roleGuard?: RoleSessionGuard;
+  model?: string;
+  costBillingMode?: 'subscription' | 'api';
   telemetryRole?: EventFields['role'];
   telemetryProvider?: EventFields['provider'];
   onNotification?: (method: string, params: unknown) => void;
@@ -56,6 +59,7 @@ export class AcpClient {
   private traceEnded = false;
   private closeNativeTelemetry: (() => void) | undefined;
   private adapterSessionId: string | undefined;
+  private modelOutputBytes = 0;
 
   private emit(name: Parameters<typeof emitTelemetry>[0], fields: EventFields): void {
     if (!this.traceScope?.exporter.enabled) return;
@@ -158,6 +162,31 @@ export class AcpClient {
       this.options.roleGuard.beginPrompt();
       timeoutMs = Math.min(timeoutMs, this.options.roleGuard.contract.budget.promptTimeoutMs);
     }
+    const finish = method === 'session/prompt'
+      ? await beginModelCall(this.options.telemetryRole, this.options.telemetryProvider, this.options.model, this.options.costBillingMode)
+      : undefined;
+    if (finish) this.modelOutputBytes = 0;
+    let result: unknown;
+    try {
+      result = await this.requestInternal(method, params, timeoutMs);
+    } catch (error) {
+      // Failed or cancelled prompts may still have incurred usage. Record their duration and
+      // conservative unknown evidence without changing the original provider failure.
+      await finish?.(undefined).catch(() => undefined);
+      throw error;
+    }
+    // Only retain numeric byte lengths, never prompt or completion content. This local approximation
+    // deliberately excludes invisible provider context/tools and is marked as estimated.
+    const inputBytes = finish && isObject(params) ? Buffer.byteLength(JSON.stringify(params.prompt ?? '')) : 0;
+    await finish?.(result, this.modelOutputBytes > 0 && inputBytes > 0
+      ? {inputTokens: Math.ceil(inputBytes / 4), outputTokens: Math.ceil(this.modelOutputBytes / 4)} : undefined);
+    if (method === 'session/prompt') this.options.roleGuard?.finishPrompt(result);
+    return result;
+  }
+
+  private async requestInternal(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+    if (this.spawnError) throw this.spawnError;
+    if (method === 'session/prompt') this.options.roleGuard?.assertActive();
     const id = this.nextId++;
     const promptId = method === 'session/prompt' ? `${this.traceSession ?? ''}/${id}` : undefined;
     if (promptId !== undefined) this.tracePrompt = promptId;
@@ -249,6 +278,10 @@ export class AcpClient {
       else {
         if (message.method === 'session/update') {
           if (this.options.roleGuard && (!this.traceSession || !isObject(message.params) || message.params.sessionId !== this.traceSession)) return;
+          if (isObject(message.params) && isObject(message.params.update) && message.params.update.sessionUpdate === 'agent_message_chunk'
+            && isObject(message.params.update.content) && typeof message.params.update.content.text === 'string') {
+            this.modelOutputBytes += Buffer.byteLength(message.params.update.content.text);
+          }
           this.traceUpdate(message.params);
           try {
             if (isObject(message.params)) this.options.roleGuard?.observeUpdate(message.params.update);
@@ -276,14 +309,6 @@ export class AcpClient {
       if (pending.method === 'session/new' && isObject(message.result) && typeof message.result.sessionId === 'string') {
         this.traceSession = message.result.sessionId;
         this.emit('acp.session.start', { sessionId: this.traceSession });
-      }
-      if (pending.method === 'session/prompt') {
-        try { this.options.roleGuard?.finishPrompt(message.result); }
-        catch (error) {
-          this.traceRequest(pending, true);
-          pending.reject(error instanceof Error ? error : new Error('Role contract rejected ACP stop reason.'));
-          return;
-        }
       }
       this.traceRequest(pending, false);
       pending.resolve(message.result);

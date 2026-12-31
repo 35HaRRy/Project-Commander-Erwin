@@ -26,3 +26,32 @@ See [Review existing budgets](project-lifecycle.md#review-existing-budgets) befo
 
 - Each account preserves its immutable `initial_ceiling_micros` alongside current `ceiling_micros`, `buffer_percent`, `peak_committed_micros`, and per-mode spend (`subscription_spent_micros`, `api_spent_micros`).
 - `GET /budgets/overview?globalAccountId=<id>` returns live account balances, `newTasksAllowed`, recorded monthly resets, and historical `tuningSnapshots` (including warning and block counts) for tuning ceilings after the first month's data.
+
+### Model-call evidence and active holds
+
+Model accounting is not driven by OTLP. A budgeted Planner, Implementer, Test Writer or Reviewer ACP
+prompt creates a durable, Run/step/attempt-bound accounting row before dispatch. The server stores
+only numeric measurements, the selected model/adapter, timestamps and a generated call identifier.
+Provider log spans and cumulative ACP context samples cannot add charges. Terminal directional
+token counts use the price verified in the routing catalogue at dispatch. Local prompt/response byte
+estimates are explicitly marked and do not cover invisible provider context; where measurements or
+a verified price are absent, settlement conservatively consumes the step reservation. No live model
+pricing or subscription eligibility is established by these fixtures.
+
+A reservation carries `costSource` and `additionalPaidMicros`; the existing account counters keep
+API-equivalent spend and additional API expenditure separate. For legacy/synthetic reservations
+the settle endpoint accepts explicit `evidenceSource`: reservation, local-estimate, actual-tokens,
+or provider-cost (externally verified equivalent USD expressed as integer micro-USD). Stronger
+evidence replaces, rather than adds to, the previous charge, including after a monthly reset.
+For native model calls use `POST /budgets/reservations/:reservationId/model-calls/:callId/evidence`
+with the actual evidence and its source; actual-token evidence uses the dispatch-time verified price.
+A repeated or lower-ranked observation is ignored. Do not use cumulative context/token samples or
+subscription invoice totals as equivalent cost evidence. Provider-specific final cost/usage semantics
+remain to be validated in an authorized live adapter pilot.
+
+New budget-block recovery checkpoints include the scope, effective ceiling, and estimated UTC reset
+time for renewable parent limits. The dashboard's authenticated Waits inspector and signed Slack
+interactions allow explicit 25% or custom Task-only increases (never silently rounded up to a larger
+approval), a 15-minute reminder, reset wait for a renewable parent, replan, or cancellation. Fixed Task
+and step limits do not reset. An approved amount may be insufficient; admission is checked again.
+The existing provider capacity path continues to own provider-specific quota windows.

@@ -368,6 +368,8 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
             args: pinned.args,
             env: correctionAcpEnv(pinned.env, effort),
             model: pinned.model,
+            costModel: pinned.costModel,
+            costBillingMode: pinned.costBillingMode,
             modelConfigId: pinned.modelConfigId,
             modelProvider: pinned.modelProvider,
             modelSelectionMode: pinned.agent === 'codex' ? 'exact' : 'family',

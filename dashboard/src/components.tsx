@@ -134,6 +134,9 @@ export function StatusLabel({ status, tone, icon }: { status: string; tone?: Ton
 export function gateLabel(gate: DashboardGate): string {
   if (gate === 'plan-approval') return 'Plan approval';
   if (gate === 'task-budget') return 'Task budget approval';
+  if (gate === 'clarity-gate') return 'Missing information';
+  if (gate === 'dependency-approval') return 'Dependency approval';
+  if (gate === 'rollback-approval') return 'Rollback approval';
   return 'PR approval';
 }
 
@@ -276,6 +279,7 @@ export interface ApprovalDialogProps {
   verifiedActor?: boolean;
   action: DashboardAction;
   onActionChange: (value: DashboardAction) => void;
+  actions?: readonly DashboardAction[];
   reason: string;
   onReasonChange: (value: string) => void;
   maxReasonLength?: number;
@@ -311,6 +315,7 @@ export function ApprovalDialog({
   verifiedActor = false,
   action,
   onActionChange,
+  actions = ['approve', 'reject'],
   reason,
   onReasonChange,
   maxReasonLength = 500,
@@ -422,47 +427,43 @@ export function ApprovalDialog({
         <fieldset disabled={controlsDisabled}>
           <legend>Decision action</legend>
           <div className="action-choice">
-            <label className="approve">
-              <input
-                type="radio"
-                name={`action-${generatedId}`}
-                value="approve"
-                checked={action === 'approve'}
-                onChange={() => onActionChange('approve')}
-                disabled={controlsDisabled}
-              />
-              <Icon name="check" />Approve
-            </label>
-            <label className="reject">
-              <input
-                type="radio"
-                name={`action-${generatedId}`}
-                value="reject"
-                checked={action === 'reject'}
-                onChange={() => onActionChange('reject')}
-                disabled={controlsDisabled}
-              />
-              <Icon name="cross" />Reject
-            </label>
+            {actions.map(choice => {
+              const label = choice === 'approve' ? 'Approve' : choice === 'reject' ? 'Reject'
+                : choice === 'grill' ? 'Grill (answer questions)' : 'Start as is';
+              const negative = choice === 'reject';
+              return (
+                <label key={choice} className={negative ? 'reject' : 'approve'}>
+                  <input
+                    type="radio"
+                    name={`action-${generatedId}`}
+                    value={choice}
+                    checked={action === choice}
+                    onChange={() => onActionChange(choice)}
+                    disabled={controlsDisabled}
+                  />
+                  <Icon name={negative ? 'cross' : 'check'} />{label}
+                </label>
+              );
+            })}
           </div>
         </fieldset>
-        {action === 'reject' && (
+        {(action === 'reject' || action === 'grill') && (
           <div className="field">
-            <label htmlFor={reasonId}>Rejection reason</label>
+            <label htmlFor={reasonId}>{action === 'grill' ? 'Readiness answers' : 'Rejection reason'}</label>
             <textarea
               id={reasonId}
               value={reason}
               onChange={(event) => onReasonChange(event.target.value)}
               rows={3}
-              maxLength={maxReasonLength}
-              placeholder="Explain what must be corrected"
+              maxLength={action === 'grill' ? 2000 : maxReasonLength}
+              placeholder={action === 'grill' ? 'Answer the missing-information questions' : 'Explain what must be corrected'}
               disabled={controlsDisabled}
               aria-required="true"
               aria-describedby={hintId}
             />
             <p id={hintId} className="split">
-              <span>Required for rejections</span>
-              <span>{reason.length}/{maxReasonLength}</span>
+              <span>{action === 'grill' ? 'Required for readiness answers' : 'Required for rejections'}</span>
+              <span>{reason.length}/{action === 'grill' ? 2000 : maxReasonLength}</span>
             </p>
           </div>
         )}
@@ -473,7 +474,8 @@ export function ApprovalDialog({
             <button type="button" className="secondary-button" onClick={onReload}>Load current state</button>
           )}
           <button type="submit" className={`primary-button ${action}`} disabled={controlsDisabled}>
-            {submitting ? 'Submitting…' : action === 'approve' ? 'Submit approval' : 'Submit rejection'}
+            {submitting ? 'Submitting…' : action === 'approve' ? 'Submit approval' : action === 'reject' ? 'Submit rejection'
+              : action === 'grill' ? 'Submit answers' : 'Confirm start as is'}
           </button>
         </div>
       </form>

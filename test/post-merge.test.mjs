@@ -1055,6 +1055,9 @@ test('human decision requests are recorded once with their exact request time', 
   assert.match(writes[0].sql, /INSERT INTO human_decision_requests/);
   assert.match(writes[0].sql, /ON CONFLICT DO NOTHING/);
   assert.deepEqual(writes[0].values.slice(0, 6), [run.jiraKey, run.run, run.executionId, 'plan-approval', 'plan-revision-1', 2]);
+  assert.deepEqual(writes[0].values.slice(6), [run.workflowId, request.reason, request.evidenceUrl, request.actions]);
+  await activities.recordHumanDecisionRequest(run, {...request, evidenceUrl: 'https://erwin.example.test/evidence?secret=PRIVATE'});
+  assert.equal(writes[2].values[8], null, 'do not store a credential-bearing query URL in queue evidence');
 });
 
 test('post-merge Jira close resolves the admitted project site when no static JIRA_BASE_URL is configured', async () => {
@@ -1438,6 +1441,6 @@ test('pending human decision handlers accept replies before durable request publ
     assert.ok(registered > start, `${declaration} must register its update handler`);
     assert.ok(published > registered, `${declaration} must register before publishing the durable pending request`);
   }
-  const api = await readFile('src/api.ts', 'utf8');
-  assert.match(api, /while \(result\.status === 'stale' && !result\.current/);
+  const submitter = await readFile('src/decision-service.ts', 'utf8');
+  assert.match(submitter, /while \(result\.status === 'stale' && !result\.current/);
 });

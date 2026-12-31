@@ -16,6 +16,7 @@ import { VerifiedSessionContext, useVerifiedActor, useVerifiedSession, projectCh
 import { useRetainedSnapshot } from './retained-snapshot';
 import { AgentsSettingsPage } from './AgentsSettingsPage';
 import { BudgetsQuotasPage } from './BudgetsQuotasPage';
+import { BudgetHoldControls } from './BudgetHoldControls';
 import { ProjectHealthPage } from './ProjectHealthPage';
 import { RunReportsPage } from './RunReportsPage';
 import { SessionsSettingsPage } from './SessionsSettingsPage';
@@ -87,7 +88,8 @@ function QueueCard({ item, oldest, query }: { item: DashboardQueueItem; oldest: 
   const detailPath = `/dashboard/tasks/${encodeURIComponent(item.jiraKey)}/${item.run}`;
   return (
     <article className={`card queue-card${oldest ? ' is-oldest' : ''}`}>
-      {oldest && <span className="oldest"><Icon name="clock" />Oldest</span>}
+      {item.gate === 'rollback-approval' ? <span className="oldest"><Icon name="alert" />Rollback priority</span>
+        : oldest && <span className="oldest"><Icon name="clock" />Oldest</span>}
       <div className="badge-row">
         <GateBadge gate={item.gate} />
         <Badge><span className="mono">{item.projectKey}</span></Badge>
@@ -138,7 +140,8 @@ function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (pat
           Decisions waiting
           {state.status === 'ready' && <span className="count">{state.data.items.length} pending</span>}
         </h1>
-        <p>Review risk-labelled plans and pull request gate approvals.</p>
+        <p>{fixture ? 'Review risk-labelled plans and pull request gate approvals.'
+          : 'Review pending decisions, including rollback, missing information, dependencies and budgets.'}</p>
         <div className="project-filter" role="group" aria-label="Filter by project">
           <Icon name="filter" />
           <span>Project:</span>
@@ -169,7 +172,7 @@ function QueuePage({ query, navigate }: { query: URLSearchParams; navigate: (pat
       {state.status === 'ready' && state.data.items.length > 0 && (
         <section className="queue-list" aria-label="Pending decisions">
           {state.data.items.map((item, index) => (
-            <QueueCard key={`${item.jiraKey}/${item.run}/${item.gate}/${item.decisionRound}`} item={item} oldest={index === 0} query={query} />
+            <QueueCard key={`${item.jiraKey}/${item.run}/${item.executionId}/${item.gate}/${item.revision}/${item.decisionRound}`} item={item} oldest={index === 0 && item.gate !== 'rollback-approval'} query={query} />
           ))}
         </section>
       )}
@@ -259,12 +262,12 @@ function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: Da
   const verifiedActor = useVerifiedActor();
   const [enteredActor, setActor] = useState('');
   const actor = verifiedActor ?? enteredActor;
-  const [action, setAction] = useState<DashboardAction>('approve');
+  const [action, setAction] = useState<DashboardAction>(pending?.actions[0] ?? 'approve');
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<DecisionOutcome | null>(() => (fixture === 'stale' ? fixtureStaleDecisionOutcome() : null));
-  const bindingKey = pending ? `${pending.gate}:${pending.revision}:${pending.decisionRound}` : null;
+  const bindingKey = pending ? `${pending.executionId}:${pending.gate}:${pending.revision}:${pending.decisionRound}` : null;
   const bindingRef = useRef(bindingKey);
 
   useEffect(() => {
@@ -273,8 +276,8 @@ function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: Da
     setResult(null);
     setError(null);
     setReason('');
-    setAction('approve');
-  }, [bindingKey]);
+    setAction(pending?.actions[0] ?? 'approve');
+  }, [bindingKey, pending]);
 
   useEffect(() => {
     if (fixture || verifiedActor) return;
@@ -295,10 +298,28 @@ function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: Da
     );
   }
 
+  if (pending.kind === 'budget-hold') {
+    return (
+      <section className="card decision-panel" aria-labelledby="decision-title">
+        <h2 id="decision-title"><Icon name="shield" />Decision required: Budget hold</h2>
+        <p>{pending.reason}</p>
+        <BudgetHoldControls
+          jiraKey={pending.jiraKey} run={pending.run} projectKey={pending.projectKey}
+          refreshKey={detail.generatedAt} stale={stale} onChange={onReload}
+          expectedCheckpointId={pending.revision} expectedExecutionId={pending.executionId}
+        />
+        <div className="card-actions"><a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a></div>
+      </section>
+    );
+  }
+
+  // A changing revision must never submit a selection from the previous gate.
+  const selectedAction = pending.actions.includes(action) ? action : pending.actions[0];
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (stale) return;
-    const validation = validateDecisionInput({ action, reason });
+    if (stale || !pending.actions.includes(selectedAction) || bindingRef.current !== bindingKey) return;
+    const validation = validateDecisionInput({ action: selectedAction, reason });
     if (validation) {
       setError(validation);
       return;
@@ -314,8 +335,8 @@ function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: Da
         revision: pending.revision,
         decisionRound: pending.decisionRound,
         actor,
-        action,
-        ...(reason.trim() ? { reason: reason.trim() } : {}),
+        action: selectedAction,
+        ...((selectedAction === 'grill' || selectedAction === 'reject') && reason.trim() ? { reason: reason.trim() } : {}),
       });
       setResult(outcome);
       if (outcome.status === 'accepted') onReload();
@@ -341,7 +362,8 @@ function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: Da
       onActorChange={setActor}
       verifiedActor={verifiedActor !== null}
       disabled={stale}
-      action={action}
+      action={selectedAction}
+      actions={pending.actions}
       onActionChange={chooseAction}
       reason={reason}
       onReasonChange={setReason}
@@ -350,7 +372,12 @@ function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: Da
       result={result}
       onSubmit={submit}
       onReload={onReload}
-      secondaryAction={<a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a>}
+      secondaryAction={<>
+        {(pending.gate === 'dependency-approval' || pending.gate === 'rollback-approval') && (
+          <a className="secondary-button" href={pending.evidenceUrl} target="_blank" rel="noreferrer">Open decision evidence</a>
+        )}
+        <a className="secondary-button" href={withFixture(query, '/dashboard/')}>Return to queue</a>
+      </>}
     />
   );
 }

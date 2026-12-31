@@ -304,7 +304,7 @@ async function main() {
         ...createEmergencyControlActivities(pool),
         ...jira, recordHumanDecision,
         ...slackActivities(process.env),
-      }, pool), telemetry),
+      }, pool, undefined, process.env), telemetry),
     });
     await worker.run();
   } finally {

@@ -1,6 +1,6 @@
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
@@ -100,6 +100,7 @@ test('enforces budget approval first, quota readings vs token estimates, five-ho
       body: JSON.stringify({
         billingChoice,
         quotaSource,
+        reliableLocalUsage: true, // this fixture explicitly supplies reliable local counters across window reset
         fiveHourLimitTokens: 100_000,
         weeklyLimitTokens: 1_000_000,
         fiveHourWindowStartedAt: fiveHourStart,
@@ -651,6 +652,7 @@ test('reserves running-step estimates, handles mid-step snapshots, preserves sta
     body: JSON.stringify({
       billingChoice: 'subscription',
       quotaSource: 'provider-reading',
+      reliableLocalUsage: true,
       fiveHourLimitTokens: 100_000,
       weeklyLimitTokens: 1_000_000,
       fiveHourWindowStartedAt: fiveHourStart,
@@ -792,4 +794,99 @@ test('reserves running-step estimates, handles mid-step snapshots, preserves sta
   });
   assert.equal(postRolloverDone.status, 200);
   assert.equal(postRolloverDone.body.provider.weeklyUsedTokens, 14_000);
+});
+
+test('stale quota receipt holds new work at 60 minutes without reliable counters, and dashboard reads cannot renew it', async () => {
+  const suffix=randomInt(100000,999999);
+  const provider=`freshness-${suffix}`;
+  const t0='2026-12-18T01:00:00.000Z', fiveHourReset='2026-12-18T05:00:00.000Z', weekReset='2026-12-21T00:00:00.000Z';
+  const config=await api(`/provider-capacity/providers/${provider}`,{method:'PUT',body:JSON.stringify({billingChoice:'subscription',quotaSource:'provider-reading',reliableLocalUsage:false,
+    fiveHourLimitTokens:100000,weeklyLimitTokens:1000000,fiveHourWindowStartedAt:'2026-12-18T00:00:00.000Z',fiveHourResetAt:fiveHourReset,
+    weekStartedAt:'2026-12-14T00:00:00.000Z',weeklyResetAt:weekReset,now:t0})});
+  assert.equal(config.status,200);
+  const reading={fiveHourUsedTokens:10,weeklyUsedTokens:20,fiveHourResetAt:fiveHourReset,weeklyResetAt:weekReset,recordedAt:t0};
+  const receipt=await api(`/provider-capacity/providers/${provider}/quota-reading`,{method:'POST',body:JSON.stringify(reading)});assert.equal(receipt.status,200);
+  const budget=await createBudgetScope(suffix,'FRE');const budgetReservationId=await budget.reserve(1);
+  const t60='2026-12-18T02:00:00.000Z';
+  const overview=await api(`/provider-capacity/overview?provider=${provider}&now=${t60}`);assert.equal(overview.body.providers[0].reading.state,'unavailable');assert.equal(overview.body.providers[0].lastReadingAt,t0);
+  const old=await api(`/provider-capacity/providers/${provider}/quota-reading`,{method:'POST',body:JSON.stringify({...reading,recordedAt:'2026-12-18T00:59:00.000Z'})});assert.equal(old.body.lastReadingAt,t0);
+  const check=()=>api('/provider-capacity/check',{method:'POST',body:JSON.stringify({budgetReservationId,jiraKey:budget.jiraKey,run:1,stepNumber:1,provider,estimatedTokens:1,now:t60})});
+  const blocked=await check();assert.equal(blocked.status,409);assert.equal(blocked.body.reason,'quota-reading-unavailable');
+  const newReading=await api(`/provider-capacity/providers/${provider}/quota-reading`,{method:'POST',body:JSON.stringify({...reading,recordedAt:t60})});assert.equal(newReading.status,200);
+  const allowed=await check();assert.equal(allowed.status,200);
+  await api(`/provider-capacity/steps/${allowed.body.stepCheckId}/complete`,{method:'POST',body:JSON.stringify({actualTokens:1,now:t60})});
+});
+
+test('actual worker prompt admission and Task paid consent are atomic on PostgreSQL; no real provider is invoked', async () => {
+  const suffix=randomInt(100000,999999);
+  const projectKey='PA'+suffix;
+  const budget=await createBudgetScope(suffix,projectKey); const reservationId=await budget.reserve(4);
+  const deniedReservationId=await budget.reserve(4,2);
+  const {status} = await api('/provider-capacity/task-paid-consents',{method:'POST',body:JSON.stringify({jiraKey:budget.jiraKey,run:1,adapter:'codex',model:'gpt-5.1-codex',accountAlias:'forged',approvedAdditionalCostMicros:10000})});
+  assert.equal(status,403,'service credential cannot grant paid consent');
+  const script = `
+    import assert from 'node:assert/strict';
+    import { createRequire } from 'node:module';
+    import { randomUUID } from 'node:crypto';
+    const require=createRequire(import.meta.url);
+    const {Pool}=require('pg');
+    const {pgProviderCapacityStore}=require('./dist/provider-capacity-store.js');
+    const {grantTaskPaidConsent, previewTaskPaidCost, providerCapacityKey}=require('./dist/provider-capacity-admission.js');
+    const {withModelCallAccounting}=require('./dist/model-call-accounting.js');
+    const {pgBudgetStore}=require('./dist/budget-store.js');
+    const {AcpClient}=require('./dist/acp-client.js');
+    const writer=new Pool({connectionString:'postgresql://event_writer:local-event-writer@postgres:5432/erwin'});
+    const control=new Pool({connectionString:'postgresql://control_writer:local-control-writer@postgres:5432/erwin'});
+    const run={jiraKey:${JSON.stringify(budget.jiraKey)},run:1,workflowId:'fixture',executionId:randomUUID()};
+    const reservationId=${JSON.stringify(reservationId)}, alias='zz-paid-capacity-${suffix}@example.test', accountId=randomUUID(), revision=randomUUID(), validationId=randomUUID();
+    let client;
+    try {
+      const source=(await control.query("SELECT * FROM subscription_accounts WHERE provider='codex' AND validation_status='available' AND account_alias LIKE 'test-bootstrap-%' LIMIT 1")).rows[0];
+      assert.ok(source,'synthetic verified account bootstrap required');
+      // Clone a synthetic fixture receipt, never credentials/API access. No provider is contacted.
+      await control.query(\`INSERT INTO subscription_accounts (account_id,provider,account_alias,connection_state,connection_revision,validation_status,billing,connection_config,capabilities,validation_sample,unavailable_reasons,validation_id,validated_at)
+        VALUES ($1,'codex',$2,'available',$3,'available',$4,$5,$6,$7,'[]'::jsonb,$8,clock_timestamp())\`,
+        [accountId,alias,revision,JSON.stringify({choice:'paid-api',paidApiOptIn:true}),JSON.stringify({configHome:'/tmp/paid-capacity-${suffix}'}),source.capabilities,source.validation_sample,validationId]);
+      await control.query(\`INSERT INTO subscription_account_validations(validation_id,account_id,status,report,validated_at) VALUES ($1,$2,'available','{}',clock_timestamp())\`,[validationId,accountId]);
+      await writer.query(\`INSERT INTO run_policy_pins(jira_key,run,project_key,policy_missing,confidential,permitted_providers) VALUES ($1,1,$2,false,false,ARRAY['openai'])\`,[run.jiraKey,${JSON.stringify(projectKey)}]);
+      const now=Date.now();const provider=providerCapacityKey('openai',accountId);
+      await pgProviderCapacityStore(control).configureProvider({provider,billingChoice:'paid-api',quotaSource:'token-estimate',fiveHourLimitTokens:100000,weeklyLimitTokens:1000000,
+        fiveHourWindowStartedAt:new Date(now-60*60000).toISOString(),fiveHourResetAt:new Date(now+240*60000).toISOString(),weekStartedAt:new Date(now-3*86400000).toISOString(),weeklyResetAt:new Date(now+4*86400000).toISOString()});
+      const actor={kind:'user',actor:'synthetic-admin',userId:'fixture',globalRole:null,projectRoles:{[${JSON.stringify(projectKey)}]:'admin'},authenticatedAt:new Date().toISOString()};
+      const input={jiraKey:run.jiraKey,run:1,adapter:'codex',model:'gpt-5.1-codex',accountAlias:alias};
+      const quote=await previewTaskPaidCost(control,input,actor);assert.ok(quote?.estimatedAdditionalCostMicros>0);
+      const fake=\"let prompts=0; require('readline').createInterface({input:process.stdin}).on('line',line=>{const r=JSON.parse(line);if(r.method==='session/prompt')prompts++;process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:r.id,result:r.method==='session/prompt'?{stopReason:'end_turn',usage:{inputTokens:3,outputTokens:2}}:{prompts}})+'\\\\n')})\";
+      client=AcpClient.start({command:process.execPath,args:['-e',fake],cwd:process.cwd(),env:{PATH:process.env.PATH},telemetryRole:'planner',telemetryProvider:'codex',model:'gpt-5.1-codex',costBillingMode:'api',capacityAccount:{accountAlias:alias,accountId,connectionRevision:revision,validationId}});
+      const worker=withModelCallAccounting({async produceTaskPlan(){return client.request('session/prompt',{sessionId:'fixture',prompt:[]});}},writer,()=>({activityId:'fixture-paid'}),{ERWIN_DEPLOYMENT_MODE:'production'});
+      await assert.rejects(()=>worker.produceTaskPlan(run,4),/task-paid-consent-required/);
+      assert.equal((await client.request('fixture/count',{})).prompts,0);
+      const amount=quote.estimatedAdditionalCostMicros;
+      const invalid=await grantTaskPaidConsent(control,{...input,run:2,approvedAdditionalCostMicros:amount},actor);assert.equal(invalid,null);
+      const otherRun={...run,run:2,executionId:randomUUID()};
+      await writer.query(\`INSERT INTO run_policy_pins(jira_key,run,project_key,policy_missing,confidential,permitted_providers) VALUES ($1,2,$2,false,false,ARRAY['openai'])\`,[run.jiraKey,${JSON.stringify(projectKey)}]);
+      await assert.rejects(()=>worker.produceTaskPlan(otherRun,4),/task-paid-consent-required/);
+      const released=await pgBudgetStore(writer).settleStep({run:otherRun,stepNumber:4,step:'implement',terminalOutcome:'failed',actualCostMicros:10000,useModelCalls:true});assert.equal(released.actualCostMicros,0);assert.ok(released.releasedCostMicros>0);
+      assert.equal((await writer.query('SELECT 1 FROM model_call_costs WHERE reservation_id=$1',[${JSON.stringify(deniedReservationId)}])).rowCount,0);
+
+      const grant=await grantTaskPaidConsent(control,{...input,approvedAdditionalCostMicros:amount},actor);assert.ok(grant?.consentId);
+      const result=await worker.produceTaskPlan(run,4);assert.equal(result.usage.inputTokens,3);assert.equal((await client.request('fixture/count',{})).prompts,1);
+      // A second prompt would exceed the same Task-specific ceiling even after exact first-call usage.
+      await assert.rejects(()=>worker.produceTaskPlan(run,4),/task-paid-consent-ceiling/);
+      assert.equal((await client.request('fixture/count',{})).prompts,1);
+      const evidence=await writer.query(\`SELECT cost_micros::text,billing_mode FROM model_call_costs WHERE reservation_id=$1\`,[reservationId]);
+      assert.equal(evidence.rows.length,1);assert.equal(evidence.rows[0].billing_mode,'api');assert.equal(Number(evidence.rows[0].cost_micros),110);
+      const quota=await pgProviderCapacityStore(writer).readOverview(provider);assert.equal(quota.providers[0].fiveHourUsedTokens,5);
+      // An account reconnect invalidates the exact binding and prior Task consent.
+      await control.query('UPDATE subscription_accounts SET connection_revision=$2 WHERE account_id=$1',[accountId,randomUUID()]);
+      await assert.rejects(()=>worker.produceTaskPlan(run,4),/account-or-billing-changed/);
+      assert.equal((await client.request('fixture/count',{})).prompts,1);
+      console.log('native paid admission fixture passed');
+    } finally {
+      await client?.shutdown();
+      await control.query("UPDATE subscription_accounts SET connection_state='disconnected', disconnected_at=clock_timestamp() WHERE account_id=$1",[accountId]).catch(()=>undefined);
+      await writer.end();await control.end();
+    }
+  `;
+  const result=execFileSync('docker',['compose','exec','-T','worker','node','--input-type=module','-'],{encoding:'utf8',timeout:60_000,input:script});
+  assert.match(result,/native paid admission fixture passed/);
 });

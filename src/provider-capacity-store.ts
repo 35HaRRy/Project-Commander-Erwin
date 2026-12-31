@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { readingFreshness, type ReadingFreshness } from './provider-capacity-runtime.js';
 import { resolveRunPolicy } from './project-policy-store.js';
 import {
   agentWeeklyLimitTokens,
@@ -50,6 +51,7 @@ interface PolicyRow {
   pace_decision_reason: string | null;
   pace_decided_at: Date | null;
   last_reading_at: Date | null;
+  reliable_local_usage: boolean;
   updated_at: Date;
 }
 
@@ -66,6 +68,7 @@ interface StepRow {
   priority: WorkPriority;
   estimated_tokens: string | number;
   actual_tokens: string | number | null;
+  native_call_id?: string | null;
   decision_status: string;
   lifecycle_status: 'running' | 'completed' | 'blocked';
   started_at: Date;
@@ -106,7 +109,8 @@ export type NotificationEventType =
   | 'fallback-selected'
   | 'waiting-for-reset'
   | 'pace-decision-recorded'
-  | 'pace-reset';
+  | 'pace-reset'
+  | 'quota-reading-unavailable';
 
 export interface ProviderCapacitySummary {
   provider: string;
@@ -134,6 +138,8 @@ export interface ProviderCapacitySummary {
   paceDecisionReason: string | null;
   paceDecidedAt: string | null;
   lastReadingAt: string | null;
+  reliableLocalUsage: boolean;
+  reading: ReadingFreshness;
   runningStepsCount: number;
 }
 
@@ -186,6 +192,7 @@ export interface ConfigureProviderInput {
   provider: string;
   billingChoice: CapacityBillingChoice;
   quotaSource?: CapacitySource;
+  reliableLocalUsage?: boolean;
   fiveHourLimitTokens: number;
   fiveHourUsedTokens?: number;
   fiveHourWindowStartedAt?: string;
@@ -320,6 +327,8 @@ function toPolicy(row: PolicyRow): ProviderCapacityPolicy {
     provider: row.provider,
     billingChoice: row.billing_choice,
     quotaSource: row.quota_source,
+    lastReadingAt: row.last_reading_at,
+    reliableLocalUsage: row.reliable_local_usage,
     fiveHourLimitTokens: Number(row.five_hour_limit_tokens),
     fiveHourUsedTokens: Number(row.five_hour_used_tokens),
     fiveHourWindowStartedAt: row.five_hour_window_started_at,
@@ -388,6 +397,8 @@ function toSummary(row: PolicyRow, now: Date, runningStepsCount: number): Provid
     paceDecisionReason: row.pace_decision_reason,
     paceDecidedAt: row.pace_decided_at?.toISOString() ?? null,
     lastReadingAt: row.last_reading_at?.toISOString() ?? null,
+    reliableLocalUsage: row.reliable_local_usage,
+    reading: readingFreshness(row.last_reading_at, now, row.reliable_local_usage),
     runningStepsCount,
   };
 }
@@ -478,7 +489,7 @@ interface RunningReservedTokens {
 }
 
 async function runningReservedTokensFor(
-  client: PoolClient,
+  client: Pick<PoolClient, 'query'>,
   policies: Map<string, PolicyRow>,
 ): Promise<Map<string, RunningReservedTokens>> {
   const reserved = new Map<string, RunningReservedTokens>();
@@ -518,6 +529,15 @@ function toPolicyWithReserved(row: PolicyRow, reserved?: RunningReservedTokens):
     fiveHourUsedTokens: base.fiveHourUsedTokens + reserved.fiveHourReserved,
     weeklyUsedTokens: base.weeklyUsedTokens + reserved.weeklyReserved,
   };
+}
+
+/** Non-reserving scheduler/reviewer preflight; native admission still locks the budget and capacity rows. */
+export async function readCapacityForAdmission(db: Pick<PoolClient,'query'>, provider: string, now: Date, priority: WorkPriority = 'normal') {
+  const found = await db.query<PolicyRow>('SELECT * FROM provider_capacity_policies WHERE provider = $1', [provider]);
+  const row = found.rows[0];
+  if (!row) return null;
+  const reserved = await runningReservedTokensFor(db, new Map([[provider,row]]));
+  return evaluateProviderCapacity({policy: toPolicyWithReserved(row,reserved.get(provider)), estimatedTokens:1, now, priority});
 }
 
 async function insertNotification(
@@ -681,17 +701,18 @@ export function pgProviderCapacityStore(pool: Pool) {
              five_hour_limit_tokens, five_hour_used_tokens, five_hour_window_started_at, five_hour_reset_at, five_hour_full_until,
              weekly_limit_tokens, weekly_used_tokens, week_started_at, weekly_reset_at, weekly_full_until,
              pace_buffer_percent, pace_status, active_pace_decision,
-             pace_decision_actor, pace_decision_reason, pace_decided_at, updated_at
+             pace_decision_actor, pace_decision_reason, pace_decided_at, updated_at, reliable_local_usage
            ) VALUES (
              $1, $2, $3,
              $4, $5, $6, $7, NULL,
              $8, $9, $10, $11, NULL,
              $12, 'within-pace', NULL,
-             NULL, NULL, NULL, $13
+             NULL, NULL, NULL, $13, COALESCE($20::boolean, $3 = 'token-estimate')
            )
            ON CONFLICT (provider) DO UPDATE SET
              billing_choice = EXCLUDED.billing_choice,
              quota_source = EXCLUDED.quota_source,
+             reliable_local_usage = COALESCE($20::boolean, CASE WHEN provider_capacity_policies.quota_source <> EXCLUDED.quota_source THEN EXCLUDED.reliable_local_usage ELSE provider_capacity_policies.reliable_local_usage END),
              five_hour_limit_tokens = EXCLUDED.five_hour_limit_tokens,
              five_hour_used_tokens = CASE
                WHEN $14 OR ($16 AND EXCLUDED.five_hour_window_started_at > provider_capacity_policies.five_hour_window_started_at)
@@ -778,6 +799,7 @@ export function pgProviderCapacityStore(pool: Pool) {
             hasExplicitFiveHourReset,
             hasExplicitWeekStart,
             hasExplicitWeekReset,
+            input.reliableLocalUsage ?? null,
           ],
         );
         const running = await runningStepsCountFor(client, provider);
@@ -790,6 +812,7 @@ export function pgProviderCapacityStore(pool: Pool) {
       const fiveHourResetAt = parseTimestamp(input.fiveHourResetAt, 'fiveHourResetAt');
       const weeklyResetAt = parseTimestamp(input.weeklyResetAt, 'weeklyResetAt');
       const recordedAt = parseTimestamp(input.recordedAt, 'recordedAt', new Date());
+      if (recordedAt.getTime() > Date.now() + 5000) throw new ProviderCapacityInputError('Quota receipt cannot be observed in the future');
 
       return withTransaction(pool, async (client) => {
         const existing = await client.query<PolicyRow>(
@@ -798,6 +821,11 @@ export function pgProviderCapacityStore(pool: Pool) {
         );
         if (existing.rows.length === 0) return null;
         const row = existing.rows[0];
+        if (fiveHourResetAt <= recordedAt || weeklyResetAt <= recordedAt) throw new ProviderCapacityInputError('Quota receipt reset must be later than its observation');
+        // Late/replayed snapshots cannot regress counters or renew the last authoritative reading.
+        if (row.last_reading_at && row.last_reading_at >= recordedAt) {
+          return toSummary(row, new Date(Math.max(+recordedAt, +row.last_reading_at)), await runningStepsCountFor(client, provider));
+        }
 
         const fiveHourLimit = input.fiveHourLimitTokens !== undefined
           ? validateNonNegativeTokens(input.fiveHourLimitTokens, 'fiveHourLimitTokens')
@@ -909,14 +937,14 @@ export function pgProviderCapacityStore(pool: Pool) {
         const updated = await client.query<PolicyRow>(
           scope === 'five-hour'
             ? `UPDATE provider_capacity_policies
-               SET five_hour_full_until = $2,
+               SET five_hour_full_until = GREATEST(five_hour_full_until, $2),
                    five_hour_reset_at = GREATEST(five_hour_reset_at, $2),
                    updated_at = $3
                WHERE provider = $1
                RETURNING *`
             : `UPDATE provider_capacity_policies
-               SET weekly_full_until = $2,
-                   weekly_reset_at = $2,
+               SET weekly_full_until = GREATEST(weekly_full_until, $2),
+                   weekly_reset_at = GREATEST(weekly_reset_at, $2),
                    updated_at = $3
                WHERE provider = $1
                RETURNING *`,
@@ -982,7 +1010,7 @@ export function pgProviderCapacityStore(pool: Pool) {
       });
     },
 
-    async checkStepCapacity(input: CheckStepCapacityInput): Promise<CheckStepCapacityResult> {
+    async checkStepCapacity(input: CheckStepCapacityInput, native?: { callId: string; adapter: string; accountId?: string; accountAlias?: string; estimatedAdditionalCostMicros?: number }): Promise<CheckStepCapacityResult> {
       const primaryProvider = normalizeProviderName(input.provider);
       const estimatedTokens = validateNonNegativeTokens(input.estimatedTokens, 'estimatedTokens');
       const priority = validateWorkPriority(input.priority);
@@ -1029,8 +1057,9 @@ export function pgProviderCapacityStore(pool: Pool) {
            FROM provider_capacity_steps
            WHERE budget_reservation_id = $1
              AND lifecycle_status IN ('running', 'completed')
+             AND ($2::uuid IS NULL OR native_call_id IS NULL OR native_call_id = $2)
            LIMIT 1`,
-          [input.budgetReservationId],
+          [input.budgetReservationId, native?.callId ?? null],
         );
         if (existingStepForReservation.rows.length > 0) {
           return {
@@ -1060,6 +1089,43 @@ export function pgProviderCapacityStore(pool: Pool) {
           ? validateCapacityBillingChoice(input.billingChoice)
           : primaryRow.billing_choice;
 
+        if (requestedBillingChoice !== primaryRow.billing_choice) return { status: 'wait', reason: 'billing-choice-mismatch' };
+        const blockNative = async (reason: string): Promise<CheckStepCapacityResult> => {
+          if (native) await client.query(
+            `INSERT INTO provider_capacity_steps (step_check_id, budget_reservation_id, jira_key, run, step_number,
+               requested_provider, assigned_provider, assigned_model, billing_choice, priority, estimated_tokens,
+               decision_status, lifecycle_status, started_at, native_call_id, estimated_additional_cost_micros, hold_reason,native_account_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,'wait','blocked',$11,$12,$13,$14,$15)`,
+            [`pcap-step-${randomUUID()}`,input.budgetReservationId,input.jiraKey,input.run,input.stepNumber,primaryProvider,input.model??null,
+             requestedBillingChoice,priority,estimatedTokens,now,native.callId,native.estimatedAdditionalCostMicros??null,reason,native.accountId??null]);
+          return {status:'wait',reason};
+        };
+        let consentId: string | null = null;
+        if (requestedBillingChoice === 'paid-api') {
+          if (!native?.accountAlias || !input.model || !native.estimatedAdditionalCostMicros) return blockNative('task-paid-consent-required');
+          // Serialize consent grants and consumption without granting the worker mutation rights to consent.
+          await client.query("SELECT pg_advisory_xact_lock(hashtext('task-paid-consent'), hashtext($1))", [`${input.jiraKey}/${input.run}`]);
+          const consent = await client.query<{consent_id: string; approved_additional_cost_micros: string}>(
+            `SELECT c.consent_id, c.approved_additional_cost_micros FROM task_paid_api_consents c
+             JOIN subscription_accounts a ON a.account_id = c.account_id AND a.connection_revision = c.connection_revision AND a.validation_id = c.validation_id
+             WHERE c.jira_key = $1 AND c.run = $2 AND c.adapter = $3 AND c.model = $4 AND a.account_alias = $5
+             AND a.account_id = $6 AND a.provider = c.adapter AND a.billing->>'choice' = 'paid-api' AND a.billing->'paidApiOptIn' = 'true'::jsonb
+             AND a.connection_state = 'available' AND a.validation_status = 'available'`,
+            [input.jiraKey, input.run, native.adapter, input.model, native.accountAlias, native.accountId??null]);
+          if (consent.rows.length !== 1) return blockNative('task-paid-consent-required');
+          consentId = consent.rows[0].consent_id;
+          // Known completed paid costs replace their estimate; unknown, failed or in-flight
+          // calls retain the conservative approved estimate, including ambiguous process exits.
+          const spent = await client.query<{committed: string}>(
+            `SELECT COALESCE(sum(CASE WHEN c.finished_at IS NOT NULL AND c.cost_source IN ('actual-tokens','provider-cost') THEN c.cost_micros
+                  ELSE s.estimated_additional_cost_micros END), 0)::text AS committed
+             FROM provider_capacity_steps s LEFT JOIN model_call_costs c ON c.call_id = s.native_call_id
+             WHERE s.paid_consent_id = $1 AND s.lifecycle_status IN ('running','completed')`, [consentId]);
+          if (BigInt(spent.rows[0]?.committed ?? '0') + BigInt(native.estimatedAdditionalCostMicros) > BigInt(consent.rows[0].approved_additional_cost_micros)) {
+            return blockNative('task-paid-consent-ceiling');
+          }
+        }
+
         const runningReserved = await runningReservedTokensFor(client, policies);
 
         const evaluation = evaluateProviderCapacity({
@@ -1083,8 +1149,8 @@ export function pgProviderCapacityStore(pool: Pool) {
             `INSERT INTO provider_capacity_steps (
                step_check_id, budget_reservation_id, jira_key, run, step_number,
                requested_provider, assigned_provider, assigned_model, billing_choice,
-               priority, estimated_tokens, decision_status, lifecycle_status, started_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+               priority, estimated_tokens, decision_status, lifecycle_status, started_at, native_call_id, paid_consent_id, estimated_additional_cost_micros, hold_reason, retry_after, native_account_id
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,$20)`,
             [
               stepCheckId,
               input.budgetReservationId,
@@ -1100,6 +1166,12 @@ export function pgProviderCapacityStore(pool: Pool) {
               params.decisionStatus,
               params.lifecycleStatus,
               now,
+              native?.callId ?? null,
+              consentId,
+              native?.estimatedAdditionalCostMicros ?? null,
+              params.lifecycleStatus === 'blocked' ? evaluation.reason ?? null : null,
+              params.lifecycleStatus === 'blocked' ? evaluation.resetAt ?? null : null,
+              native?.accountId ?? null,
             ],
           );
         };
@@ -1112,7 +1184,8 @@ export function pgProviderCapacityStore(pool: Pool) {
                 ? 'provider-limit-error'
                 : evaluation.reason === 'interactive-reserve-reached'
                   ? 'interactive-reserve-reached'
-                  : 'five-hour-window-full';
+                  : evaluation.reason === 'quota-reading-unavailable'
+                    ? 'quota-reading-unavailable' : 'five-hour-window-full';
             notifications.push(
               await insertNotification(client, {
                 provider: primaryProvider,
@@ -1211,7 +1284,9 @@ export function pgProviderCapacityStore(pool: Pool) {
               provider: primaryProvider,
               eventType: 'waiting-for-reset',
               billingChoice: requestedBillingChoice,
-              reason: `No permitted fallback with intact ${requestedBillingChoice} billing is available; waiting until reset.`,
+              reason: evaluation.reason === 'quota-reading-unavailable'
+                ? 'No reliable quota reading or permitted available fallback; waiting for verified reading.'
+                : `No permitted fallback with intact ${requestedBillingChoice} billing is available; waiting until reset.`,
               resetAt: evaluation.resetAt ?? null,
               details: { rejectedFallbacks: selection.rejected },
               createdAt: now,
@@ -1384,12 +1459,12 @@ export function pgProviderCapacityStore(pool: Pool) {
           && policy.last_reading_at.getTime() >= now.getTime();
 
         const addToFiveHour = !readingSupersedesStep
-          && step.started_at.getTime() >= policy.five_hour_window_started_at.getTime()
+          && (step.native_call_id || step.started_at.getTime() >= policy.five_hour_window_started_at.getTime())
           && now.getTime() < policy.five_hour_reset_at.getTime()
           ? actualTokens
           : 0;
         const addToWeekly = !readingSupersedesStep
-          && step.started_at.getTime() >= policy.week_started_at.getTime()
+          && (step.native_call_id || step.started_at.getTime() >= policy.week_started_at.getTime())
           && now.getTime() < policy.weekly_reset_at.getTime()
           ? actualTokens
           : 0;

@@ -13,6 +13,9 @@ jobs:
   simulated-task:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      # Synthetic ACP fixture accounts only; real provider admission fails closed without a policy.
+      PC_ERWIN_TEST_UNCONFIGURED_CAPACITY: "true"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6

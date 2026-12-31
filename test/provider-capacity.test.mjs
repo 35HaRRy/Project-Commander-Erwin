@@ -274,3 +274,17 @@ test('selects permitted fallback while keeping billing choices, confidentiality,
   assert.equal(noBillingSwitch.selected, null);
   assert.equal(noBillingSwitch.rejected[0].reason, 'billing-choice-mismatch');
 });
+
+test('old subscription provider receipt does not renew on reset/dashboard reads; genuine limit still wins', () => {
+  const now = new Date('2026-12-16T02:00:00.000Z');
+  let policy = basePolicy({ quotaSource:'provider-reading', lastReadingAt:new Date(+now-60*60000), reliableLocalUsage:false });
+  const blocked = evaluateProviderCapacity({policy,estimatedTokens:1,now});
+  assert.equal(blocked.reason,'quota-reading-unavailable');
+  assert.equal(blocked.reading.state,'unavailable');
+  const estimate = evaluateProviderCapacity({policy:{...policy,reliableLocalUsage:true},estimatedTokens:1,now});
+  assert.equal(estimate.status,'allowed');
+  assert.equal(estimate.reading.state,'estimate-warning');
+  policy = {...policy, fiveHourFullUntil:fiveHourReset};
+  assert.equal(evaluateProviderCapacity({policy,estimatedTokens:1,now}).reason,'provider-limit-error');
+  assert.equal(evaluateProviderCapacity({policy:{...policy,paceStatus:'decided',activePaceDecision:'stop-all-new-work'},estimatedTokens:1,now}).status,'stopped-by-pace-decision');
+});

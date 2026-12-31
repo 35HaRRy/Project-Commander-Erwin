@@ -29,7 +29,7 @@
     "test:slack-compose": "node --test test/slack-compose.test.mjs",
     "test:budget": "npm run build && node --test test/budget.test.mjs test/model-cost.test.mjs",
     "test:shared-budget": "npm run build && node --test test/shared-budget.test.mjs test/shared-budget-compose.test.mjs",
-    "test:provider-capacity": "npm run build && node --test test/provider-capacity.test.mjs test/provider-capacity-compose.test.mjs",
+    "test:provider-capacity": "npm run build && node --test test/provider-capacity.test.mjs test/provider-capacity-runtime.test.mjs test/provider-capacity-compose.test.mjs",
     "test:provider-routing": "npm run build && node --test test/provider-routing.test.mjs test/provider-routing-compose.test.mjs",
     "test:acceptance-tests": "npm run build && node --test test/risk-gate.test.mjs test/test-writer.test.mjs test/telemetry.test.mjs",
     "test:cancellation": "node --test test/cancellation.test.mjs test/maintenance.test.mjs test/project-lifecycle-compose.test.mjs",

@@ -694,6 +694,7 @@ export function createMergeQueueActivities(
             model: pinnedImplementer.model,
             costModel: pinnedImplementer.costModel,
             costBillingMode: pinnedImplementer.costBillingMode,
+            capacityAccount: pinnedImplementer.capacityAccount,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
             roleContractVersion: pinnedImplementer.roleContractVersion,

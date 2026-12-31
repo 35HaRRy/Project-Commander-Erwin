@@ -371,6 +371,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
             model: pinned.model,
             costModel: pinned.costModel,
             costBillingMode: pinned.costBillingMode,
+            capacityAccount: pinned.capacityAccount,
             modelConfigId: pinned.modelConfigId,
             modelProvider: pinned.modelProvider,
             modelSelectionMode: pinned.agent === 'codex' ? 'exact' : 'family',

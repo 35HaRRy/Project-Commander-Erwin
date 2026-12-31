@@ -1,3 +1,4 @@
+import { readingFreshness } from './provider-capacity-runtime.js';
 import type { Pool } from 'pg';
 import {
   BUDGETS_STALE_THRESHOLD_MS,
@@ -74,6 +75,7 @@ interface ProviderPolicyRow {
   pace_decision_reason: string | null;
   pace_decided_at: Date | string | null;
   last_reading_at: Date | string | null;
+  reliable_local_usage?: boolean;
 }
 
 interface ProviderStepRow {
@@ -85,6 +87,8 @@ interface ProviderStepRow {
   assigned_provider: string;
   billing_choice: CapacityBillingChoice;
   estimated_tokens: string | number;
+  hold_reason?: string | null;
+  estimated_additional_cost_micros?: string | number | null;
   decision_status: string;
   lifecycle_status: 'running' | 'blocked' | 'completed';
   started_at: Date | string;
@@ -351,13 +355,13 @@ export async function readDashboardBudgets(options: {
               weekly_limit_tokens, weekly_used_tokens,
               week_started_at, weekly_reset_at, weekly_full_until,
               pace_buffer_percent, pace_status, active_pace_decision,
-              pace_decision_actor, pace_decision_reason, pace_decided_at, last_reading_at
+              pace_decision_actor, pace_decision_reason, pace_decided_at, last_reading_at, reliable_local_usage
          FROM provider_capacity_policies
         ORDER BY provider ASC`,
     ),
     options.pool.query<ProviderStepRow>(
       `SELECT s.step_check_id, s.jira_key, s.run, s.step_number, s.requested_provider, s.assigned_provider,
-              s.billing_choice, s.estimated_tokens, s.decision_status, s.lifecycle_status, s.started_at
+              s.billing_choice, s.estimated_tokens, s.decision_status, s.lifecycle_status, s.started_at, s.hold_reason, s.estimated_additional_cost_micros
          FROM provider_capacity_steps s
         WHERE s.lifecycle_status = 'running'
            OR (
@@ -443,6 +447,7 @@ export async function readDashboardBudgets(options: {
       weeklyResetDate,
     );
 
+    const reading = readingFreshness(row.last_reading_at ? new Date(row.last_reading_at) : null, options.now, row.reliable_local_usage ?? row.quota_source === 'token-estimate');
     const fiveHourBlocked = activeFiveHourFull || (fiveHourLimit > 0 && remainingFiveHour === 0);
     const weeklyBlocked = activeWeeklyFull || (agentWeeklyLimit > 0 && remainingAgentWeekly === 0);
 
@@ -458,13 +463,14 @@ export async function readDashboardBudgets(options: {
       ].filter((value): value is string => value !== null);
       candidates.sort();
       nextResetAt = candidates[0] ?? null;
-    }
+    } else if (reading.state === 'unavailable') { waitKind = 'timed-wait'; }
 
     const projected: DashboardProviderQuota = {
       provider: row.provider,
       billingChoice: row.billing_choice,
       quotaSource: row.quota_source,
       lastReadingAt: row.last_reading_at ? iso(row.last_reading_at) : null,
+      readingState: reading.state,
       fiveHourLimitTokens: fiveHourLimit,
       fiveHourUsedTokens: fiveHourUsed,
       remainingFiveHourTokens: remainingFiveHour,
@@ -604,6 +610,14 @@ export async function readDashboardBudgets(options: {
       reasonCode = 'stopped-by-pace-decision';
       summary = `New steps on ${step.assigned_provider} are paused until weekly reset per active pace decision.`;
       retryAfter = provider?.weeklyResetAt ?? null;
+    } else if (step.hold_reason === 'task-paid-consent-required' || step.hold_reason === 'task-paid-consent-ceiling') {
+      reasonCode = step.hold_reason;
+      summary = 'Explicit Task-specific human consent for estimated additional paid API cost is required. Wait or approve the exact account/model; billing never changes automatically.';
+      retryAfter = null;
+    } else if (step.hold_reason === 'quota-reading-unavailable') {
+      reasonCode = 'quota-reading-unavailable';
+      summary = 'No reliable provider quota reading. New work is held until a verified reading or reliable local estimate is available.';
+      retryAfter = null;
     } else if (exceedsFiveHourLimit && provider) {
       reasonCode = 'five-hour-window-full';
       summary = `${step.assigned_provider} five-hour window is full. Waiting automatically until reset — no human approval needed.`;
@@ -617,7 +631,7 @@ export async function readDashboardBudgets(options: {
     allBlockedReservations.push({
       id: `cap-step-${step.step_check_id}`,
       source: 'provider-capacity',
-      waitKind: isPaceApproval ? 'human-approval' : 'timed-wait',
+      waitKind: isPaceApproval || reasonCode === 'task-paid-consent-required' || reasonCode === 'task-paid-consent-ceiling' ? 'human-approval' : 'timed-wait',
       jiraKey: step.jira_key,
       run: step.run,
       projectKey: extractProjectKeyFromJira(step.jira_key),
@@ -628,7 +642,7 @@ export async function readDashboardBudgets(options: {
       billingMode: step.billing_choice,
       reasonCode,
       summary,
-      requestedMicros: null,
+      requestedMicros: step.estimated_additional_cost_micros == null ? null : num(step.estimated_additional_cost_micros),
       requiredIncreaseMicros: null,
       committedMicros: null,
       ceilingMicros: null,

@@ -12,6 +12,7 @@ import {
   type WeeklyPaceDecision,
   type WorkPriority,
 } from './provider-capacity';
+import { grantTaskPaidConsent, previewTaskPaidCost, type PaidConsentInput } from './provider-capacity-admission.js';
 import { pgProviderCapacityStore } from './provider-capacity-store';
 
 export interface ProviderCapacityApiOptions {
@@ -41,11 +42,41 @@ export async function registerProviderCapacityApi(
 ): Promise<void> {
   const store = pgProviderCapacityStore(options.pool);
 
+  app.get<{ Querystring: Omit<PaidConsentInput,'approvedAdditionalCostMicros'> }>('/provider-capacity/task-paid-estimate', {
+    schema: {querystring:{type:'object',additionalProperties:false,required:['jiraKey','run','adapter','model','accountAlias'],properties:{
+      jiraKey:{type:'string',pattern:jiraKeyPattern},run:{type:'integer',minimum:1,maximum:2147483647},adapter:{type:'string',enum:['claude-code','codex']},
+      model:{type:'string',minLength:1,maxLength:120},accountAlias:{type:'string',minLength:1,maxLength:120},
+    }}},
+  }, async (request,reply)=>{
+    if(request.auth?.kind!=='user')return reply.code(403).send({message:'Verified human required'});
+    const estimate=await previewTaskPaidCost(options.pool,request.query,request.auth);
+    return estimate?reply.code(200).send(estimate):reply.code(404).send({message:'Task paid estimate unavailable'});
+  });
+
+  app.post<{ Body: PaidConsentInput }>('/provider-capacity/task-paid-consents', {
+    schema: { body: {type:'object', additionalProperties:false,
+      required:['jiraKey','run','adapter','model','accountAlias','approvedAdditionalCostMicros'],
+      properties: {
+        jiraKey:{type:'string',pattern:jiraKeyPattern}, run:{type:'integer', minimum:1, maximum:2147483647},
+        adapter:{type:'string',enum:['claude-code','codex']}, model:{type:'string',minLength:1,maxLength:120},
+        accountAlias:{type:'string',minLength:1,maxLength:120},
+        approvedAdditionalCostMicros:{type:'integer',minimum:1,maximum:1_000_000_000_000_000},
+      },
+    } },
+  }, async (request, reply) => {
+    // Global admin route auth and fresh session/CSRF are required by registerAuthGuard.
+    // Service tokens and client-supplied actor strings can never approve paid usage.
+    if (request.auth?.kind !== 'user') return reply.code(403).send({message:'Fresh verified human consent required'});
+    const grant = await grantTaskPaidConsent(options.pool, request.body, request.auth);
+    return grant ? reply.code(201).send(grant) : reply.code(409).send({message:'Task budget, current account, model eligibility or matching consent unavailable'});
+  });
+
   app.put<{
     Params: { provider: string };
     Body: {
       billingChoice: CapacityBillingChoice;
       quotaSource?: CapacitySource;
+      reliableLocalUsage?: boolean;
       fiveHourLimitTokens: number;
       fiveHourUsedTokens?: number;
       fiveHourWindowStartedAt?: string;
@@ -71,6 +102,7 @@ export async function registerProviderCapacityApi(
         properties: {
           billingChoice: { type: 'string', enum: capacityBillingChoices },
           quotaSource: { type: 'string', enum: capacitySources },
+          reliableLocalUsage: { type: 'boolean' },
           fiveHourLimitTokens: tokenCount,
           fiveHourUsedTokens: tokenCount,
           fiveHourWindowStartedAt: { type: 'string', minLength: 1, maxLength: 64 },

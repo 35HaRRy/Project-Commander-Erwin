@@ -368,6 +368,7 @@ export function createActivities(
               model: pinnedPlanner.model,
               costModel: pinnedPlanner.costModel,
               costBillingMode: pinnedPlanner.costBillingMode,
+              capacityAccount: pinnedPlanner.capacityAccount,
               modelConfigId: pinnedPlanner.modelConfigId,
               modelSelectionMode: pinnedPlanner.agent === 'codex' ? 'exact' : 'family',
               roleContractVersion: pinnedPlanner.roleContractVersion,
@@ -387,6 +388,7 @@ export function createActivities(
         if (error instanceof PlannerCancelledError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         await recordOutcome(pool, run, index, 'failed', `Claude Code planning failed: ${message.slice(0, 500)}`);
+        if (error instanceof ApplicationFailure && error.type === 'ProviderCapacityHeld') throw error;
         throw ApplicationFailure.nonRetryable(`Claude Code planning failed: ${message}`, 'PlannerOutputInvalid');
       }
       if (plannerMode === 'acp' && plannerConfig.cwd) {
@@ -492,6 +494,7 @@ export function createActivities(
             model: pinnedImplementer.model,
             costModel: pinnedImplementer.costModel,
             costBillingMode: pinnedImplementer.costBillingMode,
+            capacityAccount: pinnedImplementer.capacityAccount,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
             roleContractVersion: pinnedImplementer.roleContractVersion,
@@ -580,6 +583,7 @@ export function createActivities(
           pullRequest: latest?.pullRequest ?? existing?.pullRequest ?? null,
         }).catch(() => undefined);
         await recordOutcome(pool, run, index, 'failed', detail, false);
+        if (error instanceof ApplicationFailure && error.type === 'ProviderCapacityHeld') throw error;
         throw ApplicationFailure.nonRetryable(detail, 'NativeImplementationFailed');
       } finally {
         clearInterval(heartbeats);

@@ -901,7 +901,7 @@ export function BudgetsQuotasPage({
                           </div>
 
                           <p className="budgets-provider-source-note">
-                            {isMeasured && provider.lastReadingAt
+                            {provider.readingState === 'unavailable' ? 'Quota reading unavailable; new work is held until reliable evidence is restored.' : provider.readingState === 'estimate-warning' ? 'Using conservative local token estimates; last successful provider reading has not been renewed.' : provider.readingState === 'refresh-required' ? 'Provider reading is older than five minutes; refresh is due.' : isMeasured && provider.lastReadingAt
                               ? `Measured from provider reading at ${formatDisplayTime(provider.lastReadingAt)}.`
                               : 'Estimated from local token accounting (no provider reading recorded yet).'}
                           </p>
@@ -1081,7 +1081,7 @@ export function BudgetsQuotasPage({
                       </div>
 
                       <p className="muted">
-                        {isMeasured && provider.lastReadingAt
+                        {provider.readingState === 'unavailable' ? 'Quota reading unavailable; new work is held until reliable evidence is restored.' : provider.readingState === 'estimate-warning' ? 'Using conservative local token estimates; last successful provider reading has not been renewed.' : provider.readingState === 'refresh-required' ? 'Provider reading is older than five minutes; refresh is due.' : isMeasured && provider.lastReadingAt
                           ? `Measured from provider reading at ${formatDisplayTime(provider.lastReadingAt)}.`
                           : 'Estimated from local token accounting (no provider reading recorded yet).'}
                       </p>

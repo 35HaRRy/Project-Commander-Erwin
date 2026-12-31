@@ -362,6 +362,7 @@ export function chooseEligibleTasks(
   batchSize = Number.POSITIVE_INFINITY,
   now = new Date(),
   heldProjects?: ReadonlySet<string>,
+  providerHeldRuns?: ReadonlySet<string>,
 ): SchedulerEligibilityResult {
   const active = tasks.filter(({ status }) => status === 'leased' || status === 'running');
   const queued = tasks.filter(({ status }) => status === 'queued').sort(compareQueuedTasks);
@@ -377,6 +378,7 @@ export function chooseEligibleTasks(
     const reasons: string[] = [];
     if (Date.parse(task.readyAt) > now.getTime()) reasons.push('not-ready');
     if (heldProjects?.has(task.projectKey)) reasons.push('project-hold');
+    if (providerHeldRuns?.has(`${task.jiraKey}/${task.run}`)) reasons.push('provider-capacity');
     const blockers = task.blockedBy.filter((key) => blockerStates[key] !== 'done');
     if (blockers.length) reasons.push(`jira-blockers:${blockers.join(',')}`);
     const globalUsed = effectiveActive.length;

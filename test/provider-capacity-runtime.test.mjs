@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readingFreshness, parseQuotaReceiptHeaders, refreshQuotaReading, estimateCapacityTokens, quotaLimitError } from '../dist/provider-capacity-runtime.js';
+
+const now = new Date('2026-12-31T10:00:00Z');
+const before = (minutes) => new Date(+now - minutes*60_000);
+test('reading age uses the successful reading, never the last dashboard refresh', () => {
+  assert.equal(readingFreshness(before(4.99), now, false).state, 'current');
+  assert.equal(readingFreshness(before(5), now, false).state, 'refresh-required');
+  assert.equal(readingFreshness(before(15), now, false).state, 'estimate-warning');
+  assert.equal(readingFreshness(before(60), now, false).state, 'unavailable');
+  assert.equal(readingFreshness(null, now, false).state, 'unavailable');
+  assert.equal(readingFreshness(before(60), now, true).state, 'estimate-warning');
+  assert.equal(readingFreshness(new Date(+now+1000), now, false).state, 'unavailable');
+});
+test('trusted relay requires complete explicit five-hour and weekly receipt headers', async () => {
+  const h = new Headers({
+    'x-erwin-quota-5h-limit':'1000','x-erwin-quota-5h-remaining':'850','x-erwin-quota-5h-reset':'2026-12-31T12:00:00Z',
+    'x-erwin-quota-week-limit':'10000','x-erwin-quota-week-remaining':'8000','x-erwin-quota-week-reset':'2027-01-01T00:00:00Z',
+    'x-erwin-quota-observed-at':'2026-12-31T09:59:00Z',
+  });
+  assert.equal(parseQuotaReceiptHeaders(h, now).weeklyRemainingTokens, 8000);
+  h.set('x-erwin-quota-week-remaining','10001'); assert.equal(parseQuotaReceiptHeaders(h, now), null);
+  h.set('x-erwin-quota-week-remaining','8000'); h.delete('x-erwin-quota-observed-at'); assert.equal(parseQuotaReceiptHeaders(h, now), null);
+  assert.equal(parseQuotaReceiptHeaders(new Headers({'x-ratelimit-remaining-tokens':'1000'}), now), null);
+});
+test('refresh via real HTTP response, no dashboard timestamp update or unsafe retry on ambiguous response', async () => {
+  const {createServer} = await import('node:http');
+  let reads=0;
+  const server = createServer((_req,res)=>{reads++; res.writeHead(200,{
+    'x-erwin-quota-5h-limit':'1000','x-erwin-quota-5h-remaining':'850','x-erwin-quota-5h-reset':'2026-12-31T12:00:00Z',
+    'x-erwin-quota-week-limit':'10000','x-erwin-quota-week-remaining':'8000','x-erwin-quota-week-reset':'2027-01-01T00:00:00Z',
+    'x-erwin-quota-observed-at':'2026-12-31T09:59:00Z',
+  });res.end();});
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  try {
+    const url=`http://127.0.0.1:${server.address().port}/quota`;
+    assert.equal((await refreshQuotaReading(url,now,{allowLoopback:true})).fiveHourRemainingTokens,850);
+    assert.equal(reads,1);
+    assert.equal(await refreshQuotaReading(url,now),null);
+    assert.equal(reads,1);
+  } finally { await new Promise(r=>server.close(r)); }
+});
+test('token reservation is conservative and cannot be inferred from missing/zero verified price', () => {
+  assert.equal(estimateCapacityTokens(100, {inputMicrosPerMillionTokens:1_000_000,outputMicrosPerMillionTokens:5_000_000}),100);
+  assert.equal(estimateCapacityTokens(1, {inputMicrosPerMillionTokens:3_000_000,outputMicrosPerMillionTokens:5_000_000}),1);
+  assert.equal(estimateCapacityTokens(100, {inputMicrosPerMillionTokens:0,outputMicrosPerMillionTokens:5_000_000}),null);
+  assert.equal(estimateCapacityTokens(100,undefined),null);
+});
+test('only explicit structured rate limit with reset is interpreted, safety/policy/unknown never retries on provider fallback', () => {
+  assert.equal(quotaLimitError({code:-32000,message:'rate limit'}, now),null);
+  assert.equal(quotaLimitError({code:-32000,data:{type:'safety_refusal',status:429,resetAt:'2026-12-31T12:00:00Z'}},now),null);
+  assert.deepEqual(quotaLimitError({code:-32000,data:{type:'rate_limit_error',status:429,scope:'five-hour',resetAt:'2026-12-31T12:00:00Z'}},now),{scope:'five-hour',resetAt:'2026-12-31T12:00:00.000Z'});
+  assert.equal(quotaLimitError({data:{type:'rate_limit_error',status:429,scope:'weekly',resetAt:'2026-12-31T09:00:00Z'}},now),null);
+});
+
+test('automatic timed retry is only for first-prompt native plan/implementation with known hard reset', async () => {
+  const {providerCapacityRetryDelay}=await import('../dist/provider-capacity-retry.js');
+  const error={cause:{type:'ProviderCapacityHeld',details:[{firstPrompt:true,reason:'five-hour-window-full',retryAfter:'2026-12-31T11:00:00Z'}]}};
+  assert.equal(providerCapacityRetryDelay(error,+now,'plan'),3600000);
+  assert.equal(providerCapacityRetryDelay(error,+now,'human-approval'),null);
+  for(const reason of ['quota-reading-unavailable','task-paid-consent-required','weekly-pace-exceeded','role-denied','safety-refusal']) assert.equal(providerCapacityRetryDelay({type:'ProviderCapacityHeld',details:[{firstPrompt:true,reason,retryAfter:'2026-12-31T11:00:00Z'}]},+now,'implement'),null);
+  assert.equal(providerCapacityRetryDelay({type:'ProviderCapacityHeld',details:[{firstPrompt:false,reason:'five-hour-window-full',retryAfter:'2026-12-31T11:00:00Z'}]},+now,'implement'),null);
+});
+
+test('production native admission refuses missing quota policy before ACP sends any prompt, including fixture flag', async () => {
+  const {withModelCallAccounting,beginModelCall}=await import('../dist/model-call-accounting.js');
+  const denied=[];let sent=0;
+  const pool={async query(sql,values){
+    if(sql.includes('ORDER BY (status'))return {rows:[{reservation_id:'reservation',step_number:4,status:'reserved',reserved_cost_micros:'10000',billing_mode:'subscription'}]};
+    if(sql.includes('FROM provider_routing_models'))return {rows:[{input_rate:'1000000',output_rate:'2000000'}]};
+    if(sql.includes('FROM provider_capacity_policies'))return {rows:[]};
+    if(sql.includes('INSERT INTO model_call_admission_denials')){denied.push(values);return {rowCount:1};}
+    if(sql.includes('SELECT 1 FROM model_call_costs'))return {rows:[]};
+    throw Error('Unexpected query');
+  }};
+  const worker=withModelCallAccounting({async produceTaskPlan(){await beginModelCall('planner','claude-code','Sonnet','subscription');sent++;}},pool,()=>({activityId:'fixture'}),{ERWIN_DEPLOYMENT_MODE:'production',PC_ERWIN_TEST_UNCONFIGURED_CAPACITY:'true'});
+  await assert.rejects(()=>worker.produceTaskPlan({jiraKey:'FIX-1',run:1,executionId:'run'},4),/capacity-policy-missing/);
+  assert.equal(sent,0);assert.equal(denied.length,1);assert.equal(denied[0][5],'capacity-policy-missing');
+});

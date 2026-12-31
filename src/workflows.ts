@@ -1,3 +1,4 @@
+import { providerCapacityRetryDelay } from './provider-capacity-retry';
 import {
   allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineQuery, defineSignal, defineUpdate, executeChild, isCancellation, log, patched, sleep,
   proxyActivities, setHandler, startChild, workflowInfo, type ChildWorkflowHandle,
@@ -2279,6 +2280,11 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             )
           : { status: await runUnbudgetedStep(effectiveInput, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       } catch (error) {
+        const providerDelay = runRecoveryEnabled ? providerCapacityRetryDelay(error,Date.now(),step) : null;
+        if (providerDelay !== null && patched('provider-capacity-first-prompt-retry-v1')) {
+          await sleep(providerDelay);
+          continue; // Re-enter scheduler Run's step admission and fresh monetary reservation.
+        }
         if (!isCancellation(error) && runRecoveryEnabled && (effectiveInput.recovery?.pauseOnFailure || effectiveInput.recovery?.enabled)) {
           const checkpointId = recoveryController.nextCheckpointId('failed', stepNumber);
           const message = error instanceof Error ? error.message : String(error);
@@ -2854,6 +2860,11 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
               emergencyControlsEnabled,
             );
           } catch (error) {
+            const providerDelay = workflowUpgradeV2 ? providerCapacityRetryDelay(error,Date.now(),step) : null;
+            if (providerDelay !== null && patched('provider-capacity-first-prompt-retry-v1')) {
+              await sleep(providerDelay);
+              continue; // Recheck quota, budget, active Run and step holds after the known reset.
+            }
             if (!isCancellation(error) && jiraRecoveryAndScopeV1) {
               const checkpointId = recoveryController.nextCheckpointId('failed', stepNumber);
               const message = error instanceof Error ? error.message : String(error);

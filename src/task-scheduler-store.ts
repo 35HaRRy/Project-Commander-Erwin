@@ -20,6 +20,7 @@ import {
   type SchedulerTerminalOutcome,
 } from './task-scheduler';
 import type { RunKey } from './contracts';
+import { refreshScheduledProviderCapacity, schedulerProviderHolds } from './provider-capacity-admission.js';
 
 export interface SchedulerEvent {
   id: number;
@@ -830,6 +831,7 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
     async leaseEligible(options = {}) {
       const now = options.now ?? new Date();
       const leaseMs = options.leaseMs ?? 60_000;
+      await refreshScheduledProviderCapacity(pool, now);
       return transact(pool, async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(hashtext('task-scheduler'))");
         const expired = await client.query<SchedulerTaskRow>(
@@ -887,6 +889,7 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
           await client.query('ROLLBACK TO SAVEPOINT scheduler_project_holds');
           await client.query('RELEASE SAVEPOINT scheduler_project_holds');
         }
+        const providerHeldRuns = await schedulerProviderHolds(pool, client, tasks, now);
         const result = chooseEligibleTasks(
           tasks,
           blockerStates,
@@ -894,6 +897,7 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
           options.batchSize,
           now,
           heldProjects,
+          providerHeldRuns,
         );
         const leased: SchedulerTask[] = [];
         for (const candidate of result.eligible) {

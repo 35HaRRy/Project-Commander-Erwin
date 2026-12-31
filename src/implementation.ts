@@ -1,3 +1,4 @@
+import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
 import type { RoleContractVersion } from './role-contract.js';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -35,6 +36,7 @@ export interface ImplementationAcpConfig {
   model?: string;
   costModel?: string;
   costBillingMode?: 'subscription' | 'api';
+  capacityAccount?: CapacityAccountBinding;
   modelConfigId?: string;
   modelSelectionMode?: 'exact' | 'family';
   modelProvider?: string;
@@ -1130,6 +1132,7 @@ export async function runNativeImplementation(
       model: input.acp.model,
       costModel: input.acp.costModel,
       costBillingMode: input.acp.costBillingMode,
+      capacityAccount: input.acp.capacityAccount,
       modelConfigId: input.acp.modelConfigId,
       modelSelectionMode: input.acp.modelSelectionMode,
       authorize: input.acp.authorize,

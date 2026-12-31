@@ -133,6 +133,8 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
     };
   }
 
+  if (pathname === '/provider-capacity/task-paid-consents') return { role:'admin', scope:'api:write', projectKey, requireFreshAuth:true };
+
   if (
     pathname === '/api/dashboard/budgets/pace-decision'
     || pathname.startsWith('/subscription-accounts')

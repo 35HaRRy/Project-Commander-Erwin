@@ -1,3 +1,4 @@
+import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
 import { getRoleContract, resolvePinnedRoleVersion, validateRoleLaunch, RoleContractError, type AgentRole, type RoleContractVersion } from './role-contract.js';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { Pool } from 'pg';
@@ -33,6 +34,7 @@ export interface PinnedAgentExecution {
   costModel: string;
   costBillingMode: 'subscription' | 'api';
   accountAlias: string;
+  capacityAccount?: CapacityAccountBinding;
   modelProvider: string;
   tier: 'cheap' | 'mid' | 'top';
   modelConfigId: string;
@@ -375,6 +377,9 @@ async function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv, roleC
     costModel: row.model,
     costBillingMode: row.billing.choice === 'paid-api' ? 'api' : 'subscription',
     accountAlias: row.account_alias,
+    capacityAccount: row.connection_revision && row.validation_id ? {
+      accountAlias:row.account_alias, accountId:row.account_id, connectionRevision:row.connection_revision, validationId:row.validation_id,
+    } : undefined,
     modelProvider: row.model_provider,
     tier: row.tier,
     modelConfigId: modelConfigId.trim(),

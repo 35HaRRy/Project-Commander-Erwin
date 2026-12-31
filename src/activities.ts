@@ -236,7 +236,8 @@ export function createActivities(
       for (const reservation of openReservations) {
         const simulatedCostMicros = costForStep(budget, reservation.step, 'actual', scenario, 'failed');
         await budgetStore.settleStep({
-          run, stepNumber: reservation.step_number, attempt: reservation.attempt, step: reservation.step,
+          run, stepNumber: reservation.step_number, attempt: reservation.attempt, step: reservation.step, useModelCalls: true,
+          supplementalCostMicros: reservation.step === 'implement' ? childActualCostMicros : undefined,
           actualCostMicros: reservation.step === 'implement'
             ? Math.max(simulatedCostMicros, childActualCostMicros)
             : simulatedCostMicros,
@@ -365,6 +366,8 @@ export function createActivities(
               jiraKey: run.jiraKey,
               prompt: createClaudePlannerPrompt(input),
               model: pinnedPlanner.model,
+              costModel: pinnedPlanner.costModel,
+              costBillingMode: pinnedPlanner.costBillingMode,
               modelConfigId: pinnedPlanner.modelConfigId,
               modelSelectionMode: pinnedPlanner.agent === 'codex' ? 'exact' : 'family',
               authorize: pinnedPlanner.authorize,
@@ -485,6 +488,8 @@ export function createActivities(
             args: pinnedImplementer.args,
             env: pinnedImplementer.env,
             model: pinnedImplementer.model,
+            costModel: pinnedImplementer.costModel,
+            costBillingMode: pinnedImplementer.costBillingMode,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
             modelProvider: pinnedImplementer.modelProvider,
@@ -609,11 +614,35 @@ export function createActivities(
     },
     async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget, attempt?: number) {
       const configuredStep = budget?.steps?.find((item) => item.step === step);
+      // Native model work reserves using the verified price for its already-pinned assignment.
+      // No model is enabled or selected here; unverified/missing prices keep the preexisting
+      // budget reservation amount as the conservative fallback, never claim an actual charge.
+      const roles = step === 'plan' && plannerConfig.command ? ['planner']
+        : implementationConfig.command && (step === 'implement' || step === 'verify') ? ['implementer']
+        : implementationConfig.command && step === 'independent-review' ? ['implementer', 'reviewer'] : [];
+      let estimatedBudget = budget;
+      let modelPrice: {inputMicrosPerMillionTokens: number; outputMicrosPerMillionTokens: number} | undefined;
+      if (roles.length && !budget?.price) {
+        const prices = await pool.query<{input_rate: string | null; output_rate: string | null}>(
+          `SELECT MAX(model.input_price_micro_usd_per_million) AS input_rate, MAX(model.output_price_micro_usd_per_million) AS output_rate
+             FROM run_agent_assignment_pins pin JOIN provider_routing_models model
+               ON model.provider = pin.model_provider AND model.model = pin.model AND model.adapter = pin.agent
+            WHERE pin.jira_key = $1 AND pin.run = $2 AND pin.role = ANY($3::text[]) AND model.pricing_verified
+              AND model.pricing_verified_at IS NOT NULL`, [run.jiraKey, run.run, roles],
+        );
+        const price = prices.rows[0];
+        if (price?.input_rate != null && price.output_rate != null) {
+          modelPrice = {inputMicrosPerMillionTokens: Number(price.input_rate), outputMicrosPerMillionTokens: Number(price.output_rate)};
+          estimatedBudget = {...budget, price: modelPrice};
+        }
+      }
       return runBudgetActivity(() => budgetStore.reserveStep({
         run, stepNumber: index, attempt, step, budget,
-        estimatedCostMicros: costForStep(budget, step, 'estimate'),
-        reservedCostMicros: reservationCostForStep(budget, step),
+        estimatedCostMicros: costForStep(estimatedBudget, step, 'estimate'),
+        reservedCostMicros: reservationCostForStep(estimatedBudget, step),
         billingMode: configuredStep?.billingMode ?? budget?.billingMode,
+        inputPriceMicrosPerMillionTokens: modelPrice?.inputMicrosPerMillionTokens,
+        outputPriceMicrosPerMillionTokens: modelPrice?.outputMicrosPerMillionTokens,
         stepCeilingMicros: budget?.stepCeilingMicros,
       }));
     },
@@ -625,7 +654,7 @@ export function createActivities(
     ) {
       const simulatedCostMicros = costForStep(budget, step, 'actual', scenario, terminalOutcome);
       return runBudgetActivity(() => budgetStore.settleStep({
-        run, stepNumber: index, attempt, step, terminalOutcome,
+        run, stepNumber: index, attempt, step, terminalOutcome, useModelCalls: true, supplementalCostMicros: minimumActualCostMicros,
         actualCostMicros: Math.max(simulatedCostMicros, minimumActualCostMicros ?? 0),
       }));
     },

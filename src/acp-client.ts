@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { currentTelemetry, emitTelemetry, type EventFields } from './telemetry.js';
+import { beginModelCall } from './model-call-accounting';
 import { createClaudeTelemetrySession } from './claude-telemetry.js';
 
 export interface AcpProcessExit {
@@ -30,6 +31,8 @@ export interface AcpClientOptions {
   args?: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
+  model?: string;
+  costBillingMode?: 'subscription' | 'api';
   telemetryRole?: EventFields['role'];
   telemetryProvider?: EventFields['provider'];
   onNotification?: (method: string, params: unknown) => void;
@@ -54,6 +57,7 @@ export class AcpClient {
   private traceEnded = false;
   private closeNativeTelemetry: (() => void) | undefined;
   private adapterSessionId: string | undefined;
+  private modelOutputBytes = 0;
 
   private emit(name: Parameters<typeof emitTelemetry>[0], fields: EventFields): void {
     if (!this.traceScope?.exporter.enabled) return;
@@ -144,6 +148,28 @@ export class AcpClient {
   }
 
   async request(method: string, params: unknown, timeoutMs = 60_000): Promise<unknown> {
+    const finish = method === 'session/prompt'
+      ? await beginModelCall(this.options.telemetryRole, this.options.telemetryProvider, this.options.model, this.options.costBillingMode)
+      : undefined;
+    if (finish) this.modelOutputBytes = 0;
+    let result: unknown;
+    try {
+      result = await this.requestInternal(method, params, timeoutMs);
+    } catch (error) {
+      // Failed or cancelled prompts may still have incurred usage. Record their duration and
+      // conservative unknown evidence without changing the original provider failure.
+      await finish?.(undefined).catch(() => undefined);
+      throw error;
+    }
+    // Only retain numeric byte lengths, never prompt or completion content. This local approximation
+    // deliberately excludes invisible provider context/tools and is marked as estimated.
+    const inputBytes = finish && isObject(params) ? Buffer.byteLength(JSON.stringify(params.prompt ?? '')) : 0;
+    await finish?.(result, this.modelOutputBytes > 0 && inputBytes > 0
+      ? {inputTokens: Math.ceil(inputBytes / 4), outputTokens: Math.ceil(this.modelOutputBytes / 4)} : undefined);
+    return result;
+  }
+
+  private async requestInternal(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
     if (this.spawnError) throw this.spawnError;
     const id = this.nextId++;
     const promptId = method === 'session/prompt' ? `${this.traceSession ?? ''}/${id}` : undefined;
@@ -231,7 +257,13 @@ export class AcpClient {
     if (typeof message.method === 'string') {
       if ('id' in message) void this.answerRequest(message);
       else {
-        if (message.method === 'session/update') this.traceUpdate(message.params);
+        if (message.method === 'session/update') {
+          if (isObject(message.params) && isObject(message.params.update) && message.params.update.sessionUpdate === 'agent_message_chunk'
+            && isObject(message.params.update.content) && typeof message.params.update.content.text === 'string') {
+            this.modelOutputBytes += Buffer.byteLength(message.params.update.content.text);
+          }
+          this.traceUpdate(message.params);
+        }
         this.options.onNotification?.(message.method, message.params);
       }
       return;

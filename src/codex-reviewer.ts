@@ -50,6 +50,8 @@ export interface CodexReviewerOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   model?: string;
+  costModel?: string;
+  costBillingMode?: 'subscription' | 'api';
   modelConfigId?: string;
   modelSelectionMode?: 'exact' | 'family';
   request: IndependentReviewRequest;
@@ -196,6 +198,8 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
     throw new Error(`Pinned reviewer '${reviewerProvider}' is not executable as an enforced read-only reviewer.`);
   }
   const client = AcpClient.start({
+    model: options.costModel ?? options.model,
+    costBillingMode: options.costBillingMode,
     telemetryRole: 'reviewer',
     telemetryProvider: reviewerProvider,
     command: options.command,

@@ -1,3 +1,4 @@
+import { resolveReviewStandards, reviewStandardsMatch, standardPaths, type StandardPath } from './review-standards';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -124,6 +125,23 @@ function gitOutput(args: string[], cwd: string, secret?: string): Promise<string
       else reject(new Error(`git ${args[0] ?? 'command'} failed: ${redactSecret(stderr.slice(0, 500), secret)}`));
     });
   });
+}
+
+/** Read only regular tracked blobs from the trusted target commit, never the PR worktree. */
+export async function collectEffectiveReviewStandards(repositoryPath: string, baseSha: string) {
+  if (!/^[0-9a-f]{40}$/i.test(baseSha)) throw new Error('Review standards require a pinned Project base commit.');
+  await gitOutput(['cat-file', '-e', `${baseSha}^{commit}`], repositoryPath);
+  const files: Partial<Record<StandardPath, string>> = {};
+  for (const path of standardPaths) {
+    const listing = await gitOutput(['ls-tree', baseSha, '--', path], repositoryPath);
+    if (!listing.trim()) continue;
+    const match = /^(100644|100755) blob ([0-9a-f]{40})\t([^\r\n]+)\r?\n?$/.exec(listing);
+    if (!match || match[3] !== path) throw new Error('Project standard is not a regular tracked file: ' + path);
+    const size = Number((await gitOutput(['cat-file', '-s', match[2]], repositoryPath)).trim());
+    if (!Number.isSafeInteger(size) || size < 0 || size > 16_384) throw new Error('Project standard exceeds the size limit: ' + path);
+    files[path] = await gitOutput(['cat-file', 'blob', match[2]], repositoryPath);
+  }
+  return resolveReviewStandards(baseSha, files);
 }
 
 async function gitDiff(workspace: string, baseRef: string, headSha: string, paths: string[], extraArgs: string[]): Promise<string> {
@@ -404,7 +422,6 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         }),
         secret: github.token,
       });
-      const reviewBaseRef = await resolveCurrentReviewBaseRef();
       const requiredChecks = implementationConfig.requiredVerificationChecks?.length
         ? implementationConfig.requiredVerificationChecks
         : defaultRequiredVerificationChecks;
@@ -590,7 +607,23 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       };
 
       try {
-        if (previous?.mode === 'native' && (previous.status === 'approved' || (previous.status === 'blocked' && !forceRefresh)) && previousMatchesVerifiedHead) {
+        const reviewBaseRef = await resolveCurrentReviewBaseRef();
+        const initialStandards = await collectEffectiveReviewStandards(repositoryPath, reviewBaseRef);
+        const previousStandardsMatch = reviewStandardsMatch(previous?.context.standardsRevision, initialStandards.revision);
+        // A correction already pushed before a retry must finish CI even if the base
+        // standards changed. Its old rejection remains evidence, not permission to
+        // approve; the next fresh Reviewer uses the new target's standards.
+        const resumeCorrection = resumableCorrectionHeadSha(resumeRecord) !== null;
+        const usableResume = resumeRecord && (previousStandardsMatch || resumeCorrection) ? resumeRecord : null;
+        if (previous?.mode === 'native' && previousMatchesVerifiedHead
+          && ((previous.status === 'approved' && previousStandardsMatch) || (previous.status === 'blocked' && !forceRefresh))) {
+          await fetchVerifiedIndependentReviewHead({
+            repositoryPath, remote: github.pushRemote ?? 'origin', branch: implementation.branch,
+            headSha: initialHeadSha, secret: github.token,
+          });
+          if (await resolveCurrentReviewBaseRef() !== reviewBaseRef) {
+            throw new Error('The PR target changed while validating cached review standards.');
+          }
           await recordOutcome(pool, run, index, previous.status === 'approved' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
         }
@@ -619,6 +652,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           acceptanceCriteria: resumedContext?.acceptanceCriteria ?? context.acceptanceCriteria,
           ciEvidence: resumedContext?.ciEvidence ?? ciEvidence,
           changeEvidence: initialChangeEvidence,
+          standardsRevision: initialStandards.revision,
           reviewer: {
             review: async (request) => {
               const latestVerification = await verificationStore.read(run);
@@ -641,6 +675,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               };
               await assertReviewedHeadCurrent();
               const roundBaseRef = await resolveCurrentReviewBaseRef();
+              const effectiveStandards = await collectEffectiveReviewStandards(repositoryPath, roundBaseRef);
               const changeEvidence = await collectIndependentReviewChangeEvidence({
                 workspace,
                 baseRef: roundBaseRef,
@@ -676,6 +711,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 },
                 request: {
                   ...request,
+                  effectiveStandards,
                   ciEvidence: {
                     status: latestVerification.status,
                     detail: latestVerification.detail,
@@ -751,13 +787,13 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               : { status: result.status, detail: result.detail };
           },
           persist,
-          resume: resumeRecord,
+          resume: usableResume,
           preservedRounds: previous?.mode === 'native'
-            && (previous.status === 'approved' || previous.status === 'blocked')
-            && (!previousMatchesVerifiedHead || forceRefresh)
+            && ((!previousStandardsMatch && !usableResume) || ((previous.status === 'approved' || previous.status === 'blocked')
+            && (!previousMatchesVerifiedHead || forceRefresh)))
             ? previous.rounds
             : [],
-          allowExtraRound: forceRefresh,
+          allowExtraRound: forceRefresh || Boolean(previous?.mode === 'native' && previous.status === 'approved' && !previousStandardsMatch),
         });
         await persist(result);
         await recordOutcome(pool, run, index, result.status === 'approved' ? 'succeeded' : 'failed', result.detail, false);

@@ -27,7 +27,7 @@
     "test:historical-replay": "npm run build && node --test test/historical-replay.test.mjs",
     "test:replay": "npm run test:historical-replay && REPLAY_CHECK=1 node --test test/compose.test.mjs",
     "test:slack-compose": "node --test test/slack-compose.test.mjs",
-    "test:budget": "npm run build && node --test test/budget.test.mjs",
+    "test:budget": "npm run build && node --test test/budget.test.mjs test/model-cost.test.mjs",
     "test:shared-budget": "npm run build && node --test test/shared-budget.test.mjs test/shared-budget-compose.test.mjs",
     "test:provider-capacity": "npm run build && node --test test/provider-capacity.test.mjs test/provider-capacity-compose.test.mjs",
     "test:provider-routing": "npm run build && node --test test/provider-routing.test.mjs test/provider-routing-compose.test.mjs",

@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
+import { type ModelCostSource, modelCostEvidenceRanks } from './model-cost';
 import { BudgetInputError } from './budget';
 import { steps as stepNames, type Step, type TokenPrice, type TokenUsage } from './contracts';
 import { budgetBillingModes, type BudgetBillingMode } from './shared-budget';
@@ -143,6 +144,7 @@ export async function registerSharedBudgetApi(
     Params: { reservationId: string };
     Body: {
       actualCostMicros?: number;
+      evidenceSource?: ModelCostSource;
       usage?: TokenUsage;
       price?: TokenPrice;
       terminalOutcome?: 'succeeded' | 'failed';
@@ -159,6 +161,7 @@ export async function registerSharedBudgetApi(
         additionalProperties: false,
         properties: {
           actualCostMicros: microUsd,
+          evidenceSource: { type: 'string', enum: Object.keys(modelCostEvidenceRanks) },
           usage: usageSchema,
           price: priceSchema,
           terminalOutcome: { type: 'string', enum: ['succeeded', 'failed'] },
@@ -175,6 +178,29 @@ export async function registerSharedBudgetApi(
       return reply.code(200).send(result);
     } catch (error) {
       if (error instanceof BudgetInputError) return reply.code(400).send({ message: error.message });
+      throw error;
+    }
+  });
+
+  app.post<{Params: {reservationId: string; callId: string}; Body: {
+    evidenceSource: 'provider-cost' | 'actual-tokens' | 'local-estimate';
+    actualCostMicros?: number; usage?: TokenUsage;
+  }}>('/budgets/reservations/:reservationId/model-calls/:callId/evidence', {
+    schema: {
+      params: {type: 'object', required: ['reservationId', 'callId'], properties: {
+        reservationId: {type: 'string', minLength: 1, maxLength: 128},
+        callId: {type: 'string', pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'},
+      }},
+      body: {type: 'object', additionalProperties: false, required: ['evidenceSource'], properties: {
+        evidenceSource: {type: 'string', enum: ['provider-cost', 'actual-tokens', 'local-estimate']}, actualCostMicros: microUsd, usage: usageSchema,
+      }},
+    },
+  }, async (request, reply) => {
+    try {
+      const result = await store.reconcileModelCall({...request.params, ...request.body});
+      return result ? reply.code(200).send(result) : reply.code(404).send({message: 'Settled model call not found'});
+    } catch (error) {
+      if (error instanceof BudgetInputError) return reply.code(400).send({message: error.message});
       throw error;
     }
   });

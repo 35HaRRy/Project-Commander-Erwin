@@ -234,7 +234,7 @@ export function createActivities(
       for (const reservation of openReservations) {
         const simulatedCostMicros = costForStep(budget, reservation.step, 'actual', scenario, 'failed');
         await budgetStore.settleStep({
-          run, stepNumber: reservation.step_number, attempt: reservation.attempt, step: reservation.step,
+          run, stepNumber: reservation.step_number, attempt: reservation.attempt, step: reservation.step, useModelCalls: true,
           actualCostMicros: reservation.step === 'implement'
             ? Math.max(simulatedCostMicros, childActualCostMicros)
             : simulatedCostMicros,
@@ -363,6 +363,8 @@ export function createActivities(
               jiraKey: run.jiraKey,
               prompt: createClaudePlannerPrompt(input),
               model: pinnedPlanner.model,
+              costModel: pinnedPlanner.costModel,
+              costBillingMode: pinnedPlanner.costBillingMode,
               modelConfigId: pinnedPlanner.modelConfigId,
               modelSelectionMode: pinnedPlanner.agent === 'codex' ? 'exact' : 'family',
               authorize: pinnedPlanner.authorize,
@@ -483,6 +485,8 @@ export function createActivities(
             args: pinnedImplementer.args,
             env: pinnedImplementer.env,
             model: pinnedImplementer.model,
+            costModel: pinnedImplementer.costModel,
+            costBillingMode: pinnedImplementer.costBillingMode,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
             modelProvider: pinnedImplementer.modelProvider,
@@ -623,7 +627,7 @@ export function createActivities(
     ) {
       const simulatedCostMicros = costForStep(budget, step, 'actual', scenario, terminalOutcome);
       return runBudgetActivity(() => budgetStore.settleStep({
-        run, stepNumber: index, attempt, step, terminalOutcome,
+        run, stepNumber: index, attempt, step, terminalOutcome, useModelCalls: true, supplementalCostMicros: minimumActualCostMicros,
         actualCostMicros: Math.max(simulatedCostMicros, minimumActualCostMicros ?? 0),
       }));
     },

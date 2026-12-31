@@ -504,6 +504,8 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
             args: pinnedImplementer.args,
             env: independentCorrectionAcpEnv(pinnedImplementer.env, tierForEffort(input.effort)),
             model: pinnedImplementer.model,
+            costModel: pinnedImplementer.costModel,
+            costBillingMode: pinnedImplementer.costBillingMode,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
             modelProvider: pinnedImplementer.modelProvider,
@@ -664,6 +666,8 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 cwd: workspace,
                 env: pinnedReviewer.env,
                 model: pinnedReviewer.model,
+                costModel: pinnedReviewer.costModel,
+                costBillingMode: pinnedReviewer.costBillingMode,
                 modelConfigId: pinnedReviewer.modelConfigId,
                 modelSelectionMode: pinnedReviewer.agent === 'codex' ? 'exact' : 'family',
                 authorize: async () => {

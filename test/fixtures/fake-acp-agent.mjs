@@ -399,7 +399,8 @@ function handle(message) {
       ];
       const writeArtifact = (index) => {
         if (index >= artifactWrites.length) {
-          tryDisallowedWrite();
+          if (process.env.FAKE_ACP_PERMISSION_MAIN_ONLY === '1') finish();
+          else tryDisallowedWrite();
           return;
         }
         const [file, content] = artifactWrites[index];
@@ -420,6 +421,7 @@ function handle(message) {
         if (reply.error || !reply.result?.content?.includes('"name"')) fail('planner host did not read project code');
         else tryAllowedWrite();
       });
+      if (process.env.FAKE_ACP_PERMISSION_EARLY_COMPLETE === '1') finish();
       return;
     }
     sessionUpdate(sessionId, {

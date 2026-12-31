@@ -1,3 +1,4 @@
+import type { ToolPermissionPolicy } from './tool-permissions';
 import type { RoleContractVersion } from './role-contract.js';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -40,6 +41,7 @@ export interface ImplementationAcpConfig {
   modelProvider?: string;
   authorize?: () => Promise<void>;
   roleContractVersion?: RoleContractVersion;
+  toolPermissionPolicy?: ToolPermissionPolicy;
   reservedCostMicros?: number;
 }
 
@@ -1134,6 +1136,7 @@ export async function runNativeImplementation(
       modelSelectionMode: input.acp.modelSelectionMode,
       authorize: input.acp.authorize,
       roleContractVersion: input.acp.roleContractVersion,
+      toolPermissionPolicy: input.acp.toolPermissionPolicy,
       reservedCostMicros: input.acp.reservedCostMicros,
       writeScope: input.plan.plan.intendedFiles,
       prompts: pendingPrompts,

@@ -209,7 +209,7 @@ const { closeMergedRun } = proxyActivities<ReturnType<typeof createActivities>>(
   // collide with that reservation while a timed-out Jira write may still be running.
   retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes', maximumAttempts: 11 },
 });
-const { recordHumanDecisionRequest } = proxyActivities<ReturnType<typeof createActivities>>({
+const { recordHumanDecisionRequest, recordToolPermissionDecision } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumInterval: '30 seconds' },
 });
@@ -364,6 +364,10 @@ function installDecisionHandler(run: RunIdentity) {
   const decisions = new Map<string, { gate: DecisionGate; recording?: Promise<void> }>();
   const key = (request: { gate: string; revision: string; decisionRound?: number }) => `${request.gate}/${request.revision}/${request.decisionRound ?? 1}`;
   setHandler(submitHumanDecision, async (reply) => {
+    // A live host-mediated ask is registered by the running activity, so it
+    // uses a durable one-shot lease rather than an in-memory workflow gate.
+    // The existing #147 authenticated update remains the sole decision entry.
+    if (reply.gate === 'tool-permission') return recordToolPermissionDecision(run, reply);
     const registration = decisions.get(key(reply));
     if (!registration) return { status: 'stale' as const, current: null };
     const result = registration.gate.submit(reply);

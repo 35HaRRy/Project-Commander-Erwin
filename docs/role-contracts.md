@@ -120,7 +120,7 @@ An operator may configure the **worker** (not the agent or a Task prompt) with
 ```
 
 Each rule has action `Read`, `Write`, `Exec` or `Fetch`, a case-sensitive
-workspace-relative glob, effect `deny`, `ask` or `allow`, and optional
+workspace-relative glob (wildcards include dot-prefixed path segments), effect `deny`, `ask` or `allow`, and optional
 role and Project filters. Invalid configuration fails closed. Rules are
 combined, not chosen by order: matching deny wins, then ask, then allow.
 No matching rule preserves the existing mediated filesystem boundary.
@@ -145,7 +145,7 @@ credentials. A missing/closed/stale lease cannot authorize anything. The
 worker renews the pending lease every 250 ms (5-second loss fence), for at
 most 90 seconds or the remaining live prompt lifetime. Worker loss,
 cancellation, expired consent, premature prompt completion and rejection
-fail closed. A new request/restarted session must ask again, even if the
+fail closed. Account, billing or Project authorization is rechecked after consent; a failed check terminates the pending prompt without accepting adapter output. A new request/restarted session must ask again, even if the
 provider reuses its request ID. Rejection is a permanent role policy error,
 not an account interruption, provider fallback or transient retry. Existing
 model-call reservations and settlement remain authoritative.

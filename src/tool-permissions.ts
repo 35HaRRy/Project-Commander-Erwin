@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, matchesGlob, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { minimatch } from 'minimatch';
 import { roleAllowsAction, RoleContractError, type AgentRole, type RoleContract, type RoleToolAction } from './role-contract';
 
 export type ToolPermissionEffect = 'deny' | 'ask' | 'allow';
@@ -57,7 +58,7 @@ export function resolveToolPermission(role: RoleContract, action: unknown, targe
   { projectKey, inScope, protectedOperation }: { projectKey?: string; inScope: boolean; protectedOperation: boolean }): ToolPermissionEffect {
   if (!roleAllowsAction(role, action) || !inScope || protectedOperation) return 'deny';
   const effects = new Set(rules.filter(rule => rule.action === action && (!rule.role || rule.role === role.role)
-    && (!rule.projectKey || rule.projectKey === projectKey) && matchesGlob(target, rule.target)).map(rule => rule.effect));
+    && (!rule.projectKey || rule.projectKey === projectKey) && minimatch(target, rule.target, { dot: true, nocase: false, nonegate: true, nocomment: true, platform: 'linux' })).map(rule => rule.effect));
   return effects.has('deny') ? 'deny' : effects.has('ask') ? 'ask' : 'allow';
 }
 
@@ -99,7 +100,7 @@ export async function authorizeMediatedTool(input: {
   const action = method === 'fs/read_text_file' ? 'Read' : 'Write';
   const rules = parseToolPermissionRules(policy.rules);
   const deny = (): never => { throw new RoleContractError('tool-denied'); };
-  if (!isActive() || !object(params) || params.sessionId !== input.sessionId || typeof params.path !== 'string' || !isAbsolute(params.path)) deny();
+  if (!isActive() || !object(params) || params.sessionId !== input.sessionId || typeof params.path !== 'string' || params.path.length > 4096 || !isAbsolute(params.path)) deny();
   const lexicalRoot = resolve(input.cwd);
   const root = await realpath(lexicalRoot);
   const targetPath = resolve((params as {path: string}).path);

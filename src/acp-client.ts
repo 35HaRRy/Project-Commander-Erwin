@@ -376,12 +376,17 @@ export class AcpClient {
           this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: prompt, rpcMethod: message.method,
             outcome: 'allowed', durationMs: Date.now() - started });
         } catch (error) {
-          if (error instanceof RoleContractError) {
-            this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: prompt, rpcMethod: message.method,
-              outcome: 'denied', durationMs: Date.now() - started, roleReason: 'tool-denied' });
-            this.options.roleGuard.rejectPolicyTool();
-          }
-          throw error;
+          const failure = error instanceof Error ? error : new RoleContractError('tool-denied');
+          this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: prompt, rpcMethod: message.method,
+            outcome: failure instanceof RoleContractError ? 'denied' : 'failure', durationMs: Date.now() - started,
+            ...(failure instanceof RoleContractError ? { roleReason: 'tool-denied' as const } : {}) });
+          // A post-consent account/Project authorization check can throw a
+          // nonretryable ModelCallNotAuthorized, not a RoleContractError. Poison
+          // the live role and reject its prompt with the original failure before
+          // the adapter receives a generic RPC error; it cannot fake completion.
+          try { this.options.roleGuard.rejectPolicyTool(); } catch { /* role is now permanently stopped */ }
+          this.rejectAll(failure);
+          throw failure;
         }
       }
       this.send({ jsonrpc: '2.0', id, result: await handler(message.params) ?? {} });

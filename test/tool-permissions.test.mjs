@@ -133,3 +133,37 @@ test('an aliased workspace permits scoped read and new write but does not widen 
     await assert.rejects(authorize(method,target), /tool-denied/);
   }
 });
+
+test('subtree deny and ask match hidden files and hidden directory segments', async () => {
+  const { mkdir } = await import('node:fs/promises');
+  const { authorizeMediatedTool } = await import('../dist/tool-permissions.js');
+  const { getRoleContract } = await import('../dist/role-contract.js');
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-tool-dots-'));
+  await mkdir(join(cwd,'private','.hidden'), {recursive:true});
+  await writeFile(join(cwd,'private','.secret'),'fixture');
+  await writeFile(join(cwd,'private','.hidden','secret.txt'),'fixture');
+  let asked = 0;
+  for (const target of ['private/.secret','private/.hidden/secret.txt']) {
+    for (const effect of ['deny','ask']) {
+      await assert.rejects(authorizeMediatedTool({
+        policy:{rules:[{action:'Read',target:'private/**',effect}],ask:async()=>{asked++;return false;}},
+        role:getRoleContract('planner'),method:'fs/read_text_file',cwd,sessionId:'session',requestId:1,
+        params:{sessionId:'session',path:join(cwd,target)},isActive:()=>true,
+      }), /tool-denied/);
+    }
+  }
+  assert.equal(asked, 2);
+});
+
+test('authorization revoked during an ask cannot be ignored by an adapter returning a valid plan', async () => {
+  const { ApplicationFailure } = await import('@temporalio/activity');
+  let authorizations = 0;
+  const options = await plannerOptions({ rules:[{action:'Read',target:'package.json',effect:'ask'}],ask:async()=>true });
+  await assert.rejects(runClaudeCodePlanner({
+    ...options, env: {...options.env, FAKE_ACP_IGNORE_DENIED_READ:'1'},
+    authorize: async () => {
+      if (++authorizations > 2) throw ApplicationFailure.nonRetryable('Revoked', 'ModelCallNotAuthorized');
+    },
+  }), error => error.type === 'ModelCallNotAuthorized' && error.nonRetryable === true);
+  assert.equal(authorizations, 3);
+});

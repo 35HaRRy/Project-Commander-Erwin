@@ -362,7 +362,7 @@ test('compose.production.yaml rejects missing secrets and isolates production se
   assert.equal(config.services.api.environment.ERWIN_TRUSTED_HTTP_PROXIES, config.services.ingress.networks.ingress.ipv4_address);
   assert.deepEqual(Object.keys(config.services.ingress.networks), ['ingress']);
   assert.ok(config.services.ingress.volumes.some(v => v.target === '/data' && v.type === 'volume'));
-  assert.ok(config.services.ingress.volumes.some(v => v.target === '/etc/caddy/Caddyfile' && v.read_only));
+  assert.ok(config.services.ingress.volumes.some(v => v.target === '/etc/caddy' && v.read_only));
   assert.equal(config.services.postgres.networks.ingress, undefined);
   assert.equal(config.services.temporal.networks.ingress, undefined);
   assert.equal(config.services.n8n.networks.ingress, undefined);

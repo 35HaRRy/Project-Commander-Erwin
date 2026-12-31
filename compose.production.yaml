@@ -5,7 +5,7 @@ include:
 
 services:
   ingress:
-    image: caddy:2.10.2-alpine
+    image: caddy:2.11.9-alpine
     restart: unless-stopped
     # Bind deliberately; the shipped loopback default never opens host access.
     # Set public interfaces only after DNS/firewall review.
@@ -15,9 +15,7 @@ services:
     environment:
       PC_ERWIN_PUBLIC_API_URL: ${PC_ERWIN_PUBLIC_API_URL:?Set the canonical production HTTPS DNS origin}
     volumes:
-      - ./ingress/Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./ingress/erwin-upstream.caddy:/etc/caddy/erwin-upstream.caddy:ro
-      - ./ingress/erwin-routes.caddy:/etc/caddy/erwin-routes.caddy:ro
+      - ./ingress:/etc/caddy:ro
       - ingress-certificates:/data
       - ingress-config:/config
     networks:

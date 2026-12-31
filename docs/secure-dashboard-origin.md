@@ -2,12 +2,12 @@
 
 ## One HTTPS origin
 
-Production Compose starts Caddy on its own network shared only with the API. All other
+Production Compose starts the explicitly versioned official Caddy 2.11.9 Alpine image on its own network shared only with the API. All other
 services remain on the original Compose network. PostgreSQL, Temporal, worker, maintenance
 worker/API and n8n have **no published host ports**. The production API no longer has a host
 bind. Caddy's exact IPv4 address is the only trusted forwarding peer; its fixed address is
 outside the dynamic API replica range. It replaces Host and X-Forwarded-Host/Proto/For and
-removes Forwarded and X-Real-IP. Caddy rejects mismatched HTTPS SNI and Host. Never
+removes Forwarded and X-Real-IP. Caddy rejects mismatched HTTPS SNI and Host. Only HTTP/1.1 and HTTP/2 are served; no QUIC/UDP listener is published. Never
 add a second client-facing proxy or trust a broader network without a new topology review.
 
 Use a canonical `PC_ERWIN_PUBLIC_API_URL=https://erwin.example.com` (placeholder; supply

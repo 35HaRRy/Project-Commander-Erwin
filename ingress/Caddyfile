@@ -2,6 +2,7 @@
 	admin off
 	servers {
 		strict_sni_host on
+		protocols h1 h2
 	}
 }
 

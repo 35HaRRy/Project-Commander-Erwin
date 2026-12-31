@@ -1,4 +1,5 @@
 services:
   ingress:
+    command: ["caddy", "run", "--config", "/tmp/Caddyfile.internal", "--adapter", "caddyfile"]
     volumes:
-      - ./test/fixtures/Caddyfile.internal:/etc/caddy/Caddyfile:ro
+      - ./test/fixtures/Caddyfile.internal:/tmp/Caddyfile.internal:ro

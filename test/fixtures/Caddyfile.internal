@@ -3,6 +3,7 @@
 	skip_install_trust
 	servers {
 		strict_sni_host on
+		protocols h1 h2
 	}
 }
 import /etc/caddy/erwin-upstream.caddy

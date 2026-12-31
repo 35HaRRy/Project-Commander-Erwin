@@ -32,6 +32,7 @@ export interface BudgetHold {
   scope: 'task' | 'step' | 'project' | 'global';
   ceilingMicros: number;
   maxIncreaseMicros?: number;
+  remainingMicros?: number;
   requiredIncreaseMicros: number | null;
   resetAt: string | null;
 }
@@ -42,6 +43,7 @@ export function budgetHoldActionOptions(hold: BudgetHold) {
   };
 }
 export function validateBudgetHoldCommand(hold: BudgetHold, command: Pick<RecoveryCommandInput, 'command' | 'budgetAction' | 'extraBudgetMicros'>): {error?: string; increaseMicros?: number} {
+  if (command.budgetAction !== undefined && !budgetHoldActions.includes(command.budgetAction)) return {error: 'Invalid budget action'};
   if (command.command !== 'continue') return command.budgetAction ? {error: 'Budget action requires Continue'} : {};
   const options = budgetHoldActionOptions(hold);
   if (command.budgetAction === 'remind') return {};
@@ -265,6 +267,39 @@ export function isMeaningfulDescriptionChange(fromValue: unknown, toValue: unkno
 
 export const defaultRecoveryFirstReminderMs = 24 * 60 * 60 * 1000;
 export const defaultRecoveryRepeatReminderMs = 7 * 24 * 60 * 60 * 1000;
+
+/** Manual budget reminders augment, rather than replace, the ordinary checkpoint reminder cadence. */
+export async function waitForBudgetHoldResolution(options: {
+  now: () => number;
+  isResolved: () => boolean;
+  manualReminderAt: () => number | null;
+  clearManualReminder: () => void;
+  waitForChange: (manualAt: number | null, waitMs?: number) => Promise<boolean>;
+  onReminder: (reminderNumber: number) => Promise<void>;
+  periodic: boolean;
+  firstReminderMs?: number;
+  repeatReminderMs?: number;
+}): Promise<void> {
+  let periodicAt = options.periodic ? options.now() + (options.firstReminderMs ?? defaultRecoveryFirstReminderMs) : null;
+  let reminder = 0;
+  while (!options.isResolved()) {
+    const requested = options.manualReminderAt();
+    const deadlines = [requested, periodicAt].filter((value): value is number => value !== null);
+    const deadline = deadlines.length ? Math.min(...deadlines) : null;
+    if (deadline === null) {
+      await options.waitForChange(requested);
+      continue;
+    }
+    if (await options.waitForChange(requested, Math.max(1, deadline - options.now()))) continue;
+    if (options.isResolved()) return;
+    const now = options.now();
+    const manualDue = requested !== null && options.manualReminderAt() === requested && requested <= now;
+    const periodicDue = periodicAt !== null && periodicAt <= now;
+    if (manualDue) options.clearManualReminder();
+    if (periodicDue) periodicAt = now + (options.repeatReminderMs ?? defaultRecoveryRepeatReminderMs);
+    if (manualDue || periodicDue) await options.onReminder(++reminder);
+  }
+}
 
 export async function waitForRecoveryResolution(options: {
   isResolved: () => boolean;

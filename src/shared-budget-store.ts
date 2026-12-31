@@ -398,6 +398,7 @@ export function pgSharedBudgetStore(pool: Pool) {
     async settleReservation(input: {
       reservationId: string;
       evidenceSource?: ModelCostSource;
+      evidenceActor?: string;
       actualCostMicros?: number;
       usage?: TokenUsage;
       price?: TokenPrice;
@@ -459,7 +460,7 @@ export function pgSharedBudgetStore(pool: Pool) {
         stepNumber: row.step_number,
         attempt: row.attempt,
         step: row.step,
-        actualCostMicros, costSource: explicitEvidence?.source,
+        actualCostMicros, costSource: explicitEvidence?.source, evidenceActor: input.evidenceActor,
         terminalOutcome: input.terminalOutcome ?? 'succeeded',
         inputTokens: explicitEvidence ? explicitEvidence.usage?.inputTokens : charge?.inputTokens,
         outputTokens: explicitEvidence ? explicitEvidence.usage?.outputTokens : charge?.outputTokens,
@@ -470,6 +471,7 @@ export function pgSharedBudgetStore(pool: Pool) {
       reservationId: string;
       callId: string;
       evidenceSource: 'provider-cost' | 'actual-tokens' | 'local-estimate';
+      evidenceActor?: string;
       actualCostMicros?: number;
       usage?: TokenUsage;
     }): Promise<SettleStepResult | null> {
@@ -495,7 +497,7 @@ export function pgSharedBudgetStore(pool: Pool) {
       return baseStore.settleStep({
         run: {jiraKey: row.jira_key, run: row.run, workflowId: `lead/${row.jira_key}/${row.run}`, executionId: randomUUID()},
         stepNumber: row.step_number, step: row.step, attempt: row.attempt, actualCostMicros: 0, terminalOutcome: row.terminal_outcome,
-        useModelCalls: true, callEvidence: {callId: input.callId, evidence},
+        useModelCalls: true, callEvidence: {callId: input.callId, evidence}, evidenceActor: input.evidenceActor,
       });
     },
 

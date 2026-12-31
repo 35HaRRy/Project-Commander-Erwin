@@ -152,7 +152,15 @@ export class AcpClient {
       ? await beginModelCall(this.options.telemetryRole, this.options.telemetryProvider, this.options.model, this.options.costBillingMode)
       : undefined;
     if (finish) this.modelOutputBytes = 0;
-    const result = await this.requestInternal(method, params, timeoutMs);
+    let result: unknown;
+    try {
+      result = await this.requestInternal(method, params, timeoutMs);
+    } catch (error) {
+      // Failed or cancelled prompts may still have incurred usage. Record their duration and
+      // conservative unknown evidence without changing the original provider failure.
+      await finish?.(undefined).catch(() => undefined);
+      throw error;
+    }
     // Only retain numeric byte lengths, never prompt or completion content. This local approximation
     // deliberately excludes invisible provider context/tools and is marked as estimated.
     const inputBytes = finish && isObject(params) ? Buffer.byteLength(JSON.stringify(params.prompt ?? '')) : 0;

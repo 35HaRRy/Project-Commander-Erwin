@@ -5,7 +5,7 @@ import { withActivityTelemetry, type RunTelemetryContext, type TelemetryExporter
 const numberedActivities = new Set([
   'recordUnstartedStepFailure', 'cleanupCancelledRun', 'evaluateClarity', 'finishClarity', 'failClarity',
   'produceTaskPlan', 'failTaskPlan', 'finishTaskPlan', 'implementNativeChange', 'failNativeImplementation',
-  'reserveStepBudget', 'settleStepBudget', 'recordTaskBudgetDecision', 'startSimulatedDecision', 'finishSimulatedDecision',
+  'reserveStepBudget', 'settleStepBudget', 'correctHumanRejectedNativeChange', 'recordTaskBudgetDecision', 'startSimulatedDecision', 'finishSimulatedDecision',
   'simulateStep', 'reviewNativeChange', 'writeAcceptanceTests', 'verifyNativeChange',
   'prepareNativePrApproval', 'finishNativePrApproval', 'validateNativePrApproval',
   'mergeNativeApprovedPr', 'completePostMerge', 'closeMergedRun', 'deployConfirmedMerge',
@@ -33,7 +33,7 @@ export function withWorkerTelemetry<T extends Record<string, unknown>>(activitie
       const fields: RunTelemetryContext = {
         jiraKey: run.jiraKey, run: run.run, workflowId: run.workflowId, executionId: run.executionId,
         projectKey, activity: name, activityId: info.activityId, attempt: info.attempt,
-        stepNumber: numberedActivities.has(name) && typeof args[1] === 'number' && Number.isInteger(args[1]) && args[1] >= 1 && args[1] <= 11
+        stepNumber: name === 'correctMergeQueueConflict' ? 9 : numberedActivities.has(name) && typeof args[1] === 'number' && Number.isInteger(args[1]) && args[1] >= 1 && args[1] <= 11
           ? args[1] : undefined,
       };
       return withActivityTelemetry(exporter, fields, work);

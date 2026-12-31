@@ -28,7 +28,10 @@ export function resolveModelCost(input: {
   }
   if (input.usage && input.price) return { costMicros: apiEquivalentCostMicros(input.usage, input.price), source: 'actual-tokens', usage: input.usage };
   if (input.localEstimate && input.price) return { costMicros: apiEquivalentCostMicros(input.localEstimate, input.price), source: 'local-estimate', usage: input.localEstimate };
-  return { costMicros: cost, source: 'reservation' };
+  const measured = input.usage;
+  if (measured) apiEquivalentCostMicros(measured, { inputMicrosPerMillionTokens: 0, outputMicrosPerMillionTokens: 0 });
+  // Retain verified directional token counts even when an applicable price is missing.
+  return { costMicros: cost, source: 'reservation', ...(measured && {usage: measured}) };
 }
 
 export function aggregateModelCosts(calls: readonly (ModelCostEvidence & { callId: string })[], reservationMicros: number): ModelCostEvidence {

@@ -51,6 +51,7 @@ interface ReservationRow {
   actual_cost_micros: string | number | null;
   cost_source: ModelCostSource | 'legacy' | null;
   additional_paid_micros: string | number | null;
+  supplemental_cost_micros: string | number;
   settled_period: string | null;
   billing_mode: BudgetBillingMode;
   provider: string | null;
@@ -133,6 +134,7 @@ export type ReserveStepResult =
       status: 'approval-required';
       requiredIncreaseMicros: number;
       maxIncreaseMicros?: number;
+      remainingMicros?: number;
       committedMicros: number;
       effectiveCeilingMicros: number;
       warnings: BudgetWarning[];
@@ -145,6 +147,7 @@ export type ReserveStepResult =
       committedMicros: number;
       ceilingMicros: number;
       currentPeriod?: string;
+      remainingMicros?: number;
     }
   | { status: 'cancelled' };
 
@@ -187,7 +190,7 @@ export interface TaskBudgetSnapshot {
   task: AccountBalance;
   parents: AccountBalance[];
   reservations: BudgetReservation[];
-  modelCalls?: {callId: string; reservationId: string; role: string; model: string | null; adapter: string | null;
+  modelCalls?: {callId: string; reservationId: string; role: string; activityStepNumber: number; model: string | null; adapter: string | null;
     costSource: ModelCostSource; costMicros: number; billingMode: BudgetBillingMode; inputTokens: number | null;
     outputTokens: number | null; durationMs: number | null}[];
   decisions: TaskBudgetDecision[];
@@ -540,7 +543,7 @@ export function pgBudgetStore(pool: Pool) {
           });
           return {
             status: 'blocked', blockedScope: 'step', reason: 'step-ceiling-exceeded',
-            accountId: taskRow.account_id, committedMicros: reservedCostMicros, ceilingMicros: effectiveStepCeiling,
+            accountId: taskRow.account_id, committedMicros: reservedCostMicros, ceilingMicros: effectiveStepCeiling, remainingMicros: effectiveStepCeiling,
           };
         }
 
@@ -557,7 +560,7 @@ export function pgBudgetStore(pool: Pool) {
               },
             });
             return {
-              status: 'approval-required', requiredIncreaseMicros, maxIncreaseMicros: Math.max(0, Math.min(...balances.filter(item => item.scope !== 'task').map(item => item.effectiveCeilingMicros)) - balance.effectiveCeilingMicros), committedMicros: committedAfter,
+              status: 'approval-required', requiredIncreaseMicros, maxIncreaseMicros: Math.max(0, Math.min(...balances.filter(item => item.scope !== 'task').map(item => item.effectiveCeilingMicros)) - balance.effectiveCeilingMicros), remainingMicros: Math.min(...balances.map(item => item.availableMicros)), committedMicros: committedAfter,
               effectiveCeilingMicros: balance.effectiveCeilingMicros, warnings,
             };
           }
@@ -572,7 +575,7 @@ export function pgBudgetStore(pool: Pool) {
             });
             return {
               status: 'blocked', blockedScope: balance.scope, reason: 'ceiling-exceeded', accountId: balance.accountId,
-              committedMicros: committedAfter, ceilingMicros: balance.effectiveCeilingMicros, currentPeriod: balance.currentPeriod,
+              committedMicros: committedAfter, ceilingMicros: balance.effectiveCeilingMicros, currentPeriod: balance.currentPeriod, remainingMicros: balance.availableMicros,
             };
           }
           if (
@@ -591,7 +594,7 @@ export function pgBudgetStore(pool: Pool) {
             });
             return {
               status: 'blocked', blockedScope: balance.scope, reason: 'buffer-reached', accountId: balance.accountId,
-              committedMicros: committedAfter, ceilingMicros: balance.newWorkLimitMicros, currentPeriod: balance.currentPeriod,
+              committedMicros: committedAfter, ceilingMicros: balance.newWorkLimitMicros, currentPeriod: balance.currentPeriod, remainingMicros: Math.max(0, balance.newWorkLimitMicros - balance.committedMicros),
             };
           }
           const warning = warningFor(balance, committedAfter);
@@ -660,8 +663,10 @@ export function pgBudgetStore(pool: Pool) {
       step: Step;
       actualCostMicros: number;
       costSource?: ModelCostSource;
+      evidenceActor?: string;
       useModelCalls?: boolean;
       supplementalCostMicros?: number;
+      recomputeModelCalls?: boolean;
       callEvidence?: {callId: string; evidence: ModelCostEvidence};
       terminalOutcome: 'succeeded' | 'failed';
       inputTokens?: number;
@@ -702,6 +707,7 @@ export function pgBudgetStore(pool: Pool) {
         }
         const estimate = numberValue(row.estimated_cost_micros);
         const reserved = numberValue(row.reserved_cost_micros);
+        const supplemental = micros(input.supplementalCostMicros ?? numberValue(row.supplemental_cost_micros), 'supplementalCostMicros');
         let actualCostMicros = input.actualCostMicros;
         let costSource = input.costSource;
         let additionalPaidMicros = row.billing_mode === 'api' ? actualCostMicros : 0;
@@ -715,16 +721,16 @@ export function pgBudgetStore(pool: Pool) {
           if (calls.length) {
             const evidence = aggregateModelCosts(calls.map(call => ({
               callId: call.call_id, costMicros: numberValue(call.cost_micros), source: call.cost_source,
-            })), reserved);
-            actualCostMicros = Math.max(evidence.costMicros, input.supplementalCostMicros ?? 0);
+            })), Math.max(0, reserved - supplemental));
+            actualCostMicros = micros(evidence.costMicros + supplemental, 'aggregate model cost');
             costSource = evidence.source;
             inputTokens = calls.every(call => call.input_tokens !== null) ? calls.reduce((sum, call) => sum + numberValue(call.input_tokens), 0) : undefined;
             outputTokens = calls.every(call => call.output_tokens !== null) ? calls.reduce((sum, call) => sum + numberValue(call.output_tokens), 0) : undefined;
             const apiCalls = calls.filter(call => call.billing_mode === 'api');
             const subscriptionCalls = calls.filter(call => call.billing_mode === 'subscription');
             mixedModelBilling = apiCalls.length > 0 && subscriptionCalls.length > 0;
-            const knownApi = apiCalls.reduce((sum, call) => sum + numberValue(call.cost_micros), 0);
-            const knownSubscription = subscriptionCalls.reduce((sum, call) => sum + numberValue(call.cost_micros), 0);
+            const knownApi = apiCalls.reduce((sum, call) => sum + numberValue(call.cost_micros), row.billing_mode === 'api' ? supplemental : 0);
+            const knownSubscription = subscriptionCalls.reduce((sum, call) => sum + numberValue(call.cost_micros), row.billing_mode === 'subscription' ? supplemental : 0);
             // Attribute any unmeasured remainder conservatively to API when an API call was unmeasured.
             additionalPaidMicros = apiCalls.some(call => call.cost_source === 'reservation')
               ? actualCostMicros - knownSubscription : knownApi;
@@ -739,7 +745,9 @@ export function pgBudgetStore(pool: Pool) {
           // Only strictly stronger evidence may replace the initial charge. An equal-rank duplicate
           // is a no-op even when its amount conflicts; do not make retries extra charges.
           if (costSource && row.cost_source && row.cost_source !== 'legacy'
-            && (improvedCall || modelCostEvidenceRanks[costSource] > modelCostEvidenceRanks[row.cost_source])) {
+            && (improvedCall || modelCostEvidenceRanks[costSource] > modelCostEvidenceRanks[row.cost_source]
+              || (input.recomputeModelCalls && modelCostEvidenceRanks[costSource] >= modelCostEvidenceRanks[row.cost_source]
+                && (actualCostMicros !== numberValue(row.actual_cost_micros) || additionalPaidMicros !== numberValue(row.additional_paid_micros))))) {
             const previous = numberValue(row.actual_cost_micros);
             const delta = actualCostMicros - previous;
             const previousPaid = row.additional_paid_micros == null ? (row.billing_mode === 'api' ? previous : 0) : numberValue(row.additional_paid_micros);
@@ -770,7 +778,7 @@ export function pgBudgetStore(pool: Pool) {
             await insertEvent(client, {
               accountId: taskAccount, reservationId: row.reservation_id, jiraKey: row.jira_key, run: row.run,
               stepNumber: row.step_number, type: 'reconciliation', amountMicros: Math.abs(delta),
-              detail: { deltaMicros: delta, previousCostMicros: previous, actualCostMicros, costSource, previousSource: row.cost_source },
+              detail: { deltaMicros: delta, previousCostMicros: previous, actualCostMicros, costSource, previousSource: row.cost_source, ...(input.evidenceActor && {actor: input.evidenceActor}), ...(input.callEvidence && {callId: input.callEvidence.callId}) },
             });
             return { status: 'reconciled', duplicate: false, reservation: reservation(corrected.rows[0]),
               actualCostMicros, releasedCostMicros: release };
@@ -789,11 +797,11 @@ export function pgBudgetStore(pool: Pool) {
                settled_at = clock_timestamp(),
                input_tokens = COALESCE($7, input_tokens),
                output_tokens = COALESCE($8, output_tokens),
-               cost_source = $9, settled_period = $10, additional_paid_micros = $11
+               cost_source = $9, settled_period = $10, additional_paid_micros = $11, supplemental_cost_micros = $12
            WHERE jira_key = $1 AND run = $2 AND step_number = $3 AND attempt = $4
            RETURNING *`,
           [input.run.jiraKey, input.run.run, input.stepNumber, attempt, actualCostMicros, input.terminalOutcome,
-            inputTokens ?? null, outputTokens ?? null, costSource ?? 'legacy', chain[0].current_period, additionalPaidMicros],
+            inputTokens ?? null, outputTokens ?? null, costSource ?? 'legacy', chain[0].current_period, additionalPaidMicros, supplemental],
         );
         const subscriptionDelta = actualCostMicros - additionalPaidMicros;
         const apiDelta = additionalPaidMicros;
@@ -814,7 +822,7 @@ export function pgBudgetStore(pool: Pool) {
           accountId: taskAccount, reservationId: current.reservationId, jiraKey: input.run.jiraKey,
           run: input.run.run, stepNumber: input.stepNumber, type: 'settlement', amountMicros: actualCostMicros,
           detail: { step: input.step, terminalOutcome: input.terminalOutcome, billingMode: current.billingMode,
-            estimatedCostMicros: estimate, reservedCostMicros: reserved, releasedCostMicros: release, costSource: costSource ?? 'legacy', additionalPaidMicros, mixedModelBilling },
+            estimatedCostMicros: estimate, reservedCostMicros: reserved, releasedCostMicros: release, costSource: costSource ?? 'legacy', additionalPaidMicros, mixedModelBilling, supplementalCostMicros: supplemental, ...(input.evidenceActor && {actor: input.evidenceActor}) },
         });
         if (release > 0) {
           await insertEvent(client, {
@@ -921,10 +929,10 @@ export function pgBudgetStore(pool: Pool) {
         ),
       ]);
       const modelCalls = await pool.query<{
-        call_id: string; reservation_id: string; role: string; model: string | null; adapter: string | null;
+        call_id: string; reservation_id: string; role: string; activity_step_number: number; model: string | null; adapter: string | null;
         cost_source: ModelCostSource; cost_micros: string; billing_mode: BudgetBillingMode;
         input_tokens: string | null; output_tokens: string | null; duration_ms: string | null;
-      }>(`SELECT call.call_id, call.reservation_id, call.role, call.model, call.adapter, call.cost_source,
+      }>(`SELECT call.call_id, call.reservation_id, call.role, call.activity_step_number, call.model, call.adapter, call.cost_source,
           call.cost_micros, call.billing_mode, call.input_tokens, call.output_tokens, call.duration_ms
          FROM model_call_costs call JOIN step_budget_reservations reservation USING (reservation_id)
          WHERE reservation.jira_key = $1 ORDER BY call.started_at, call.call_id`, [jiraKey]);
@@ -933,7 +941,7 @@ export function pgBudgetStore(pool: Pool) {
         task,
         parents,
         reservations: reservationRows.rows.map(reservation),
-        modelCalls: modelCalls.rows.map(call => ({callId: call.call_id, reservationId: call.reservation_id, role: call.role,
+        modelCalls: modelCalls.rows.map(call => ({callId: call.call_id, reservationId: call.reservation_id, role: call.role, activityStepNumber: call.activity_step_number,
           model: call.model, adapter: call.adapter, costSource: call.cost_source, costMicros: numberValue(call.cost_micros),
           billingMode: call.billing_mode, inputTokens: call.input_tokens === null ? null : numberValue(call.input_tokens),
           outputTokens: call.output_tokens === null ? null : numberValue(call.output_tokens),

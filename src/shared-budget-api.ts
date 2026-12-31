@@ -1,4 +1,5 @@
-import type { FastifyInstance } from 'fastify';
+import { hasProjectPermission, projectKeyFromJiraKey } from './auth';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
 import { type ModelCostSource, modelCostEvidenceRanks } from './model-cost';
 import { BudgetInputError } from './budget';
@@ -41,6 +42,15 @@ export async function registerSharedBudgetApi(
   options: SharedBudgetApiOptions,
 ): Promise<void> {
   const store = pgSharedBudgetStore(options.pool);
+  async function canSettle(request: FastifyRequest, reservationId: string): Promise<boolean> {
+    // Production registers the authenticated guard on every API route. Opaque reservation IDs
+    // must still be bound to the actual project, not a caller-supplied project or any-project role.
+    if (!request.auth) return true;
+    const {rows} = await options.pool.query<{jira_key: string}>(
+      'SELECT jira_key FROM step_budget_reservations WHERE reservation_id = $1', [reservationId]);
+    return Boolean(rows[0] && hasProjectPermission(request.auth, 'operator', projectKeyFromJiraKey(rows[0].jira_key)));
+  }
+
 
   app.put<{
     Params: { accountId: string };
@@ -170,8 +180,10 @@ export async function registerSharedBudgetApi(
     },
   }, async (request, reply) => {
     try {
+      if (!await canSettle(request, request.params.reservationId)) return reply.code(404).send({message:'Budget reservation not found'});
       const result = await store.settleReservation({
         reservationId: request.params.reservationId,
+        evidenceActor: request.auth?.actor,
         ...request.body,
       });
       if (!result) return reply.code(404).send({ message: 'Budget reservation not found' });
@@ -197,7 +209,8 @@ export async function registerSharedBudgetApi(
     },
   }, async (request, reply) => {
     try {
-      const result = await store.reconcileModelCall({...request.params, ...request.body});
+      if (!await canSettle(request, request.params.reservationId)) return reply.code(404).send({message:'Settled model call not found'});
+      const result = await store.reconcileModelCall({...request.params, ...request.body, evidenceActor: request.auth?.actor});
       return result ? reply.code(200).send(result) : reply.code(404).send({message: 'Settled model call not found'});
     } catch (error) {
       if (error instanceof BudgetInputError) return reply.code(400).send({message: error.message});

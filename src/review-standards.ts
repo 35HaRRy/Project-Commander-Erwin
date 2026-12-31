@@ -71,7 +71,7 @@ export function resolveReviewStandards(
       throw new Error('Project standard is too large or not valid text: ' + path);
     }
     criteria[path] = content;
-    projectHashes[path] = hash(content);
+    projectHashes[path] = createHash('sha256').update(content, 'utf8').digest('hex');
   }
   const globalSha256 = hash(globalReviewStandards);
   return {

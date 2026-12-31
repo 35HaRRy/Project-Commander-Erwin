@@ -6,6 +6,7 @@ import { join, relative } from 'node:path';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 
 function target() {
   return {
@@ -1091,6 +1092,7 @@ test('review standards collect only pinned base regular tracked files and reject
     const next = git('rev-parse', 'HEAD');
     const pinned = await collectEffectiveReviewStandards(cwd, base);
     assert.equal(pinned.projectCriteria['docs/standards/REVIEW.md'], 'Approved Project checklist.');
+    assert.equal(pinned.revision.projectFiles['docs/standards/REVIEW.md'], createHash('sha256').update('Approved Project checklist.').digest('hex'));
     assert.equal(pinned.revision.projectFiles['docs/standards/security.md'], null);
     assert.equal(reviewStandardsMatch(pinned.revision, pinned.revision), true);
     assert.equal(reviewStandardsMatch(pinned.revision, (await collectEffectiveReviewStandards(cwd, next)).revision), false);

@@ -422,7 +422,6 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         }),
         secret: github.token,
       });
-      const reviewBaseRef = await resolveCurrentReviewBaseRef();
       const requiredChecks = implementationConfig.requiredVerificationChecks?.length
         ? implementationConfig.requiredVerificationChecks
         : defaultRequiredVerificationChecks;
@@ -606,13 +605,23 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       };
 
       try {
+        const reviewBaseRef = await resolveCurrentReviewBaseRef();
         const initialStandards = await collectEffectiveReviewStandards(repositoryPath, reviewBaseRef);
         const previousStandardsMatch = reviewStandardsMatch(previous?.context.standardsRevision, initialStandards.revision);
-        if (previousStandardsMatch && previous?.mode === 'native' && (previous.status === 'approved' || (previous.status === 'blocked' && !forceRefresh)) && previousMatchesVerifiedHead) {
+        // A correction already pushed before a retry must finish CI even if the base
+        // standards changed. Its old rejection remains evidence, not permission to
+        // approve; the next fresh Reviewer uses the new target's standards.
+        const resumeCorrection = resumableCorrectionHeadSha(resumeRecord) !== null;
+        const usableResume = resumeRecord && (previousStandardsMatch || resumeCorrection) ? resumeRecord : null;
+        if (previous?.mode === 'native' && previousMatchesVerifiedHead
+          && ((previous.status === 'approved' && previousStandardsMatch) || (previous.status === 'blocked' && !forceRefresh))) {
           await fetchVerifiedIndependentReviewHead({
             repositoryPath, remote: github.pushRemote ?? 'origin', branch: implementation.branch,
             headSha: initialHeadSha, secret: github.token,
           });
+          if (await resolveCurrentReviewBaseRef() !== reviewBaseRef) {
+            throw new Error('The PR target changed while validating cached review standards.');
+          }
           await recordOutcome(pool, run, index, previous.status === 'approved' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
         }
@@ -774,9 +783,9 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               : { status: result.status, detail: result.detail };
           },
           persist,
-          resume: resumeRecord && previousStandardsMatch ? resumeRecord : null,
+          resume: usableResume,
           preservedRounds: previous?.mode === 'native'
-            && (!previousStandardsMatch || ((previous.status === 'approved' || previous.status === 'blocked')
+            && ((!previousStandardsMatch && !usableResume) || ((previous.status === 'approved' || previous.status === 'blocked')
             && (!previousMatchesVerifiedHead || forceRefresh)))
             ? previous.rounds
             : [],

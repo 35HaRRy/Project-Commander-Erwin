@@ -72,6 +72,12 @@ test('isolated terminal checkpoint restores real PostgreSQL and active Temporal 
     const restored=await restoreQuiescedTemporalPersistence({root,checkpointId,statePool:stateTarget,visibilityPool:visibilityTarget,
       stateTarget:'erwin_restore_temporal_state',visibilityTarget:'erwin_restore_temporal_visibility',key});
     assert.ok(restored.state.rowsRestored>0&&restored.visibility.rowsRestored>0);
+    for(const [pool,name] of [[stateTarget,'erwin_restore_temporal_state'],[visibilityTarget,'erwin_restore_temporal_visibility']]){
+      const version=await pool.query('SELECT db_name,curr_version FROM public.schema_version WHERE version_partition=0');
+      assert.equal(version.rows.length,1);
+      assert.equal(version.rows[0].db_name,name);
+      assert.match(version.rows[0].curr_version,/^\d+\.\d+$/);
+    }
     await Promise.all([stateTarget.end(),visibilityTarget.end()]);stateTarget=visibilityTarget=undefined;
     try { compose('up','-d','--wait','target-temporal'); }
     catch (error) { console.error(compose('logs','--tail=100','target-temporal')); throw error; }

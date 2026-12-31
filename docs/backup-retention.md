@@ -87,6 +87,8 @@ A coherent terminal checkpoint requires **all Temporal server nodes stopped and 
    node dist/temporal-persistence-cli.js restore /read-only/temporal-<32hex> temporal-<32hex> erwin_restore_state erwin_restore_visibility --confirm-restore:erwin_restore_state,erwin_restore_visibility
    ```
    If either restore fails, do not start the server; discard/reprepare the two isolated targets after inspection and retry from the verified pair. No code drops actual database targets or reconnects production services.
+The restore verifies the original Temporal rows before remapping only the `schema_version.db_name` lookup key to the fresh target database name, leaving version and workflow values unchanged (Temporal v1.29.1 [PostgreSQL schema version lookup](https://github.com/temporalio/temporal/blob/v1.29.1/common/persistence/sql/sqlplugin/postgresql/admin.go)). Both targets must be discarded on any failure.
+
 4. Start a new isolated Temporal server with matching version and the restored state and visibility DBs, no auto-initialization or production worker credentials. Confirm namespace, exact workflow/run identities and history, and validate continuation under an isolated worker using known synthetic signals. Review application and memory consistency against the paired backup. A general availability restore assurance claim requires dated operator evidence from the authorized real installation, not just this test.
 5. Separate authorization is required before any production replacement/cut-over.
 

@@ -79,17 +79,43 @@ function logicalManifest(id:string,postgres:EncryptedManifest['postgres']):Encry
   return {format:encryptedBackupFormat,backupId:id,startedAt:'',completedAt:'',postgres,
     temporal:{file:'',namespace:'',rowCount:0,executionCount:0,eventCount:0,sha256:'',plaintextBytes:0,encryptedBytes:0},memory:{repositories:[],directories:[],files:[]}};
 }
+/** Temporal v1.29.1 looks up its schema version by the configured DB name.
+ * Restore verifies the original row bytes first, then remaps only this
+ * storage-specific lookup key on the fresh isolated database. Neither the
+ * current/minimum-compatible versions nor any workflow state are altered. */
+async function remapSchemaDatabaseName(pool:Pool, source:string, target:string):Promise<void>{
+  validateName(source); validateName(target);
+  if (source === target) throw new Error('Temporal restore target must be different from the source.');
+  await assertQuiesced(pool,target);
+  const client=await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('LOCK TABLE public.schema_version IN ACCESS EXCLUSIVE MODE');
+    const result=await client.query(`UPDATE public.schema_version SET db_name=$2
+      WHERE version_partition=0 AND db_name=$1 AND current_database()=$2`,[source,target]);
+    if(result.rowCount!==1)throw new Error('Unexpected Temporal schema version lookup key.');
+    await client.query('COMMIT');
+  }catch(error){
+    await client.query('ROLLBACK').catch(()=>undefined);
+    throw error;
+  }finally{client.release();}
+}
 export async function restoreQuiescedTemporalPersistence(input:{
   checkpointId:string; root:string; statePool:Pool; visibilityPool:Pool; stateTarget:string; visibilityTarget:string; key:Buffer;
 }) {
   if (!/^erwin_restore_[a-z0-9_]{1,40}$/.test(input.stateTarget) || !/^erwin_restore_[a-z0-9_]{1,40}$/.test(input.visibilityTarget)
     || input.stateTarget===input.visibilityTarget)throw new Error('Distinct isolated restore targets required.');
   const checkpoint=await loadCheckpoint(input.root,input.checkpointId,input.key);
+  if(input.stateTarget===checkpoint.stateDatabase||input.stateTarget===checkpoint.visibilityDatabase
+    ||input.visibilityTarget===checkpoint.stateDatabase||input.visibilityTarget===checkpoint.visibilityDatabase)
+    throw new Error('Temporal restore targets must be distinct from both sources.');
   const state=await restorePostgresIntoEmptyTarget(input.statePool,input.stateTarget,path.join(input.root,'state'),
     logicalManifest(input.checkpointId+'-state',checkpoint.state),input.key);
   // If the second target fails, the first remains isolated but must not be
   // started. Operator must discard both prepared targets and retry together.
   const visibility=await restorePostgresIntoEmptyTarget(input.visibilityPool,input.visibilityTarget,path.join(input.root,'visibility'),
     logicalManifest(input.checkpointId+'-visibility',checkpoint.visibility),input.key);
+  await remapSchemaDatabaseName(input.statePool,checkpoint.stateDatabase,input.stateTarget);
+  await remapSchemaDatabaseName(input.visibilityPool,checkpoint.visibilityDatabase,input.visibilityTarget);
   return {checkpointId:input.checkpointId,state,visibility,verifiedAt:new Date().toISOString()};
 }

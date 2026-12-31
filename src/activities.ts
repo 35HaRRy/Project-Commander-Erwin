@@ -40,6 +40,7 @@ import { AgentAssignmentValidationError, pinRunAgentAssignments } from './agent-
 import { resolvePinnedAgentExecution, type PinnedAgentExecution } from './agent-execution';
 import { createSubagentExecutionActivities } from './subagent-execution-activities';
 import { createRunRecoveryActivities } from './run-recovery-activities';
+import { createWorkflowStepControlActivities } from './emergency-controls-activities';
 import { pgSubagentExecutionStore } from './subagent-execution-store';
 import {
   createAgentTaskProposalNotifier,
@@ -143,6 +144,7 @@ export function createActivities(
   const mergeQueueActivities = createMergeQueueActivities(pool, scopedImplementationConfig);
   const memoryConsolidationActivities = createMemoryConsolidationActivities(pool);
   return {
+    ...createWorkflowStepControlActivities(pool),
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
       projectDelivery: testWriterConfig.projectDelivery ?? projectDelivery,

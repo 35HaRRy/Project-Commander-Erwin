@@ -354,7 +354,7 @@ export function canResumeScope(
   const activeProject = isActiveHold(projectHold);
 
   if (scope === 'project') {
-    if (activeGlobal) {
+    if (activeGlobal && globalHold?.holdType !== 'pause-intake') {
       return {
         allowed: false,
         reason: `Project ${scopeKey} cannot override an active global hold (${globalHold!.holdType}). Resume the global hold first.`,

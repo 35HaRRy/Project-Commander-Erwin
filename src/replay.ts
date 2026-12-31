@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { Client, Connection, WorkflowFailedError } from '@temporalio/client';
+import { defaultPayloadConverter } from '@temporalio/common';
 import { Worker } from '@temporalio/worker';
 import { steps } from './contracts';
 
@@ -33,7 +34,24 @@ async function main() {
     const versionProbes = activities.filter(({ type }) => type === 'recordRunWorkflowVersion');
     assert.ok(versionProbes.length <= 1);
     assert.ok(versionProbes.every(({ attempt }) => attempt === 1));
-    const stepActivities = activities.filter(({ type }) => !['completePostMerge', 'closeMergedRun', 'recordRunWorkflowVersion'].includes(type));
+    // The crash/retry fixture has no holds. Its read-only admission gate
+    // must run exactly once before each of the eleven steps, independently
+    // of the actual work/budget activities and their retry accounting.
+    const gateSchedules = events.filter(event =>
+      event.activityTaskScheduledEventAttributes?.activityType?.name === 'checkWorkflowStep');
+    assert.equal(gateSchedules.length, steps.length);
+    assert.deepEqual(gateSchedules.map(event => {
+      const payload = event.activityTaskScheduledEventAttributes?.input?.payloads?.[2];
+      assert.ok(payload, 'Step admission must identify the controlled step');
+      return defaultPayloadConverter.fromPayload(payload);
+    }), steps);
+    const gateAttempts = activities.filter(({ type }) => type === 'checkWorkflowStep');
+    assert.equal(gateAttempts.length, steps.length);
+    assert.ok(gateAttempts.every(({ attempt }) => attempt === 1));
+    assert.ok(!activities.some(({ type }) => type === 'abandonWorkflowStep'));
+
+    const stepActivities = activities.filter(({ type }) =>
+      !['completePostMerge', 'closeMergedRun', 'recordRunWorkflowVersion', 'checkWorkflowStep'].includes(type));
     const attempts = stepActivities.map(({ attempt }) => attempt);
     const implementIndex = steps.indexOf('implement');
     const pinOffset = attempts.length === steps.length * 3 + 2 ? 1 : 0;
@@ -43,7 +61,8 @@ async function main() {
       return step === 'plan' ? [1, 1, 1, 1] : [1, 1, 1];
     }));
     await Worker.runReplayHistory({ workflowsPath: require.resolve('./workflows') }, history, workflowId);
-    console.log(`Temporal history replay passed for ${workflowId} (${executionId}); implement succeeded on attempt ${attempts[pinOffset + implementIndex * 3 + 1]}`);
+    const implementationRetryIndex = pinOffset + steps.slice(0, implementIndex).reduce((total, step) => total + (step === 'plan' ? 4 : 3), 0) + 1;
+    console.log(`Temporal history replay passed for ${workflowId} (${executionId}); implement succeeded on attempt ${attempts[implementationRetryIndex]}`);
   } finally {
     await connection.close();
   }

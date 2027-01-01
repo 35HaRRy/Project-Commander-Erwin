@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -14,6 +14,8 @@ function fixture(t) {
   assert.equal(spawnSync('git', ['-c','user.name=CI Fixture','-c','user.email=fixture@example.test','commit','--allow-empty','-qm','fixture'], {cwd:root}).status, 0);
   mkdirSync(join(root, 'dist')); mkdirSync(join(root, 'dashboard','dist'), {recursive:true}); mkdirSync(join(root, 'artifact'));
   writeFileSync(join(root,'dist','worker.js'), 'compiled worker');
+  writeFileSync(join(root,'dist','api.js'), 'compiled API');
+  writeFileSync(join(root,'dist','workflows.js'), 'compiled workflows');
   writeFileSync(join(root,'dashboard','dist','index.html'), 'compiled dashboard');
   writeFileSync(join(root,'artifact','compiled.tar'), 'fixture archive');
   writeFileSync(join(root,'artifact','image.tar'), 'fixture image');
@@ -26,10 +28,14 @@ test('verified build output rejects different checkout, tampering, missing and a
   assert.equal(run(['seal','artifact',fixtureImage],root).status, 0);
   assert.equal(run(['verify-archives','artifact'],root).status, 0);
   assert.equal(run(['verify-output','artifact'],root).status, 0);
+  // No compiler exists in the fixture; CI build commands must consume the seal.
+  assert.equal(run(['build','server'],root,{ERWIN_CI_BUILD_ARTIFACT:'artifact'}).status,0);
+  assert.equal(run(['build','dashboard'],root,{ERWIN_CI_BUILD_ARTIFACT:'artifact'}).status,0);
   assert.equal(run(['verify-image','artifact',fixtureImage],root).status, 0);
   assert.notEqual(run(['verify-image','artifact','sha256:'+'b'.repeat(64)],root).status, 0);
   writeFileSync(join(root,'dist','worker.js'), 'changed output');
   assert.notEqual(run(['verify-output','artifact'],root).status, 0);
+  assert.notEqual(run(['build','server'],root,{ERWIN_CI_BUILD_ARTIFACT:'artifact'}).status,0);
   writeFileSync(join(root,'dist','worker.js'), 'compiled worker');
   writeFileSync(join(root,'dist','unexpected.js'), 'unexpected');
   assert.notEqual(run(['verify-output','artifact'],root).status, 0);
@@ -64,4 +70,13 @@ test('audit gate fails closed for high/critical, audit process failure, absent a
   assert.notEqual(run(['audit',audit,'0'],root).status,0);
   rmSync(audit);
   assert.notEqual(run(['audit',audit,'0'],root).status,0);
+});
+
+
+test('sealing rejects a nested server build left by a pre-existing incremental typecheck directory', (t) => {
+  const root = fixture(t);
+  mkdirSync(join(root,'dist','dist'));
+  for (const file of ['api.js','worker.js','workflows.js']) renameSync(join(root,'dist',file),join(root,'dist','dist',file));
+  writeFileSync(join(root,'dist','.tsbuildinfo'),'incremental typecheck metadata');
+  assert.notEqual(run(['seal','artifact',fixtureImage],root).status,0);
 });

@@ -41,6 +41,9 @@ function outputInventory() {
     walk(resolve(root));
     assert.ok(Object.keys(files).some(path => path.startsWith(root + '/')), 'empty compiled directory');
   }
+  for (const required of ['dist/api.js', 'dist/worker.js', 'dist/workflows.js', 'dashboard/dist/index.html']) {
+    assert.ok(Object.hasOwn(files, required), 'compiled runtime entrypoint missing');
+  }
   return files;
 }
 const archiveHashes = dir => Object.fromEntries(archives.map(name => [name, digest(join(dir, name))]));

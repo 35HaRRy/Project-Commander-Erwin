@@ -49,9 +49,12 @@ jobs:
           docker build --tag erwin-simulation:local .
           container=$(docker create erwin-simulation:local)
           trap 'docker rm "$container" >/dev/null' EXIT
-          test ! -e dist && test ! -e dashboard/dist
-          docker cp "$container:/app/dist" ./dist
-          docker cp "$container:/app/dashboard/dist" ./dashboard/dist
+          # Typecheck can leave incremental metadata in dist. Copy exactly the
+          # runtime image directory contents into empty local output roots.
+          rm -rf -- dist dashboard/dist
+          mkdir -p dist dashboard/dist
+          docker cp "$container:/app/dist/." ./dist/
+          docker cp "$container:/app/dashboard/dist/." ./dashboard/dist/
           mkdir "$RUNNER_TEMP/erwin-ci-build"
           tar -cf "$RUNNER_TEMP/erwin-ci-build/compiled.tar" dist dashboard/dist
           docker save -o "$RUNNER_TEMP/erwin-ci-build/image.tar" erwin-simulation:local

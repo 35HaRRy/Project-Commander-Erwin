@@ -453,7 +453,13 @@ const jiraServer = createServer(async (req, res) => {
     };
     res.writeHead(200, { 'content-type': 'application/json' });
     if (url.pathname === '/rest/api/3/search/jql') {
-      assert.match(url.searchParams.get('jql') ?? '', new RegExp(`project = "${projectKey}" AND key = "${jiraKey}"`));
+      // A scheduled reconciliation can fire at a real quarter-hour boundary
+      // while this pilot is running. Model the two legitimate exact queries;
+      // continue to reject any foreign Project/Task scope instead of crashing
+      // on a valid project-wide reconciliation.
+      const taskQuery = `project = "${projectKey}" AND key = "${jiraKey}"`;
+      const projectQuery = `project = "${projectKey}" ORDER BY updated DESC`;
+      assert.ok([taskQuery, `${taskQuery} ORDER BY updated DESC`, projectQuery].includes(url.searchParams.get('jql') ?? ''), 'unexpected Jira search scope');
       res.end(JSON.stringify({ issues: [issue], isLast: true }));
     } else {
       res.end(JSON.stringify(issue));

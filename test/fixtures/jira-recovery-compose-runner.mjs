@@ -382,7 +382,7 @@ try {
   // Run/execution and Temporal activity context. Secret-shaped fixture inputs are
   // intentionally not included in the exported span payloads.
   await exporter.flush();
-  await until(async () => traceSpans(jiraKey), current => current.some(span => attribute(span, 'erwin.activity.name')?.stringValue === 'openRecoveryCheckpoint'));
+  await until(async () => traceSpans(jiraKey).some(span => attribute(span, 'erwin.activity.name')?.stringValue === 'openRecoveryCheckpoint'), Boolean);
   assert.equal(new Set(traceSpans(jiraKey).map(span => span.traceId)).size, 1);
   assert.ok(traceSpans(jiraKey).every(span => attribute(span, 'erwin.run')?.intValue === '1'));
   assert.ok(traceSpans(jiraKey).every(span => attribute(span, 'erwin.execution.id')?.stringValue === executionId));

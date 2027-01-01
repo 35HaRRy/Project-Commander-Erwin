@@ -725,3 +725,66 @@ test('disabled proposal creation ignores creatable output while kept-in-run evid
   assert.equal(result.results[0].kind, 'rejection');
   assert.equal(writes.length, 1);
 });
+
+test('confirmed build diagnostics are redacted, source-scoped and ordinary failures are not identified', async () => {
+  const { reportedBuildPrerequisite, confirmedBuildPrerequisiteProposal } = await import('../dist/build-prerequisite.js');
+  const marker = { code: 'build-prerequisite', detail: 'Missing synthetic-sensitive token fixture', action: 'do not transmit synthetic-sensitive' };
+  const report = {
+    status: 'failed', failure: { step: 'build', exitCode: 1 },
+    workspace: { head: 'a'.repeat(40) }, run: identity(),
+    steps: [{ phase: 'build', status: 'failed', exitCode: 1, timedOut: false }],
+    prerequisites: [marker],
+    evidence: { sha256: 'a'.repeat(64), summary: { testsFailed: null, testsPassed: null } },
+  };
+  const fingerprint = reportedBuildPrerequisite(report);
+  assert.match(fingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(reportedBuildPrerequisite({ ...report, prerequisites: [{ ...marker, detail: '  MISSING  synthetic-sensitive token fixture  ' }] }), fingerprint);
+  assert.notEqual(reportedBuildPrerequisite({ ...report, run: { ...identity(), jiraKey: 'DEMO-101' } }), fingerprint);
+  assert.equal(reportedBuildPrerequisite({ ...report, status: 'blocked' }), undefined);
+  assert.equal(reportedBuildPrerequisite({ ...report, steps: [{ ...report.steps[0], timedOut: true }] }), undefined);
+  assert.equal(reportedBuildPrerequisite({ ...report, prerequisites: [{ ...marker, code: 'build-failed' }] }), undefined);
+  assert.equal(reportedBuildPrerequisite({ ...report, evidence: { ...report.evidence, summary: { testsFailed: 1 } } }), undefined);
+  const proposal = confirmedBuildPrerequisiteProposal(identity(), fingerprint);
+  assert.equal(proposal.kind, 'prerequisite');
+  assert.match(proposal.title, /DEMO-100/);
+  assert.doesNotMatch(JSON.stringify(proposal), /synthetic-sensitive|token fixture/);
+});
+
+test('confirmed build proposal reserves before creation and reconciles repeated Runs with one outbox reservation', async () => {
+  const { processConfirmedBuildPrerequisite } = await import('../dist/build-prerequisite-proposals.js');
+  const { inMemoryAgentTaskProposalStore, UncertainAgentTaskJiraError } = await import('../dist/agent-task-proposals.js');
+  const store = inMemoryAgentTaskProposalStore();
+  const sourceStore = {
+    ...store,
+    read: async (run, fingerprint) => await store.read(run, fingerprint) ?? await store.read(identity(), fingerprint),
+  };
+  const jiraTasks = [];
+  const outbox = new Set();
+  let creates = 0;
+  const deps = {
+    projectKey: 'DEMO', store: sourceStore,
+    jira: {
+      async searchSimilar() { return jiraTasks; },
+      async createProposal(input) {
+        creates++;
+        const pending = (await store.list(identity()))[0];
+        assert.equal(pending.status, 'create-uncertain');
+        assert.ok(input.labels.includes('disengaged'));
+        jiraTasks.push({ key: 'DEMO-200', title: input.title, labels: input.labels, status: 'Awaiting Human' });
+        throw new UncertainAgentTaskJiraError('synthetic lost acknowledgement');
+      },
+      async ensureProposalState(key) { assert.equal(key, 'DEMO-200'); return { status: 'Awaiting Human', labels: ['disengaged'] }; },
+    },
+    notifier: { async notify({ taskKey }) { outbox.add(taskKey); } },
+  };
+  const fingerprint = 'b'.repeat(64);
+  await assert.rejects(() => processConfirmedBuildPrerequisite(identity(), fingerprint, 'U123', deps), /lost acknowledgement/);
+  const second = await processConfirmedBuildPrerequisite({ ...identity(), run: 2 }, fingerprint, 'U123', deps);
+  const third = await processConfirmedBuildPrerequisite({ ...identity(), run: 2 }, fingerprint, 'U123', deps);
+  assert.equal(creates, 1);
+  assert.equal(second.results[0].createdTaskKey, 'DEMO-200');
+  assert.equal(third.results[0].slackNotifiedAt, null);
+  assert.match(third.results[0].detail, /notification queued/);
+  assert.deepEqual([...outbox], ['DEMO-200']);
+  await assert.rejects(() => processConfirmedBuildPrerequisite(identity(), fingerprint, 'U123', { ...deps, projectKey: 'OTHER' }), /Project tracker/);
+});

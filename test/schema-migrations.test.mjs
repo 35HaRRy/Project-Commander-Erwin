@@ -96,6 +96,37 @@ test('a fresh volume applies every migration once and repeated runs change nothi
   for (const row of rows) assert.match(row.checksum, /^[0-9a-f]{64}$/);
   assert.equal((await query(url, "SELECT to_regclass('public.agent_task_proposals') IS NOT NULL AS present"))[0].present, true);
 
+  // Prove source-level dedupe across independent writer pools and runs, using
+  // only synthetic tracker and durable outbox records. No network sends.
+  const { submitConfirmedBuildPrerequisite } = await import('../dist/build-prerequisite-proposals.js');
+  const writerUrl = new URL(url);
+  writerUrl.username = 'event_writer'; writerUrl.password = 'local-event-writer';
+  const workers = [new pg.Pool({ connectionString: writerUrl.href }), new pg.Pool({ connectionString: writerUrl.href })];
+  const source = { jiraKey: 'PREREQ-100', run: 1, workflowId: 'lead/PREREQ-100/1', executionId: crypto.randomUUID() };
+  let creates = 0;
+  const tasks = [];
+  const jira = {
+    async searchSimilar() { return tasks; },
+    async createProposal(input) {
+      creates++;
+      await delay(25);
+      tasks.push({ key: 'PREREQ-200', title: input.title, labels: input.labels, status: 'Awaiting Human' });
+      return { key: 'PREREQ-200' };
+    },
+    async ensureProposalState() { return { status: 'Awaiting Human', labels: ['disengaged'] }; },
+  };
+  try {
+    const results = await Promise.all([
+      submitConfirmedBuildPrerequisite(workers[0], source, 'b'.repeat(64), 'U123', jira, 'PREREQ'),
+      submitConfirmedBuildPrerequisite(workers[1], { ...source, run: 2, executionId: crypto.randomUUID() }, 'b'.repeat(64), 'U123', jira, 'PREREQ'),
+    ]);
+    assert.equal(creates, 1);
+    assert.ok(results.every(result => result.results[0].createdTaskKey === 'PREREQ-200'));
+    assert.deepEqual(await query(url, "SELECT count(*)::int AS count FROM build_prerequisite_notifications WHERE source_jira_key='PREREQ-100'"), [{ count: 1 }]);
+    assert.deepEqual(await query(url, "SELECT count(*)::int AS count FROM agent_task_proposals WHERE jira_key='PREREQ-100' AND created_task_key='PREREQ-200' AND slack_notified_at IS NULL"), [{ count: 2 }]);
+    await assert.rejects(() => workers[0].query("DELETE FROM build_prerequisite_notifications WHERE source_jira_key='PREREQ-100'"), /permission denied/);
+  } finally { await Promise.all(workers.map(pool => pool.end())); }
+
   const second = migrate(url);
   assertSucceeded(second);
   assert.match(second.stdout, summary(0, migrationFiles.length));

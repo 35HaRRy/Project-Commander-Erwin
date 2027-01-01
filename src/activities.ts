@@ -33,7 +33,8 @@ import {
   writeTaskPlanArtifacts,
 } from './claude-planner';
 import type { ExecutionModeDecision, TriageOutcome } from './triage';
-import { runNativeImplementation, type NativeImplementationResult } from './implementation';
+import { runNativeImplementation, BuildPrerequisiteBlocked, type NativeImplementationResult } from './implementation';
+import { submitConfirmedBuildPrerequisite } from './build-prerequisite-proposals';
 import { ImplementerCancelledError } from './claude-implementer';
 import { pgImplementationStore } from './implementation-store';
 import { createIndependentReviewActivities, type IndependentReviewActivityConfig } from './independent-review-activities';
@@ -154,9 +155,31 @@ export function createActivities(
     pool,
     credentialBrokerCommand: implementationConfig.credentialBrokerCommand,
   });
+  async function handleBuildPrerequisite(run: RunIdentity, fingerprint: string, supervisor: string | undefined,
+    step: Step, index: number, signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) throw new ImplementerCancelledError();
+    const jira = agentTaskProposalConfig.jira;
+    let detail = 'Isolated build prerequisite blocked the affected step; the Project tracker or supervisor is not configured for proposals.';
+    if (jira && supervisor && jira.projectKey === projectKeyFromJiraKey(run.jiraKey)) {
+      try {
+        const proposed = await submitConfirmedBuildPrerequisite(pool, run, fingerprint,
+          supervisor, createJiraAgentTaskClient(jira), jira.projectKey, signal);
+        const taskKey = proposed.results[0]?.createdTaskKey;
+        detail = taskKey
+          ? `Isolated build prerequisite blocked the affected step; linked Task proposal ${taskKey}. Human resolution required.`
+          : 'Isolated build prerequisite blocked the affected step; no linked proposal yet.';
+      } catch {
+        if (signal?.aborted) throw new ImplementerCancelledError();
+        detail = 'Isolated build prerequisite blocked the affected step; proposal reconciliation requires supervisor attention.';
+      }
+    }
+    emitTelemetry('lead.build.prerequisite', { outcome: 'failed', step, stepNumber: index });
+    return detail;
+  }
   const scopedImplementationConfig: ImplementationActivityConfig = {
     ...implementationConfig,
     projectDelivery,
+    handleBuildPrerequisite,
   };
   const mergeQueueActivities = createMergeQueueActivities(pool, scopedImplementationConfig);
   const memoryConsolidationActivities = createMemoryConsolidationActivities(pool);
@@ -445,6 +468,7 @@ export function createActivities(
       produced: ProducedTaskPlan,
       dependencyApproval?: DecisionOutcome,
       forceReimplement = false,
+      prerequisiteContext?: { supervisor?: string },
     ): Promise<NativeImplementationResult | { status: 'unavailable' }> {
       const command = implementationConfig.command;
       if (!command) return { status: 'unavailable' };
@@ -538,6 +562,7 @@ export function createActivities(
           projectDelivery,
           dependencyApproval,
           agentTaskProposalsEnabled: Boolean(agentTaskProposalConfig.jira && agentTaskProposalConfig.slack),
+          buildPrerequisiteProposalsEnabled: prerequisiteContext !== undefined,
           cancellationSignal: activity?.cancellationSignal,
           resume: existing ? {
             branch: existing.branch,
@@ -593,7 +618,11 @@ export function createActivities(
       } catch (error) {
         if (error instanceof ImplementerCancelledError) throw error;
         const message = error instanceof Error ? error.message : String(error);
-        const detail = `Native implementation failed: ${message.slice(0, 500)}`;
+        let detail = `Native implementation failed: ${message.slice(0, 500)}`;
+        if (error instanceof BuildPrerequisiteBlocked) {
+          detail = await handleBuildPrerequisite(run, error.fingerprint, prerequisiteContext?.supervisor,
+            'implement', index, activity?.cancellationSignal);
+        }
         const latest = await implementationStore.read(run).catch(() => null);
         await implementationStore.save(run, {
           status: 'failed',
@@ -608,7 +637,7 @@ export function createActivities(
         }).catch(() => undefined);
         await recordOutcome(pool, run, index, 'failed', detail, false);
         if (error instanceof ApplicationFailure && error.type === 'ProviderCapacityHeld') throw error;
-        throw ApplicationFailure.nonRetryable(detail, 'NativeImplementationFailed');
+        throw ApplicationFailure.nonRetryable(detail, error instanceof BuildPrerequisiteBlocked ? 'BuildPrerequisiteBlocked' : 'NativeImplementationFailed');
       } finally {
         clearInterval(heartbeats);
       }

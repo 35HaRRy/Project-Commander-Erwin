@@ -16,7 +16,7 @@ import { pgImplementationStore, resumeCorrectionCheckpoints } from './implementa
 import { pgVerificationStore } from './verification-store';
 import { pgIndependentReviewStore } from './independent-review-store';
 import { githubCiVerificationProvider } from './github-verification';
-import { correctionAcpEnv, type VerificationActivityConfig } from './verification-activities';
+import { correctionAcpEnv, buildPrerequisiteHandling, type BuildPrerequisiteContext, type VerificationActivityConfig } from './verification-activities';
 import {
   assessPrApprovalMergeReadiness,
   createPrApprovalEvidence,
@@ -298,6 +298,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
       produced: PrApprovalProducedTaskPlan,
       outcome: DecisionOutcome,
       effort: Effort,
+      prerequisiteContext?: BuildPrerequisiteContext,
     ): Promise<CorrectRejectedPrResult> {
       const command = implementationConfig.command;
       const [approvalRecord, implementation] = await Promise.all([approvalStore.read(run), implementationStore.read(run)]);
@@ -353,6 +354,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
       try {
         const approval = implementation.dependency.approval;
         const pinned = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task, index);
+        const prerequisite = buildPrerequisiteHandling(implementationConfig, prerequisiteContext, run, 'human-approval', index, activity?.cancellationSignal);
         const correction = await runNativeImplementation({
           run,
           task: {
@@ -402,6 +404,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
             decidedAt: approval.decidedAt,
           } : undefined,
           cancellationSignal: activity?.cancellationSignal,
+          buildPrerequisiteProposalsEnabled: prerequisite.enabled,
           resume: {
             branch: implementation.branch,
             baseRef: implementation.baseRef,
@@ -411,6 +414,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
             pullRequest: implementation.pullRequest,
           },
         }, {
+          onConfirmedBuildPrerequisite: prerequisite.onConfirmed,
           artifactRegistrar: async (artifact) => {
             await cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail);
           },

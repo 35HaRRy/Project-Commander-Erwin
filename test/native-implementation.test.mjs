@@ -822,3 +822,119 @@ test('a correction round restores its red checkpoint from durable evidence inste
   assert.equal(reused.pullRequest.number, result.pullRequest.number);
   assert.deepEqual(verify.calls, ['red', 'green', 'red', 'green']);
 });
+
+test('confirmed missing build prerequisite blocks before push and cannot be mistaken for TDD red', async () => {
+  const { runNativeImplementation, BuildPrerequisiteBlocked } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const input = inputFor(repo, workspaceRoot, writes, { buildPrerequisiteProposalsEnabled: true });
+  const calls = [];
+  const pr = prClient();
+  await assert.rejects(() => runNativeImplementation(input, {
+    verificationRunner: async phase => {
+      calls.push(phase);
+      return {
+        status: 'failed', detail: 'untrusted diagnostic with synthetic-secret',
+        testsPassed: null, testsFailed: null,
+        evidencePath: '/private/evidence/' + calls.length, evidenceSha256: String(calls.length).repeat(64),
+        buildPrerequisiteFingerprint: 'a'.repeat(64),
+      };
+    },
+    pullRequestClient: pr.client,
+    pushBranch: async () => { assert.fail('Blocked checkpoint cannot publish'); },
+  }), error => {
+    assert.ok(error instanceof BuildPrerequisiteBlocked);
+    assert.equal(error.fingerprint, 'a'.repeat(64));
+    assert.doesNotMatch(error.message, /synthetic-secret|private/);
+    return true;
+  });
+  assert.deepEqual(calls, ['red', 'red']);
+  assert.equal(pr.state.createAttempts, 0);
+});
+
+test('ordinary failing tests do not cause a prerequisite retry or proposal', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const input = inputFor(repo, workspaceRoot, writes, { buildPrerequisiteProposalsEnabled: true });
+  const calls = [];
+  const verify = verification();
+  const result = await runNativeImplementation(input, {
+    verificationRunner: async phase => {
+      calls.push(phase);
+      return { ...await verify.runner(phase), ...(phase === 'red' ? { buildPrerequisiteFingerprint: 'a'.repeat(64) } : {}) };
+    },
+    pullRequestClient: prClient().client,
+    pushBranch: async () => {},
+  });
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(calls, ['red', 'green']);
+});
+
+test('a confirmed correction-phase prerequisite calls the supervisor proposal seam once and preserves the existing PR', async () => {
+  const { runNativeImplementation, BuildPrerequisiteBlocked } = await import('../dist/implementation.js');
+  const { buildPrerequisiteHandling } = await import('../dist/verification-activities.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const input = inputFor(repo, workspaceRoot, writes);
+  const pr = prClient();
+  const first = await runNativeImplementation(input, {
+    verificationRunner: verification().runner, pullRequestClient: pr.client, pushBranch: async () => {},
+  });
+  const phases = [];
+  const notices = [];
+  const handler = buildPrerequisiteHandling({
+    async handleBuildPrerequisite(run, fingerprint, supervisor, step, index) {
+      notices.push({ run, fingerprint, supervisor, step, index });
+      return 'Linked inactive proposal PILOT-99; human resolution required.';
+    },
+  }, { supervisor: 'U123' }, input.run, 'independent-review', 7);
+  await assert.rejects(() => runNativeImplementation({
+    ...input, correctionHeadSha: first.commitSha, correctionKey: 'review:1:' + first.commitSha,
+    resume: { ...first, checkpoints: {} }, buildPrerequisiteProposalsEnabled: handler.enabled,
+  }, {
+    onConfirmedBuildPrerequisite: handler.onConfirmed,
+    verificationRunner: async phase => {
+      phases.push(phase);
+      return {
+        status: 'failed', detail: 'private synthetic diagnostic',
+        testsPassed: null, testsFailed: null,
+        evidencePath: '/private/evidence/' + phases.length, evidenceSha256: String(phases.length).repeat(64),
+        buildPrerequisiteFingerprint: 'b'.repeat(64),
+      };
+    },
+    pullRequestClient: pr.client,
+    pushBranch: async () => { assert.fail('blocked correction cannot push'); },
+  }), error => {
+    assert.ok(error instanceof BuildPrerequisiteBlocked);
+    assert.match(error.message, /PILOT-99/);
+    assert.doesNotMatch(error.message, /private synthetic/);
+    return true;
+  });
+  assert.deepEqual(phases, ['red', 'red']);
+  assert.deepEqual(notices, [{ run: input.run, fingerprint: 'b'.repeat(64), supervisor: 'U123', step: 'independent-review', index: 7 }]);
+  assert.equal(pr.state.created.length, 1);
+  assert.equal(pr.state.createAttempts, 1);
+  assert.equal(first.pullRequest.number, 42);
+});
+
+test('a non-reproducible diagnostic never queues a build prerequisite proposal', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const input = inputFor(repo, workspaceRoot, writes, { buildPrerequisiteProposalsEnabled: true });
+  const calls = [];
+  await assert.rejects(() => runNativeImplementation(input, {
+    verificationRunner: async phase => {
+      calls.push(phase);
+      return {
+        status: 'failed', detail: 'private synthetic diagnostic', testsPassed: null, testsFailed: null,
+        evidencePath: '/private/evidence/' + calls.length, evidenceSha256: String(calls.length).repeat(64),
+        buildPrerequisiteFingerprint: String(calls.length).repeat(64),
+      };
+    },
+    onConfirmedBuildPrerequisite: async () => assert.fail('Unconfirmed diagnosis must not propose'),
+    pullRequestClient: prClient().client, pushBranch: async () => assert.fail('No publish'),
+  }), /not reproducible/);
+  assert.deepEqual(calls, ['red', 'red']);
+});

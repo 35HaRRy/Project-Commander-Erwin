@@ -1,7 +1,7 @@
 import { createRunToolPermissionPolicy } from './tool-permission-store';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
-import type { RunIdentity, SimulatedTaskInput, SimulatedVerificationInput } from './contracts';
+import type { RunIdentity, SimulatedTaskInput, SimulatedVerificationInput, Step } from './contracts';
 import { recordOutcome, recordStart } from './events';
 import type { Effort } from './triage-rules';
 import type { TaskPlanRecord } from './planner-store';
@@ -21,7 +21,10 @@ import {
   type VerificationLoopRecord,
 } from './verification';
 
+export interface BuildPrerequisiteContext { supervisor?: string }
+
 export interface VerificationActivityConfig {
+  handleBuildPrerequisite?: (run: RunIdentity, fingerprint: string, supervisor: string | undefined, step: Step, index: number, signal?: AbortSignal) => Promise<string>;
   command?: string;
   args?: string[];
   env?: NodeJS.ProcessEnv;
@@ -37,6 +40,16 @@ export interface VerificationActivityConfig {
   requiredVerificationChecks?: RequiredVerificationCheck[];
   /** Whether the live Task description differs in meaning from the one the PR was planned from. */
   descriptionChanged?: (run: RunIdentity, description: string) => Promise<boolean>;
+}
+
+export function buildPrerequisiteHandling(config: VerificationActivityConfig, context: BuildPrerequisiteContext | undefined,
+  run: RunIdentity, step: Step, index: number, signal?: AbortSignal) {
+  return {
+    enabled: context !== undefined,
+    onConfirmed: context && config.handleBuildPrerequisite
+      ? (fingerprint: string) => config.handleBuildPrerequisite!(run, fingerprint, context.supervisor, step, index, signal)
+      : undefined,
+  };
 }
 
 export interface VerificationProducedTaskPlan {
@@ -111,6 +124,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
       produced: VerificationProducedTaskPlan,
       baseEffort: Effort,
       forceRefresh = false,
+      prerequisiteContext?: BuildPrerequisiteContext,
     ): Promise<VerificationLoopRecord | { status: 'unavailable' }> {
       const command = implementationConfig.command;
       const implementation = await implementationStore.read(run);
@@ -233,6 +247,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
             }
             const approval = latest.dependency.approval;
             const correctionKey = `ci:${request.round}:${request.assessment.headSha}`;
+            const prerequisite = buildPrerequisiteHandling(implementationConfig, prerequisiteContext, run, 'verify', index, activity?.cancellationSignal);
             const correction = await runNativeImplementation({
               run,
               task: {
@@ -282,6 +297,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
                 decidedAt: approval.decidedAt,
               } : undefined,
               cancellationSignal: activity?.cancellationSignal,
+              buildPrerequisiteProposalsEnabled: prerequisite.enabled,
               resume: {
                 branch: latest.branch,
                 baseRef: latest.baseRef,
@@ -291,6 +307,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
                 pullRequest: latest.pullRequest,
               },
             }, {
+              onConfirmedBuildPrerequisite: prerequisite.onConfirmed,
               artifactRegistrar: async (artifact) => {
                 await cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail);
               },

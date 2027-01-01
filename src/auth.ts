@@ -11,6 +11,7 @@ export const serviceScopes = [
   'api:write',
   'maintenance:read',
   'maintenance:write',
+  'backup-alert:deliver',
   'control:kill-switch',
   'auth:admin',
 ] as const;

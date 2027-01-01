@@ -198,6 +198,9 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
   const abortPlanner = () => client.cancelPending(cancellation);
   options.cancellationSignal?.addEventListener('abort', abortPlanner, { once: true });
   try {
+    // Startup awaits the isolated runtime, so the signal may already be aborted.
+    // Check inside finally-protected scope before sending any RPC.
+    throwIfPlannerCancelled(options.cancellationSignal);
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: roleClientCapabilities(definition),
@@ -228,6 +231,7 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
       timeoutMs: options.timeoutMs,
     });
     await options.authorize?.();
+    throwIfPlannerCancelled(options.cancellationSignal);
     const prompt = await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: options.prompt }],

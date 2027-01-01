@@ -171,6 +171,9 @@ export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptio
   const abortWriter = () => client.cancelPending(cancellation);
   options.cancellationSignal?.addEventListener('abort', abortWriter, { once: true });
   try {
+    // Startup awaits the isolated runtime, so the signal may already be aborted.
+    // Check inside finally-protected scope before sending any RPC.
+    throwIfTestWriterCancelled(options.cancellationSignal);
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: roleClientCapabilities(definition),
@@ -187,6 +190,7 @@ export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptio
     if (!model) throw new Error('The configured Test writer adapter does not advertise the required Sonnet model.');
     await ensureAcpModelSelection(client, created, { sessionId, model, modelSelectionMode: 'exact', role: 'test-writer', timeoutMs: options.timeoutMs });
     await options.authorize?.();
+    throwIfTestWriterCancelled(options.cancellationSignal);
     const prompt = await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: options.prompt }],

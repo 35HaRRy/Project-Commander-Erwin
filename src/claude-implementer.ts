@@ -229,6 +229,9 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
   const abortImplementer = () => client.cancelPending(cancellation);
   options.cancellationSignal?.addEventListener('abort', abortImplementer, { once: true });
   try {
+    // Startup awaits the isolated runtime, so the signal may already be aborted.
+    // Check inside finally-protected scope before sending any RPC.
+    throwIfImplementerCancelled(options.cancellationSignal);
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: roleClientCapabilities(definition),
@@ -269,6 +272,7 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
       phaseResults.push(phase);
       phase.sessionId = sessionId;
       await options.authorize?.();
+      throwIfImplementerCancelled(options.cancellationSignal);
       const result = await client.request('session/prompt', {
         sessionId,
         prompt: [{ type: 'text', text: prompt.text }],

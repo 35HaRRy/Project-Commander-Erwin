@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -67,4 +69,65 @@ test('synthetic Node24 stdin fixtures use automatic ESM detection and can start 
   });
   assert.equal(result.status,0,result.stderr);
   assert.match(result.stdout,/fixture thread ready/);
+});
+
+// Synthetic in-memory transport, no executable/profile credentials or model calls.
+function rpcFixture(onRequest) {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+  child.stdin.setEncoding('utf8');
+  child.stdin.on('data', data => {
+    for (const line of data.trim().split('\n')) if (line) {
+      const message = JSON.parse(line);
+      const result = onRequest(message.method);
+      queueMicrotask(() => child.stdout.write(JSON.stringify({jsonrpc:'2.0',id:message.id,result})+'\n'));
+    }
+  });
+  child.stdin.once('finish', () => child.emit('exit',0,null));
+  child.kill = () => { child.emit('exit',0,null); return true; };
+  return child;
+}
+
+test('all roles close a transport cancelled while asynchronous startup is pending, before any RPC', async t => {
+  const {runClaudeCodePlanner,PlannerCancelledError} = await import('../dist/claude-planner.js');
+  const {runClaudeCodeImplementer,ImplementerCancelledError} = await import('../dist/claude-implementer.js');
+  const {runClaudeCodeTestWriter,TestWriterCancelledError} = await import('../dist/claude-test-writer.js');
+  const {runReadOnlyReviewer,ReviewerCancelledError} = await import('../dist/codex-reviewer.js');
+  t.after(() => installNativeFixtureTransport(undefined));
+  const variants = [
+    [runClaudeCodePlanner,PlannerCancelledError,{jiraKey:'TEST-1',prompt:'synthetic'}],
+    [runClaudeCodeImplementer,ImplementerCancelledError,{writeScope:['ordinary.txt'],prompts:[{phase:'green',text:'synthetic'}]}],
+    [runClaudeCodeTestWriter,TestWriterCancelledError,{jiraKey:'TEST-1',prompt:'synthetic'}],
+    [runReadOnlyReviewer,ReviewerCancelledError,{request:{target:{number:1},round:1,specification:'synthetic',acceptanceCriteria:['synthetic'],ciEvidence:{},reviewerTier:'mid',reviewerProvider:'codex'}}],
+  ];
+  for (const [run,Cancelled,extra] of variants) {
+    const controller = new AbortController(); const methods = []; let closed = 0;
+    installNativeFixtureTransport(async () => {
+      await Promise.resolve();
+      controller.abort();
+      return {child:rpcFixture(method => { methods.push(method); return {}; }),close:async()=>{closed++;}};
+    });
+    await assert.rejects(run({...input, ...extra, cancellationSignal:controller.signal, timeoutMs:1000}),Cancelled);
+    assert.deepEqual(methods,[],Cancelled.name);
+    assert.equal(closed,1,Cancelled.name);
+  }
+});
+
+test('subscription authentication and sign-out deliver the selected provider to the offline profile', async t => {
+  const {authenticateProviderConnection,signOutProviderConnection} = await import('../dist/subscription-auth.js');
+  t.after(() => installNativeFixtureTransport(undefined));
+  const profiles = JSON.stringify(Object.fromEntries(['claude-code','codex'].map((provider,i)=>[provider,{command:`/approved/${provider}`,args:[],image:'sha256:'+String(i+1).repeat(64),entrypoint:'/approved/fixture',workspaceRoots:[process.cwd()]}])));
+  const env = {PC_ERWIN_CLAUDE_ACP_COMMAND:'/approved/claude-code',PC_ERWIN_CODEX_ACP_COMMAND:'/approved/codex',PC_ERWIN_ALLOWED_WORKSPACES:process.cwd(),PC_ERWIN_NATIVE_RUNTIME_PROFILES:profiles};
+  const seen = []; const methods = [];
+  installNativeFixtureTransport(async request => {
+    seen.push(parseNativeRuntimeProfile(profiles,request).command);
+    return {child:rpcFixture(method => { methods.push(method); return method==='initialize'?{protocolVersion:1,authMethods:[{id:'synthetic',type:'agent'}],agentCapabilities:{auth:{logout:{}}}}:{}; }),close:async()=>{}};
+  });
+  for (const provider of ['claude-code','codex']) {
+    const connection = {id:'fixture',provider,accountAlias:'fixture@example.test',command:`/approved/${provider}`,workspace:process.cwd(),billing:{choice:'subscription'}};
+    assert.equal((await authenticateProviderConnection(connection,{env})).status,'completed');
+    assert.equal((await signOutProviderConnection(connection,{env})).status,'completed');
+  }
+  assert.deepEqual(seen,['/approved/claude-code','/approved/claude-code','/approved/codex','/approved/codex']);
+  assert.deepEqual(methods,['initialize','authenticate','initialize','logout','initialize','authenticate','initialize','logout']);
 });

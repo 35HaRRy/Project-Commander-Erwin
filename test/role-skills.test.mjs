@@ -62,3 +62,12 @@ test('actual Node TAP pass summary qualifies as verification while empty output 
   assert.deepEqual(buildTestSummary('2 passed in 0.1s', true), { testsPassed: 2, testsFailed: 0 });
   assert.deepEqual(buildTestSummary('# pass 1\n# fail 0\n2 passed, 1 failed', true), { testsPassed: 2, testsFailed: 1 });
 });
+
+test('Mocha spec summary requires a recognized passing count and real command success', async () => {
+  const { buildTestSummary } = await import('../dist/isolated-build.js');
+  assert.deepEqual(buildTestSummary('  2 passing (5ms)\n', true), { testsPassed: 2, testsFailed: 0 });
+  assert.deepEqual(buildTestSummary('  2 passing (1s)\n  1 failing\n', false), { testsPassed: 2, testsFailed: 1 });
+  assert.deepEqual(buildTestSummary('  0 passing (0ms)\n', true), { testsPassed: 0, testsFailed: null });
+  assert.deepEqual(buildTestSummary('  2 passing (unknown)\n', true), { testsPassed: null, testsFailed: null });
+  assert.deepEqual(buildTestSummary('  2 passing (5ms)\n', false), { testsPassed: 2, testsFailed: null });
+});

@@ -1678,7 +1678,8 @@ export function buildTestSummary(output: string, commandSucceeded: boolean): { t
   };
   const maximum = (values: Array<number | null>): number | null => values.reduce<number | null>((max, value) =>
     value !== null && Number.isSafeInteger(value) ? Math.max(max ?? 0, value) : max, null);
-  const pass = [...output.matchAll(/(?:tests:\s*)?(\d+)\s+(?:tests\s+)?passed/gi)].map(match => Number(match[1]));
+  const pass = [...output.matchAll(/(?:tests:\s*)?(\d+)\s+(?:tests\s+)?passed/gi),
+    ...output.matchAll(/^[ \t]*(\d+)[ \t]+passing[ \t]+\(\d+(?:\.\d+)?(?:ms|s|m|h|d)\)[ \t]*\r?$/gim)].map(match => Number(match[1]));
   const fail = [...output.matchAll(/(\d+)\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/gi),
     ...output.matchAll(/(?:failures?|failed)\s*[:=]\s*(\d+)\b/gi)].map(match => Number(match[1]));
   const testsPassed = maximum([tapCount('pass'), ...pass]);

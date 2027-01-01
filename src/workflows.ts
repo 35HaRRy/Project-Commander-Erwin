@@ -1725,7 +1725,9 @@ async function runBudgetedStep(
         if (approvalProblem) {
           await failUnstartedStep(identity, index, step, approvalProblem, 'PlanApprovalRevisionInvalid');
         }
-        await writeAcceptanceTests(identity, index, producedPlan, input.task);
+        if (patched('confirmed-build-prerequisite-proposals-v1')) {
+          await writeAcceptanceTests(identity, index, producedPlan, input.task, { supervisor });
+        } else await writeAcceptanceTests(identity, index, producedPlan, input.task);
       }
     }
 

@@ -33,3 +33,29 @@ export function confirmedBuildPrerequisiteProposal(run: RunIdentity, fingerprint
     summary: `The isolated verification for source Task ${run.jiraKey} repeatedly reported the same missing prerequisite at an unchanged checkpoint. Diagnostic fingerprint: ${fingerprint}. Review the source Task's private build evidence before deciding what change is needed. The affected step remains blocked; this proposal cannot activate itself.`,
   };
 }
+
+
+export interface BuildPrerequisiteEvidence {
+  status: 'succeeded' | 'failed' | 'blocked';
+  testsPassed: number | null;
+  testsFailed: number | null;
+  evidencePath: string | null;
+  evidenceSha256: string | null;
+  buildPrerequisiteFingerprint?: string;
+}
+
+export function isBuildPrerequisiteCandidate(value: BuildPrerequisiteEvidence): boolean {
+  return value.status === 'failed'
+    && !(Number(value.testsFailed) > 0) && !(Number(value.testsPassed) > 0)
+    && typeof value.buildPrerequisiteFingerprint === 'string' && /^[a-f0-9]{64}$/.test(value.buildPrerequisiteFingerprint)
+    && typeof value.evidenceSha256 === 'string' && /^[a-f0-9]{64}$/.test(value.evidenceSha256)
+    && Boolean(value.evidencePath);
+}
+
+export function confirmedPrerequisiteFingerprint(first: BuildPrerequisiteEvidence, repeated: BuildPrerequisiteEvidence): string | undefined {
+  return isBuildPrerequisiteCandidate(first) && isBuildPrerequisiteCandidate(repeated)
+    && first.buildPrerequisiteFingerprint === repeated.buildPrerequisiteFingerprint
+    && first.evidenceSha256 !== repeated.evidenceSha256
+    && first.evidencePath !== repeated.evidencePath
+    ? first.buildPrerequisiteFingerprint : undefined;
+}

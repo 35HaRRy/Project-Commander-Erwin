@@ -189,6 +189,7 @@ export function createActivities(
     ...createWorkflowStepControlActivities(pool),
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
+      handleBuildPrerequisite,
       projectDelivery: testWriterConfig.projectDelivery ?? projectDelivery,
       artifactRegistrar: (artifact) => cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail),
     }),

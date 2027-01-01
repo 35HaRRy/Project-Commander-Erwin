@@ -11,7 +11,7 @@ import type { AgentTaskProposalInput, RunIdentity, SimulatedTaskInput } from './
 import type { DecisionOutcome } from './human-decision';
 import { runClaudeCodeImplementer, throwIfImplementerCancelled, type ImplementerPhaseResult, type ModelUsageUpdate } from './claude-implementer';
 import { runIsolatedBuild, type CredentialScope, type IsolatedRunArtifact } from './isolated-build';
-import { reportedBuildPrerequisite } from './build-prerequisite';
+import { confirmedPrerequisiteFingerprint, isBuildPrerequisiteCandidate, reportedBuildPrerequisite } from './build-prerequisite';
 import { invokeCredentialBroker } from './credential-broker';
 import {
   assertGitRemoteRepositoryMatch,
@@ -1136,12 +1136,7 @@ export async function runNativeImplementation(
     const revision = await readWorkspaceRevision(workspace);
     await assertWorkspaceClean(workspace, revision);
     let evidence = await verifier(phase, workspace, input);
-    const candidate = (value: VerificationEvidence) => value.status === 'failed'
-      && !(Number(value.testsFailed) > 0) && !(Number(value.testsPassed) > 0)
-      && typeof value.buildPrerequisiteFingerprint === 'string' && /^[a-f0-9]{64}$/.test(value.buildPrerequisiteFingerprint)
-      && typeof value.evidenceSha256 === 'string' && /^[a-f0-9]{64}$/.test(value.evidenceSha256)
-      && Boolean(value.evidencePath);
-    if (input.buildPrerequisiteProposalsEnabled && candidate(evidence)) {
+    if (input.buildPrerequisiteProposalsEnabled && isBuildPrerequisiteCandidate(evidence)) {
       // A diagnostic line alone is not sufficient. Reproduce it once with
       // independent evidence and the exact same clean checkpoint.
       await assertWorkspaceClean(workspace, revision);
@@ -1149,11 +1144,8 @@ export async function runNativeImplementation(
       const repeated = await verifier(phase, workspace, input);
       await assertWorkspaceClean(workspace, revision);
       throwIfImplementerCancelled(input.cancellationSignal);
-      if (candidate(repeated)
-        && repeated.buildPrerequisiteFingerprint === evidence.buildPrerequisiteFingerprint
-        && repeated.evidenceSha256 !== evidence.evidenceSha256
-        && repeated.evidencePath !== evidence.evidencePath) {
-        const fingerprint = evidence.buildPrerequisiteFingerprint!;
+      const fingerprint = confirmedPrerequisiteFingerprint(evidence, repeated);
+      if (fingerprint) {
         const detail = await options.onConfirmedBuildPrerequisite?.(fingerprint);
         throwIfImplementerCancelled(input.cancellationSignal);
         throw new BuildPrerequisiteBlocked(fingerprint, detail);

@@ -1,5 +1,6 @@
 import type { RunKey } from './contracts';
 import { evidenceLink } from './slack-decision';
+import { configuredPublicOrigin } from './public-origin';
 
 const MINUTE_MS = 60_000;
 const MAX_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000;
@@ -133,6 +134,8 @@ function parseOptionalBaseUrl(raw: string | undefined, name: string): string {
 }
 
 export function stuckWorkConfigFromEnv(env: NodeJS.ProcessEnv): StuckWorkConfig {
+  const production = env.ERWIN_DEPLOYMENT_MODE?.trim().toLowerCase() === 'production';
+  const publicOrigin = production ? configuredPublicOrigin(env.PC_ERWIN_PUBLIC_API_URL, true) : undefined;
   return {
     heartbeatStallThresholdMs: parsePositiveMs(
       env.STUCK_WORK_HEARTBEAT_THRESHOLD_MS,
@@ -154,9 +157,9 @@ export function stuckWorkConfigFromEnv(env: NodeJS.ProcessEnv): StuckWorkConfig 
       'STUCK_WORK_CHECK_INTERVAL_MS',
       defaultStuckWorkConfig.checkIntervalMs,
     ),
-    publicApiBaseUrl: parseOptionalBaseUrl(env.PC_ERWIN_PUBLIC_API_URL, 'PC_ERWIN_PUBLIC_API_URL'),
-    temporalUiBaseUrl: parseOptionalBaseUrl(env.TEMPORAL_UI_URL, 'TEMPORAL_UI_URL'),
-    dashboardBaseUrl: parseOptionalBaseUrl(env.STUCK_WORK_DASHBOARD_URL, 'STUCK_WORK_DASHBOARD_URL'),
+    publicApiBaseUrl: publicOrigin ?? parseOptionalBaseUrl(env.PC_ERWIN_PUBLIC_API_URL, 'PC_ERWIN_PUBLIC_API_URL'),
+    temporalUiBaseUrl: production ? '' : parseOptionalBaseUrl(env.TEMPORAL_UI_URL, 'TEMPORAL_UI_URL'),
+    dashboardBaseUrl: publicOrigin ?? parseOptionalBaseUrl(env.STUCK_WORK_DASHBOARD_URL, 'STUCK_WORK_DASHBOARD_URL'),
     jiraBaseUrl: parseOptionalBaseUrl(env.JIRA_BASE_URL, 'JIRA_BASE_URL'),
   };
 }
@@ -285,7 +288,7 @@ export function buildDiagnosticLinks(
   const taskBase = config.dashboardBaseUrl || config.publicApiBaseUrl;
   if (taskBase) {
     links.taskUrl = validatedLink(
-      `${taskBase}/api/dashboard/tasks/${encodeURIComponent(observation.jiraKey)}/${observation.run}`,
+      `${taskBase}/dashboard/tasks/${encodeURIComponent(observation.jiraKey)}/${observation.run}`,
     );
   }
   if (config.temporalUiBaseUrl) {

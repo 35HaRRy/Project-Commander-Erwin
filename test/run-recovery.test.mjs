@@ -849,10 +849,10 @@ test('verified Project Operator cannot use a forged recovery command ID to read 
   const payload = {command: 'continue', actor: 'forged@example.test', channel: 'slack', commandId: 'foreign',
     checkpointId: 'budget:1:1', executionId: '11111111-2222-4333-8444-555555555555'};
   const cookie = `erwin_session=${session.rawToken}`;
-  assert.equal((await app.inject({method: 'POST', url: '/runs/ALPHA-1/1/recovery', headers: {cookie}, payload})).statusCode, 403);
+  assert.equal((await app.inject({method: 'POST', url: '/runs/ALPHA-1/1/recovery', headers: {cookie, origin: 'http://127.0.0.1:3000'}, payload})).statusCode, 403);
   const response = await app.inject({
     method: 'POST', url: '/runs/ALPHA-1/1/recovery', payload,
-    headers: {cookie, 'x-csrf-token': session.session.csrfToken},
+    headers: {cookie, origin: 'http://127.0.0.1:3000', 'x-csrf-token': session.session.csrfToken},
   });
   assert.equal(response.statusCode, 409);
   assert.equal(response.json().status, 'stale');

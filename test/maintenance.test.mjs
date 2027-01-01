@@ -275,8 +275,9 @@ test('private authenticated backup pull/ack uses real durable leases, never send
   const id='backup-pull-fixture-'+randomUUID();
   // This test runs only against the disposable Compose installation. Make the
   // fixture first in the queue without disturbing any other notification.
-  const notificationId=psql(`INSERT INTO background_notifications(event_key,kind,scope_key,payload,available_at)
-    VALUES('${id}','backup-health','installation','{"type":"checkpoint-failed","secret":"synthetic-redacted"}','1900-01-01') RETURNING notification_id`);
+  psql(`INSERT INTO background_notifications(event_key,kind,scope_key,payload,available_at)
+    VALUES('${id}','backup-health','installation','{"type":"checkpoint-failed","secret":"synthetic-redacted"}','1900-01-01')`);
+  const notificationId=psql(`SELECT notification_id FROM background_notifications WHERE event_key='${id}'`);
   try{
     const unauthorized=await fetch(baseUrl+'/maintenance/backup-alerts/claim',{method:'POST',signal:AbortSignal.timeout(5000)});
     assert.equal(unauthorized.status,401);

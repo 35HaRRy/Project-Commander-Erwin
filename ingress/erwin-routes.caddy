@@ -1,0 +1,37 @@
+# These public routes are intentionally distinct from maintenance, database,
+# Temporal, n8n editor and n8n delivery/testing endpoints. Signature verification,
+# Project RBAC and session checks stay at the application boundary.
+@signedWebhook {
+	method POST
+	path /webhooks/jira /webhooks/slack/decisions
+}
+handle @signedWebhook {
+	import erwin_upstream
+}
+
+# New API route families must be explicitly considered before publishing.
+@api path /dashboard /dashboard/* /api/auth/* /api/dashboard/* /api/emergency-controls/* /agent-assignments/effective /agent-assignments/preview /agent-assignments/review-consent/* /agent-assignment-decision-table /agent-assignment-models /agent-assignment-changes /subscription-accounts /subscription-accounts/* /health/live
+handle @api {
+	import erwin_upstream
+}
+
+# Preserve authenticated, path-bound evidence and dashboard recovery controls.
+# Middle globs match one segment each (Task reference and Run are separate).
+# Unscoped/internal orchestration APIs and simulated writes are not public.
+@taskReads {
+	method GET HEAD
+	path /runs/* /tasks/* /reports/* /simulated-runs/*/*/events
+}
+handle @taskReads {
+	import erwin_upstream
+}
+@taskActions {
+	method POST
+	path /runs/*/*/recovery /runs/*/*/cancel /runs/*/*/stuck-work/notifications/*/reconcile /tasks/*/recover
+}
+handle @taskActions {
+	import erwin_upstream
+}
+handle {
+	respond 404
+}

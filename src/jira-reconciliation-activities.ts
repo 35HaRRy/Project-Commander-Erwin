@@ -1,3 +1,4 @@
+import { taskDetailUrl } from './public-origin';
 import { ApplicationFailure } from '@temporalio/activity';
 import {
   WorkflowExecutionAlreadyStartedError,
@@ -33,6 +34,7 @@ export interface JiraReconciliationConfig {
   runField: string;
   stepField: string;
   temporalUi: string;
+  publicOrigin?: string;
   authorization: string;
   cloudId?: string;
   namespace?: string;
@@ -282,7 +284,8 @@ export function createJiraReconciliationActivities(deps: {
     correctionStore: JiraCorrectionStore,
   ): Promise<void> {
     const namespace = config.namespace ?? 'default';
-    const outputUrl = `${config.temporalUi}/namespaces/${encodeURIComponent(namespace)}/workflows/`
+    const outputUrl = config.publicOrigin ? taskDetailUrl(config.publicOrigin, run)
+      : `${config.temporalUi}/namespaces/${encodeURIComponent(namespace)}/workflows/`
       + `${encodeURIComponent(run.workflowId)}/${encodeURIComponent(run.executionId)}/history`;
     const stepLabel = targetStep ?? 'intake';
     const properties = [{ key: commentProperty, value: { workflowId: run.workflowId } }];
@@ -294,7 +297,7 @@ export function createJiraReconciliationActivities(deps: {
           type: 'paragraph',
           content: [
             { type: 'text', text: `Erwin Run ${run.run} — ${targetStatus} | ${stepLabel} | Reconciled from Temporal. ` },
-            { type: 'text', text: 'Lead Run history', marks: [{ type: 'link', attrs: { href: outputUrl } }] },
+            { type: 'text', text: config.publicOrigin ? 'Erwin Task detail' : 'Lead Run history', marks: [{ type: 'link', attrs: { href: outputUrl } }] },
           ],
         }],
       },

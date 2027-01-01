@@ -109,7 +109,7 @@ test('global maintenance dashboard denies Project admins, operators, stale sessi
   await registerAuthGuard(app,{store,now:()=>new Date(now)});
   const starts=[];
   await registerDashboardMaintenanceApi(app,{query:async()=>({rows:[]})},{workflow:{start:async(...args)=>starts.push(args)}});
-  const headers=(session,csrf=true)=>({cookie:'erwin_session='+session.rawToken,...(csrf?{'x-csrf-token':session.session.csrfToken}:{})});
+  const headers=(session,csrf=true)=>({origin:'http://127.0.0.1:3000',cookie:'erwin_session='+session.rawToken,...(csrf?{'x-csrf-token':session.session.csrfToken}:{})});
   assert.equal((await app.inject({url:'/api/dashboard/maintenance'})).statusCode,401);
   for(const session of [operatorSession,scopedSession]){
     assert.equal((await app.inject({url:'/api/dashboard/maintenance?project=ALPHA',headers:headers(session)})).statusCode,403);
@@ -117,6 +117,8 @@ test('global maintenance dashboard denies Project admins, operators, stale sessi
   }
   assert.equal((await app.inject({url:'/api/dashboard/maintenance',headers:headers(adminSession)})).statusCode,200);
   assert.equal((await app.inject({method:'POST',url:'/api/dashboard/maintenance/backups',headers:headers(adminSession,false)})).statusCode,403);
+  const missingOrigin=headers(adminSession); delete missingOrigin.origin;
+  assert.equal((await app.inject({method:'POST',url:'/api/dashboard/maintenance/backups',headers:missingOrigin})).statusCode,403);
   assert.equal((await app.inject({method:'POST',url:'/api/dashboard/maintenance/backups',headers:headers(adminSession)})).statusCode,202);
   assert.equal(starts.length,1);
   assert.equal(starts[0][0],'maintenanceBackupWorkflow');
@@ -177,4 +179,46 @@ test('loopback S3-transfer fixture receives ciphertext only after allowance pass
     assert.equal(received,1);
     assert.deepEqual(await readFile(file),encrypted);
   }finally{server.close();}
+}));
+
+test('online archive fetches bounded running history from authoritative execution description when visibility reports zero',async()=>withDirectory(async d=>{
+  const {exportEncryptedTemporal}=await import('../dist/maintenance-streaming.js');
+  const listed={workflowId:'wf-fixture',runId:'run-fixture',type:'synthetic',taskQueue:'fixture',status:{name:'RUNNING'},historyLength:0,startTime:new Date()};
+  const token=Uint8Array.from([1]);
+  let requests=0;
+  const client={options:{namespace:'fixture'},workflow:{
+    list:async function*(){yield listed;},
+    getHandle:(workflowId,runId)=>({describe:async()=>{
+      assert.equal(workflowId,listed.workflowId);assert.equal(runId,listed.runId);
+      return {...listed,historyLength:3};
+    }})
+  },workflowService:{getWorkflowExecutionHistory:async request=>{
+    requests++;
+    assert.equal(request.execution.runId,listed.runId);
+    assert.equal(request.waitNewEvent,false);
+    if(requests===1){assert.equal(request.nextPageToken,undefined);return {history:{events:[{eventId:1},{eventId:2}]},nextPageToken:token};}
+    assert.deepEqual(request.nextPageToken,token);
+    // One event was added after the authoritative length snapshot. It must not
+    // extend the bounded point-in-time prefix.
+    return {history:{events:[{eventId:3},{eventId:4}]},nextPageToken:Uint8Array.from([2])};
+  }}};
+  const result=await exportEncryptedTemporal(client,d,'backup-fixture',key);
+  assert.equal(requests,2);
+  assert.equal(result.eventCount,3);
+  const records=[];
+  for await(const line of readArtifactJsonl(readEncryptedArtifact(join(d,result.file),key,'backup-fixture/'+result.file)))records.push(JSON.parse(line));
+  assert.equal(records[0].historyLength,3);
+  assert.deepEqual(records.slice(1).map(record=>record.event.eventId),[1,2,3]);
+}));
+
+test('online archive fails closed on unknown paged history or a gapped authoritative prefix',async()=>withDirectory(async d=>{
+  const {exportEncryptedTemporal}=await import('../dist/maintenance-streaming.js');
+  const listed={workflowId:'wf-fixture',runId:'run-fixture',type:'synthetic',taskQueue:'fixture',status:{name:'RUNNING'},historyLength:0,startTime:new Date()};
+  const makeClient=(length,events,nextPageToken)=>({options:{namespace:'fixture'},workflow:{
+    list:async function*(){yield listed;},getHandle:()=>({describe:async()=>({...listed,historyLength:length})})
+  },workflowService:{getWorkflowExecutionHistory:async()=>({history:{events},nextPageToken})}});
+  await assert.rejects(()=>exportEncryptedTemporal(makeClient(0,[{eventId:1}],Uint8Array.from([1])),d,'backup-fixture',key),/prefix unavailable/);
+  await assert.rejects(()=>exportEncryptedTemporal(makeClient(2,[{eventId:1},{eventId:3}]),d,'backup-fixture',key),/not contiguous/);
+  const result=await exportEncryptedTemporal(makeClient(0,[{eventId:1}]),d,'backup-fixture',key);
+  assert.equal(result.eventCount,1);
 }));

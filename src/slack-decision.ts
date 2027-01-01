@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync } from 'fastify';
+import { taskDetailUrl } from './public-origin';
 import { auditIngress, processVerifiedDelivery, verifySlackDelivery, type IngressAudit, type WebhookAuditContext, type WebhookDeliveryStore } from './webhook-delivery';
 import {
   decisionActions, type DecisionAction, type DecisionBinding, type DecisionNotification, type DecisionReply,
@@ -42,7 +43,11 @@ export function evidenceLink(value: string, allowLoopbackHttp = false) {
   return allowLoopbackHttp && url.protocol === 'http:' && loopback ? url : null;
 }
 
-export function createSlackActivities(config: { url: string; token: string }, send = fetch) {
+export function createSlackActivities(config: { url: string; token: string; publicOrigin?: string }, send = fetch) {
+  // Rewrite the notification link at the activity boundary, not inside Workflow code:
+  // existing histories retain their deterministic decisions and persisted gate binding.
+  const taskEvidence = (run: { jiraKey: string; run: number }, fallback: string): string =>
+    config.publicOrigin ? taskDetailUrl(config.publicOrigin, run) : fallback;
   return {
     async notifyHumanDecision({ run, request, supervisor, reminder }: DecisionNotification) {
       const { jiraKey, run: runNumber, executionId } = run;
@@ -51,7 +56,7 @@ export function createSlackActivities(config: { url: string; token: string }, se
         jiraKey, run: runNumber, executionId, gate, revision,
         ...(request.decisionRound !== undefined ? { decisionRound: request.decisionRound } : {}),
       };
-      const url = evidenceLink(request.evidenceUrl, true);
+      const url = evidenceLink(taskEvidence(run, request.evidenceUrl), true);
       if (!url) throw new Error('Human decision evidence must be an HTTPS link, or loopback HTTP for local evidence.');
       const text = `${reminder ? 'Reminder: ' : ''}${jiraKey} Run ${runNumber} — ${reason}`;
       const response = await send(config.url, {
@@ -91,14 +96,14 @@ export function createSlackActivities(config: { url: string; token: string }, se
         body: JSON.stringify({
           recipient: supervisor,
           message: {
-            text: `${text} | Evidence: ${escalation.target.url}`,
+            text: `${text} | Evidence: ${taskEvidence(run, escalation.target.url)}`,
             mrkdwn: false,
             unfurl_links: false,
             unfurl_media: false,
             blocks: [
               { type: 'section', text: plain(text) },
               { type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [
-                { type: 'link', url: escalation.target.url, text: 'Open the PR' },
+                { type: 'link', url: taskEvidence(run, escalation.target.url), text: config.publicOrigin ? 'Open Task detail' : 'Open the PR' },
               ] }] },
               { type: 'section', text: plain(escalation.handoff.slice(0, 2_500)) },
             ],
@@ -120,14 +125,14 @@ export function createSlackActivities(config: { url: string; token: string }, se
         body: JSON.stringify({
           recipient: supervisor,
           message: {
-            text: `${text} | PR: ${target.url}`,
+            text: `${text} | ${config.publicOrigin ? 'Task detail' : 'PR'}: ${taskEvidence(run, target.url)}`,
             mrkdwn: false,
             unfurl_links: false,
             unfurl_media: false,
             blocks: [
               { type: 'section', text: plain(text) },
               { type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [
-                { type: 'link', url: target.url, text: `Open PR #${target.number}` },
+                { type: 'link', url: taskEvidence(run, target.url), text: config.publicOrigin ? 'Open Task detail' : `Open PR #${target.number}` },
               ] }] },
             ],
           },
@@ -142,7 +147,7 @@ export function createSlackActivities(config: { url: string; token: string }, se
       evidenceUrl: string;
       supervisor: string;
     }) {
-      const url = evidenceLink(evidenceUrl, true);
+      const url = evidenceLink(taskEvidence(run, evidenceUrl), true);
       if (!url) throw new Error('Deployment intervention evidence must be an HTTPS link, or loopback HTTP for local evidence.');
       const text = `${run.jiraKey} Run ${run.run} requires operator intervention on ${target}: ${detail}`.slice(0, 2_500);
       const response = await send(config.url, {
@@ -158,7 +163,7 @@ export function createSlackActivities(config: { url: string; token: string }, se
             blocks: [
               { type: 'section', text: plain(text) },
               { type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [
-                { type: 'link', url: url.href, text: 'Open deployment record' },
+                { type: 'link', url: url.href, text: config.publicOrigin ? 'Open Task detail' : 'Open deployment record' },
               ] }] },
             ],
           },
@@ -172,8 +177,9 @@ export function createSlackActivities(config: { url: string; token: string }, se
       evidenceBaseUrl?: string;
     }) {
       const text = `${notice.projectKey} review policy: ${notice.detail}`.slice(0, 2_500);
-      const settings = evidenceBaseUrl
-        ? new URL(`/dashboard/settings/agents?project=${encodeURIComponent(notice.projectKey)}`, evidenceBaseUrl).href
+      const settingsBase = config.publicOrigin ?? evidenceBaseUrl;
+      const settings = settingsBase
+        ? new URL(`/dashboard/settings/agents?project=${encodeURIComponent(notice.projectKey)}`, settingsBase).href
         : null;
       const response = await send(config.url, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
@@ -211,14 +217,14 @@ export function createSlackActivities(config: { url: string; token: string }, se
         body: JSON.stringify({
           recipient: supervisor,
           message: {
-            text: `${text} | Evidence: ${escalation.target.url}`,
+            text: `${text} | Evidence: ${taskEvidence(run, escalation.target.url)}`,
             mrkdwn: false,
             unfurl_links: false,
             unfurl_media: false,
             blocks: [
               { type: 'section', text: plain(text) },
               { type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [
-                { type: 'link', url: escalation.target.url, text: 'Open the PR' },
+                { type: 'link', url: taskEvidence(run, escalation.target.url), text: config.publicOrigin ? 'Open Task detail' : 'Open the PR' },
               ] }] },
               { type: 'section', text: plain(escalation.handoff.slice(0, 2_500)) },
             ],

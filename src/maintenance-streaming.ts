@@ -107,32 +107,43 @@ export async function exportEncryptedTemporal(client: Client, root: string, back
   let executionCount = 0, eventCount = 0, rowCount = 0;
   async function* records() {
     for await (const info of client.workflow.list({ pageSize: 100 })) {
+      // Visibility is eventually consistent and commonly reports zero history
+      // length for a RUNNING execution. It is only a Run enumerator. Pin an
+      // authoritative execution description and fetch the first history page
+      // regardless of that visibility value.
+      const described=await client.workflow.getHandle(info.workflowId,info.runId).describe();
+      if(described.workflowId!==info.workflowId||described.runId!==info.runId)throw new Error('Temporal execution identity mismatch.');
+      const historyRequest={namespace,execution:{workflowId:info.workflowId,runId:info.runId},maximumPageSize:100,waitNewEvent:false};
+      let response=await client.workflowService.getWorkflowExecutionHistory(historyRequest);
+      let bound=described.historyLength;
+      if(!Number.isSafeInteger(bound)||bound<0)throw new Error('Invalid authoritative Temporal history length.');
+      if(bound===0){
+        // A just-created or incompatible server may still report zero in
+        // Describe. A complete first response can establish a real prefix;
+        // never silently turn an unknown paged history into an empty archive.
+        if(!response.history?.events?.length||response.nextPageToken?.length)throw new Error('Authoritative Temporal history prefix unavailable.');
+        bound=response.history.events.length;
+      }
       executionCount++;
       rowCount++;
-      yield encodeRecord({ kind: 'execution', workflowId: info.workflowId, runId: info.runId, type: info.type,
-        taskQueue: info.taskQueue, status: info.status, historyLength: info.historyLength,
-        startTime: info.startTime, closeTime: info.closeTime });
-      let nextPageToken: Uint8Array | undefined;
-      let count = 0;
-      // Capture the listed history prefix rather than chasing a live Run forever.
-      while (count < info.historyLength) {
-        const response = await client.workflowService.getWorkflowExecutionHistory({
-          namespace, execution: { workflowId: info.workflowId, runId: info.runId }, nextPageToken,
-          maximumPageSize: 100, waitNewEvent: false,
-        });
-        const events = response.history?.events ?? [];
-        for (const event of events) {
-          if (count >= info.historyLength) break;
-          count++;
-          eventCount++;
-          rowCount++;
-          yield encodeRecord({ kind: 'event', workflowId: info.workflowId, runId: info.runId, event });
+      yield encodeRecord({ kind:'execution',workflowId:info.workflowId,runId:info.runId,type:described.type,
+        taskQueue:described.taskQueue,status:described.status,historyLength:bound,
+        startTime:described.startTime,closeTime:described.closeTime });
+      let count=0, pages=0;
+      let previousToken:Uint8Array|undefined;
+      while(count<bound){
+        if(++pages>bound+100)throw new Error('Temporal history pagination made no bounded progress.');
+        for(const event of response.history?.events??[]){
+          if(count>=bound)break;
+          if(String(event.eventId)!==String(count+1))throw new Error('Temporal history prefix is not contiguous.');
+          count++;eventCount++;rowCount++;
+          yield encodeRecord({kind:'event',workflowId:info.workflowId,runId:info.runId,event});
         }
-        if (count >= info.historyLength) break;
-        if (!response.nextPageToken?.length || (nextPageToken && Buffer.from(nextPageToken).equals(Buffer.from(response.nextPageToken)))) {
-          throw new Error('Temporal history prefix unavailable.');
-        }
-        nextPageToken = response.nextPageToken;
+        if(count>=bound)break;
+        const nextPageToken=response.nextPageToken;
+        if(!nextPageToken?.length||(previousToken&&Buffer.from(previousToken).equals(Buffer.from(nextPageToken))))throw new Error('Temporal history prefix unavailable.');
+        previousToken=nextPageToken;
+        response=await client.workflowService.getWorkflowExecutionHistory({...historyRequest,nextPageToken});
       }
     }
   }

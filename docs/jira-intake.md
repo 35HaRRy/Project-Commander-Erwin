@@ -1,5 +1,7 @@
 # Enable Jira intake for the pilot project
 
+For production, follow [secure dashboard and evidence links](secure-dashboard-origin.md): Jira sends signed POSTs directly to the one HTTPS origin at `/webhooks/jira`; the n8n editor and transport routes remain private, and Jira comments and remote links point to authenticated Task detail (not Temporal). The local pilot below is unchanged.
+
 The default [Compose simulation](local-simulation.md) does not enable Jira intake. With the Jira overlay, Jira calls n8n, which forwards the original bytes and signature to the private API. A verified delivery queues a Temporal Lead attempt; HTTP 202 acknowledges delivery, not admission. A completed signed byte-for-byte redelivery is acknowledged with `X-Erwin-Webhook-Replay: true` before entering allocation or edit handlers, using a shared durable receipt. See [HTTP/webhook security](http-webhook-security.md). The Lead checks the current Task, not the event's status or labels. It admits only a matching Run number on a Ready Task in the registered ready project without the `disengaged` label.
 
 ## Jira and Temporal setup

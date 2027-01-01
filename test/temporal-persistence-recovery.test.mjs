@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import pg from 'pg';
+import { exportEncryptedTemporal } from '../dist/maintenance-streaming.js';
 import { captureQuiescedTemporalPersistence } from '../dist/temporal-persistence-checkpoint.js';
 import { captureCoherentCheckpoint, latestCoherentCheckpoint, restoreCoherentCheckpoint, runScheduledCheckpoint } from '../dist/coherent-checkpoint.js';
 
@@ -83,6 +84,20 @@ test('independently fenced scheduled pair restores scaled application data, memo
         await delay(250);
       }while(Date.now()<deadline);
       assert.ok(executions.every(item=>listed.has(item.workflowId)));
+      // Exercise the genuine RPC/SDK even if visibility returns zero for all
+      // running histories. The archive must read actual events, not merely
+      // produce a metadata summary that would falsely pass integrity checks.
+      const zeroVisibilityLength={
+        options:client.options,
+        workflow:{
+          async *list(options){for await(const info of client.workflow.list(options))yield {...info,historyLength:0};},
+          getHandle:(...args)=>client.workflow.getHandle(...args),
+        },
+        workflowService:client.workflowService,
+      };
+      const archive=await exportEncryptedTemporal(zeroVisibilityLength,join(temporary,'history-archive'),'fixture-running-history',key);
+      assert.equal(archive.executionCount,runCount);
+      assert.ok(archive.eventCount>=runCount);
     });
     // The fixture process owns every application writer and memory writer. Close
     // them before the fence; the only Temporal writer is this named isolated

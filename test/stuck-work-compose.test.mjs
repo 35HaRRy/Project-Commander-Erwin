@@ -81,7 +81,7 @@ test('Compose API and Postgres expose stuck-work config, persist incidents, enfo
   assert.equal(alertRes.body.incident.status, 'alerting');
   assert.equal(alertRes.body.incident.reason, 'delayed-heartbeat');
   assert.equal(alertRes.body.incident.alertCount, 1);
-  assert.match(alertRes.body.incident.diagnosticLinks.taskUrl, new RegExp(`/api/dashboard/tasks/${jiraKey}/1$`));
+  assert.match(alertRes.body.incident.diagnosticLinks.taskUrl, new RegExp(`/dashboard/tasks/${jiraKey}/1$`));
   assert.match(alertRes.body.incident.diagnosticLinks.eventsUrl, new RegExp(`/simulated-runs/${jiraKey}/1/events$`));
 
   // 2. Repeat evaluation inside suppression window is suppressed

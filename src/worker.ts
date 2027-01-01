@@ -15,7 +15,8 @@ import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
 import type { RequiredVerificationCheck } from './verification';
 import { postMergeActivityConfig } from './post-merge-config';
 import { deploymentActivityConfig } from './deployment-config';
-import { assertProductionRuntimeConfig, resolveDatabaseConnectionString } from './deployment-security';
+import { assertProductionRuntimeConfig, isProductionMode, resolveDatabaseConnectionString } from './deployment-security';
+import { configuredPublicOrigin } from './public-origin';
 import { createProjectDeliveryResolver, type ProjectDeliveryRepositoryConfig } from './project-delivery';
 import { createEmergencyControlActivities } from './emergency-controls-activities';
 import { workerDeploymentOptionsFromEnv } from './workflow-versioning';
@@ -41,30 +42,33 @@ function legacyPilotReader(env: NodeJS.ProcessEnv): () => Promise<unknown> {
 function jiraActivities(pool: Pool, env: NodeJS.ProcessEnv, readLegacyPilot: () => Promise<unknown>): Partial<ReturnType<typeof createJiraActivities>> {
   if (!env.JIRA_PILOT_RECORD && !env.JIRA_STEP_FIELD) return {};
   const { JIRA_RUN_FIELD, JIRA_STEP_FIELD, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, TEMPORAL_UI_URL } = env;
+  const publicOrigin = isProductionMode(env) ? configuredPublicOrigin(env.PC_ERWIN_PUBLIC_API_URL, true) : undefined;
   if (!JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD) || !JIRA_STEP_FIELD
     || !jiraFieldPattern.test(JIRA_STEP_FIELD) || JIRA_STEP_FIELD === JIRA_RUN_FIELD
-    || !JIRA_EMAIL || !JIRA_API_TOKEN || !TEMPORAL_UI_URL
+    || !JIRA_EMAIL || !JIRA_API_TOKEN || (!publicOrigin && !TEMPORAL_UI_URL)
     || (JIRA_CLOUD_ID && !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(JIRA_CLOUD_ID))) {
     throw new Error('Jira intake requires valid Jira fields, credentials, and Temporal UI URL.');
   }
-  const ui = URL.parse(TEMPORAL_UI_URL);
-  if (!ui || !['https:', 'http:'].includes(ui.protocol) || ui.username || ui.password || ui.search || ui.hash) {
+  const ui = TEMPORAL_UI_URL ? URL.parse(TEMPORAL_UI_URL) : null;
+  if (!publicOrigin && (!ui || !['https:', 'http:'].includes(ui.protocol) || ui.username || ui.password || ui.search || ui.hash)) {
     throw new Error('TEMPORAL_UI_URL must be an HTTP(S) URL without credentials, query or fragment.');
   }
   return createJiraActivities({
-    runField: JIRA_RUN_FIELD, stepField: JIRA_STEP_FIELD, temporalUi: ui.href.replace(/\/$/, ''),
+    runField: JIRA_RUN_FIELD, stepField: JIRA_STEP_FIELD, temporalUi: publicOrigin ? '' : ui!.href.replace(/\/$/, ''), publicOrigin,
     authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'), cloudId: JIRA_CLOUD_ID,
   }, jiraRunStore(pool), createProjectAdmissionReader(pool, readLegacyPilot), fetch, createProjectRoutingReader(pool, readLegacyPilot));
 }
 
-function slackActivities({ N8N_DECISION_URL, N8N_DECISION_TOKEN }: NodeJS.ProcessEnv) {
+function slackActivities(env: NodeJS.ProcessEnv) {
+  const { N8N_DECISION_URL, N8N_DECISION_TOKEN } = env;
   if (!N8N_DECISION_URL && !N8N_DECISION_TOKEN) return {};
   const url = N8N_DECISION_URL && URL.parse(N8N_DECISION_URL);
   if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password
     || url.search || url.hash || !N8N_DECISION_TOKEN) {
     throw new Error('Set an n8n delivery URL and token together to enable human decision notifications.');
   }
-  return createSlackActivities({ url: url.href, token: N8N_DECISION_TOKEN });
+  return createSlackActivities({ url: url.href, token: N8N_DECISION_TOKEN,
+    publicOrigin: isProductionMode(env) ? configuredPublicOrigin(env.PC_ERWIN_PUBLIC_API_URL, true) : undefined });
 }
 
 

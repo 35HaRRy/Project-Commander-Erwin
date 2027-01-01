@@ -1062,7 +1062,17 @@ test('real PostgreSQL fallback settings are revision-bound and controlled/automa
       await setMode('automatic',{role:'planner',adapter:'claude-code',model:'Sonnet',accountAlias:outageTarget.accountAlias});
       const outage=await denied(6);assert.equal(outage.proof.reason,'verified-provider-outage');assert.equal((await prepareProviderFallback(writer,outage.run,outage.proof,'http://127.0.0.1:3000/fixture')).proposal.mode,'automatic');assert.equal(await applyProviderFallback(writer,outage.run,outage.proof),true);
       assert.equal((await client.request('fixture/count',{})).prompts,0);
-    }finally{if(previousHealth!==undefined)await control.query("UPDATE provider_routing_health SET state=$1,reason=$2,updated_by=$3,updated_at=COALESCE($4,clock_timestamp()) WHERE provider='openai'",[previousHealth?.state??'healthy',previousHealth?.reason??null,previousHealth?.updated_by??'system',previousHealth?.updated_at??null]);const previous=await readProviderFallbackSettings(control);await changeProviderFallbackSettings(control,{mode:'controlled',candidates:[]},previous.revision,actor);client?.close();targetClient?.close();await writer.end();await control.end();}
+    }finally{if(previousHealth!==undefined)await control.query("UPDATE provider_routing_health SET state=$1,reason=$2,updated_by=$3,updated_at=COALESCE($4,clock_timestamp()) WHERE provider='openai'",[previousHealth?.state??'healthy',previousHealth?.reason??null,previousHealth?.updated_by??'system',previousHealth?.updated_at??null]);const previous=await readProviderFallbackSettings(control);await changeProviderFallbackSettings(control,{mode:'controlled',candidates:[]},previous.revision,actor);await Promise.allSettled([client?.shutdown(),targetClient?.shutdown()]);await writer.end();await control.end();}
   `;
   await execFileAsync('docker',['compose','exec','-T','api','node','--input-type=module','-e',script],{timeout:120000,maxBuffer:1024*1024});
+});
+
+test('authoritative weekly reset earlier than local estimate releases old usage and pace at genuine reset',async()=>{
+  const suffix=randomInt(100000,999999),provider='earlier-reset-'+suffix;
+  const now='2026-12-18T01:00:00.000Z',reported='2026-12-18T03:00:00.000Z';
+  const configured=await api('/provider-capacity/providers/'+provider,{method:'PUT',body:JSON.stringify({billingChoice:'subscription',quotaSource:'token-estimate',fiveHourLimitTokens:100000,weeklyLimitTokens:1000000,weeklyUsedTokens:800000,fiveHourWindowStartedAt:'2026-12-18T00:00:00.000Z',fiveHourResetAt:'2026-12-18T05:00:00.000Z',weekStartedAt:'2026-12-14T00:00:00.000Z',weeklyResetAt:'2026-12-21T00:00:00.000Z',now})});assert.equal(configured.status,200);
+  const held=await api('/provider-capacity/providers/'+provider+'/limit-error',{method:'POST',body:JSON.stringify({scope:'weekly',resetAt:reported,now})});assert.equal(held.status,200);assert.equal(held.body.provider.weeklyResetAt,reported);
+  const suffixBudget=await createBudgetScope(suffix,'RESET'),budgetReservationId=await suffixBudget.reserve(1);
+  const admitted=await api('/provider-capacity/check',{method:'POST',body:JSON.stringify({budgetReservationId,jiraKey:suffixBudget.jiraKey,run:1,stepNumber:1,provider,estimatedTokens:1,now:reported})});
+  assert.equal(admitted.status,200,JSON.stringify(admitted.body));assert.equal(admitted.body.provider.weeklyUsedTokens,0);assert.equal(admitted.body.provider.paceStatus,'within-pace');
 });

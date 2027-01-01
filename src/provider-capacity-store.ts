@@ -1,3 +1,4 @@
+import {authoritativeLimitReset} from './provider-capacity-runtime.js';
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { readingFreshness, type ReadingFreshness } from './provider-capacity-runtime.js';
@@ -1003,23 +1004,24 @@ export function pgProviderCapacityStore(pool: Pool) {
           [provider],
         );
         if (existing.rows.length === 0) return null;
-        const row = await rollOverExpiredWeeklyWindow(client, existing.rows[0], now);
+        const row = await rollOverExpiredWeeklyWindow(client, await rollOverExpiredFiveHourWindow(client,existing.rows[0],now), now);
+        const effectiveReset=authoritativeLimitReset(row.quota_source,scope==='weekly'?row.weekly_reset_at:row.five_hour_reset_at,scope==='weekly'?row.weekly_full_until:row.five_hour_full_until,resetAt,now);
 
         const updated = await client.query<PolicyRow>(
           scope === 'five-hour'
             ? `UPDATE provider_capacity_policies
                SET five_hour_full_until = GREATEST(five_hour_full_until, $2),
-                   five_hour_reset_at = GREATEST(five_hour_reset_at, $2),
+                   five_hour_reset_at = $4,
                    updated_at = $3
                WHERE provider = $1
                RETURNING *`
             : `UPDATE provider_capacity_policies
                SET weekly_full_until = GREATEST(weekly_full_until, $2),
-                   weekly_reset_at = GREATEST(weekly_reset_at, $2),
+                   weekly_reset_at = $4,
                    updated_at = $3
                WHERE provider = $1
                RETURNING *`,
-          [provider, resetAt, now],
+          [provider, resetAt, now, effectiveReset],
         );
 
         let latestPolicy = updated.rows[0];

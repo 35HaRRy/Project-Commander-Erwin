@@ -98,3 +98,11 @@ export function quotaLimitError(error: unknown, now: Date): { scope: 'five-hour'
   if (reset === null || reset <= +now || reset - +now > max) return null;
   return { scope: receipt.scope, resetAt: new Date(reset).toISOString() };
 }
+
+/** An authoritative account-window limit receipt overrides a local token-estimate
+ * reset; a conflicting still-active authoritative hold or a later verified quota
+ * reading remains conservative. Do not mistake a local estimate for a receipt. */
+export function authoritativeLimitReset(source:'token-estimate'|'provider-reading',existing:Date,fullUntil:Date|null,reported:Date,now:Date):Date {
+  const trustedPrior=fullUntil && +fullUntil>+now ? +fullUntil : -Infinity;
+  return new Date(Math.max(+reported,trustedPrior,source==='provider-reading'?+existing:-Infinity));
+}

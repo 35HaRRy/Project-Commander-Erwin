@@ -139,3 +139,11 @@ test('fallback defaults to controlled, explicit settings never enable paid or un
   for (const reason of ['safety-refusal','policy-denied','quota-reading-unavailable','weekly-pace-exceeded','task-paid-consent-required']) assert.equal(fallbackDenialProof({...proof,details:[{...proof.details[0],reason}]},'plan'),null);
   assert.equal(fallbackDenialProof({...proof,details:[{...proof.details[0],firstPrompt:false}]},'plan'),null);
 });
+
+test('authoritative reset replaces an unverified local estimate but preserves conflicting still-active full receipts',async()=>{
+  const {authoritativeLimitReset}=await import('../dist/provider-capacity-runtime.js');
+  const estimated=new Date('2027-01-04T00:00:00Z'),actual=new Date('2027-01-02T00:00:00Z');
+  assert.deepEqual(authoritativeLimitReset('token-estimate',estimated,null,actual,now),actual);
+  assert.deepEqual(authoritativeLimitReset('provider-reading',estimated,null,actual,now),estimated);
+  assert.deepEqual(authoritativeLimitReset('token-estimate',estimated,new Date('2027-01-03T00:00:00Z'),actual,now),new Date('2027-01-03T00:00:00Z'));
+});

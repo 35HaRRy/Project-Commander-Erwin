@@ -500,6 +500,9 @@ test('Project ownership grants deny empty, legacy, revoked, disconnected, and di
   assert.equal(allowed('ALPHA'),'f');
   const grant=await request(`/subscription-accounts/${id}/grant`,{mode:'selected-projects',projectKeys:['ALPHA'],expectedRevision:account.projectAccess.revision});
   assert.equal(grant.status,200,JSON.stringify(grant.body));assert.equal(allowed('ALPHA'),'t');assert.equal(allowed('BETA'),'f');
+  assert.equal(psql(`SELECT has_column_privilege('maintenance_writer','subscription_accounts','owner_user_id','SELECT'),has_column_privilege('maintenance_writer','subscription_accounts','connection_config','SELECT')`),'f|f');
+  assert.match(psql(`SET ROLE maintenance_writer; SELECT subscription_account_owned('${id}'),subscription_project_authorized('${id}','ALPHA'),subscription_project_authorized('${id}','BETA')`),/t\|t\|f$/);
+  assert.equal(psql(`SELECT count(*) FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.proname IN ('subscription_account_owned','subscription_project_granted','subscription_project_authorized') AND a.grantee=0 AND a.privilege_type='EXECUTE'`),'0');
   const stale=await request(`/subscription-accounts/${id}/grant`,{mode:'all-my-projects',projectKeys:[],expectedRevision:account.projectAccess.revision});assert.equal(stale.status,409);
   const projectStatus=await request('/subscription-accounts/projects/ALPHA/status');assert.equal(projectStatus.status,200);const shared=projectStatus.body.accounts.find(a=>a.accountId===id);assert.equal(shared.provider,'claude-code');assert.equal('billing' in shared,false);assert.equal('connectionConfig' in shared,false);assert.equal('accountAlias' in shared,false);
   const priority=await request('/subscription-accounts/projects/ALPHA/priority',{accountIds:[id],expectedRevision:projectStatus.body.priority.revision});assert.equal(priority.status,200);assert.deepEqual(priority.body.accountIds,[id]);

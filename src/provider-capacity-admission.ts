@@ -57,7 +57,7 @@ export async function readAccount(db: Queryable, adapter: string, accountAlias: 
             jsonb_build_object('accountId',a.account_id,'provider',a.provider,'accountAlias',a.account_alias,'connectionState',a.connection_state,
               'validationStatus',a.validation_status,'capabilities',a.capabilities,'validationSample',a.validation_sample) AS evidence
       FROM subscription_accounts a JOIN subscription_account_validations v ON v.account_id=a.account_id AND v.validation_id=a.validation_id AND v.status='available'
-      WHERE a.provider = $1 AND a.account_alias = $2 AND a.connection_state = 'available' AND a.validation_status = 'available' AND a.owner_user_id IS NOT NULL
+      WHERE a.provider = $1 AND a.account_alias = $2 AND a.connection_state = 'available' AND a.validation_status = 'available' AND subscription_account_owned(a.account_id)
       AND ($3::text IS NULL OR subscription_project_authorized(a.account_id,$3))`, [adapter, accountAlias,projectKey??null]);
   return rows.length === 1 && accountHasExecutableEvidence(rows[0].evidence) ? rows[0] : null;
 }

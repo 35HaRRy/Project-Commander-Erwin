@@ -2,6 +2,13 @@
 ALTER TABLE subscription_accounts ADD COLUMN IF NOT EXISTS owner_user_id text REFERENCES auth_users(user_id) ON DELETE SET NULL;
 ALTER TABLE subscription_accounts ADD COLUMN IF NOT EXISTS project_access_mode text NOT NULL DEFAULT 'selected-projects' CHECK (project_access_mode IN ('selected-projects','all-my-projects','no-project-access'));
 ALTER TABLE subscription_accounts ADD COLUMN IF NOT EXISTS project_access_keys text[] NOT NULL DEFAULT '{}' CHECK (cardinality(project_access_keys) <= 1000 AND array_position(project_access_keys,NULL) IS NULL);
+-- Maintenance may use this boolean, never the personal owner ID or connection configuration.
+CREATE OR REPLACE FUNCTION subscription_account_owned(target_account uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS (SELECT 1 FROM public.subscription_accounts a JOIN public.auth_users u ON u.user_id=a.owner_user_id WHERE a.account_id=target_account AND u.status='active')
+$$;
+REVOKE ALL ON FUNCTION subscription_account_owned(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION subscription_account_owned(uuid) TO control_writer,event_writer,event_reader,maintenance_writer;
 CREATE OR REPLACE FUNCTION subscription_project_granted(target_account uuid, target_project text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
  SELECT EXISTS (SELECT 1 FROM public.subscription_accounts a JOIN public.auth_users u ON u.user_id=a.owner_user_id
@@ -10,13 +17,13 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
    AND (a.project_access_mode='all-my-projects' OR (a.project_access_mode='selected-projects' AND target_project=ANY(a.project_access_keys))))
 $$;
 REVOKE ALL ON FUNCTION subscription_project_granted(uuid,text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION subscription_project_granted(uuid,text) TO control_writer,event_writer,event_reader;
+GRANT EXECUTE ON FUNCTION subscription_project_granted(uuid,text) TO control_writer,event_writer,event_reader,maintenance_writer;
 CREATE OR REPLACE FUNCTION subscription_project_authorized(target_account uuid,target_project text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
  SELECT EXISTS (SELECT 1 FROM public.subscription_accounts a WHERE a.account_id=target_account AND a.connection_state='available' AND a.validation_status='available' AND public.subscription_project_granted(target_account,target_project))
 $$;
 REVOKE ALL ON FUNCTION subscription_project_authorized(uuid,text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION subscription_project_authorized(uuid,text) TO control_writer,event_writer,event_reader;
+GRANT EXECUTE ON FUNCTION subscription_project_authorized(uuid,text) TO control_writer,event_writer,event_reader,maintenance_writer;
 
 CREATE OR REPLACE FUNCTION effective_review_billing_account(changed_project text, wanted_role text)
 RETURNS TABLE(agent text, account_alias text)

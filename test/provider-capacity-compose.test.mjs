@@ -1049,6 +1049,14 @@ test('real PostgreSQL fallback settings are revision-bound and controlled/automa
       await setMode('new-run');const a=await denied(1);assert.equal((await prepareProviderFallback(writer,a.run,a.proof,'http://127.0.0.1:3000/fixture')).proposal,null);assert.equal(await applyProviderFallback(writer,a.run,a.proof),false);
       await setMode('controlled');const b=await denied(2);const pending=(await prepareProviderFallback(writer,b.run,b.proof,'http://127.0.0.1:3000/fixture')).proposal;assert.equal(pending.mode,'controlled');assert.equal(await applyProviderFallback(writer,b.run,b.proof),false);
       await decisionStore(writer).recordHumanDecision(b.run,{gate:'provider-fallback',revision:b.proof.callId,decisionRound:1,actor:actor.actor,action:'approve',channel:'dashboard',decidedAt:new Date().toISOString()});
+      const primaryPolicy=providerCapacityKey('openai',primary.accountId);
+      await control.query("UPDATE provider_capacity_policies SET pace_status='awaiting-decision' WHERE provider=$1",[primaryPolicy]);
+      assert.equal(await applyProviderFallback(writer,b.run,b.proof),false,'pending primary pace decision supersedes prior controlled approval');
+      assert.equal((await prepareProviderFallback(writer,b.run,b.proof,'http://127.0.0.1:3000/fixture')).proposal,null,'pending primary pace decision suppresses stale proposal');
+      await pgProviderCapacityStore(control).recordPaceDecision({provider:primaryPolicy,decision:'stop-all-new-work',actor:actor.actor});
+      assert.equal(await applyProviderFallback(writer,b.run,b.proof),false,'stop-all supersedes prior controlled approval');
+      assert.equal((await writer.query('SELECT 1 FROM run_provider_fallback_bindings WHERE denial_call_id=$1',[b.proof.callId])).rowCount,0);
+      await pgProviderCapacityStore(control).recordPaceDecision({provider:primaryPolicy,decision:'continue-past-pace',actor:actor.actor});
       assert.deepEqual(await Promise.all([applyProviderFallback(writer,b.run,b.proof),applyProviderFallback(writer,b.run,b.proof)]),[true,true]);
       assert.equal((await writer.query("SELECT account_alias FROM run_agent_assignment_pins WHERE jira_key=$1 AND run=2 AND role='planner'",[jiraKey])).rows[0].account_alias,primary.accountAlias,'initial immutable pin retained');
       assert.equal((await writer.query("SELECT account_alias FROM effective_run_agent_assignment_pins WHERE jira_key=$1 AND run=2 AND role='planner'",[jiraKey])).rows[0].account_alias,target.accountAlias);
@@ -1063,7 +1071,15 @@ test('real PostgreSQL fallback settings are revision-bound and controlled/automa
       previousHealth=(await control.query("SELECT * FROM provider_routing_health WHERE provider='openai'")).rows[0]??null;
       await control.query(\`INSERT INTO provider_routing_health(provider,state,updated_by) VALUES('openai','outage',$1) ON CONFLICT(provider) DO UPDATE SET state='outage',updated_by=EXCLUDED.updated_by,updated_at=clock_timestamp()\`,[actor.actor]);
       await setMode('automatic',{role:'planner',adapter:'claude-code',model:'Sonnet',accountAlias:outageTarget.accountAlias});
-      const outage=await denied(6);assert.equal(outage.proof.reason,'verified-provider-outage');assert.equal((await prepareProviderFallback(writer,outage.run,outage.proof,'http://127.0.0.1:3000/fixture')).proposal.mode,'automatic');assert.equal(await applyProviderFallback(writer,outage.run,outage.proof),true);
+      await pgProviderCapacityStore(control).recordPaceDecision({provider:primaryPolicy,decision:'stop-all-new-work',actor:actor.actor});
+      const outage=await denied(6);assert.equal(outage.proof.reason,'verified-provider-outage');
+      assert.equal((await prepareProviderFallback(writer,outage.run,outage.proof,'http://127.0.0.1:3000/fixture')).proposal,null,'preexisting primary stop-all supersedes automatic outage fallback');
+      await pgProviderCapacityStore(control).recordPaceDecision({provider:primaryPolicy,decision:'continue-past-pace',actor:actor.actor});
+      assert.equal((await prepareProviderFallback(writer,outage.run,outage.proof,'http://127.0.0.1:3000/fixture')).proposal.mode,'automatic');
+      await pgProviderCapacityStore(control).recordPaceDecision({provider:primaryPolicy,decision:'stop-all-new-work',actor:actor.actor});
+      assert.equal(await applyProviderFallback(writer,outage.run,outage.proof),false,'new primary stop-all supersedes automatic outage proposal');
+      await pgProviderCapacityStore(control).recordPaceDecision({provider:primaryPolicy,decision:'continue-past-pace',actor:actor.actor});
+      assert.equal(await applyProviderFallback(writer,outage.run,outage.proof),true);
       assert.equal((await client.request('fixture/count',{})).prompts,0);
     }finally{if(previousHealth!==undefined)await control.query("UPDATE provider_routing_health SET state=$1,reason=$2,updated_by=$3,updated_at=COALESCE($4,clock_timestamp()) WHERE provider='openai'",[previousHealth?.state??'healthy',previousHealth?.reason??null,previousHealth?.updated_by??'system',previousHealth?.updated_at??null]);const previous=await readProviderFallbackSettings(control);await changeProviderFallbackSettings(control,{mode:'controlled',candidates:[]},previous.revision,actor);await Promise.allSettled([client?.shutdown(),targetClient?.shutdown()]);await writer.end();await control.end();}
   `;

@@ -1,7 +1,7 @@
 import {estimateCapacityTokens} from './provider-capacity-runtime.js';
 import type {Pool,PoolClient} from 'pg';
 import {accountSupportsModel} from './agent-assignments.js';
-import {readAccount,readEligibleModel,findCapacityPolicy,adapterProvider,verifiedProviderOutage} from './provider-capacity-admission.js';
+import {readAccount,readEligibleModel,findCapacityPolicy,adapterProvider,verifiedProviderOutage,providerCapacityKey} from './provider-capacity-admission.js';
 import {readCapacityForAdmission} from './provider-capacity-store.js';
 import {resolveRunPolicy} from './project-policy-store.js';
 import {modelPolicyViolation} from './provider-policy.js';
@@ -10,6 +10,7 @@ import {hasGlobalPermission,type UserPrincipal} from './auth.js';
 import {defaultFallbackSettings,validateFallbackSettings,verifiedFallbackReasons,type FallbackCandidateSetting,type FallbackSettings,type FallbackDenialProof,type FallbackRole} from './provider-fallback-policy.js';
 import type {RunIdentity} from './contracts.js';
 import type {DecisionRequest} from './human-decision.js';
+import type {WorkPriority} from './provider-capacity.js';
 
 type Db=Pick<PoolClient,'query'>;
 interface BoundCandidate extends FallbackCandidateSetting {accountId:string;connectionRevision:string;validationId:string;provider:string}
@@ -80,7 +81,24 @@ async function pristine(db:Db,run:RunIdentity,proof:FallbackDenialProof):Promise
  if(source && proof.reason==='verified-provider-outage' && !await verifiedProviderOutage(db,source.model_provider))return null;
  return source;
 }
-async function recheckCandidate(db:Db,run:RunIdentity,source:Pristine,c:BoundCandidate):Promise<boolean>{
+/** Lock the primary policy before reading its current pace state, so an operator
+ * pace update and fallback proposal/binding commit have a single ordering. A
+ * historical denial (including a genuine pre-dispatch outage) cannot supersede
+ * a current pending, stop-all, or applicable low-priority pace decision. */
+async function activePrimaryCapacity(db:Db,run:RunIdentity,source:Pristine,proof:FallbackDenialProof):Promise<string|null>{
+ const accountKey=providerCapacityKey(source.model_provider,source.native_account_id);
+ const {rows}=await db.query<{provider:string}>(`SELECT provider FROM provider_capacity_policies
+   WHERE provider=ANY($1::text[]) ORDER BY (provider=$2) DESC LIMIT 1 FOR UPDATE`,[[accountKey,source.model_provider],accountKey]);
+ const primary=rows[0]?.provider;
+ if(!primary || (proof.reason!=='verified-provider-outage' && primary!==source.requested_provider))return null;
+ const priorityRows=await db.query<{priority:string}>('SELECT priority FROM task_scheduler_tasks WHERE jira_key=$1 AND run=$2',[run.jiraKey,run.run]);
+ const raw=priorityRows.rows[0]?.priority;
+ const priority:WorkPriority=raw==='highest'?'critical':raw==='high'?'high':raw==='low'||raw==='lowest'?'low':'normal';
+ const observation=await readCapacityForAdmission(db,primary,new Date(),priority);
+ if(!observation || ['paused-for-pace-decision','stopped-by-pace-decision','postponed-low-priority'].includes(observation.status))return null;
+ return primary;
+}
+async function recheckCandidate(db:Db,run:RunIdentity,source:Pristine,primaryCapacity:string,c:BoundCandidate):Promise<boolean>{
  const bound=await bindCandidate(db,c);
  if(!bound || bound.accountId!==c.accountId || bound.connectionRevision!==c.connectionRevision || bound.validationId!==c.validationId || bound.provider!==c.provider || bound.accountId===source.native_account_id)return false;
  // Reviewer independence remains mandatory; no implicit consent to use a different provider.
@@ -90,7 +108,7 @@ async function recheckCandidate(db:Db,run:RunIdentity,source:Pristine,c:BoundCan
  if(!model || modelPolicyViolation(policy,{provider:c.provider,model:c.model,free:model.is_free}) || (policy.confidential&&model.trains_on_customer_data))return false;
  const capacity=await findCapacityPolicy(db,c.provider,c.accountId);
  // Never escape a shared exhausted provider policy by selecting another account under the same policy.
- if(!capacity||capacity.provider===source.requested_provider)return false;
+ if(!capacity||capacity.provider===primaryCapacity)return false;
  const estimate=estimateCapacityTokens(Number(source.reserved_cost_micros),{inputMicrosPerMillionTokens:Number(model.input_price_micro_usd_per_million),outputMicrosPerMillionTokens:Number(model.output_price_micro_usd_per_million)});
  if(!estimate)return false;
  const observation=await readCapacityForAdmission(db,capacity.provider,new Date(),'normal',estimate);
@@ -105,10 +123,11 @@ export async function prepareProviderFallback(pool:Pool,run:RunIdentity,proof:Fa
   await client.query('SELECT pg_advisory_xact_lock($1)',[settingsLock]);const config=await activeSettings(client);
   if(config.mode==='new-run')return {mode:config.mode,proposal:null};
   const source=await pristine(client,run,proof);if(!source)return {mode:config.mode,proposal:null};
+  const primaryCapacity=await activePrimaryCapacity(client,run,source,proof);if(!primaryCapacity)return {mode:config.mode,proposal:null};
   const existing=await client.query<Proposal>('SELECT * FROM run_provider_fallback_requests WHERE denial_call_id=$1',[proof.callId]);
   if(existing.rows[0])return {mode:config.mode,proposal:existing.rows[0].settings_revision===config.revision?publicProposal(existing.rows[0],evidenceUrl):null};
   for(const candidate of config.candidates){
-   if(candidate.role!==proof.role || !await recheckCandidate(client,run,source,candidate))continue;
+   if(candidate.role!==proof.role || !await recheckCandidate(client,run,source,primaryCapacity,candidate))continue;
    const {rows}=await client.query<Proposal>(`INSERT INTO run_provider_fallback_requests(denial_call_id,jira_key,run,execution_id,role,settings_revision,mode,candidate,account_id)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) RETURNING *`,[proof.callId,run.jiraKey,run.run,run.executionId,proof.role,config.revision,config.mode,JSON.stringify(candidate),candidate.accountId]);
    return {mode:config.mode,proposal:publicProposal(rows[0],evidenceUrl)};
@@ -130,7 +149,8 @@ export async function applyProviderFallback(pool:Pool,run:RunIdentity,proof:Fall
   }
   const authorized=await client.query<{allowed:boolean}>('SELECT can_apply_provider_fallback($1,$2,$3) AS allowed',[actor,run.jiraKey.split('-',1)[0],config.mode==='automatic']);
   if(authorized.rows[0]?.allowed!==true)return false;
-  const source=await pristine(client,run,proof);if(!source||!await recheckCandidate(client,run,source,proposal.candidate))return false;
+  const source=await pristine(client,run,proof);if(!source)return false;
+  const primaryCapacity=await activePrimaryCapacity(client,run,source,proof);if(!primaryCapacity||!await recheckCandidate(client,run,source,primaryCapacity,proposal.candidate))return false;
   const c=proposal.candidate;
   await client.query(`INSERT INTO run_provider_fallback_bindings(jira_key,run,role,denial_call_id,execution_id,agent,model,model_provider,account_alias,account_id,connection_revision,validation_id,settings_revision,actor)
    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,[run.jiraKey,run.run,proof.role,proof.callId,run.executionId,c.adapter,c.model,c.provider,c.accountAlias,c.accountId,c.connectionRevision,c.validationId,config.revision,actor]);

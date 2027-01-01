@@ -823,3 +823,56 @@ test('confirmed Jira create releases only definitive HTTP rejections for a later
     assert.deepEqual([...notified], ['DEMO-200']);
   }
 });
+
+test('cancellation after preclaim but before Jira dispatch releases the reservation without creating a Task', async () => {
+  const { processConfirmedBuildPrerequisite, cancellationAwarePrerequisiteJira } = await import('../dist/build-prerequisite-proposals.js');
+  const { inMemoryAgentTaskProposalStore, UncertainAgentTaskJiraError } = await import('../dist/agent-task-proposals.js');
+  const store = inMemoryAgentTaskProposalStore();
+  const cancel = new AbortController();
+  let creates = 0;
+  const notifications = new Set();
+  const sourceStore = {
+    ...store,
+    read: async (run, fingerprint) => await store.read(run, fingerprint) ?? await store.read(identity(), fingerprint),
+    async save(record) {
+      const saved = await store.save(record);
+      if (record.status === 'create-uncertain' && record.run === 1) cancel.abort();
+      return saved;
+    },
+  };
+  const jira = {
+    async searchSimilar() { return []; },
+    async createProposal() { creates++; return { key: 'DEMO-200' }; },
+    async ensureProposalState() { return { status: 'Awaiting Human', labels: ['disengaged'] }; },
+  };
+  const deps = { projectKey: 'DEMO', store: sourceStore, notifier: { async notify({ taskKey }) { notifications.add(taskKey); } } };
+  const fp = 'd'.repeat(64);
+  await assert.rejects(() => processConfirmedBuildPrerequisite(identity(), fp, 'U123', {
+    ...deps, jira: cancellationAwarePrerequisiteJira(jira, cancel.signal),
+  }), /abort|cancel/i);
+  assert.equal(creates, 0, 'the underlying create transport was never invoked');
+  assert.equal(notifications.size, 0);
+  assert.equal((await store.list(identity()))[0].status, 'create-rejected');
+  const recovered = await processConfirmedBuildPrerequisite({ ...identity(), run: 2 }, fp, 'U123', {
+    ...deps, jira: cancellationAwarePrerequisiteJira(jira),
+  });
+  assert.equal(recovered.results[0].createdTaskKey, 'DEMO-200');
+  assert.equal(creates, 1);
+  assert.equal(notifications.size, 1);
+
+  // Once the underlying client was invoked, a cancellation or lost response
+  // cannot prove that a remote write did not happen.
+  const inFlight = new AbortController();
+  const later = { ...identity(), run: 3 };
+  await assert.rejects(() => processConfirmedBuildPrerequisite(later, 'e'.repeat(64), 'U123', {
+    ...deps, jira: cancellationAwarePrerequisiteJira({
+      ...jira, async createProposal() {
+        creates++;
+        inFlight.abort();
+        throw new UncertainAgentTaskJiraError('synthetic response lost after dispatch');
+      },
+    }, inFlight.signal),
+  }), /response lost/);
+  assert.equal((await store.list(later))[0].status, 'create-uncertain');
+  assert.equal(creates, 2);
+});

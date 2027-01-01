@@ -2,7 +2,7 @@ import type { Pool } from 'pg';
 import type { RunIdentity } from './contracts';
 import {
   type AgentTaskJiraClient, type AgentTaskProposalStore, type AgentTaskProposalNotifier,
-  pgAgentTaskProposalStore, processAgentTaskProposals, proposalFingerprint, readSourceAgentTaskProposal,
+  pgAgentTaskProposalStore, processAgentTaskProposals, proposalFingerprint, readSourceAgentTaskProposal, AgentTaskJiraCreateNotDispatched,
 } from './agent-task-proposals';
 import { confirmedBuildPrerequisiteProposal } from './build-prerequisite';
 
@@ -16,6 +16,20 @@ export async function processConfirmedBuildPrerequisite(
   return processAgentTaskProposals(run, [proposal], {
     ...dependencies, supervisor, confirmedBuildPrerequisite: { projectKey: dependencies.projectKey },
   });
+}
+
+/** Check cancellation before invoking any operation. */
+export function cancellationAwarePrerequisiteJira(jira: AgentTaskJiraClient, signal?: AbortSignal): AgentTaskJiraClient {
+  return {
+    async searchSimilar(input) { signal?.throwIfAborted(); return jira.searchSimilar(input); },
+    async createProposal(input) {
+      // Distinguish only this exact no-dispatch boundary. Once invoked, any
+      // cancellation or ambiguous failure must remain create-uncertain.
+      if (signal?.aborted) throw new AgentTaskJiraCreateNotDispatched();
+      return jira.createProposal(input);
+    },
+    async ensureProposalState(key, enforceInactive) { signal?.throwIfAborted(); return jira.ensureProposalState(key, enforceInactive); },
+  };
 }
 
 /**
@@ -39,11 +53,7 @@ export async function submitConfirmedBuildPrerequisite(
     const store = pgAgentTaskProposalStore(client);
     return await processConfirmedBuildPrerequisite(run, fingerprint, supervisor, {
       projectKey,
-      jira: {
-        async searchSimilar(input) { signal?.throwIfAborted(); return jira.searchSimilar(input); },
-        async createProposal(input) { signal?.throwIfAborted(); return jira.createProposal(input); },
-        async ensureProposalState(key, enforceInactive) { signal?.throwIfAborted(); return jira.ensureProposalState(key, enforceInactive); },
-      },
+      jira: cancellationAwarePrerequisiteJira(jira, signal),
       store: {
         ...store,
         async read(identity, found) {

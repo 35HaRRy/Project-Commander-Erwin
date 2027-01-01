@@ -16,6 +16,14 @@ export class DefinitiveAgentTaskJiraRejection extends Error {
   }
 }
 
+/** Raised only by the local guard before invoking the remote create client. */
+export class AgentTaskJiraCreateNotDispatched extends Error {
+  constructor() {
+    super('Jira proposal creation cancelled before dispatch');
+    this.name = 'AgentTaskJiraCreateNotDispatched';
+  }
+}
+
 export const creatableAgentTaskKinds = [
   'unrelated-finding',
   'split',
@@ -298,11 +306,14 @@ export async function processAgentTaskProposals(
               ...baseRecord(run, proposal, 'create-uncertain', `Jira create response was uncertain for ${proposal.title}; retry reconciles by fingerprint`),
               fingerprint,
             });
-          } else if (confirmed && error instanceof DefinitiveAgentTaskJiraRejection && !targetKey) {
-            // The server definitely rejected creation. Make subsequent Runs
-            // eligible for another attempt rather than treating it as lost ack.
-            await dependencies.store.save(baseRecord(run, proposal, 'create-rejected',
-              `Jira definitively rejected proposal creation (HTTP ${error.status}); retry after the cause is resolved`));
+          } else if (confirmed && !targetKey
+            && (error instanceof DefinitiveAgentTaskJiraRejection || error instanceof AgentTaskJiraCreateNotDispatched)) {
+            // Release only a definitive server rejection or a host-local
+            // cancellation proven to precede invocation of the create client.
+            const detail = error instanceof DefinitiveAgentTaskJiraRejection
+              ? `Jira definitively rejected proposal creation (HTTP ${error.status}); retry after the cause is resolved`
+              : 'Jira proposal creation cancelled before dispatch; a later authorized Run may retry';
+            await dependencies.store.save(baseRecord(run, proposal, 'create-rejected', detail));
           }
           throw error;
         }

@@ -1,4 +1,4 @@
-import { captureProtectedWorkspace, workspaceCommandAllowed, WorkspaceProtectionError, type ProtectedWorkspaceSeal } from './workspace-protection';
+import { captureProtectedWorkspace, workspaceCommandAllowed, WorkspaceProtectionError, parseWorkspaceWriteFiles, prepareWorkspaceWriteFiles, prepareWorkspaceScratch } from './workspace-protection';
 import { emitTelemetry } from './telemetry';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -8,7 +8,7 @@ import http from 'node:http';
 import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 
 export const isolatedBuildRoles = ['implementer', 'test-writer', 'reviewer'] as const;
 export type IsolatedBuildRole = (typeof isolatedBuildRoles)[number];
@@ -22,6 +22,7 @@ export interface EnvironmentCommand {
   allowLocalNetwork: boolean;
   env: Record<string, string>;
   credentials: CredentialRequest[];
+  writeFiles: string[];
 }
 
 export interface CredentialRequest {
@@ -125,7 +126,7 @@ interface StepEvidence {
   timedOut: boolean;
   durationMs: number;
   network: { mode: 'none' | 'allowlist'; allowHosts: string[] };
-  sandbox: { image: string; writeWorkspace: boolean; uid: number; gid: number };
+  sandbox: { image: string; writeWorkspace: boolean; uid: number; gid: number; projectMount: 'read-only'; writableFilesCount: number; scratch: true };
   stdout: string;
   stderr: string;
 }
@@ -385,7 +386,7 @@ function parseCredential(value: unknown, context: string): CredentialRequest {
   const name = requireString(value.name, `${context}.name`, 100);
   const env = requireString(value.env, `${context}.env`, 100);
   if (!/^[A-Z_][A-Z0-9_]*$/.test(env)) throw new Error(`${context}.env must be an environment variable name.`);
-  if (['HOME', 'PATH', 'PC_ERWIN_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL'].includes(env)) {
+  if (['HOME', 'PATH', 'PC_ERWIN_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL', 'PC_ERWIN_BUILD_SCRATCH'].includes(env)) {
     throw new Error(`${context}.env must not replace sandbox runtime or proxy controls.`);
   }
   const scopes = stringList(value.scopes, `${context}.scopes`, 20);
@@ -399,7 +400,7 @@ function parseCredential(value: unknown, context: string): CredentialRequest {
 function parseCommand(value: unknown, context: string): EnvironmentCommand {
   if (!isObject(value)) throw new Error(`${context} must be an object.`);
   const allowed = new Set([
-    'name', 'run', 'timeoutSeconds', 'network', 'allowHosts', 'allowLocalNetwork', 'env', 'credentials',
+    'name', 'run', 'timeoutSeconds', 'network', 'allowHosts', 'allowLocalNetwork', 'env', 'credentials', 'writeFiles',
   ]);
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) throw new Error(`${context} contains unsupported field ${key}.`);
@@ -444,6 +445,7 @@ function parseCommand(value: unknown, context: string): EnvironmentCommand {
     allowLocalNetwork: value.allowLocalNetwork === true,
     env,
     credentials: credentials.map((credential, index) => parseCredential(credential, `${context}.credentials[${index}]`)),
+    writeFiles: parseWorkspaceWriteFiles(value.writeFiles),
   };
 }
 
@@ -1180,6 +1182,7 @@ function workspacePaths(input: IsolatedBuildInput, role: IsolatedBuildRole) {
     lock: join(base, '.lock'),
     state: join(base, 'environment-state.json'),
     protectionState: join(base, 'workspace-protection.json'),
+    scratch: join(base, 'scratch'),
     gitMetadata: join(base, 'git-metadata'),
   };
 }
@@ -1440,12 +1443,16 @@ function credentialKey(request: CredentialRequest): string {
 
 function sandboxImageIdentity(inspectOutput: string): string {
   try {
-    const id = (JSON.parse(inspectOutput) as { Id?: unknown }[])[0]?.Id;
-    if (typeof id === 'string' && id) return id;
-  } catch {
-    // Fall through to digesting the exact inspect payload.
-  }
-  return createHash('sha256').update(inspectOutput).digest('hex');
+    const rows = JSON.parse(inspectOutput) as unknown;
+    if (!Array.isArray(rows) || rows.length !== 1 || !isObject(rows[0])) throw new WorkspaceProtectionError();
+    const image = rows[0];
+    if (typeof image.Id !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(image.Id) || !isObject(image.Config)) throw new WorkspaceProtectionError();
+    // Image-declared VOLUME inserts an uncontrolled writable mount even
+    // under an otherwise readonly container. No implicit volumes allowed.
+    const volumes = image.Config.Volumes;
+    if (volumes != null && (!isObject(volumes) || Object.keys(volumes).length > 0)) throw new WorkspaceProtectionError();
+    return image.Id;
+  } catch { throw new WorkspaceProtectionError(); }
 }
 
 function initializeHash(environment: ProjectEnvironment, imageIdentity: string): string {
@@ -1476,6 +1483,7 @@ interface SandboxedStepResult {
 async function runSandboxedCommand(
   dockerBinary: string,
   image: string,
+  imageIdentity: string,
   worktree: string,
   role: IsolatedBuildRole,
   phase: StepEvidence['phase'],
@@ -1484,7 +1492,8 @@ async function runSandboxedCommand(
   secrets: readonly string[],
   workspaceKey: string,
   gitMetadata: WorktreeGitMetadata,
-  protectedSeal: ProtectedWorkspaceSeal,
+  writableFiles: readonly string[],
+  scratch: string,
   identity: SandboxIdentity,
   diskLimits: Required<SandboxDiskLimits>,
   resourceLimits: Required<SandboxResourceLimits>,
@@ -1493,9 +1502,10 @@ async function runSandboxedCommand(
   const started = Date.now();
   let network: NetworkContext | undefined;
   const containerName = `erwin-cmd-${randomUUID().replace(/-/g, '').slice(0, 24)}`;
-  const write = rolePolicies[role].writeWorkspace;
-  if (write) {
-    const initialBytes = await directoryBytes(worktree);
+  const write = writableFiles.length > 0;
+  const workspaceUsage = async () => await directoryBytes(worktree) + await directoryBytes(scratch);
+  {
+    const initialBytes = await workspaceUsage();
     if (initialBytes > diskLimits.workspaceBytes) {
       return {
         step: {
@@ -1507,7 +1517,7 @@ async function runSandboxedCommand(
           timedOut: false,
           durationMs: Date.now() - started,
           network: { mode: command.network, allowHosts: command.allowHosts },
-          sandbox: { image, writeWorkspace: write, uid: identity.uid, gid: identity.gid },
+          sandbox: { image, writeWorkspace: write, uid: identity.uid, gid: identity.gid, projectMount: 'read-only', writableFilesCount: writableFiles.length, scratch: true },
           stdout: '',
           stderr: `Workspace disk usage (${initialBytes} bytes) already exceeds limit (${diskLimits.workspaceBytes} bytes).`,
         },
@@ -1527,6 +1537,7 @@ async function runSandboxedCommand(
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_OPTIONAL_LOCKS: '0',
       ...credentialEnv,
+      PC_ERWIN_BUILD_SCRATCH: '/pc-erwin-scratch',
     };
     const envDirectory = await mkdtemp(join(tmpdir(), 'erwin-build-env-'));
     const envFile = join(envDirectory, 'sandbox.env');
@@ -1557,17 +1568,19 @@ async function runSandboxedCommand(
           '--ulimit', `fsize=${diskLimits.maxFileBytes}:${diskLimits.maxFileBytes}`,
           '--tmpfs', `/tmp:rw,nosuid,nodev,size=${diskLimits.tmpfsMb}m`,
           '--workdir', '/workspace',
-          '--mount', `type=bind,source=${worktree},target=/workspace${write ? '' : ',readonly'}`,
+          '--mount', `type=bind,source=${worktree},target=/workspace,bind-recursive=disabled,readonly`,
           '--mount', `type=bind,source=${gitDirFile},target=/workspace/.git,readonly`,
-          '--mount', `type=bind,source=${gitMetadata.directory},target=/pc-erwin-git,readonly`,
-          ...protectedSeal.mounts.flatMap(rel => ['--mount', `type=bind,source=${join(worktree, rel)},target=/workspace/${rel},readonly`]),
+          '--mount', `type=bind,source=${gitMetadata.directory},target=/pc-erwin-git,bind-recursive=disabled,readonly`,
+          '--mount', `type=bind,source=${scratch},target=/pc-erwin-scratch,bind-recursive=disabled`,
+          // The only writable project mounts are exact host-validated files.
+          ...writableFiles.flatMap(rel => ['--mount', `type=bind,source=${join(worktree, rel)},target=/workspace/${rel}`]),
           '--user', `${identity.uid}:${identity.gid}`,
           '--env-file', process.platform === 'linux' ? '/proc/self/fd/3' : '/dev/fd/3',
           '--entrypoint', command.run[0],
-          image,
+          imageIdentity, // pin the exact inspected local image; a tag can move
           ...command.run.slice(1),
         ];
-        if (write) {
+        {
           const stopContainer = async () => {
             await runProcess(dockerBinary, ['rm', '-f', containerName], {
               env: dockerEnv,
@@ -1577,7 +1590,7 @@ async function runSandboxedCommand(
           };
           diskMonitor = setInterval(() => {
             if (diskScan || diskLimitExceeded || diskScanFailure) return;
-            diskScan = directoryBytes(worktree).then(async (bytes) => {
+            diskScan = workspaceUsage().then(async (bytes) => {
               monitoredBytes = bytes;
               if (bytes > diskLimits.workspaceBytes) {
                 diskLimitExceeded = true;
@@ -1606,9 +1619,9 @@ async function runSandboxedCommand(
         await envHandle.close().catch(() => undefined);
         await rm(gitDirFile, { force: true }).catch(() => undefined);
       }
-      if (write && !diskScanFailure) {
+      if (!diskScanFailure) {
         try {
-          monitoredBytes = await directoryBytes(worktree);
+          monitoredBytes = await workspaceUsage();
           if (monitoredBytes > diskLimits.workspaceBytes || isDiskLimitError(result)) {
             diskLimitExceeded = true;
           }
@@ -1631,7 +1644,7 @@ async function runSandboxedCommand(
           timedOut: result.timedOut,
           durationMs: Date.now() - started,
           network: { mode: command.network, allowHosts: command.allowHosts },
-          sandbox: { image, writeWorkspace: write, uid: identity.uid, gid: identity.gid },
+          sandbox: { image, writeWorkspace: write, uid: identity.uid, gid: identity.gid, projectMount: 'read-only', writableFilesCount: writableFiles.length, scratch: true },
           stdout,
           stderr: result.error ? redact(`${stderr}${stderr ? '\n' : ''}${result.error.message}`, secrets) : stderr,
         },
@@ -2021,7 +2034,16 @@ export async function runIsolatedBuild(
       return report;
     }
 
-    const imageIdentity = sandboxImageIdentity(imageCheck.stdout);
+    let imageIdentity: string;
+    try { imageIdentity = sandboxImageIdentity(imageCheck.stdout); }
+    catch {
+      report.prerequisites.push(prerequisite('workspace-protection-denied',
+        'The sandbox image metadata could not establish the readonly mount boundary.',
+        'Use a locally installed, identifiable image without implicit writable volumes.'));
+      emitTelemetry('lead.role.rejected', { role, roleReason: 'tool-denied', outcome: 'rejected' });
+      await finalizeEvidence(report, paths.evidenceDirectory, null);
+      return report;
+    }
     let initialized = false;
     try {
       const state = JSON.parse(await readFile(paths.state, 'utf8')) as { initialized?: boolean; initializeHash?: string };
@@ -2066,9 +2088,21 @@ export async function runIsolatedBuild(
       }
     }
 
+    try {
+      await prepareWorkspaceScratch(paths.base, paths.scratch);
+      const configPath = relative(await realpath(paths.worktree), environmentPath).split(sep).join('/');
+      for (const { command } of commands) {
+        if (command.writeFiles.includes(configPath)) throw new WorkspaceProtectionError();
+        if (rolePolicies[role].writeWorkspace) await prepareWorkspaceWriteFiles(paths.worktree, command.writeFiles, false);
+      }
+    } catch {
+      await protectionDenied(null);
+      return report;
+    }
+
     // Host-owned sibling state is outside the container's writable mount.
     // A rejected durable modification cannot become the baseline on retry.
-    let protectedSeal: ProtectedWorkspaceSeal;
+    let protectedSeal: Awaited<ReturnType<typeof captureProtectedWorkspace>>;
     try {
       protectedSeal = await captureProtectedWorkspace(paths.worktree);
       const protectionFile = await lstat(paths.protectionState).catch((error: NodeJS.ErrnoException) => {
@@ -2101,11 +2135,19 @@ export async function runIsolatedBuild(
       for (const request of command.credentials) {
         Object.assign(mergedCredentials, credentialResult.credentials.get(credentialKey(request)) ?? {});
       }
+      let writableFiles: string[];
+      try {
+        writableFiles = rolePolicies[role].writeWorkspace
+          ? await prepareWorkspaceWriteFiles(paths.worktree, command.writeFiles, true) : [];
+      } catch {
+        await protectionDenied(phase);
+        return report;
+      }
       let stepResult: SandboxedStepResult;
       try {
         stepResult = await runSandboxedCommand(
-          dockerBinary, environment.image, paths.worktree, role, phase, command,
-          mergedCredentials, credentialSecrets, `${input.jiraKey}/${input.run}/${role}`, worktree.git, protectedSeal,
+          dockerBinary, environment.image, imageIdentity, paths.worktree, role, phase, command,
+          mergedCredentials, credentialSecrets, `${input.jiraKey}/${input.run}/${role}`, worktree.git, writableFiles, paths.scratch,
           identity, diskLimits, resourceLimits, dockerEnv,
         );
       } catch (error) {
@@ -2130,8 +2172,9 @@ export async function runIsolatedBuild(
         protectedStateChanged = !diskScanFailure;
       }
       const output = step.stdout + '\n' + step.stderr;
-      const reportedReadonlyFailure = step.status === 'failed' && /EROFS|EACCES|EPERM|read-only|permission denied/i.test(output)
-        && [...protectedSeal.mounts, '/pc-erwin-git', '/workspace/.git'].some(path => output.includes(path));
+      const reportedReadonlyFailure = step.status === 'failed' && (/EROFS|read-only file system/i.test(output)
+        || (/EACCES|EPERM|permission denied/i.test(output)
+          && [...protectedSeal.mounts, '/pc-erwin-git', '/workspace/.git'].some(path => output.includes(path))));
       if (protectedStateChanged || reportedReadonlyFailure) {
         // Quarantine changed state with the original host seal. Keep only
         // a redacted record of the executed command's failure.
@@ -2214,7 +2257,7 @@ export async function runIsolatedBuild(
         worktreeExitCode = removed.code;
         cleanupErrors.push(removed.stderr.trim() || removed.stdout.trim() || 'git worktree remove failed.');
       }
-      for (const target of [paths.gitMetadata, paths.state, paths.protectionState]) {
+      for (const target of [paths.gitMetadata, paths.state, paths.protectionState, paths.scratch]) {
         try {
           await rm(target, { recursive: true, force: true });
         } catch (error) {

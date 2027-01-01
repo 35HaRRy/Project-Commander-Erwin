@@ -1,3 +1,5 @@
+FROM docker:29.10.2-cli AS sandbox-docker-cli
+
 FROM node:24-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -11,8 +13,12 @@ FROM node:24-bookworm-slim
 WORKDIR /app
 ENV NODE_ENV=production
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends git docker.io openssh-client \
+  && apt-get install -y --no-install-recommends git openssh-client \
   && rm -rf /var/lib/apt/lists/*
+# Strict sandbox mounts need a client that supports non-recursive binds.
+# Copy only the official static CLI; no daemon or host installation.
+COPY --from=sandbox-docker-cli /usr/local/bin/docker /usr/local/bin/docker
+RUN docker --version | grep -F 29.10.2
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/dashboard/dist ./dashboard/dist

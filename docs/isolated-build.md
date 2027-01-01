@@ -37,7 +37,7 @@ The project supplies a constrained YAML file named `environment.yaml` at the wor
 image: node:24-bookworm-slim
 initialize:
   - name: install dependencies
-    run: [npm, ci]
+    run: [node, scripts/erwin-setup.mjs]
     timeoutSeconds: 900
     network: allowlist
     allowHosts: [registry.npmjs.org]
@@ -48,16 +48,17 @@ initialize:
         ttlSeconds: 300
 maintenance:
   - name: refresh dependencies
-    run: [npm, ci]
+    run: [node, scripts/erwin-refresh.mjs]
     timeoutSeconds: 900
 knowledge:
   build:
     name: project build
-    run: [npm, run, build]
+    run: [node, scripts/erwin-build.mjs]
+    writeFiles: [result.txt]
     timeoutSeconds: 600
 ```
 
-`initialize` runs once for a reused workspace, `maintenance` runs on every attempt, and `knowledge.build` is the build command whose result becomes the step evidence. Changing the sandbox image content or any initialize instruction invalidates the one-time initialization marker and runs initialize again. Each command is a direct executable invocation, not a shell string; no implicit shell expansion is available.
+`initialize` runs once for a reused workspace, `maintenance` runs on every attempt, and `knowledge.build` is the build command whose result becomes the step evidence. Changing the sandbox image content or any initialize instruction invalidates the one-time initialization marker and runs initialize again. Each command is a direct executable invocation, not a shell string; no implicit shell expansion is available. In this example the project-provided setup scripts copy needed manifests/source to the fixed scratch tree, install dependencies there, and run the build against that tree; they may write only declared ordinary project files such as result.txt.
 
 Command fields are:
 
@@ -69,6 +70,7 @@ Command fields are:
 - `allowLocalNetwork`: `true` only when the build explicitly needs a trusted local or private service.
 - `env`: fixed non-secret, single-line environment values.
 - `credentials`: short-lived credential requests described below.
+- `writeFiles`: optional exact ordinary relative regular files for the command (default none); never directory/glob/protected grants. See Workspace protection below.
 
 The YAML reader intentionally supports only this configuration shape (nested maps/lists, inline scalar lists, strings, integers and booleans). It is not a general YAML implementation. Anchors, custom tags, multiline documents and other executable configuration features are rejected or treated as invalid input.
 
@@ -84,7 +86,7 @@ Every command runs in a fresh container with:
 - a fixed non-root UID/GID (`1000:1000` by default, configurable via `PC_ERWIN_SANDBOX_UID` / `PC_ERWIN_SANDBOX_GID`; UID/GID `0` is always rejected);
 - CPU, memory, process-count and disk limits (`--ulimit fsize` per-file cap plus workspace disk limits via `PC_ERWIN_SANDBOX_DISK_LIMIT_BYTES` / `PC_ERWIN_SANDBOX_MAX_FILE_BYTES`);
 - a bounded `/tmp` mounted `nosuid,nodev`;
-- the project worktree mounted at `/workspace`, plus a read-only shallow copy of the requested revision's git metadata at `/pc-erwin-git` with repository-local config replaced by a minimal generated format-only config;
+- the project worktree mounted **read-only** at `/workspace`, with per-command exact-file write grants and a separate quota-bound scratch tree; plus a read-only shallow copy of the requested revision's git metadata at `/pc-erwin-git` with repository-local config replaced by a minimal generated format-only config;
 - no inherited host environment variables; only minimal runtime values, declared command `env` values, proxy settings and validated short-lived credentials.
 
 ### Dedicated rootless VM (native worker)
@@ -95,9 +97,9 @@ The worker and build containers use the same fixed nonzero container UID/GID und
 
 **Hard disk boundary:** before starting the rootless daemon/worker, provision a separate, exclusive, fully allocated ext4 filesystem for every `<workspaceRoot>/<jiraKey>/<run>/<role>` slot intended for execution. Mount that filesystem at the exact slot path with `rw,nosuid,nodev`, finite inode count (at most 100,000), and total allocatable filesystem blocks × block size no greater than `PC_ERWIN_SANDBOX_DISK_LIMIT_BYTES`. Grant the fixed mapped worker identity access. Device backing must not be thin/overcommitted or shared with any other workspace, and no nested mounts or alias of the same filesystem may be visible in the worker. This is a VM administrator provisioning prerequisite, not a privileged mount operation by Erwin. Workspaces remain assigned to their Run/role until an administrator explicitly retires them.
 
-The worker checks the actual Linux mount table, root mount, device identity, ext4 type, block capacity and inode count before worktree preparation. Shared ordinary directories, unverified quota setups, remote filesystems and oversized or unbounded mounts are rejected. Kernel ext4 capacity applies even to open-unlinked files and inode exhaustion; per-file fsize and the existing directory monitor remain additional guards, not the hard boundary. Rootless build evidence is stored outside the bounded slot under `<workspaceRoot>/.build-evidence/<jiraKey>/<run>/<role>`, with the ownership lock under `<workspaceRoot>/.build-locks`, so a full filesystem cannot suppress evidence or prevent recovery locking. Cleanup removes the worktree and metadata and verifies the slot contains no unexpected entries; it leaves the administrator-owned mountpoint in place. No automatic provisioning, resizing or unmounting is performed.
+The worker checks the actual Linux mount table, root mount, device identity, ext4 type, block capacity and inode count before worktree preparation. Shared ordinary directories, unverified quota setups, remote filesystems and oversized or unbounded mounts are rejected. Kernel ext4 capacity applies even to open-unlinked files and inode exhaustion; per-file fsize and the existing directory monitor remain additional guards, not the hard boundary. Rootless build evidence is stored outside the bounded slot under `<workspaceRoot>/.build-evidence/<jiraKey>/<run>/<role>`, with the ownership lock under `<workspaceRoot>/.build-locks`, so a full filesystem cannot suppress evidence or prevent recovery locking. Cleanup removes the worktree, scratch and metadata and verifies the slot contains no unexpected entries; it leaves the administrator-owned mountpoint in place. No automatic provisioning, resizing or unmounting is performed.
 
-For acceptance validation on a disposable VM, use a fresh mounted synthetic repository parent and a fresh, pre-provisioned workspace slot `PILOTQUOTA-1/1/implementer` with at most 16 MiB allocatable blocks and at most 1,024 inodes, plus the locally built, preloaded Git-equipped sandbox image. Before invoking the pilot, build the reviewed acceptance-only image on the dedicated rootless daemon using `docker build -f test/fixtures/rootless-pilot.Dockerfile -t erwin-rootless-pilot-sandbox:local .`. Verify its Git runtime without pulling or networking using `docker run --rm --pull never --network none --user 1000:1000 --entrypoint git erwin-rootless-pilot-sandbox:local --version`. The pilot uses that exact locally installed tag; no implicit image pull is allowed. Run the opt-in `test/rootless-vm-pilot.test.mjs` inside the verified worker with `ERWIN_ROOTLESS_VM_PILOT=1`, `ERWIN_ROOTLESS_PILOT_REPO_PARENT` and `ERWIN_ROOTLESS_PILOT_WORKSPACE_ROOT` pointing only at disposable same-path mounts. The test writes a synthetic repository, verifies non-root Git/read-write access and socket exclusion, then attempts bounded open-unlinked inode and block exhaustion. It retains evidence for inspection; run it only on the disposable slot. Separate actual-rootless egress/resource and cleanup checks are still required before production acceptance.
+For acceptance validation on a disposable VM, use a fresh mounted synthetic repository parent and a fresh, pre-provisioned workspace slot `PILOTQUOTA-1/1/implementer` with at most 16 MiB allocatable blocks and at most 1,024 inodes, plus the locally built, preloaded Git-equipped sandbox image. Before invoking the pilot, build the reviewed acceptance-only image on the dedicated rootless daemon using `docker build -f test/fixtures/rootless-pilot.Dockerfile -t erwin-rootless-pilot-sandbox:local .`. Verify its Git runtime without pulling or networking using `docker run --rm --pull never --network none --user 1000:1000 --entrypoint git erwin-rootless-pilot-sandbox:local --version`. The pilot uses that exact locally installed tag; no implicit image pull is allowed. Run the opt-in `test/rootless-vm-pilot.test.mjs` inside the verified worker with `ERWIN_ROOTLESS_VM_PILOT=1`, `ERWIN_ROOTLESS_PILOT_REPO_PARENT` and `ERWIN_ROOTLESS_PILOT_WORKSPACE_ROOT` pointing only at disposable same-path mounts. The test writes a synthetic repository, verifies non-root Git/read-write access and socket exclusion, then attempts bounded open-unlinked inode and block exhaustion in the separate scratch mount on the same bounded volume. It retains evidence for inspection; run it only on the disposable slot. Separate actual-rootless egress/resource and cleanup checks are still required before production acceptance.
 
 Simulation-only callers of `runIsolatedBuild` without rootless enforcement retain existing directory scan and test behavior; the scan alone is **not** a native hard quota.
 
@@ -109,8 +111,8 @@ The role controls both workspace writes and executables:
 
 | Role | Workspace mount | Approved executable families |
 | --- | --- | --- |
-| `implementer` | read-write | `node`, `npm`, `npx`, `corepack`, `git`, Python, pip and `make` |
-| `test-writer` | read-write | `node`, `npm`, `npx`, `corepack` and Python |
+| `implementer` | read-only + declared regular files | `node`, `npm`, `npx`, `corepack`, `git`, Python, pip and `make` |
+| `test-writer` | read-only + declared regular files | `node`, `npm`, `npx`, `corepack` and Python |
 | `reviewer` | read-only | `node`, `npm`, `npx`, `git` and Python |
 
 A command outside the role policy is denied before Docker starts. This static allowlist is intentionally narrow; broadening it is a reviewed role-permission change, not a project configuration override.
@@ -185,33 +187,78 @@ The global policy cannot be widened by a Project allow or a valid role scope.
 Host ACP reads/writes reject Git metadata and sensitive environment/key/credential
 paths, including canonical aliases and new paths beneath a protected directory.
 Native adapter sessions request read-only provider tools; permitted changes are
-made by the existing host-mediated/staged filesystem handlers. Delivery will
-reject protected paths in an implementation diff even if the plan names them.
+made by existing host-mediated/staged filesystem handlers. Delivery rejects
+protected paths in an implementation diff even if the plan names them.
 A trusted adapter's actual enforcement of read-only metadata is not an OS sandbox
-for an arbitrary adapter executable; live-native compliance remains unverified
-until separately authorized.
+for an arbitrary adapter executable; live-native and real child dispatch in #138
+remain unverified until separately authorized.
 
-Build commands are argv arrays, not shell strings: direct Git invocation is
-restricted to evidence-only subcommands, with no global options or mutation/output
-options. Actual child processes see the isolated Git marker and copied metadata
-mounted read-only, independent of Git hooks. Existing sensitive files and
-directories are also individually mounted read-only in writable role workspaces.
-Linked or special sensitive paths, hard-linked files, nested mounts and unreadable
-protection state block the command. A host-owned baseline seal outside the child
-mount records only a digest of protected relative names, modes, and streamed
-contents; no file contents are persisted/exported. Normal writes remain usable.
-If a build changes persistent protected state, the step is blocked, denial evidence
-omits rejected arguments/output, and the original seal prevents subsequent reuse
-from adopting the unsafe state. An authorized operator must inspect/retire a
-quarantined slot, rather than silently accept it.
+Every build command, including simulation and rootless native, mounts the **entire
+project read-only**. Direct Git invocation is evidence-only, while copied Git
+metadata and the marker are read-only independently of hooks. No role grants a
+writable project directory. Only an Implementer/Test Writer command may declare
+up to 50 exact ordinary relative file names using `writeFiles`:
 
-**Boundary:** arbitrary project code can still create and remove new sensitive
-paths within its writable disposable worktree between scans. Existing-path bind
-mounts prevent direct writes; the final state seal detects persistent new or
-changed protected paths and blocks verification/delivery, but is not an OS-level
-per-path prohibition on transient creation or indirect ordinary-file deletion.
-Real child agent dispatch and adapter/OS enforcement in #138 and a dedicated
-rootless VM acceptance run must be validated separately. The synthetic CI Docker
-fixture exercises protected Git metadata and sensitive mounts without hooks,
-ordinary edits in both writable roles, and persistent new-path quarantine; it
-does not prove native provider or rootless VM compliance.
+```yaml
+initialize:
+  - name: setup in scratch
+    run: [node, scripts/setup.mjs]
+knowledge:
+  build:
+    name: test
+    run: [node, scripts/build.mjs]
+    writeFiles: [result.txt, reports/summary.json]
+```
+
+The host checks the global protected-path floor, exact regular-file identity,
+single hardlink, canonical unlinked existing parent, same filesystem and reserved
+environment config before any command. It creates only explicitly declared
+missing regular files (parent directories must already exist), without truncating
+existing files; each receives an individual writable bind for that command alone.
+No wildcard or directory grants are allowed. An absent declaration grants zero
+project writes; Reviewer never receives a write grant. Kernel readonly parent
+and mounted file boundaries block creation, unlink and rename of project
+entries even inside arbitrary code and without hooks. Exact authorized file
+content updates remain possible; a malicious content change to an authorized
+file cannot be distinguished from a legitimate edit by mount semantics alone.
+
+For package installs, caches or generated directory trees, use
+`PC_ERWIN_BUILD_SCRATCH` (fixed container path `/pc-erwin-scratch`). It is a
+separate persistent per-Run/role tree on the bounded workspace filesystem,
+outside the project mount, never automatically copied into Git or accepted as
+an implementation change. Both trees count toward the configured disk limit.
+The transient `/tmp` remains separately bounded. Existing scripts that write
+unlisted project paths (including ordinary dependency directories, build
+artifacts or atomic-rename output) must use scratch or explicit eligible file
+grants; no permissive fallback exists. Native scoped source creation remains
+via the host ACP handlers. For example a dependency-free offline npm install
+can use a package manifest copied to scratch and `npm --prefix "$PC_ERWIN_BUILD_SCRATCH" install --offline --ignore-scripts --no-audit --no-fund`.
+Real projects may need build configuration changes so dependency and output
+trees are resolved from scratch, not the project root.
+
+Project, scratch and Git directory binds use Docker's non-recursive option so
+nested mounts cannot silently grant another tree. This requires a compatible
+Docker CLI/daemon (Docker Engine 25+; see [Docker bind mounts](https://docs.docker.com/engine/storage/bind-mounts/#recursive-mounts));
+unsupported mount options fail closed rather than reverting to broad writes. The worker image now copies the official pinned Docker 29.10.2 CLI binary (not the older Debian 20.10 package or a daemon); CI builds the image and verifies the client version. Images declaring implicit writable volumes are rejected; the inspected local image content ID is pinned at launch instead of a moving tag.
+The prior #120 VM topology, quota and no-host-socket checks remain required.
+
+A host-owned seal is retained as defense in depth: it checks
+persistent protected relative names, modes and streamed contents, stores only a
+digest outside the child mount and blocks reuse if a protected state changed.
+Denial evidence is redacted; no file content is exported. Actual synthetic CI
+checks existing and newly named protected paths (including attempted aliases),
+destructive project operations, ordinary declared edits, scratch usage and
+offline npm setup; this is OS mount evidence on the CI runner, not proof of
+deployment on the dedicated rootless VM. The updated opt-in VM quota pilot
+exercises the same strict mounts and scratch allocation; do not run it without
+a separately authorized fresh disposable rootless slot.
+
+**Remaining boundary:** native provider executables launched directly as
+worker processes do not gain independent OS containment merely from readonly
+session metadata. To enforce this against arbitrary native code, the native
+ACP runtime must use an independently isolated provider container with a
+readonly workspace, scoped credential/cache mounts, no engine socket and vetted
+egress, while host-mediated writes remain in the worker. This involves
+deployment/runtime provisioning and live provider compatibility verification;
+no host administration, live authentication or provider calls are performed
+by this change.

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, readdir } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { lstat, mkdir, open, readdir, realpath } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 
 /** A global ceiling, shared by role entry points and the isolated build.
  * Never include a requested name, command, content or credential in errors. */
@@ -30,6 +30,69 @@ export async function assertUnlinkedWorkspaceParent(root: string, rel: string): 
     });
     if (info && !info.isDirectory()) throw new Error('The workspace write path must not use linked directories.');
   }
+}
+
+/** File grants are exact, bounded relative names, never directories, globs
+ * or reserved configuration/credential targets. A manifest cannot widen
+ * the global floor regardless of approved role or Project rules. */
+export function parseWorkspaceWriteFiles(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 50) throw new WorkspaceProtectionError();
+  const result: string[] = [];
+  for (const candidate of value) {
+    if (typeof candidate !== 'string' || candidate.length < 1 || candidate.length > 500
+      || !candidate.split('/').every(part => /^[A-Za-z0-9._-]+$/.test(part) && part !== '.' && part !== '..')
+      || protectedWorkspacePath(candidate) || /(?:^|\/)environment\.ya?ml$/i.test(candidate)
+      || result.includes(candidate)) throw new WorkspaceProtectionError();
+    result.push(candidate);
+  }
+  return result;
+}
+
+/** Host validates existing ancestors and exact regular-file identity before
+ * any mount. In the creation pass only named ordinary placeholders may be
+ * created, never by the child. Parent directories must already exist: no
+ * automatic arbitrary directory, symlink, hardlink or special-file grants. */
+export async function prepareWorkspaceWriteFiles(root: string, files: readonly string[], create: boolean): Promise<string[]> {
+  try {
+    const canonicalRoot = await realpath(root);
+    if (canonicalRoot !== resolve(root)) throw new WorkspaceProtectionError();
+    const rootInfo = await lstat(canonicalRoot);
+    const checked = parseWorkspaceWriteFiles(files);
+    for (const file of checked) {
+      await assertUnlinkedWorkspaceParent(canonicalRoot, file);
+      const target = join(canonicalRoot, file);
+      const parent = dirname(target);
+      const parentInfo = await lstat(parent);
+      if (!parentInfo.isDirectory() || parentInfo.dev !== rootInfo.dev || await realpath(parent) !== parent) throw new WorkspaceProtectionError();
+      const current = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (current) {
+        if (!current.isFile() || current.nlink !== 1 || current.dev !== rootInfo.dev || await realpath(target) !== target) throw new WorkspaceProtectionError();
+      } else if (create) {
+        // Never truncate an existing file in host preflight.
+        const handle = await open(target, 'wx', 0o600);
+        await handle.close();
+      }
+    }
+    return checked;
+  } catch { throw new WorkspaceProtectionError(); }
+}
+
+/** Scratch is a separate role-owned mount, not a project directory or
+ * promotion source. Its kernel quota shares the dedicated #120 volume. */
+export async function prepareWorkspaceScratch(base: string, scratch: string): Promise<void> {
+  try {
+    if (await realpath(base) !== resolve(base) || dirname(scratch) !== resolve(base)) throw new WorkspaceProtectionError();
+    await mkdir(scratch, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    const info = await lstat(scratch);
+    const baseInfo = await lstat(base);
+    if (!info.isDirectory() || info.dev !== baseInfo.dev || await realpath(scratch) !== scratch) throw new WorkspaceProtectionError();
+  } catch { throw new WorkspaceProtectionError(); }
 }
 
 // Git execution in a sandbox is evidence-only. No global options (which can

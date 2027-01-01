@@ -167,3 +167,34 @@ test('direct Planner artifact materialization cannot create directories through 
   }), /linked directories/);
   await assert.rejects(stat(join(cwd,'.ssh','PILOT-11')), { code: 'ENOENT' });
 });
+
+test('isolated build accepts only bounded exact ordinary file declarations', async () => {
+  const { validateProjectEnvironment } = await import('../dist/isolated-build.js');
+  const config = writeFiles => ({ knowledge: { build: { run: ['node','build.mjs'], writeFiles } } });
+  assert.deepEqual(validateProjectEnvironment(config(['result.txt','out/report.json'])).build.writeFiles,
+    ['result.txt','out/report.json']);
+  for (const paths of [['.env'],['nested/.ssh/key'],['../outside'],['a/**'],['a/'],['a,b'],['a','a'],['environment.yaml']]) {
+    assert.throws(() => validateProjectEnvironment(config(paths)), /workspace-protection|invalid|protected|unsupported/i);
+  }
+  assert.deepEqual(validateProjectEnvironment({ knowledge: { build: { run:['node','build.mjs'] } } }).build.writeFiles, []);
+});
+
+test('host grants only exact existing or safely precreated regular files, never links or directories', async t => {
+  const { mkdir, symlink, link, stat } = await import('node:fs/promises');
+  const { prepareWorkspaceWriteFiles } = await import('../dist/workspace-protection.js');
+  const cwd = await mkdtemp(join(tmpdir(),'erwin-strict-file-grant-'));
+  t.after(() => rm(cwd,{recursive:true,force:true}));
+  await mkdir(join(cwd,'out'));
+  await mkdir(join(cwd,'folder'));
+  await writeFile(join(cwd,'ordinary.txt'),'original');
+  await prepareWorkspaceWriteFiles(cwd,['out/result.txt','ordinary.txt'],false);
+  await assert.rejects(stat(join(cwd,'out','result.txt')),{code:'ENOENT'});
+  assert.deepEqual(await prepareWorkspaceWriteFiles(cwd,['out/result.txt','ordinary.txt'],true),['out/result.txt','ordinary.txt']);
+  assert.equal(await readFile(join(cwd,'ordinary.txt'),'utf8'),'original');
+  await symlink(join(cwd,'ordinary.txt'),join(cwd,'alias.txt'));
+  await link(join(cwd,'ordinary.txt'),join(cwd,'hardlink.txt'));
+  for (const files of [['folder'],['alias.txt'],['hardlink.txt'],['ordinary.txt'],['missing/target.txt'],['.env']]) {
+    await assert.rejects(prepareWorkspaceWriteFiles(cwd,files,true),/workspace-protection-denied/);
+  }
+  await assert.rejects(stat(join(cwd,'missing')),{code:'ENOENT'});
+});

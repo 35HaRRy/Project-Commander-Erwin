@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { randomBytes } from 'node:crypto';
 import { cp, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -114,7 +115,7 @@ test('historical workflow corpus covers sanitized Lead v1, Lead v2, and Jira Lea
     () =>
       assertSanitizedHistory(
         { events: [] },
-        '{"token":"ghp_secret1234567890"}',
+        JSON.stringify({ token: 'ghp_' + randomBytes(18).toString('hex') }),
         'secret.json',
       ),
     /sensitive pattern/i,

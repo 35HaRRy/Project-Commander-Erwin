@@ -397,6 +397,7 @@ test('compose.production.yaml boots fresh, rejects legacy tokens, and restarts w
     PATH: process.env.PATH,
     HOME: process.env.HOME,
     ...validProductionEnv(),
+    ...(process.env.ERWIN_CI_BUILD_ARTIFACT ? { ERWIN_IMAGE: 'erwin-simulation:local' } : {}),
     ERWIN_HTTP_BIND: '127.0.0.1:13080',
     ERWIN_HTTPS_BIND: '127.0.0.1:13443',
   };
@@ -426,7 +427,7 @@ test('compose.production.yaml boots fresh, rejects legacy tokens, and restarts w
   assert.equal(JSON.stringify(adapted).includes('"module":"internal"'), false);
   assert.ok(Object.values(adapted.apps.http.servers).every(server => server.automatic_https?.disable !== true));
 
-  prodCompose('up', '--build', '--wait');
+  prodCompose('up', process.env.ERWIN_CI_BUILD_ARTIFACT ? '--no-build' : '--build', '--wait');
 
   function privateFetch(service, path, init = {}) {
     const port = service === 'api' ? 3000 : 3001;
@@ -601,7 +602,7 @@ test('compose.production.yaml boots fresh, rejects legacy tokens, and restarts w
   prodCompose('down');
   env.JIRA_WEBHOOK_SECRET = 'synthetic-ingress-fixture-signature';
   env.JIRA_RUN_FIELD = 'customfield_10001';
-  prodCompose('up', '--wait');
+  prodCompose('up', ...(process.env.ERWIN_CI_BUILD_ARTIFACT ? ['--no-build'] : []), '--wait');
   await waitForIngress();
   const waitingEvent = JSON.stringify({
     webhookEvent: 'jira:issue_updated', timestamp: Date.now(),

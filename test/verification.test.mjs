@@ -496,7 +496,7 @@ test('a transient native CI error is retried without first writing a terminal ti
       const text = String(sql);
       queries.push({ sql: text, values });
       if (text.includes('FROM implementation_runs')) return { rows: [implementationRow], rowCount: 1 };
-      if (text.includes('FROM run_agent_assignment_pins')) {
+      if (text.includes('FROM effective_run_agent_assignment_pins')) {
         return { rows: [implementerPinRow()], rowCount: 1 };
       }
       if (text.includes('INSERT INTO verification_runs')) {
@@ -598,7 +598,7 @@ test('terminal native verification is reused only while the PR head is unchanged
       async query(sql, values = []) {
         const text = String(sql);
         if (text.includes('FROM implementation_runs')) return { rows: [implementationRow], rowCount: 1 };
-        if (text.includes('FROM run_agent_assignment_pins')) return { rows: [implementerPinRow()], rowCount: 1 };
+        if (text.includes('FROM effective_run_agent_assignment_pins')) return { rows: [implementerPinRow()], rowCount: 1 };
         if (text.includes('INSERT INTO verification_runs')) {
           saves += 1;
           verificationStoredRow = {
@@ -722,7 +722,7 @@ test('an in-progress native verification retry preserves completed correction ro
     async query(sql, values = []) {
       const text = String(sql);
       if (text.includes('FROM implementation_runs')) return { rows: [implementationRow], rowCount: 1 };
-      if (text.includes('FROM run_agent_assignment_pins')) return { rows: [implementerPinRow()], rowCount: 1 };
+      if (text.includes('FROM effective_run_agent_assignment_pins')) return { rows: [implementerPinRow()], rowCount: 1 };
       if (text.includes('INSERT INTO verification_runs')) {
         verificationStoredRow = {
           ...verificationStoredRow,

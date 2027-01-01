@@ -18,6 +18,9 @@ export type DashboardBlockedReservationReason =
   | 'buffer-blocked'
   | 'five-hour-window-full'
   | 'provider-limit-error'
+  | 'quota-reading-unavailable'
+  | 'task-paid-consent-required'
+  | 'task-paid-consent-ceiling'
   | 'interactive-reserve-reached'
   | 'weekly-pace-exceeded'
   | 'postponed-low-priority'
@@ -65,6 +68,7 @@ export interface DashboardProviderQuota {
   billingChoice: CapacityBillingChoice;
   quotaSource: CapacitySource;
   lastReadingAt: string | null;
+  readingState?: 'current' | 'refresh-required' | 'estimate-warning' | 'unavailable';
   fiveHourLimitTokens: number;
   fiveHourUsedTokens: number;
   remainingFiveHourTokens: number;
@@ -235,6 +239,9 @@ export function budgetBlockReasonLabel(reason: DashboardBlockedReservationReason
     case 'buffer-blocked': return 'Reserve buffer reached';
     case 'five-hour-window-full': return '5-hour window full';
     case 'provider-limit-error': return 'Provider limit error';
+    case 'quota-reading-unavailable': return 'Quota reading unavailable';
+    case 'task-paid-consent-required': return 'Task paid API consent required';
+    case 'task-paid-consent-ceiling': return 'Task paid API consent ceiling reached';
     case 'interactive-reserve-reached': return '20% interactive reserve';
     case 'weekly-pace-exceeded': return 'Weekly pace exceeded';
     case 'postponed-low-priority': return 'Postponed (low priority)';

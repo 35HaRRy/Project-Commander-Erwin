@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import { readCapacityForAdmission } from './provider-capacity-store.js';
 import type { AgentProvider } from './acp-validation.js';
 import {
   accountHasExecutableEvidence,
@@ -63,6 +64,7 @@ interface CandidateRow {
   capabilities: unknown;
   validation_sample: unknown;
   health: string | null;
+  capacity_provider?: string | null;
 }
 
 interface ConsentRow {
@@ -101,14 +103,19 @@ export async function readReviewerCandidates(db: Queryable): Promise<ReviewerCan
   const { rows } = await db.query<CandidateRow>(
     `SELECT decision.agent, decision.model, decision.model_provider, decision.tier, decision.default_rank,
             account.account_id, account.account_alias, account.connection_state, account.validation_status,
-            account.billing, account.capabilities, account.validation_sample, health.state AS health
+            account.billing, account.capabilities, account.validation_sample, health.state AS health, capacity.provider AS capacity_provider
        FROM agent_assignment_decision_options decision
        JOIN subscription_accounts account
          ON account.provider = decision.agent AND account.connection_state <> 'disconnected'
        LEFT JOIN provider_routing_health health ON health.provider = decision.model_provider
+       LEFT JOIN LATERAL (SELECT provider FROM provider_capacity_policies
+         WHERE provider IN (decision.model_provider, decision.model_provider || ':' || account.account_id::text)
+         ORDER BY (provider = decision.model_provider || ':' || account.account_id::text) DESC LIMIT 1) capacity ON true
       WHERE decision.role = 'reviewer'`,
   );
-  return rows.map((row) => {
+  const now = new Date();
+  const capacityChecks = new Map<string, Awaited<ReturnType<typeof readCapacityForAdmission>>>();
+  return Promise.all(rows.map(async (row) => {
     const account = {
       accountId: row.account_id,
       provider: row.agent,
@@ -118,7 +125,13 @@ export async function readReviewerCandidates(db: Queryable): Promise<ReviewerCan
       capabilities: row.capabilities,
       validationSample: row.validation_sample,
     };
-    const healthy = row.health === null || row.health === 'healthy';
+    if (row.capacity_provider && !capacityChecks.has(row.capacity_provider)) capacityChecks.set(row.capacity_provider, await readCapacityForAdmission(db,row.capacity_provider,now));
+    const capacity = row.capacity_provider ? capacityChecks.get(row.capacity_provider) : null;
+    // Only hard verified/provider-local limits are availability interruptions under ADR-0013.
+    // An unknown reading or an unresolved/manual pace decision cannot grant outage consent.
+    const capacityInterrupted = capacity?.status === 'limit-blocked' && capacity.reason !== 'quota-reading-unavailable';
+    const explicitFallback = capacity?.status === 'fallback-required';
+    const healthy = (row.health === null || row.health === 'healthy') && !capacityInterrupted && !explicitFallback;
     const available = row.connection_state === 'available' && row.validation_status === 'available';
     const paidApi = row.billing?.choice === 'paid-api';
     return {
@@ -132,9 +145,9 @@ export async function readReviewerCandidates(db: Queryable): Promise<ReviewerCan
       billingPermitted: row.billing?.choice === 'subscription' || (paidApi && row.billing?.paidApiOptIn === true),
       paidApi,
       executable: healthy && accountHasExecutableEvidence(account) && accountSupportsModel(account, row.model),
-      interrupted: !healthy || !available,
+      interrupted: (row.health !== null && row.health !== 'healthy') || !available || capacityInterrupted,
     };
-  });
+  }));
 }
 
 export async function readActiveReviewConsent(db: Queryable, projectKey: string): Promise<ReviewConsentGrant | null> {

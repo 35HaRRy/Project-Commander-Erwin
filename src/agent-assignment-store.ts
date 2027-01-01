@@ -493,7 +493,7 @@ export function pgAgentAssignmentStore(pool: Pool) {
     async readRunPins(run: RunKey): Promise<AssignmentPin[]> {
       const { rows } = await pool.query<PinRow>(
         `SELECT role, agent, model, account_alias, model_provider, source, source_version_id, assignment, validation, pinned_at
-         FROM run_agent_assignment_pins
+         FROM effective_run_agent_assignment_pins
          WHERE jira_key = $1 AND run = $2
          ORDER BY role`,
         [run.jiraKey, run.run],

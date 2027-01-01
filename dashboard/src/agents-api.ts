@@ -197,3 +197,8 @@ export function grantReviewConsent(projectKey: string): Promise<DashboardReviewC
 export function revokeReviewConsent(projectKey: string): Promise<DashboardReviewConsentState> {
   return requestJson<DashboardReviewConsentState>(reviewConsentUrl(projectKey), { method: 'DELETE' });
 }
+
+export type {FallbackSettings,FallbackMode,FallbackCandidateSetting} from '../../src/provider-fallback-policy';
+import type {FallbackSettings} from '../../src/provider-fallback-policy';
+export function readFallbackSettings():Promise<FallbackSettings>{return requestJson('/api/dashboard/provider-fallback-settings');}
+export function saveFallbackSettings(settings:FallbackSettings):Promise<FallbackSettings>{return requestJson('/api/dashboard/provider-fallback-settings',{method:'PUT',body:JSON.stringify({expectedRevision:settings.revision,mode:settings.mode,candidates:settings.candidates})});}

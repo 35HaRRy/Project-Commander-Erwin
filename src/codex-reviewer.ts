@@ -1,4 +1,5 @@
 import { roleSkillInstructions } from './role-skills';
+import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
 import { rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { rolePrompt } from './agent-content-boundary.js';
 import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
@@ -57,6 +58,7 @@ export interface CodexReviewerOptions {
   model?: string;
   costModel?: string;
   costBillingMode?: 'subscription' | 'api';
+  capacityAccount?: CapacityAccountBinding;
   modelConfigId?: string;
   modelSelectionMode?: 'exact' | 'family';
   request: IndependentReviewRequest;
@@ -223,6 +225,7 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
     roleGuard,
     model: options.costModel ?? options.model,
     costBillingMode: options.costBillingMode,
+    capacityAccount: options.capacityAccount,
     telemetryRole: 'reviewer',
     telemetryProvider: reviewerProvider,
     command: options.command,

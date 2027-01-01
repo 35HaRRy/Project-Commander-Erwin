@@ -734,6 +734,15 @@ export function pgBudgetStore(pool: Pool) {
             // Attribute any unmeasured remainder conservatively to API when an API call was unmeasured.
             additionalPaidMicros = apiCalls.some(call => call.cost_source === 'reservation')
               ? actualCostMicros - knownSubscription : knownApi;
+          } else {
+            const denied = await client.query('SELECT 1 FROM model_call_admission_denials WHERE reservation_id=$1 LIMIT 1',[row.reservation_id]);
+            if (denied.rowCount) {
+              // Explicit host rejection before prompt dispatch means no model call took place.
+              // Preserve any separately accounted child/supplemental work, release unused funds.
+              actualCostMicros = supplemental;
+              costSource = 'local-estimate';
+              additionalPaidMicros = row.billing_mode === 'api' ? supplemental : 0;
+            }
           }
         }
         if (!input.useModelCalls && input.costSource && row.status === 'settled') {

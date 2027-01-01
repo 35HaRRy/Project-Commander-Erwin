@@ -609,3 +609,37 @@ test('acceptance evidence does not depend on a specific test reporter format', a
   assert.equal(record.writerMode, 'acp');
   assert.equal((await store.readRun({ jiraKey, run: 7 }, planSha256)).planSha256, planSha256);
 });
+
+test('configured Test writer account alias activates its own validated connection rather than implementation credentials', async () => {
+  const {testWriterActivityConfig}=await import('../dist/test-writer-config.js');
+  const config=testWriterActivityConfig({CLAUDE_CODE_TEST_WRITER_ACCOUNT_ALIAS:'test-writer@example.test',
+    TEST_WRITER_REPOSITORY_PATH:'/repo',TEST_WRITER_WORKSPACE_ROOT:'/workspace'});
+  assert.equal(config.accountAlias,'test-writer@example.test');
+  assert.equal(config.command,undefined);
+});
+
+test('native Test writer passes exact account scope and API billing into pre-dispatch admission', async () => {
+  const {runClaudeCodeTestWriter}=await import('../dist/claude-test-writer.js');
+  const {withModelCallAccounting}=await import('../dist/model-call-accounting.js');
+  const {fileURLToPath}=await import('node:url');
+  const {mkdtemp}=await import('node:fs/promises'); const {join}=await import('node:path'); const {tmpdir}=await import('node:os');
+  const fixture=fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs',import.meta.url));
+  const cwd=await mkdtemp(join(tmpdir(),'erwin-writer-capacity-'));
+  const binding={accountAlias:'writer',accountId:'00000000-0000-4000-8000-000000000001',connectionRevision:'revision',validationId:'validation'};
+  const denials=[];let keys;
+  const pool={async query(sql,values){
+    if(sql.includes('ORDER BY (status'))return {rows:[{reservation_id:'reservation',step_number:5,status:'reserved',reserved_cost_micros:'10000',billing_mode:'subscription'}]};
+    if(sql.includes('FROM provider_routing_models'))return {rows:[{input_rate:'1000000',output_rate:'2000000'}]};
+    if(sql.includes('FROM provider_capacity_policies')){keys=values;return {rows:[]};}
+    if(sql.includes('INSERT INTO model_call_admission_denials')){denials.push(values);return {rowCount:1};}
+    if(sql.includes('SELECT 1 FROM model_call_costs'))return {rows:[]};
+    throw Error('Unexpected query');
+  }};
+  const writer=withModelCallAccounting({async writeAcceptanceTests(){
+    return runClaudeCodeTestWriter({command:process.execPath,args:[fixture,'test-writer'],cwd,env:{PATH:process.env.PATH},jiraKey,prompt:'write acceptance tests',
+      capacityAccount:binding,costBillingMode:'api'});
+  }},pool,()=>({activityId:'writer'}),{PC_ERWIN_TEST_UNCONFIGURED_CAPACITY:'true'});
+  await assert.rejects(()=>writer.writeAcceptanceTests({jiraKey,run:1,executionId:'fixture'},5),/capacity-policy-missing/);
+  assert.equal(keys[1],'anthropic:'+binding.accountId);
+  assert.equal(denials[0][4],'test-writer');
+});

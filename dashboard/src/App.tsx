@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent, type RefObject } from 'react';
 import {
   fixtureModeCopy,
   formatElapsed,
@@ -10,6 +10,7 @@ import {
   type DashboardTaskDetail,
 } from '../../src/dashboard-ui-contract';
 import { type Navigate } from './navigation';
+import { RecoveryBoundary } from './RecoveryBoundary';
 import { readConfig, readQueue, readTask, submitDecision, type DecisionOutcome } from './api';
 import { probeAuthSession, readAuthProviders, type DashboardAuthProvider, type DashboardAuthSession } from './auth-api';
 import { VerifiedSessionContext, useVerifiedActor, useVerifiedSession, projectChoices, projectFilterForSession } from './operator-session';
@@ -257,36 +258,83 @@ function EvidenceSection({ detail }: { detail: DashboardTaskDetail }) {
   );
 }
 
-function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: DashboardTaskDetail; fixture: string | null; query: URLSearchParams; onReload: () => void; stale: boolean }) {
+// Ephemeral draft above the page recovery boundary. Nothing is persisted to
+// browser storage; route/session changes discard it and a new revision resets it.
+interface DecisionDraft {
+  bindingKey: string;
+  enteredActor: string;
+  action: DashboardAction;
+  reason: string;
+  result: DecisionOutcome | null;
+  inFlight: boolean;
+  uncertain: boolean;
+  uncertainAfter: number | null;
+}
+
+function DecisionPanel({ detail, fixture, query, onReload, stale, draftRef, readStartedAt }: {
+  detail: DashboardTaskDetail; fixture: string | null; query: URLSearchParams; onReload: () => void; stale: boolean; draftRef: RefObject<DecisionDraft | null>; readStartedAt: number;
+}) {
   const pending = detail.pendingDecision;
-  const verifiedActor = useVerifiedActor();
-  const [enteredActor, setActor] = useState('');
-  const actor = verifiedActor ?? enteredActor;
-  const [action, setAction] = useState<DashboardAction>(pending?.actions[0] ?? 'approve');
-  const [reason, setReason] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const [result, setResult] = useState<DecisionOutcome | null>(() => (fixture === 'stale' ? fixtureStaleDecisionOutcome() : null));
   const bindingKey = pending ? `${pending.executionId}:${pending.gate}:${pending.revision}:${pending.decisionRound}` : null;
+  const restored = bindingKey && draftRef.current?.bindingKey === bindingKey ? draftRef.current : null;
+  const verifiedActor = useVerifiedActor();
+  const [enteredActor, setActor] = useState(restored?.enteredActor ?? '');
+  const actor = verifiedActor ?? enteredActor;
+  const [action, setAction] = useState<DashboardAction>(restored?.action ?? pending?.actions[0] ?? 'approve');
+  const [reason, setReason] = useState(restored?.reason ?? '');
+  const [error, setError] = useState<string | null>(null);
+  const [configError, setConfigError] = useState(false);
+  const [configRetry, setConfigRetry] = useState(0);
+  const submittingRef = useRef(false);
+  const [awaitingReconciliation, setAwaitingReconciliation] = useState(Boolean(restored?.uncertain || restored?.inFlight));
+  const reconciliationBarrier = useRef<number | null>(restored?.uncertain || restored?.inFlight ? performance.now() : null);
+  const [submitting, setSubmitting] = useState(false);
+  const [result, setResult] = useState<DecisionOutcome | null>(() => restored?.result ?? (fixture === 'stale' ? fixtureStaleDecisionOutcome() : null));
   const bindingRef = useRef(bindingKey);
+  function saveDraft(patch: Partial<Omit<DecisionDraft, 'bindingKey'>>) {
+    if (!bindingKey) return;
+    const current = draftRef.current?.bindingKey === bindingKey ? draftRef.current : {
+      bindingKey, enteredActor, action, reason, result, inFlight: false, uncertain: false, uncertainAfter: null,
+    };
+    draftRef.current = { ...current, ...patch };
+  }
 
   useEffect(() => {
     if (!bindingKey || bindingRef.current === bindingKey) return;
     bindingRef.current = bindingKey;
+    if (draftRef.current?.bindingKey !== bindingKey) draftRef.current = null;
     setResult(null);
     setError(null);
+    setAwaitingReconciliation(false);
+    reconciliationBarrier.current = null;
     setReason('');
     setAction(pending?.actions[0] ?? 'approve');
   }, [bindingKey, pending]);
 
   useEffect(() => {
+    if (awaitingReconciliation && !stale && reconciliationBarrier.current !== null && readStartedAt > Math.max(reconciliationBarrier.current,
+        draftRef.current?.bindingKey === bindingKey ? draftRef.current.uncertainAfter ?? 0 : 0)
+        && !(draftRef.current?.bindingKey === bindingKey && draftRef.current.inFlight)) {
+      reconciliationBarrier.current = null;
+      if (draftRef.current?.bindingKey === bindingKey) {
+        draftRef.current.uncertain = false;
+        draftRef.current.uncertainAfter = null;
+        if (draftRef.current.result) setResult(draftRef.current.result);
+      }
+      setAwaitingReconciliation(false);
+      setError(null);
+    }
+  }, [readStartedAt, stale, awaitingReconciliation, bindingKey, draftRef]);
+
+  useEffect(() => {
     if (fixture || verifiedActor) return;
     let cancelled = false;
+    setConfigError(false);
     readConfig()
-      .then((config) => { if (!cancelled && config.supervisor) setActor(config.supervisor); })
-      .catch(() => undefined);
+      .then((config) => { if (!cancelled && config.supervisor) setActor(current => current || config.supervisor || ''); })
+      .catch(() => { if (!cancelled) setConfigError(true); });
     return () => { cancelled = true; };
-  }, [fixture, verifiedActor]);
+  }, [fixture, verifiedActor, configRetry]);
 
   if (!pending) {
     return (
@@ -318,13 +366,16 @@ function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: Da
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (stale || !pending.actions.includes(selectedAction) || bindingRef.current !== bindingKey) return;
+    if (stale || awaitingReconciliation || submittingRef.current || result?.status === 'accepted' || result?.status === 'duplicate' || result?.status === 'stale' || !pending.actions.includes(selectedAction) || bindingRef.current !== bindingKey) return;
     const validation = validateDecisionInput({ action: selectedAction, reason });
     if (validation) {
       setError(validation);
       return;
     }
     setError(null);
+    submittingRef.current = true;
+    saveDraft({ action, reason, enteredActor, result: null, inFlight: true, uncertain: false, uncertainAfter: null });
+    const submittedDraft = draftRef.current;
     setSubmitting(true);
     try {
       const outcome = await submitDecision({
@@ -338,17 +389,37 @@ function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: Da
         action: selectedAction,
         ...((selectedAction === 'grill' || selectedAction === 'reject') && reason.trim() ? { reason: reason.trim() } : {}),
       });
-      setResult(outcome);
-      if (outcome.status === 'accepted') onReload();
+      if (draftRef.current === submittedDraft && submittedDraft) submittedDraft.result = outcome;
+      if (bindingRef.current === bindingKey) {
+        setResult(outcome);
+        if (outcome.status === 'accepted') onReload();
+      }
     } catch (submitError) {
-      setError(submitError instanceof Error ? submitError.message : 'The decision could not be submitted.');
+      if (bindingRef.current === bindingKey) {
+        const status = (submitError as { status?: number } | null)?.status;
+        if (typeof status !== 'number' || status >= 500) {
+          if (draftRef.current === submittedDraft && submittedDraft) {
+            submittedDraft.uncertain = true;
+            submittedDraft.uncertainAfter = performance.now();
+          }
+          // A poll begun before the ambiguous failure may finish afterward and
+          // still observe an earlier state. Only a subsequent successful read
+          // *started* after this barrier permits a new human submission.
+          reconciliationBarrier.current = performance.now();
+          setAwaitingReconciliation(true);
+        }
+        setError(submitError instanceof Error ? submitError.message : 'The decision could not be submitted.');
+      }
     } finally {
+      if (draftRef.current === submittedDraft && submittedDraft) submittedDraft.inFlight = false;
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
 
   const chooseAction = (next: DashboardAction) => {
     setAction(next);
+    saveDraft({ action: next });
     setError(null);
   };
 
@@ -359,20 +430,22 @@ function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: Da
       subjectLabel={gateLabel(pending.gate)}
       description={pending.reason}
       actor={actor}
-      onActorChange={setActor}
+      onActorChange={next => { setActor(next); saveDraft({ enteredActor: next }); }}
       verifiedActor={verifiedActor !== null}
-      disabled={stale}
+      disabled={stale || awaitingReconciliation}
       action={selectedAction}
       actions={pending.actions}
       onActionChange={chooseAction}
       reason={reason}
-      onReasonChange={setReason}
+      onReasonChange={next => { setReason(next); saveDraft({ reason: next }); }}
       error={error}
       submitting={submitting}
       result={result}
       onSubmit={submit}
       onReload={onReload}
       secondaryAction={<>
+        {awaitingReconciliation && <button type="button" className="secondary-button" onClick={onReload}>Load current state</button>}
+        {configError && <span role="alert" className="notice notice-error">Configuration unavailable. <button type="button" className="secondary-button" onClick={() => setConfigRetry(value => value + 1)}>Retry configuration</button></span>}
         {(pending.gate === 'dependency-approval' || pending.gate === 'rollback-approval') && (
           <a className="secondary-button" href={pending.evidenceUrl} target="_blank" rel="noreferrer">Open decision evidence</a>
         )}
@@ -382,10 +455,11 @@ function DecisionPanel({ detail, fixture, query, onReload, stale }: { detail: Da
   );
 }
 
-function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number; query: URLSearchParams }) {
+function TaskDetailPage({ jiraKey, run, query, draftRef }: { jiraKey: string; run: number; query: URLSearchParams; draftRef: RefObject<DecisionDraft | null> }) {
   const fixture = readFixtureSelector(query);
   const [reloadIndex, setReloadIndex] = useState(0);
-  const { state, refreshError } = useRetainedSnapshot<DashboardTaskDetail>(JSON.stringify([fixture, jiraKey, run]), reloadIndex, () => {
+  const [evidenceFailed, setEvidenceFailed] = useState(false);
+  const { state, refreshError, readStartedAt } = useRetainedSnapshot<DashboardTaskDetail>(JSON.stringify([fixture, jiraKey, run]), reloadIndex, () => {
     if (fixture === 'loading') return null;
     if (fixture === 'error') throw new Error(fixtureModeCopy.error.body);
     if (fixture) return fixtureTaskDetail(jiraKey, run);
@@ -405,6 +479,7 @@ function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number;
   return (
     <main className="page detail-page">
       {backLink}
+      {!fixture && <button type="button" className="secondary-button" onClick={reload}>Refresh decision</button>}
       {refreshError && <p className="notice notice-error" role="alert">Refresh failed: {refreshError}. Showing last successful snapshot. <button type="button" className="secondary-button" onClick={reload}>Retry refresh</button></p>}
       <header className="card task-header">
         <p className="visually-hidden">Task detail</p>
@@ -423,8 +498,8 @@ function TaskDetailPage({ jiraKey, run, query }: { jiraKey: string; run: number;
           </dl>
         )}
       </header>
-      <DecisionPanel key={`${jiraKey}/${run}`} detail={detail} fixture={fixture} query={query} onReload={reload} stale={refreshError !== null} />
-      <EvidenceSection detail={detail} />
+      <DecisionPanel key={`${jiraKey}/${run}`} detail={detail} fixture={fixture} query={query} onReload={reload} stale={refreshError !== null || evidenceFailed} draftRef={draftRef} readStartedAt={readStartedAt} />
+      <RecoveryBoundary key={`${jiraKey}/${run}/evidence`} title="Evidence unavailable" resetOn={detail} onRetry={reload} onFailed={() => setEvidenceFailed(true)} onRecovered={() => setEvidenceFailed(false)}><EvidenceSection detail={detail} /></RecoveryBoundary>
     </main>
   );
 }
@@ -489,6 +564,16 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(Boolean(fixture));
   const [authMounted, setAuthMounted] = useState(true);
   const [authSession, setAuthSession] = useState<DashboardAuthSession | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authRetry, setAuthRetry] = useState(0);
+  const decisionDraft = useRef<DecisionDraft | null>(null);
+  const draftScope = JSON.stringify([path, fixture, authSession?.user.userId, authSession?.sessionId]);
+  const previousDraftScope = useRef(draftScope);
+  if (previousDraftScope.current !== draftScope) {
+    decisionDraft.current = null;
+    previousDraftScope.current = draftScope;
+  }
+
 
   useEffect(() => {
     if (fixture) {
@@ -497,6 +582,8 @@ export default function App() {
       return;
     }
     let cancelled = false;
+    setAuthChecked(false);
+    setAuthError(null);
     probeAuthSession()
       .then((probe) => {
         if (!cancelled) {
@@ -513,15 +600,16 @@ export default function App() {
           setAuthChecked(true);
         }
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (!cancelled) {
+          setAuthError(error instanceof Error ? error.message : 'Session check unavailable');
           setAuthSession(null);
           setAuthMounted(true);
           setAuthChecked(true);
         }
       });
     return () => { cancelled = true; };
-  }, [fixture]);
+  }, [fixture, authRetry]);
 
   const queueHref = (isAgentsSettings || isSessionsSettings || isHealth || isBudgets || isReports || isControls) ? '/dashboard/' : withFixture(query, '/dashboard/');
   const healthHref = '/dashboard/health';
@@ -547,7 +635,9 @@ export default function App() {
       ];
   const content = !fixture && !authChecked
     ? <main className="page"><StateView kind="loading" title="Checking session" body="Verifying your authentication session." /></main>
-    : !fixture && authMounted && !authSession
+    : !fixture && authError
+      ? <main className="page"><StateView kind="error" title="Session check unavailable" body={authError} action={<RetryButton onRetry={() => setAuthRetry(value => value + 1)} />} /></main>
+      : !fixture && authMounted && !authSession
       ? <SignInView redirectTo={`${path}${query.toString() ? `?${query.toString()}` : ''}`} />
       : isBaseline
         ? <BaselineShowcasePage />
@@ -572,7 +662,7 @@ export default function App() {
                 : isSessionsSettings
                   ? <SessionsSettingsPage session={authSession} onSignedOut={() => setAuthSession(null)} />
                   : match
-                    ? <TaskDetailPage key={`${match[1]}/${match[2]}`} jiraKey={match[1]} run={Number(match[2])} query={query} />
+                    ? <TaskDetailPage key={`${match[1]}/${match[2]}`} jiraKey={match[1]} run={Number(match[2])} query={query} draftRef={decisionDraft} />
                     : isQueue
                       ? <QueuePage query={query} navigate={navigate} />
                       : <main className="page"><h1>Page not found</h1><p>The requested dashboard route does not exist.</p><a href="/dashboard/" className="primary-button">Return to Human queue</a></main>;
@@ -613,7 +703,7 @@ export default function App() {
   }, [path]);
   return (
     <div className={viewport} onClick={followDashboardLink}>
-      <VerifiedSessionContext.Provider value={fixture ? null : authSession}><Shell queueHref={queueHref} navItems={navItems}>{content}</Shell></VerifiedSessionContext.Provider>
+      <VerifiedSessionContext.Provider value={fixture ? null : authSession}><Shell queueHref={queueHref} navItems={navItems}><RecoveryBoundary key={path} title="Page unavailable">{content}</RecoveryBoundary></Shell></VerifiedSessionContext.Provider>
     </div>
   );
 }

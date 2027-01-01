@@ -638,6 +638,8 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
     error: null,
   });
 
+  const [configError, setConfigError] = useState(false);
+  const [configRetry, setConfigRetry] = useState(0);
   const [enteredActor, setActor] = useState(() => (fixture ? FIXTURE_PREVIEW_ACTOR : ''));
   const actor = verifiedActor ?? enteredActor;
   const [staleNotice, setStaleNotice] = useState<DashboardStaleNotice | null>(null);
@@ -706,13 +708,14 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
   useEffect(() => {
     if (fixture || verifiedActor) return;
     let cancelled = false;
+    setConfigError(false);
     readConfig()
       .then((config) => {
         if (!cancelled && config.supervisor) setActor((current) => current || config.supervisor || '');
       })
-      .catch(() => undefined);
+      .catch(() => { if (!cancelled) setConfigError(true); });
     return () => { cancelled = true; };
-  }, [fixture, verifiedActor]);
+  }, [fixture, verifiedActor, configRetry]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1498,6 +1501,7 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
         </div>
       </header>
 
+      {configError && <p className="notice notice-error" role="alert">Configuration unavailable. <button type="button" className="secondary-button" onClick={() => setConfigRetry(value => value + 1)}>Retry configuration</button></p>}
       {projectKeyError && (
         <p className="form-error" role="alert">
           <Icon name="alert" />

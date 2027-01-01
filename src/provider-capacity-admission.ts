@@ -51,13 +51,14 @@ export async function readEligibleModel(db: Queryable, adapter: string, model: s
   return rows.length === 1 ? rows[0] : null;
 }
 
-export async function readAccount(db: Queryable, adapter: string, accountAlias: string): Promise<Account | null> {
+export async function readAccount(db: Queryable, adapter: string, accountAlias: string, projectKey?: string): Promise<Account | null> {
   const {rows} = await db.query<Account>(
     `SELECT a.account_id, a.connection_revision, a.validation_id, a.billing,
             jsonb_build_object('accountId',a.account_id,'provider',a.provider,'accountAlias',a.account_alias,'connectionState',a.connection_state,
               'validationStatus',a.validation_status,'capabilities',a.capabilities,'validationSample',a.validation_sample) AS evidence
       FROM subscription_accounts a JOIN subscription_account_validations v ON v.account_id=a.account_id AND v.validation_id=a.validation_id AND v.status='available'
-      WHERE a.provider = $1 AND a.account_alias = $2 AND a.connection_state = 'available' AND a.validation_status = 'available'`, [adapter, accountAlias]);
+      WHERE a.provider = $1 AND a.account_alias = $2 AND a.connection_state = 'available' AND a.validation_status = 'available' AND a.owner_user_id IS NOT NULL
+      AND ($3::text IS NULL OR subscription_project_authorized(a.account_id,$3))`, [adapter, accountAlias,projectKey??null]);
   return rows.length === 1 && accountHasExecutableEvidence(rows[0].evidence) ? rows[0] : null;
 }
 
@@ -144,7 +145,7 @@ export async function schedulerProviderHolds(pool: Pool, client: PoolClient, tas
       planner = (await assignments.resolveExecutableEffective(task.projectKey, client)).effective.planner;
       planners.set(task.projectKey, planner);
     }
-    const account = planner.accountAlias ? await readAccount(client, planner.agent, planner.accountAlias) : null;
+    const account = planner.accountAlias ? await readAccount(client, planner.agent, planner.accountAlias,task.projectKey) : null;
     const policy = await findCapacityPolicy(client, planner.modelProvider, account?.account_id);
     if (!policy) {
       if (!fixtureAllowsMissingPolicy(env)) held.add(`${task.jiraKey}/${task.run}`);
@@ -197,7 +198,7 @@ export async function admitNativeCapacity(pool: Pool, input: NativeAdmission, en
     return; // Only explicit nonproduction synthetic subscription fixtures may take this branch.
   }
   if (!input.account) reject('account-binding-required');
-  const account = await readAccount(pool, input.adapter, input.account.accountAlias);
+  const account = await readAccount(pool, input.adapter, input.account.accountAlias,projectKeyFromJiraKey(input.run.jiraKey));
   // Do not let a missing or changed account skip the narrower capacity and billing gate.
   if (input.account && (!account || !accountSupportsModel(account.evidence,input.model) || account.billing.choice !== billingChoice || account.account_id !== input.account.accountId
       || account.connection_revision !== input.account.connectionRevision || account.validation_id !== input.account.validationId)) reject('account-or-billing-changed');
@@ -258,7 +259,7 @@ async function pendingPaidEstimate(db: Queryable, input: RunKey & {model:string}
 
 export async function previewTaskPaidCost(pool: Pool, input: RunKey & Pick<PaidConsentInput,'adapter'|'model'|'accountAlias'>, actor: UserPrincipal): Promise<{estimatedAdditionalCostMicros:number} | null> {
   if (actor.kind !== 'user' || !hasProjectPermission(actor,'admin',projectKeyFromJiraKey(input.jiraKey))) return null;
-  const account = await readAccount(pool,input.adapter,input.accountAlias);
+  const account = await readAccount(pool,input.adapter,input.accountAlias,projectKeyFromJiraKey(input.jiraKey));
   const model = await readEligibleModel(pool,input.adapter,input.model,'paid-api');
   const policy = await resolveRunPolicy(pool,input);
   if (!account || !accountSupportsModel(account.evidence,input.model) || account.billing.choice !== 'paid-api' || account.billing.paidApiOptIn !== true || !model || modelPolicyViolation(policy,{provider:model.provider,model:input.model,free:model.is_free}) || (policy.confidential && model.trains_on_customer_data)) return null;
@@ -276,7 +277,7 @@ export async function grantTaskPaidConsent(pool: Pool, input: PaidConsentInput, 
   try {
     await client.query('BEGIN');
     await client.query("SELECT pg_advisory_xact_lock(hashtext('task-paid-consent'), hashtext($1))", [`${input.jiraKey}/${input.run}`]);
-    const account = await readAccount(client, input.adapter, input.accountAlias);
+    const account = await readAccount(client, input.adapter, input.accountAlias,projectKeyFromJiraKey(input.jiraKey));
     const model = await readEligibleModel(client, input.adapter, input.model, 'paid-api');
     const project = await resolveRunPolicy(client, input);
     const estimate = account ? await pendingPaidEstimate(client,input,account.account_id) : 0;

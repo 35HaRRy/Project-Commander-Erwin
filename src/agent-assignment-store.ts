@@ -399,10 +399,10 @@ export function pgAgentAssignmentStore(pool: Pool) {
       return rows.map(decisionOption);
     },
 
-    async executableDecisionAssignments(client: Queryable = pool): Promise<ExecutableAssignmentDecision[]> {
+    async executableDecisionAssignments(client: Queryable = pool,projectKey?:string): Promise<ExecutableAssignmentDecision[]> {
       const [catalog, accounts] = await Promise.all([
         this.decisionCatalog(client),
-        this.accountsEvidence(client),
+        this.accountsEvidence(client,projectKey),
       ]);
       const executable: ExecutableAssignmentDecision[] = [];
       for (const option of catalog) {
@@ -425,14 +425,14 @@ export function pgAgentAssignmentStore(pool: Pool) {
     }> {
       const versions = await this.activeVersionSnapshots(projectKey, client);
       const effective = resolveEffectiveAssignments(versions.global, versions.project);
-      const executableDecisions = await this.executableDecisionAssignments(client);
+      const executableDecisions = await this.executableDecisionAssignments(client,projectKey);
       return { effective: applyExecutableDefaultAccounts(effective, executableDecisions), executableDecisions };
     },
 
-    async accountsEvidence(client: Queryable = pool): Promise<Map<string, AssignmentAccountEvidence>> {
+    async accountsEvidence(client: Queryable = pool,projectKey?:string): Promise<Map<string, AssignmentAccountEvidence>> {
       const { rows } = await client.query<AccountRow>(
         `SELECT account_id, provider, account_alias, connection_state, validation_status, capabilities, validation_sample
-         FROM subscription_accounts`,
+         FROM subscription_accounts WHERE owner_user_id IS NOT NULL AND ($1::text IS NULL OR subscription_project_authorized(account_id,$1))`,[projectKey??null]
       );
       const accounts = new Map<string, AssignmentAccountEvidence>();
       for (const row of rows) {
@@ -506,12 +506,12 @@ export function pgAgentAssignmentStore(pool: Pool) {
 export async function validateExecutableAssignments(
   store: AgentAssignmentStore,
   assignments: EffectiveAssignmentMap,
-  options: { project?: ProjectPolicy; implementerActualProvider?: string } = {},
+  options: { project?: ProjectPolicy; implementerActualProvider?: string;projectKey?:string } = {},
   client?: PoolClient,
 ) {
   const [accounts, executableDecisions] = await Promise.all([
-    store.accountsEvidence(client),
-    store.executableDecisionAssignments(client),
+    store.accountsEvidence(client,options.projectKey),
+    store.executableDecisionAssignments(client,options.projectKey),
   ]);
   return validateEffectiveAssignments(assignments, accounts, {
     ...options,
@@ -533,9 +533,9 @@ export async function validateAssignmentCandidate(
     const versions = await store.activeVersionSnapshots(change.projectKey ?? undefined, client);
     const effective = applyExecutableDefaultAccounts(
       resolveEffectiveAssignments(versions.global, { versionId: 'preview', assignments: change.assignments }),
-      await store.executableDecisionAssignments(client),
+      await store.executableDecisionAssignments(client,change.projectKey??undefined),
     );
-    return validateExecutableAssignments(store, effective, { project: change.projectPolicy ?? undefined }, client);
+    return validateExecutableAssignments(store, effective, { project: change.projectPolicy ?? undefined,projectKey:change.projectKey??undefined }, client);
   }
 
   const candidateGlobal = { versionId: 'candidate', assignments: change.assignments };
@@ -548,7 +548,7 @@ export async function validateAssignmentCandidate(
       assignments: projectVersion.assignments,
     });
     const projectValidation = await validateExecutableAssignments(store, projectEffective, {
-      project: projectVersion.projectPolicy ?? undefined,
+      project: projectVersion.projectPolicy ?? undefined,projectKey:projectVersion.projectKey??undefined,
     }, client);
     issues.push(...projectValidation.issues.map((issue) => ({
       ...issue,
@@ -585,7 +585,7 @@ export async function validateRunAgentAssignments(
   const policy = await resolveProjectPolicy(pool, projectKey, input.task?.project);
   // Without a policy only simulated steps can run: every model call checks the pinned policy and fails closed.
   const enforced = policy.missing ? null : policy;
-  const accounts = await store.accountsEvidence();
+  const accounts = await store.accountsEvidence(undefined,projectKey);
   const options = {
     project: enforced ?? undefined,
     executableAssignments: executableAssignmentKeySet(executableDecisions),

@@ -190,6 +190,14 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
     return {role:'admin',scope:write?'api:write':'api:read',projectKey:taskProject,globalOnly:taskProject===null,...(write?{requireFreshAuth:true}:{})};
   }
 
+  if(pathname==='/agent-assignment-decision-table'||pathname==='/agent-assignments/effective'){
+    const project=validProject(query?.projectKey);
+    return {role:'viewer',scope:'api:read',globalOnly:!project,projectKey:project||null};
+  }
+  if(pathname.startsWith('/subscription-accounts')) {
+    const project=pathProject(request)??null;
+    return {role:project?'admin':'viewer',scope:read?'api:read':'api:write',projectKey:project,requireFreshAuth:!read};
+  }
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     if (pathname.startsWith('/subscription-accounts')) {
       return {

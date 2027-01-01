@@ -1,3 +1,4 @@
+import { subscriptionOwnerHeaders } from './fixtures/subscription-owner-auth.mjs';
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -18,10 +19,8 @@ async function request(path, body, method = body === undefined ? 'GET' : 'POST')
   const response = await fetch(baseUrl + path, {
     method,
     signal: AbortSignal.timeout(10_000),
-    ...(body !== undefined && {
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
+    headers: path.startsWith('/subscription-accounts') ? subscriptionOwnerHeaders(body!==undefined?{'content-type':'application/json'}:{}) : (body!==undefined?{'content-type':'application/json'}:{}),
+    ...(body !== undefined && {body: JSON.stringify(body)}),
   });
   return { status: response.status, body: await response.json() };
 }
@@ -105,7 +104,7 @@ test('connect, test, disconnect, reconnect, referenced removal and same-provider
   assert.deepEqual(account.validation.unavailableReasons, []);
   assert.equal(psql(`SELECT count(*) FROM subscription_account_validations WHERE account_id = '${account.accountId}'`), '1');
   assert.equal(psql(`SELECT count(*) FROM subscription_account_validations WHERE account_id = '${account.accountId}' AND report ? 'log'`), '0');
-  assert.equal(psql(`SELECT count(*) FROM control_actions WHERE action = 'subscription-connect' AND actor = 'service:local-dev-cli' AND detail->>'accountId' = '${account.accountId}'`), '1');
+  assert.equal(psql(`SELECT count(*) FROM control_actions WHERE action = 'subscription-connect' AND actor = 'subscription-test-fixture-owner@example.test' AND detail->>'accountId' = '${account.accountId}'`), '1');
 
   const tested = await request(`/subscription-accounts/${account.accountId}/test`, {});
   assert.equal(tested.status, 200, JSON.stringify(tested.body));
@@ -235,7 +234,7 @@ test('provider-managed sign-in and sign-out revalidate and disconnect the linked
   assert.equal(created.body.capabilities.authentication.logout, 'supported');
 
   const noBodyResponse = await fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/sign-in`, {
-    method: 'POST', signal: AbortSignal.timeout(10_000),
+    method:'POST',signal:AbortSignal.timeout(10_000),headers:subscriptionOwnerHeaders(),
   });
   assert.equal(noBodyResponse.status, 400);
 
@@ -490,4 +489,35 @@ test('rejects untrusted adapter commands, symlink escapes, arguments, workspaces
   } finally {
     copyFixture();
   }
+});
+
+test('Project ownership grants deny empty, legacy, revoked, disconnected, and different-owner use',async()=>{
+  copyFixture();
+  const account=(await request('/subscription-accounts',connectionPayload(`grants-${suffix}@example.test`))).body;
+  assert.equal(account.projectAccess.mode,'selected-projects');assert.deepEqual(account.projectAccess.projectKeys,[]);
+  const id=account.accountId;
+  const allowed=project=>psql(`SELECT subscription_project_authorized('${id}','${project}')`);
+  assert.equal(allowed('ALPHA'),'f');
+  const grant=await request(`/subscription-accounts/${id}/grant`,{mode:'selected-projects',projectKeys:['ALPHA'],expectedRevision:account.projectAccess.revision});
+  assert.equal(grant.status,200,JSON.stringify(grant.body));assert.equal(allowed('ALPHA'),'t');assert.equal(allowed('BETA'),'f');
+  const stale=await request(`/subscription-accounts/${id}/grant`,{mode:'all-my-projects',projectKeys:[],expectedRevision:account.projectAccess.revision});assert.equal(stale.status,409);
+  const projectStatus=await request('/subscription-accounts/projects/ALPHA/status');assert.equal(projectStatus.status,200);const shared=projectStatus.body.accounts.find(a=>a.accountId===id);assert.equal(shared.provider,'claude-code');assert.equal('billing' in shared,false);assert.equal('connectionConfig' in shared,false);assert.equal('accountAlias' in shared,false);
+  const priority=await request('/subscription-accounts/projects/ALPHA/priority',{accountIds:[id],expectedRevision:projectStatus.body.priority.revision});assert.equal(priority.status,200);assert.deepEqual(priority.body.accountIds,[id]);
+  const cross=await request('/subscription-accounts/projects/BETA/priority',{accountIds:[id],expectedRevision:null});assert.equal(cross.status,409);
+  const consumption=await request(`/subscription-accounts/${id}/consumption`);assert.equal(consumption.status,200);assert.equal(consumption.body.recordedCalls,'0');
+  const other=subscriptionOwnerHeaders({'content-type':'application/json'},'subscription-test-fixture-other-owner');
+  const hidden=await fetch(baseUrl+'/subscription-accounts',{headers:other});assert.equal(hidden.status,200);assert.ok(!(await hidden.json()).accounts.some(a=>a.accountId===id));
+  assert.equal((await fetch(baseUrl+`/subscription-accounts/${id}/test`,{method:'POST',headers:other,body:'{}'})).status,404);
+  const denied=await fetch(baseUrl+`/subscription-accounts/${id}/test`,{method:'POST',headers:{'content-type':'application/json'},body:'{}'});assert.equal(denied.status,403,'service identity cannot test owner account');
+  const revoke=await request(`/subscription-accounts/${id}/grant`,{mode:'no-project-access',projectKeys:[],expectedRevision:grant.body.projectAccess.revision});assert.equal(revoke.status,200);assert.equal(allowed('ALPHA'),'f');
+  const all=await request(`/subscription-accounts/${id}/grant`,{mode:'all-my-projects',projectKeys:[],expectedRevision:revoke.body.projectAccess.revision});assert.equal(all.status,200);assert.equal(allowed('ALPHA'),'t');
+  // Change no real identity or provider credentials: these synthetic fixture rows only.
+  psql(`UPDATE subscription_accounts SET owner_user_id=NULL WHERE account_id='${id}'`);assert.equal(allowed('ALPHA'),'f');
+  assert.equal((await request(`/subscription-accounts/${id}/test`,{})).status,404);
+  const attack=await request('/subscription-accounts',connectionPayload(`grants-${suffix}@example.test`));assert.equal(attack.status,409,'unclaimed alias cannot be silently assigned');
+  psql(`UPDATE subscription_accounts SET owner_user_id='subscription-test-fixture-owner' WHERE account_id='${id}'`);
+  assert.equal(allowed('ALPHA'),'t');
+  const noAccess=await request(`/subscription-accounts/${id}/disconnect`,{actor:'forged'});assert.equal(noAccess.status,200);assert.equal(allowed('ALPHA'),'f');assert.equal(noAccess.body.projectAccess.mode,'no-project-access');
+  const reconnected=await request('/subscription-accounts',connectionPayload(`grants-${suffix}@example.test`));assert.equal(reconnected.status,201);assert.equal(allowed('ALPHA'),'f');
+  await request(`/subscription-accounts/${id}?actor=synthetic-cleanup`,undefined,'DELETE');
 });

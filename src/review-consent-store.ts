@@ -99,7 +99,7 @@ async function transact<T>(pool: Pool, projectKey: string, work: (client: PoolCl
   }
 }
 
-export async function readReviewerCandidates(db: Queryable): Promise<ReviewerCandidate[]> {
+export async function readReviewerCandidates(db: Queryable,projectKey:string): Promise<ReviewerCandidate[]> {
   const { rows } = await db.query<CandidateRow>(
     `SELECT decision.agent, decision.model, decision.model_provider, decision.tier, decision.default_rank,
             account.account_id, account.account_alias, account.connection_state, account.validation_status,
@@ -111,7 +111,7 @@ export async function readReviewerCandidates(db: Queryable): Promise<ReviewerCan
        LEFT JOIN LATERAL (SELECT provider FROM provider_capacity_policies
          WHERE provider IN (decision.model_provider, decision.model_provider || ':' || account.account_id::text)
          ORDER BY (provider = decision.model_provider || ':' || account.account_id::text) DESC LIMIT 1) capacity ON true
-      WHERE decision.role = 'reviewer'`,
+      WHERE decision.role = 'reviewer' AND subscription_project_authorized(account.account_id,$1)`,[projectKey]
   );
   const now = new Date();
   const capacityChecks = new Map<string, Awaited<ReturnType<typeof readCapacityForAdmission>>>();
@@ -162,7 +162,7 @@ type EvaluationInput = Omit<ReviewerSelectionInput, 'candidates' | 'consent'>;
 
 async function evaluate(db: Queryable, projectKey: string, input: EvaluationInput): Promise<ReviewerSelection> {
   const consent = await readActiveReviewConsent(db, projectKey);
-  const selection = selectReviewer({ ...input, candidates: await readReviewerCandidates(db), consent });
+  const selection = selectReviewer({ ...input, candidates: await readReviewerCandidates(db,projectKey), consent });
   const separate = selection.status === 'selected' && selection.authorization.separation === 'different-provider';
   const outdated = consent !== null && selection.status === 'held' && !consentApplies(consent, selection.reason);
   if (consent && (separate || outdated)) {
@@ -327,7 +327,7 @@ export async function listReviewConsents(db: Queryable, projectKey: string): Pro
 export async function previewReviewer(db: Queryable, projectKey: string, input: EvaluationInput): Promise<ReviewerSelection> {
   return selectReviewer({
     ...input,
-    candidates: await readReviewerCandidates(db),
+    candidates: await readReviewerCandidates(db,projectKey),
     consent: await readActiveReviewConsent(db, projectKey),
   });
 }

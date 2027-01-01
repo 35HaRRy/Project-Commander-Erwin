@@ -1,3 +1,4 @@
+import { normalizeSubscriptionGrant, type SubscriptionGrantMode } from './subscription-grants.js';
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { AgentConnectionInput, AgentProvider } from './acp-validation.js';
@@ -26,6 +27,9 @@ interface StoredConnectionConfig {
 
 interface AccountRow {
   account_id: string;
+  owner_user_id: string | null;
+  project_access_mode: SubscriptionGrantMode;
+  project_access_keys: string[];
   provider: AgentProvider;
   account_alias: string;
   connection_state: SubscriptionConnectionState;
@@ -62,6 +66,7 @@ export interface SubscriptionRunReference {
 
 export interface PublicSubscriptionAccount {
   accountId: string;
+  projectAccess: { mode: SubscriptionGrantMode; projectKeys:string[]; revision:string };
   provider: AgentProvider;
   accountAlias: string;
   connectionState: SubscriptionConnectionState;
@@ -122,6 +127,7 @@ function reference(row: ReferenceRow): SubscriptionRunReference {
 function publicAccount(row: AccountRow, references: SubscriptionRunReference[]): PublicSubscriptionAccount {
   return {
     accountId: row.account_id,
+    projectAccess: {mode:row.project_access_mode,projectKeys:row.project_access_keys,revision:row.connection_revision},
     provider: row.provider,
     accountAlias: row.account_alias,
     connectionState: row.connection_state,
@@ -250,11 +256,12 @@ function isUniqueViolation(error: unknown): boolean {
 
 export function pgSubscriptionStore(pool: Pool) {
   return {
-    async accountIdFor(provider: AgentProvider, accountAlias: string): Promise<string> {
-      const { rows } = await pool.query<{ account_id: string }>(
-        'SELECT account_id FROM subscription_accounts WHERE provider = $1 AND account_alias = $2',
+    async accountIdFor(provider: AgentProvider, accountAlias: string, ownerUserId:string): Promise<string> {
+      const { rows } = await pool.query<{ account_id: string; owner_user_id:string|null }>(
+        'SELECT account_id,owner_user_id FROM subscription_accounts WHERE provider = $1 AND account_alias = $2',
         [provider, accountAlias],
       );
+      if(rows[0] && rows[0].owner_user_id!==ownerUserId) throw new SubscriptionAccountError('Account alias unavailable',409,'account-alias-unavailable');
       return rows[0]?.account_id ?? randomUUID();
     },
 
@@ -289,6 +296,7 @@ export function pgSubscriptionStore(pool: Pool) {
       result: ValidationConnection,
       actor: string,
       priorRevision: string | null,
+      ownerUserId:string,
     ): Promise<PublicSubscriptionAccount> {
       try {
         return await transact(pool, async (client) => {
@@ -297,8 +305,8 @@ export function pgSubscriptionStore(pool: Pool) {
           `INSERT INTO subscription_accounts (
              account_id, provider, account_alias, connection_state, validation_status,
              billing, connection_config, capabilities, validation_sample, unavailable_reasons,
-             validation_id, validated_at
-           ) VALUES ($1, $2, $3, $4, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11)
+             validation_id, validated_at,owner_user_id
+           ) VALUES ($1, $2, $3, $4, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11,$13)
            ON CONFLICT (provider, account_alias) DO UPDATE SET
              connection_state = CASE
                WHEN subscription_accounts.connection_state = 'disconnected'
@@ -307,6 +315,8 @@ export function pgSubscriptionStore(pool: Pool) {
                ELSE EXCLUDED.connection_state
              END,
              validation_status = EXCLUDED.validation_status,
+             project_access_mode = CASE WHEN subscription_accounts.billing IS DISTINCT FROM EXCLUDED.billing OR subscription_accounts.connection_config IS DISTINCT FROM EXCLUDED.connection_config THEN 'selected-projects' ELSE subscription_accounts.project_access_mode END,
+             project_access_keys = CASE WHEN subscription_accounts.billing IS DISTINCT FROM EXCLUDED.billing OR subscription_accounts.connection_config IS DISTINCT FROM EXCLUDED.connection_config THEN '{}'::text[] ELSE subscription_accounts.project_access_keys END,
              billing = EXCLUDED.billing,
              connection_config = EXCLUDED.connection_config,
              capabilities = EXCLUDED.capabilities,
@@ -340,6 +350,7 @@ export function pgSubscriptionStore(pool: Pool) {
              END,
              connection_revision = gen_random_uuid(),
              updated_at = clock_timestamp()
+           WHERE subscription_accounts.owner_user_id=$13 AND subscription_accounts.account_id=$1
            RETURNING *`,
           [
             accountId,
@@ -353,11 +364,11 @@ export function pgSubscriptionStore(pool: Pool) {
             JSON.stringify(result.unavailableReasons),
             result.validationId,
             result.validatedAt,
-            priorRevision,
+            priorRevision,ownerUserId,
           ],
         );
         const row = rows[0];
-        if (!row) throw new Error('Subscription account could not be stored');
+        if (!row) throw new SubscriptionAccountError('Account alias unavailable',409,'account-alias-unavailable');
         await insertValidation(client, row.account_id, result);
         await insertAudit(client, {
           action: 'subscription-connect',
@@ -384,9 +395,13 @@ export function pgSubscriptionStore(pool: Pool) {
       }
     },
 
-    async readForValidation(accountId: string): Promise<AgentConnectionInput | null> {
+    async owns(accountId:string,ownerUserId:string):Promise<boolean>{
+      const {rows}=await pool.query(`SELECT 1 FROM subscription_accounts a JOIN auth_users u ON u.user_id=a.owner_user_id WHERE a.account_id=$1 AND u.user_id=$2 AND u.status='active'`,[accountId,ownerUserId]);
+      return rows.length===1;
+    },
+    async readForValidation(accountId: string, ownerUserId:string): Promise<AgentConnectionInput | null> {
       const row = await readRow(pool, accountId);
-      return row ? validationInput(accountId, row) : null;
+      return row?.owner_user_id===ownerUserId ? validationInput(accountId, row) : null;
     },
 
     async connectionState(accountId: string): Promise<SubscriptionConnectionState | null> {
@@ -436,13 +451,57 @@ export function pgSubscriptionStore(pool: Pool) {
       });
     },
 
-    async list(includeDisconnected: boolean): Promise<PublicSubscriptionAccount[]> {
+    async list(includeDisconnected: boolean,ownerUserId:string): Promise<PublicSubscriptionAccount[]> {
       const { rows } = await pool.query<AccountRow>(
         `SELECT * FROM subscription_accounts
-         ${includeDisconnected ? '' : "WHERE connection_state <> 'disconnected'"}
-         ORDER BY provider, account_alias`,
+         WHERE owner_user_id=$1 ${includeDisconnected ? '' : "AND connection_state <> 'disconnected'"}
+         ORDER BY provider, account_alias`,[ownerUserId]
       );
       return Promise.all(rows.map(async (row) => publicAccount(row, await referencesFor(pool, row.account_id))));
+    },
+
+    async consumption(accountId:string,ownerUserId:string) {
+      const {rows}=await pool.query(`SELECT count(m.call_id)::text AS "recordedCalls",count(m.call_id) FILTER(WHERE m.finished_at IS NULL)::text AS "unfinishedCalls",
+          COALESCE(sum(m.input_tokens),0)::text AS "reportedInputTokens",COALESCE(sum(m.output_tokens),0)::text AS "reportedOutputTokens",
+          COALESCE(sum(m.cost_micros),0)::text AS "recordedCostMicros",count(m.call_id) FILTER(WHERE m.input_tokens IS NULL OR m.output_tokens IS NULL)::text AS "callsMissingUsage"
+        FROM subscription_accounts a LEFT JOIN provider_capacity_steps c ON c.native_account_id=a.account_id
+        LEFT JOIN model_call_costs m ON m.call_id=c.native_call_id WHERE a.account_id=$1 AND a.owner_user_id=$2 GROUP BY a.account_id`,[accountId,ownerUserId]);
+      return rows[0]??null;
+    },
+    async projectPriority(projectKey:string){
+      const {rows}=await pool.query<{ordered_accounts:string[];revision:string}>('SELECT ordered_accounts,revision FROM project_subscription_priority WHERE project_key=$1',[projectKey]);
+      return {accountIds:rows[0]?.ordered_accounts??[],revision:rows[0]?.revision??null};
+    },
+    async changeProjectPriority(projectKey:string,accountIds:string[],expectedRevision:string|null,actor:string){
+      if(new Set(accountIds).size!==accountIds.length)return null;
+      return transact(pool,async client=>{
+        await client.query("SELECT pg_advisory_xact_lock(hashtext('subscription-project-priority'),hashtext($1))",[projectKey]);
+        const {rows:current}=await client.query<{revision:string}>('SELECT revision FROM project_subscription_priority WHERE project_key=$1',[projectKey]);
+        if((current[0]?.revision??null)!==expectedRevision)return null;
+        const {rows}=await client.query<{allowed:boolean}>(`SELECT NOT EXISTS(SELECT 1 FROM unnest($1::uuid[]) ids(account_id) WHERE NOT subscription_project_authorized(ids.account_id,$2)) AS allowed`,[accountIds,projectKey]);
+        if(rows[0]?.allowed!==true)return null;
+        const {rows:updated}=await client.query<{ordered_accounts:string[];revision:string}>(`INSERT INTO project_subscription_priority(project_key,ordered_accounts) VALUES($1,$2)
+          ON CONFLICT(project_key) DO UPDATE SET ordered_accounts=excluded.ordered_accounts,revision=gen_random_uuid(),updated_at=clock_timestamp() RETURNING ordered_accounts,revision`,[projectKey,accountIds]);
+        await client.query(`INSERT INTO auth_audit_events(actor,action,target_type,target_id,detail) VALUES($1,'subscription-priority','project',$2,$3::jsonb)`,[actor,projectKey,JSON.stringify({accountIds})]);
+        return {accountIds:updated[0].ordered_accounts,revision:updated[0].revision};
+      });
+    },
+    async projectStatus(projectKey:string) {
+      const {rows}=await pool.query(`SELECT account_id AS "accountId",provider,connection_state AS "connectionState",validation_status AS "validationStatus"
+        FROM subscription_accounts WHERE subscription_project_granted(account_id,$1) ORDER BY provider,account_id`,[projectKey]);
+      return rows;
+    },
+    async changeGrant(accountId:string,ownerUserId:string,actor:string,mode:unknown,keys:unknown,expectedRevision:string) {
+      const grant=normalizeSubscriptionGrant(mode,keys);
+      return transact(pool,async client=>{
+        const {rows}=await client.query<AccountRow>(`UPDATE subscription_accounts a SET project_access_mode=$3,project_access_keys=$4,connection_revision=gen_random_uuid(),updated_at=clock_timestamp()
+        WHERE a.account_id=$1 AND a.owner_user_id=$2 AND a.connection_revision=$5::uuid AND a.connection_state<>'disconnected'
+          AND EXISTS (SELECT 1 FROM auth_users u WHERE u.user_id=$2 AND u.status='active' AND (u.global_role IS NOT NULL OR NOT EXISTS (SELECT 1 FROM unnest($4::text[]) p(key) WHERE NOT EXISTS (SELECT 1 FROM auth_project_roles r WHERE r.user_id=u.user_id AND r.project_key=p.key))))
+        RETURNING *`,[accountId,ownerUserId,grant.mode,grant.projectKeys,expectedRevision]);
+        if(!rows[0])return null;
+        await client.query(`INSERT INTO auth_audit_events(actor,action,target_type,target_id,detail) VALUES($1,'subscription-grant','subscription-account',$2,$3::jsonb)`,[actor,accountId,JSON.stringify(grant)]);
+        return publicAccount(rows[0],await referencesFor(client,accountId));
+      });
     },
 
     async disconnect(
@@ -457,6 +516,7 @@ export function pgSubscriptionStore(pool: Pool) {
         await client.query(
           `UPDATE subscription_accounts SET
              connection_state = 'disconnected',
+             project_access_mode='no-project-access',project_access_keys='{}',
              disconnected_at = COALESCE(disconnected_at, clock_timestamp()),
              disconnect_actor = COALESCE(disconnect_actor, $2),
              disconnect_reason = COALESCE(disconnect_reason, $3),
@@ -493,6 +553,7 @@ export function pgSubscriptionStore(pool: Pool) {
           await client.query(
             `UPDATE subscription_accounts SET
                connection_state = 'disconnected',
+             project_access_mode='no-project-access',project_access_keys='{}',
                disconnected_at = COALESCE(disconnected_at, clock_timestamp()),
                disconnect_actor = COALESCE(disconnect_actor, $2),
                disconnect_reason = COALESCE(disconnect_reason, $3),

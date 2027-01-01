@@ -428,13 +428,13 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   });
   assert.equal(gammaRead.statusCode, 403);
 
-  // Project-scoped user cannot read unscoped global subscription accounts -> 403; global Admin -> 200
+  // Project-scoped user can read their own subscription account view, not another owner’s.
   const scopedSubs = await app.inject({
     method: 'GET',
     url: '/subscription-accounts',
     headers: { cookie: `erwin_session=${alphaSession.rawToken}` },
   });
-  assert.equal(scopedSubs.statusCode, 403);
+  assert.equal(scopedSubs.statusCode, 200);
   const globalSubs = await app.inject({
     method: 'GET',
     url: '/subscription-accounts',

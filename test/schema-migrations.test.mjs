@@ -425,3 +425,108 @@ test('budget CLI reviews legacy Projects individually before installing register
   assert.equal(JSON.parse(cli('TWO').stdout).status, 'synchronized');
   assert.equal(JSON.parse(cli('ONE').stdout).current.monthlyMicros, 5_000_000);
 });
+
+test('versioned Apps overlays stay restrictive and transactional across projects, budgets and child admission', async (t) => {
+  const url = await startPostgres(t);
+  assertSucceeded(migrate(url));
+  const pool = new pg.Pool({connectionString:url, options:'-c role=control_writer'});
+  const second = new pg.Pool({connectionString:url, options:'-c role=control_writer'});
+  const worker = new pg.Pool({connectionString:url, options:'-c role=event_writer'});
+  t.after(async () => { await pool.end(); await second.end(); await worker.end(); });
+  const { pgAppsDefaultsStore } = await import('../dist/apps-defaults-store.js');
+  const { pgProjectLifecycleStore } = await import('../dist/project-store.js');
+  const { pgSharedBudgetStore } = await import('../dist/shared-budget-store.js');
+  const { pgBudgetStore } = await import('../dist/budget-store.js');
+  const { pgSubagentExecutionStore } = await import('../dist/subagent-execution-store.js');
+  const { pgTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
+  const { buildSubagentExecutionSchedule, groupSubtasks } = await import('../dist/subagent-execution.js');
+  const projects = pgProjectLifecycleStore(pool);
+  const defaults = pgAppsDefaultsStore(pool);
+  const other = pgAppsDefaultsStore(second);
+  for (const projectKey of ['ALPHA','BETA']) {
+    await projects.beginOnboarding({
+      repository:'example/' + projectKey.toLowerCase(),
+      jira:{baseUrl:'https://example.atlassian.net',projectKey},
+      confidential:true, permittedProviders:['anthropic'],
+      budget:{monthlyUsd:30,perTaskUsd:2}, deploy:{enabled:false,target:null},
+      operations:{workspaceRoot:'/tmp/' + projectKey.toLowerCase(),credentialNamespace:projectKey.toLowerCase()},
+    });
+  }
+  const apply = async (scope, candidate) => defaults.apply(scope, candidate, {
+    revision:(await defaults.preview(scope,candidate,'fixture-admin')).revision, confirmed:true, actor:'fixture-admin',
+  });
+  const original = await apply('', {policy:{monthlyBudgetMicros:1_000_000,taskBudgetMicros:500_000,projectWip:1,maxChildren:3,childConcurrency:1}});
+  assert.deepEqual(original.impacts.map(i=>i.scopeKey), ['', 'ALPHA', 'BETA']);
+  await apply('ALPHA', {policy:{projectWip:5,taskBudgetMicros:100_000,maxChildren:7}});
+  assert.equal((await defaults.read('ALPHA')).effective.projectWip.value,1);
+  assert.equal((await defaults.read('ALPHA')).effective.taskBudgetMicros.value,100_000);
+  assert.equal((await defaults.read('BETA')).effective.taskBudgetMicros.value,500_000);
+  const stale = await defaults.preview('ALPHA',{policy:{projectWip:0}},'fixture-admin');
+  await apply('', {policy:{monthlyBudgetMicros:1_000_000,taskBudgetMicros:500_000,projectWip:2,maxChildren:3,childConcurrency:1}});
+  await assert.rejects(() => defaults.apply('ALPHA',{policy:{projectWip:0}},{revision:stale.revision,confirmed:true,actor:'fixture-admin'}),/Preview the current impact/);
+  const candidate = {policy:{projectWip:0}};
+  const revision = (await defaults.preview('ALPHA',candidate,'fixture-admin')).revision;
+  await assert.rejects(() => defaults.apply('ALPHA', candidate, {revision,confirmed:true,actor:'different-admin'}),/Preview the current impact/);
+  const contenders = await Promise.allSettled([defaults,other].map(store=>store.apply('ALPHA',candidate,{revision,confirmed:true,actor:'fixture-admin'})));
+  assert.equal(contenders.filter(r=>r.status==='fulfilled').length,1);
+  assert.equal(contenders.filter(r=>r.status==='rejected' && r.reason.statusCode===409).length,1);
+  const history = (await defaults.read('ALPHA')).history;
+  assert.equal(history.length,2);
+  await assert.rejects(() => defaults.preview('ALPHA',{restoreVersion:history[1].revision},'fixture-admin'),/active zero cap/);
+  await assert.rejects(() => defaults.preview('ALPHA',{restoreDefaults:true},'fixture-admin'),/active zero cap/);
+  await assert.rejects(() => defaults.preview('ALPHA',{restoreVersion:original.version.revision},'fixture-admin'),/not found/);
+  await apply('ALPHA',{policy:{taskBudgetMicros:100_000,projectWip:1}});
+  const restored = await apply('',{restoreVersion:original.version.revision});
+  assert.equal(restored.version.restoredFrom, original.version.revision);
+  assert.equal((await defaults.read('BETA')).effective.projectWip.value,1);
+  for (const projectKey of ['ALPHA','BETA']) await projects.completeOnboarding(projectKey,{
+    status:'ready',intakeEnabled:true,onboardingPr:null,readiness:{canAcceptWork:true},
+  });
+  const scheduler = pgTaskSchedulerStore(pool);
+  await scheduler.configureLimit({scope:'global',limit:4,actor:'fixture'});
+  await scheduler.configureLimit({scope:'project',limit:3,actor:'fixture'});
+  await scheduler.configureLimit({scope:'project',key:'ALPHA',limit:3,actor:'fixture'});
+  for (const jiraKey of ['ALPHA-100','ALPHA-101','BETA-100','BETA-101']) {
+    await scheduler.enqueue({jiraKey,run:1,projectKey:jiraKey.split('-')[0],priority:'high',
+      readyAt:'2026-01-01T00:00:00Z',plannedFiles:[jiraKey + '/x.ts'],
+      payload:{dispatch:{type:'simulated',input:{jiraKey,run:1}}}});
+  }
+  await query(url,"INSERT INTO control_holds(scope,scope_key,hold_type,status,actor) VALUES('global','global','pause-intake','active','fixture')");
+  await apply('BETA',{restoreDefaults:true});
+  assert.equal((await scheduler.leaseEligible()).length,0);
+  // Lift through the existing control state only; an Apps change cannot lift it.
+  await query(url,"UPDATE control_holds SET status='lifted' WHERE scope='global'");
+  const leased = await scheduler.leaseEligible();
+  assert.equal(leased.length,2);
+  assert.equal(leased.filter(task => task.projectKey==='ALPHA').length,1);
+  assert.equal(leased.filter(task => task.projectKey==='BETA').length,1);
+
+  const sharedBudget = pgSharedBudgetStore(pool);
+  const reserve = (jiraKey, stepNumber, estimatedCostMicros) => sharedBudget.reserveStep({
+    jiraKey,run:1,stepNumber,step:'intake',globalAccountId:'global:simulation',
+    projectAccountId:'project:' + jiraKey.split('-')[0],estimatedCostMicros,
+  });
+  assert.equal((await reserve('ALPHA-1',1,90_000)).status,'reserved');
+  const blocked = await reserve('ALPHA-1',2,20_000);
+  assert.equal(blocked.status,'blocked');
+  assert.equal(blocked.reason,'apps-cap-exceeded');
+  assert.equal((await reserve('BETA-1',1,200_000)).status,'reserved');
+  await assert.rejects(() => pgBudgetStore(pool).recordTaskBudgetDecision({
+    jiraKey:'ALPHA-1',actor:'fixture-admin',action:'approve-increase',increaseMicros:1,
+  }),/parent budget ceiling/);
+
+  const children = pgSubagentExecutionStore(worker);
+  const schedule = buildSubagentExecutionSchedule([{id:'a',files:['a']},{id:'b',files:['b']}], 10_000, false);
+  const run = {jiraKey:'ALPHA-2',run:1,workflowId:'lead/ALPHA-2/1',executionId:'fixture'};
+  const start = input => children.startRun(run,{mode:'subagent-driven',reasons:[],schedule:input});
+  const started = await start(schedule);
+  assert.deepEqual(groupSubtasks(started.schedule).map(g=>g.length),[1,1]);
+  await apply('ALPHA',{policy:{maxChildren:0}});
+  // Previously admitted schedule is immutable; a fresh generation cannot
+  // bypass the new cap. The duplicate does not create children.
+  assert.deepEqual((await start(schedule)).schedule,started.schedule);
+  await assert.rejects(() => children.startRun({...run,jiraKey:'ALPHA-3'},{mode:'subagent-driven',reasons:[],schedule}),/child cap/);
+  assert.equal((await queryAs(url,'maintenance_writer',"SELECT count(*)::int AS count FROM apps_policy_versions"))[0].count,8);
+  await assert.rejects(() => queryAs(url,'event_writer',"INSERT INTO apps_policy_versions(scope_key,policy,actor,operation) VALUES('', '{}','fixture','change')"),/permission denied/);
+  await assert.rejects(() => queryAs(url,'control_writer',"UPDATE apps_policy_versions SET actor='different'"),/permission denied/);
+});

@@ -29,6 +29,10 @@ export interface SubagentExecutionSchedule {
 
 const maximumSubtasks = 100;
 
+export class AppsChildCapError extends Error {
+  constructor() { super('Apps child cap prevents scheduling this plan.'); this.name = 'AppsChildCapError'; }
+}
+
 export const subagentActivityMaximumAttempts = 3;
 
 function normalizePath(path: string): string {
@@ -131,6 +135,7 @@ export function buildSubagentExecutionSchedule(
   inputSubtasks: SubagentPlanSubtask[],
   parentBudgetMicros: number,
   requiresReview: boolean,
+  caps?: { maxChildren: number; childConcurrency: number },
 ): SubagentExecutionSchedule {
   if (!Number.isSafeInteger(parentBudgetMicros) || parentBudgetMicros < 1) {
     throw new Error('The parent implementation budget reservation must be a positive integer number of micros.');
@@ -172,13 +177,32 @@ export function buildSubagentExecutionSchedule(
     });
   });
 
-  return {
+  const schedule = {
     parentBudgetMicros,
     totalEstimatedCostMicros: items.reduce((sum, item) => sum + item.estimatedCostMicros, 0),
     requiresReview,
     items,
     serializationReasons: [...reasons].sort(),
   };
+  return caps ? applySubagentScheduleCaps(schedule, caps) : schedule;
+}
+
+/** Split existing independent groups, never combine groups or alter write
+ * claims, dependencies, budget allocations or review requirements. */
+export function applySubagentScheduleCaps(schedule: SubagentExecutionSchedule, caps: { maxChildren: number; childConcurrency: number }): SubagentExecutionSchedule {
+  if (!Number.isSafeInteger(caps.maxChildren) || !Number.isSafeInteger(caps.childConcurrency)
+      || schedule.items.length > caps.maxChildren || caps.childConcurrency < 1) {
+    throw new AppsChildCapError();
+  }
+  if (groupSubtasks(schedule).every(group => group.length <= caps.childConcurrency)) return schedule;
+  const groups = new Map<string, number>();
+  let next = 0;
+  for (const group of groupSubtasks(schedule)) {
+    for (let i = 0; i < group.length; i++) groups.set(group[i].id, next + Math.floor(i / caps.childConcurrency));
+    next += Math.ceil(group.length / caps.childConcurrency);
+  }
+  return { ...schedule, items: schedule.items.map(item => ({...item, group: groups.get(item.id)!})),
+    serializationReasons: [...new Set([...schedule.serializationReasons, 'Apps child concurrency cap.'])].sort() };
 }
 
 export function groupSubtasks(schedule: SubagentExecutionSchedule): SubagentScheduleItem[][] {

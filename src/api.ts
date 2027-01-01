@@ -46,6 +46,7 @@ import { registerTaskScheduler } from './task-scheduler-api';
 import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe, createTaskSchedulerLeaseProbe } from './task-scheduler-dispatch';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import { registerAgentAssignments } from './agent-assignment-api';
+import { registerAppsDefaultsApi } from './apps-defaults-api';
 import { registerReviewConsentApi } from './review-consent-api';
 import { registerSimulatedRunRoutes } from './simulated-runs-api';
 import { loadSimulationPolicy } from './simulation-policy';
@@ -142,6 +143,7 @@ async function main() {
     allowUnsignedJiraEdits: allowUnsignedJiraEditsForTest(process.env),
   });
   await app.register(registerAgentAssignments, { pool });
+  await registerAppsDefaultsApi(app, { pool });
   await app.register(registerReviewConsentApi, { pool, temporal });
   await app.register(registerPostMergeApi, { store: pgPostMergeStore(pool) });
   await app.register(registerDeploymentApi, { store: pgDeploymentStore(pool) });
@@ -346,6 +348,7 @@ async function main() {
     'subagent_child_runs',
     'task_scheduler_tasks',
     'task_scheduler_config',
+    'apps_policy_versions',
     'task_scheduler_jira_blockers',
     'task_scheduler_events',
     'agent_assignment_versions',

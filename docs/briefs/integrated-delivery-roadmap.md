@@ -197,3 +197,42 @@ The last column lists direct prerequisites, including completed ones. Read each 
 | [#200](https://github.com/35HaRRy/Project-Commander-Erwin/issues/200) | [Optional] Add OpenHands as an alternative worker | Held | low | #171, #174 |
 | [#201](https://github.com/35HaRRy/Project-Commander-Erwin/issues/201) | [Optional] Keep agent sessions running across T3 Code disconnects | Held | low | #176, #183 |
 | [#202](https://github.com/35HaRRy/Project-Commander-Erwin/issues/202) | [Optional] Evaluate LangGraph for reasoning within Temporal activities | Held | low | #175 |
+
+### Versioned Apps policy boundaries (#136)
+
+The Apps defaults page (`/dashboard/settings/apps`) and its Project-scoped
+variant manage a **nonsecret restrictive overlay**; they do not replace role
+assignments, authenticated operator decisions, kill switches, provider
+capacity/paid-API gates, or budget accounts. No change is required to migrate
+an existing installation: absent fields leave existing controls authoritative.
+
+- The global Apps values are inherited by every Project; a Project can
+  further reduce monthly/Task budget caps (whole micro-USD), queued WIP,
+  children per approved plan, and children per parallel group. A higher
+  numeric priority floor only demotes queue order (not the recorded Jira
+  priority or the independent provider quota policy). File/module/dependency
+  conflict locks never turn off; the stricter policy serializes new Project
+  Tasks.
+- Effective overlay fields report their source. All applicable legacy
+  account ceilings, buffers, global/module WIP, holds and safety rules still
+  apply, even when more restrictive than the overlay. Preview before/after
+  values for the selected Project, or every registered Project for an Apps
+  default change. Apply via a fresh authenticated human administrator,
+  CSRF and explicit same-actor exact-revision confirmation. A concurrent
+  change invalidates the preview; read again rather than blindly retry.
+- Applying/restoring appends an immutable numeric/enum-only policy version
+  with verified actor/time, operation and source revision where applicable.
+  No arbitrary settings payloads, role/security/secret fields or historical
+  credentials are persisted. A historical restore is re-evaluated against
+  the current global overlay, and restores cannot remove a current explicit
+  zero cap. Existing control holds are never modified by this API.
+- New scheduler leases and budget reservations/Task-increase decisions
+  resolve the current overlay while a shared policy lock is held. The
+  exclusive settings write cannot race admission. Existing reservations
+  and admitted child generations remain immutable; no cancellation, spend,
+  or retrospective budget settlement is triggered by a config change.
+  New child-generation creation constrains persisted schedules under the
+  same lock (splitting independent groups without changing budget allocation,
+  dependencies, write claims or review requirements). #138 must reuse that
+  admission boundary for real children; this does not activate any real
+  adapter or change tool permissions.

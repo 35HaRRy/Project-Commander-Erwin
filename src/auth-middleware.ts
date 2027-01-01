@@ -171,6 +171,13 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
     return { role: 'admin', scope: 'api:write', globalOnly: project === null, projectKey: project, requireFreshAuth: true };
   }
 
+  if (pathname === '/api/dashboard/apps-defaults' || pathname === '/api/dashboard/apps-defaults/preview'
+    || pathname.startsWith('/api/dashboard/apps-defaults/projects/')) {
+    // Path identity only; query/body selectors cannot grant global access.
+    const project = pathProject(request) ?? null;
+    return { role: read ? 'viewer' : 'admin', scope: read ? 'api:read' : 'api:write',
+      globalOnly: project === null, projectKey: project, requireFreshAuth: !read };
+  }
   if(pathname==='/api/dashboard/provider-fallback-settings')return {role:'admin',scope:read?'api:read':'api:write',globalOnly:true,requireFreshAuth:!read};
   // These Task-scoped paid routes are not global provider administration.
   // Scope comes exclusively from the exact Jira key, never an unrelated

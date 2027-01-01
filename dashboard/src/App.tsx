@@ -16,6 +16,7 @@ import { probeAuthSession, readAuthProviders, type DashboardAuthProvider, type D
 import { VerifiedSessionContext, useVerifiedActor, useVerifiedSession, projectChoices, projectFilterForSession } from './operator-session';
 import { useRetainedSnapshot } from './retained-snapshot';
 import { AgentsSettingsPage } from './AgentsSettingsPage';
+import { AppsDefaultsPage } from './AppsDefaultsPage';
 import { BudgetsQuotasPage } from './BudgetsQuotasPage';
 import { BudgetHoldControls } from './BudgetHoldControls';
 import { ProjectHealthPage } from './ProjectHealthPage';
@@ -572,6 +573,7 @@ export default function App() {
   const isReports = /^\/dashboard\/reports\/?$/.test(path);
   const isControls = /^\/dashboard\/controls\/?$/.test(path);
   const isAgentsSettings = /^\/dashboard\/settings\/agents\/?$/.test(path);
+  const isAppsDefaults = /^\/dashboard\/settings\/apps\/?$/.test(path);
   const isSessionsSettings = /^\/dashboard\/settings\/sessions\/?$/.test(path);
 
   const [authChecked, setAuthChecked] = useState(Boolean(fixture));
@@ -624,7 +626,7 @@ export default function App() {
     return () => { cancelled = true; };
   }, [fixture, authRetry]);
 
-  const queueHref = (isAgentsSettings || isSessionsSettings || isHealth || isBudgets || isReports || isControls) ? '/dashboard/' : withFixture(query, '/dashboard/');
+  const queueHref = (isAgentsSettings || isAppsDefaults || isSessionsSettings || isHealth || isBudgets || isReports || isControls) ? '/dashboard/' : withFixture(query, '/dashboard/');
   const healthHref = '/dashboard/health';
   const budgetsHref = '/dashboard/budgets';
   const reportsHref = '/dashboard/reports';
@@ -641,6 +643,9 @@ export default function App() {
         { id: 'agents', label: 'Agents & Subscriptions', href: settingsHref, active: isAgentsSettings },
         ...(!fixture || isControls
           ? [{ id: 'controls', label: 'Emergency controls', href: controlsHref, active: isControls }]
+          : []),
+        ...(!fixture || isAppsDefaults
+          ? [{ id: 'apps-defaults', label: 'Apps defaults', href: '/dashboard/settings/apps', active: isAppsDefaults }]
           : []),
         ...(!fixture || isSessionsSettings
           ? [{ id: 'sessions', label: 'Sessions & Auth', href: sessionsHref, active: isSessionsSettings }]
@@ -672,7 +677,9 @@ export default function App() {
                         : undefined
                     }
                   />
-                : isSessionsSettings
+                : isAppsDefaults
+                  ? <AppsDefaultsPage key={authSession?.sessionId ?? 'no-session'} />
+                  : isSessionsSettings
                   ? <SessionsSettingsPage session={authSession} onSignedOut={() => setAuthSession(null)} />
                   : match
                     ? <TaskDetailPage key={`${match[1]}/${match[2]}`} jiraKey={match[1]} run={Number(match[2])} query={query} draftRef={decisionDraft} />
@@ -685,7 +692,7 @@ export default function App() {
     const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[href]');
     if (!anchor || anchor.hasAttribute('download') || (anchor.target && anchor.target !== '_self')) return;
     const url = new URL(anchor.href);
-    const dashboardRoute = /^\/dashboard(?:\/(?:health|budgets|reports|controls|baseline|settings\/(?:agents|sessions)|tasks\/[A-Z][A-Z0-9_]{1,19}-\d+\/\d+))?\/?$/;
+    const dashboardRoute = /^\/dashboard(?:\/(?:health|budgets|reports|controls|baseline|settings\/(?:agents|apps|sessions)|tasks\/[A-Z][A-Z0-9_]{1,19}-\d+\/\d+))?\/?$/;
     if (url.origin !== window.location.origin || !dashboardRoute.test(url.pathname) || url.hash) return;
     if (readFixtureSelector(url.searchParams) !== fixture) return;
     event.preventDefault();

@@ -924,3 +924,47 @@ test('fallback settings require global human admin, fresh CSRF and exact current
   const changed=await put(a,true,0);assert.equal(changed.statusCode,200,changed.body);assert.equal(changed.json().revision,1);
   assert.equal((await put(a,true,0)).statusCode,409);assert.equal(writes,1);
 });
+
+test('Apps defaults writes require path-scoped fresh human admin, CSRF and exact confirm', async t => {
+  const {registerAppsDefaultsApi} = await import('../dist/apps-defaults-api.js');
+  let now = Date.now();
+  const auth = createInMemoryAuthStore(() => new Date(now));
+  const users = await Promise.all([
+    auth.createUser({email:'apps-global@example.test',displayName:'Global',globalRole:'admin',projectRoles:{}}),
+    auth.createUser({email:'apps-alpha@example.test',displayName:'Alpha',projectRoles:{ALPHA:'admin'}}),
+    auth.createUser({email:'apps-viewer@example.test',displayName:'Viewer',projectRoles:{ALPHA:'viewer'}}),
+  ]);
+  const [global, alpha, viewer] = await Promise.all(users.map(user=>auth.createSession({userId:user.userId,provider:'github'})));
+  const calls = [];
+  const store = {
+    read: async key => ({scopeKey:key}),
+    preview: async (key,value) => ({scopeKey:key,value}),
+    apply: async (key,value,approval) => { calls.push({key,value,approval}); return {recorded:true}; },
+  };
+  const app=Fastify(); t.after(()=>app.close());
+  await registerAuthGuard(app,{store:auth,now:()=>new Date(now),envServiceTokens:[]});
+  await registerAppsDefaultsApi(app,{store});
+  const url = '/api/dashboard/apps-defaults';
+  const path = url + '/projects/ALPHA';
+  const headers = (session,csrf=true) => ({cookie:'erwin_session='+session.rawToken,
+    ...(csrf ? {origin:'http://127.0.0.1:3000','x-csrf-token':session.session.csrfToken} : {})});
+  const put = (session, target, payload, csrf=true) => app.inject({method:'PUT',url:target,headers:headers(session,csrf),payload});
+  const candidate = {policy:{projectWip:1},revision:'a'.repeat(64),confirmed:true};
+  assert.equal((await app.inject({method:'GET',url:url+'?projectKey=ALPHA',headers:headers(alpha)})).statusCode,403);
+  assert.equal((await app.inject({method:'GET',url:path,headers:headers(viewer)})).statusCode,200);
+  assert.equal((await app.inject({method:'GET',url:url+'/projects/BETA?projectKey=ALPHA',headers:headers(alpha)})).statusCode,403);
+  assert.equal((await put(alpha,url+'?projectKey=ALPHA',candidate)).statusCode,403);
+  assert.equal((await put(viewer,path,candidate)).statusCode,403);
+  assert.equal((await put(alpha,path,candidate,false)).statusCode,403);
+  assert.equal((await put(alpha,path,{...candidate,confirmed:false})).statusCode,400);
+  assert.equal((await put(alpha,path,{...candidate,actor:'spoof'})).statusCode,400);
+  assert.equal((await put(alpha,path,{...candidate,policy:{credential:'synthetic'}})).statusCode,400);
+  assert.equal(calls.length,0);
+  assert.equal((await put(alpha,path,candidate)).statusCode,200);
+  assert.equal(calls[0].key,'ALPHA');
+  assert.equal(calls[0].approval.actor,'apps-alpha@example.test');
+  assert.equal((await put(global,url,candidate)).statusCode,200);
+  now += 20*60*1000;
+  assert.equal((await put(global,url,candidate)).statusCode,403);
+  assert.equal(calls.length,2);
+});

@@ -584,7 +584,8 @@ test('active owner can manage existing personal subscription after last membersh
   const otherHeaders=subscriptionOwnerHeaders({'content-type':'application/json'},otherId);
   const alias=`roleless-owner-${suffix}@example.test`,payload=connectionPayload(alias),newAlias=`roleless-new-${suffix}@example.test`;
   const invoke=async(path,method='GET',body,headers=ownerHeaders)=>{
-    const response=await fetch(baseUrl+path,{method,headers,signal:AbortSignal.timeout(10000),...(body!==undefined?{body:JSON.stringify(body)}:{})});
+    const requestHeaders=new Headers(headers);if(body===undefined)requestHeaders.delete('content-type');
+    const response=await fetch(baseUrl+path,{method,headers:requestHeaders,signal:AbortSignal.timeout(10000),...(body!==undefined?{body:JSON.stringify(body)}:{})});
     return {status:response.status,body:await response.json()};
   };
   const created=await invoke('/subscription-accounts','POST',payload);assert.equal(created.status,201,JSON.stringify(created.body));

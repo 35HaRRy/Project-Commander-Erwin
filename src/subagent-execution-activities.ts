@@ -1,9 +1,9 @@
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, RunKey } from './contracts';
-import { recordOutcome, recordStart } from './events';
+import { recordOutcome, recordStart, recordUnstartedFailure } from './events';
 import type { SubagentExecutionSchedule, SubagentPlanSubtask, SubagentScheduleItem } from './subagent-execution';
-import { buildSubagentExecutionSchedule, subagentActivityMaximumAttempts } from './subagent-execution';
+import { AppsChildCapError, buildSubagentExecutionSchedule, subagentActivityMaximumAttempts } from './subagent-execution';
 import type { SubagentExecutionStore } from './subagent-execution-store';
 import { pgSubagentExecutionStore } from './subagent-execution-store';
 
@@ -26,6 +26,7 @@ export interface SubagentChildIdentity {
 
 export interface SubagentTimelineHooks {
   recordImplementStarted(run: RunIdentity, index: number): Promise<void>;
+  recordImplementFailedBeforeStart?(run: RunIdentity, index: number, detail: string): Promise<void>;
   recordImplementOutcome(run: RunIdentity, index: number, outcome: 'succeeded' | 'failed', detail: string): Promise<void>;
 }
 
@@ -85,7 +86,11 @@ export function createSubagentExecutionActivityLogic(
           schedule,
         },
         startOptions,
-      );
+      ).catch(async (error: unknown) => {
+        if (!(error instanceof AppsChildCapError)) throw error;
+        await hooks.recordImplementFailedBeforeStart?.(run, index, error.message);
+        throw ApplicationFailure.nonRetryable(error.message, 'AppsChildCapExceeded');
+      });
       await hooks.recordImplementStarted(run, index);
       return record;
     },
@@ -170,6 +175,9 @@ export function createSubagentExecutionActivities(pool: Pool, store: SubagentExe
   return createSubagentExecutionActivityLogic(store, {
     async recordImplementStarted(run, index) {
       await recordStart(pool, run, index, 'implement', true);
+    },
+    async recordImplementFailedBeforeStart(run, index, detail) {
+      await recordUnstartedFailure(pool, run, index, 'implement', detail);
     },
     async recordImplementOutcome(run, index, outcome, detail) {
       await recordOutcome(pool, run, index, outcome, detail, true);

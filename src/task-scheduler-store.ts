@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { readAppsPolicies } from './apps-defaults-store';
+import { applyAppsSchedulerPolicy } from './apps-defaults';
 import type { Pool, PoolClient } from 'pg';
 import {
   checkPostPlanConflicts,
@@ -901,7 +903,8 @@ export function pgTaskSchedulerStore(pool: Pool): TaskSchedulerStore {
         const result = chooseEligibleTasks(
           tasks,
           blockerStates,
-          resolveSchedulerLimits(configRows.map(rowToConfig)),
+          applyAppsSchedulerPolicy(resolveSchedulerLimits(configRows.map(rowToConfig)),
+            await readAppsPolicies(client, tasks.map(task => task.projectKey))),
           options.batchSize,
           now,
           heldProjects,

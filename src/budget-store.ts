@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { projectKeyFromJiraKey } from './auth';
+import { readAppsPolicies } from './apps-defaults-store';
+import { checkAppsBudgetCaps } from './apps-defaults';
 import { emitTelemetry, currentTelemetry } from './telemetry.js';
 import { aggregateModelCosts, modelCostEvidenceRanks, type ModelCostSource, type ModelCostEvidence } from './model-cost';
 import type { Pool, PoolClient } from 'pg';
@@ -142,7 +145,7 @@ export type ReserveStepResult =
   | {
       status: 'blocked';
       blockedScope: 'step' | 'project' | 'global';
-      reason?: 'step-ceiling-exceeded' | 'buffer-reached' | 'ceiling-exceeded';
+      reason?: 'step-ceiling-exceeded' | 'buffer-reached' | 'ceiling-exceeded' | 'apps-cap-exceeded';
       accountId: string;
       committedMicros: number;
       ceilingMicros: number;
@@ -495,6 +498,8 @@ export function pgBudgetStore(pool: Pool) {
         throw new BudgetInputError('stepNumber must be between 1 and 11');
       }
       return transact(pool, async (client) => {
+        const projectKey = projectKeyFromJiraKey(input.run.jiraKey);
+        const policy = (await readAppsPolicies(client, [projectKey])).get(projectKey)!;
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1), $2)', [input.run.jiraKey, input.run.run]);
         const cancellation = await client.query(
           'SELECT 1 FROM run_cancellations WHERE jira_key = $1 AND run = $2 LIMIT 1',
@@ -523,7 +528,31 @@ export function pgBudgetStore(pool: Pool) {
         );
         const isNewRun = !priorRunActivity.rows[0];
         const increase = await approvedIncrease(client, taskRow.account_id);
-        const balances = lockedRows.map((row) => account(row, row.scope === 'task' ? increase : 0));
+        const projectCap = policy.monthlyBudgetMicros.value;
+        const taskCap = policy.taskBudgetMicros.value;
+        const capBlock = checkAppsBudgetCaps(policy,
+          numberValue(projectRow.reserved_micros) + numberValue(projectRow.spent_micros),
+          numberValue(taskRow.reserved_micros) + numberValue(taskRow.spent_micros), reservedCostMicros);
+        if (capBlock) {
+          const target = capBlock.account === 'project' ? projectRow : taskRow;
+          // A policy cap is not a Task approval request. The existing project
+          // configuration must be explicitly reviewed before retrying.
+          await insertEvent(client, {
+            accountId: target.account_id, jiraKey: input.run.jiraKey, run: input.run.run,
+            stepNumber: input.stepNumber, type: 'parent-ceiling-blocked', amountMicros: reservedCostMicros,
+            detail: { step: input.step, reason: 'apps-cap-exceeded', accountScope: capBlock.account,
+              committedMicros: capBlock.committed, ceilingMicros: capBlock.limit },
+          });
+          emitTelemetry('lead.apps-policy.admission', { outcome: 'denied', step: input.step, stepNumber: input.stepNumber });
+          return { status: 'blocked', blockedScope: 'project', reason: 'apps-cap-exceeded',
+            accountId: target.account_id, committedMicros: capBlock.committed, ceilingMicros: capBlock.limit,
+            remainingMicros: Math.max(0, capBlock.limit - (capBlock.committed - reservedCostMicros)) };
+        }
+        const balances = lockedRows.map(row => account(
+          row.scope === 'project' && projectCap !== null
+            ? { ...row, ceiling_micros: Math.min(numberValue(row.ceiling_micros), projectCap) } : row,
+          row.scope === 'task' ? increase : 0,
+        ));
         const warnings: BudgetWarning[] = [];
 
         const stepCeilings = [
@@ -560,7 +589,7 @@ export function pgBudgetStore(pool: Pool) {
               },
             });
             return {
-              status: 'approval-required', requiredIncreaseMicros, maxIncreaseMicros: Math.max(0, Math.min(...balances.filter(item => item.scope !== 'task').map(item => item.effectiveCeilingMicros)) - balance.effectiveCeilingMicros), remainingMicros: Math.min(...balances.map(item => item.availableMicros)), committedMicros: committedAfter,
+              status: 'approval-required', requiredIncreaseMicros, maxIncreaseMicros: Math.max(0, Math.min(taskCap ?? Number.POSITIVE_INFINITY, ...balances.filter(item => item.scope !== 'task').map(item => item.effectiveCeilingMicros)) - balance.effectiveCeilingMicros), remainingMicros: Math.min(...balances.map(item => item.availableMicros)), committedMicros: committedAfter,
               effectiveCeilingMicros: balance.effectiveCeilingMicros, warnings,
             };
           }
@@ -868,6 +897,8 @@ export function pgBudgetStore(pool: Pool) {
       const increaseMicros = micros(input.increaseMicros, 'increaseMicros', true);
       if (!input.actor.trim()) throw new BudgetInputError('A budget decision requires an actor');
       return transact(pool, async (client) => {
+        const projectKey = projectKeyFromJiraKey(input.jiraKey);
+        const policy = (await readAppsPolicies(client, [projectKey])).get(projectKey)!;
         const expected = await ensureHierarchy(client, input.budget, input.jiraKey);
         const chain = await lockChain(client, expected);
         const decisionId = input.decisionId ?? randomUUID();
@@ -875,7 +906,9 @@ export function pgBudgetStore(pool: Pool) {
         if (existing.rows.length) return { decisionId, duplicate: true };
         if (input.action === 'approve-increase') {
           const taskLimit = numberValue(chain[2].ceiling_micros) + await approvedIncrease(client, chain[2].account_id) + increaseMicros;
-          if (chain.slice(0, 2).some(parent => taskLimit > numberValue(parent.ceiling_micros))) {
+          if (chain.slice(0, 2).some(parent => taskLimit > numberValue(parent.ceiling_micros))
+            || (policy.taskBudgetMicros.value !== null && taskLimit > policy.taskBudgetMicros.value)
+            || (policy.monthlyBudgetMicros.value !== null && taskLimit > policy.monthlyBudgetMicros.value)) {
             throw new BudgetInputError('Task-only increase would exceed a parent budget ceiling');
           }
         }

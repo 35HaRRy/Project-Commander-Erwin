@@ -80,6 +80,7 @@ export interface SchedulerLimits {
   defaultModuleLimit: number;
   projectLimits: Record<string, number>;
   moduleLimits: Record<string, number>;
+  priorityFloors?: Record<string, number>;
 }
 
 export interface SchedulerWaitingTask {
@@ -374,7 +375,10 @@ export function chooseEligibleTasks(
   providerHeldRuns?: ReadonlySet<string>,
 ): SchedulerEligibilityResult {
   const active = tasks.filter(({ status }) => status === 'leased' || status === 'running');
-  const queued = tasks.filter(({ status }) => status === 'queued').sort(compareQueuedTasks);
+  const effectiveRank = (task: SchedulerTask) => Math.max(task.priorityRank, limits.priorityFloors?.[task.projectKey] ?? 0);
+  const queued = tasks.filter(({ status }) => status === 'queued').sort((left, right) =>
+    effectiveRank(left) - effectiveRank(right)
+      || compareQueuedTasks({ ...left, priorityRank: effectiveRank(left) }, { ...right, priorityRank: effectiveRank(right) }));
   const eligible: SchedulerTask[] = [];
   const waiting: SchedulerWaitingTask[] = [];
   const effectiveActive = [...active];

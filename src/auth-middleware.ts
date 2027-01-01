@@ -13,7 +13,7 @@ import {
   type EnvServiceTokenEntry,
   type ServiceScope,
 } from './auth';
-import { authenticateRequest, verifyCsrfForPrincipal } from './auth-api';
+import { authenticateRequest, verifyCsrfForPrincipal, isStaleCsrfForPrincipal } from './auth-api';
 import type { AuthStore } from './auth-store';
 import { configuredPublicOrigin, localPublicOrigin } from './public-origin';
 import { auditIngress, type IngressAudit } from './webhook-delivery';
@@ -289,7 +289,12 @@ export async function registerAuthGuard(app: FastifyInstance, options: AuthGuard
     }
     request.auth = principal;
 
-    if (!verifyCsrfForPrincipal(request, principal, publicOrigin, options.requireCanonicalTransport)) {
+    // Only the decision endpoint can offer the explicit pre-write retry outcome.
+    // Genuine scope/role/fresh-auth denials must take precedence over that outcome.
+    const validCsrf = verifyCsrfForPrincipal(request, principal, publicOrigin, options.requireCanonicalTransport);
+    const staleDecisionCsrf = !validCsrf && method === 'POST' && pathname === '/api/dashboard/decisions'
+      && isStaleCsrfForPrincipal(request, principal, publicOrigin, options.requireCanonicalTransport);
+    if (!validCsrf && !staleDecisionCsrf) {
       auditDenied(request, reply.elapsedTime);
       return reply.code(403).send({ message: 'Browser origin, transport or session CSRF token is missing or invalid' });
     }
@@ -333,6 +338,10 @@ export async function registerAuthGuard(app: FastifyInstance, options: AuthGuard
       }
     }
 
+    if (staleDecisionCsrf) {
+      auditDenied(request, reply.elapsedTime);
+      return reply.code(403).send({ code: 'STALE_CSRF', message: 'Session CSRF token is stale; refresh the current session' });
+    }
     // Always derive audit actor from the verified identity — never trust client-supplied actor fields.
     if (body && 'actor' in body) {
       body.actor = principal.actor;

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, mkdir, rm, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,16 +11,20 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import pg from 'pg';
 import { exportEncryptedTemporal } from '../dist/maintenance-streaming.js';
 import { captureQuiescedTemporalPersistence } from '../dist/temporal-persistence-checkpoint.js';
-import { captureCoherentCheckpoint, latestCoherentCheckpoint, restoreCoherentCheckpoint, runScheduledCheckpoint } from '../dist/coherent-checkpoint.js';
+import { latestCoherentCheckpoint, restoreCoherentCheckpoint } from '../dist/coherent-checkpoint.js';
+
+import { CheckpointCoordinatorBusy, FileDowntimeJournal, runPlannedDowntimeCheckpoint, recoverPlannedDowntimeCheckpoint, runPlannedCoherentBackup } from '../dist/planned-downtime-checkpoint.js';
+import { PostgresCheckpointAdmission } from '../dist/postgres-checkpoint-admission.js';
 
 const project='erwin-persistence-fixture-'+randomUUID().slice(0,8);
 const file=resolve('test/fixtures/compose.temporal-recovery.yaml');
 const workflowPath=resolve('test/fixtures/temporal-recovery-workflow.js');
+let fixtureMemoryRoot;
 function compose(...args) {
-  return execFileSync('docker',['compose','-p',project,'-f',file,...args],{encoding:'utf8',timeout:300_000}).trim();
+  return execFileSync('docker',['compose','-p',project,'-f',file,...args],{encoding:'utf8',timeout:300_000,env:{...process.env,ERWIN_RECOVERY_MEMORY_ROOT:fixtureMemoryRoot}}).trim();
 }
 function port(service,number){return compose('port',service,String(number)).split(':').at(-1);}
-function db(name){return new pg.Pool({connectionString:`postgresql://fixture:isolated-fixture-only@127.0.0.1:${port('postgres',5432)}/${name}`,max:1});}
+function db(name){return new pg.Pool({connectionString:`postgresql://fixture:isolated-fixture-only@127.0.0.1:${port('postgres',5432)}/${name}`,max:1,idleTimeoutMillis:0});}
 async function waitForQuery(handle){
   const deadline=Date.now()+45_000;
   while(Date.now()<deadline){
@@ -45,13 +49,16 @@ function createTarget(source,target){
 test('independently fenced scheduled pair restores scaled application data, memory and multiple active Temporal Runs', {timeout: 720_000}, async()=>{
   const temporary=await mkdtemp(join(tmpdir(),'erwin-persistence-recovery-'));
   const key=Buffer.alloc(32,12);
-  let statePool,visibilityPool,stateTarget,visibilityTarget,appSource,appTarget;
+  let statePool,visibilityPool,stateTarget,visibilityTarget,appSource,appTarget,appReader,management;
   const startedAt=Date.now();
   const executions=[];
   const appRows=12000;
   const runCount=8;
   try {
-    compose('up','-d','--wait','postgres','source-temporal');
+    const memoryRoot=join(temporary,'source-memory');
+    fixtureMemoryRoot=memoryRoot;
+    await mkdir(join(memoryRoot,'empty'),{recursive:true});
+    compose('up','-d','--wait','postgres','source-temporal','memory-writer');
     compose('exec','-T','postgres','sh','-ec','createdb -U fixture fixture_application;');
     appSource=db('fixture_application');
     await appSource.query(`CREATE TABLE parents(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, quantity numeric NOT NULL);
@@ -60,9 +67,12 @@ test('independently fenced scheduled pair restores scaled application data, memo
       INSERT INTO parents(id,quantity) OVERRIDING SYSTEM VALUE VALUES (9223372036854770000,123456789123456789.123456);
       INSERT INTO children SELECT i,9223372036854770000,jsonb_build_object('synthetic',repeat(md5(i::text),64)) FROM generate_series(1,${appRows}) i;
       ALTER SEQUENCE parents_id_seq RESTART WITH 20;`);
-    const memoryRoot=join(temporary,'source-memory');
-    await mkdir(join(memoryRoot,'empty'),{recursive:true});
-    await writeFile(join(memoryRoot,'record'),'synthetic-memory-for-paired-restore');
+    // The disposable memory writer really writes from a separate service.
+    for(let i=0;i<40;i++){
+      try{if((await readFile(join(memoryRoot,'record'))).toString()==='synthetic-memory-for-paired-restore')break;}catch{}
+      await delay(100);
+    }
+    assert.equal((await readFile(join(memoryRoot,'record'))).toString(),'synthetic-memory-for-paired-restore');
     await withWorker('source-temporal',async client=>{
       for(let i=0;i<runCount;i++){
         const workflowId='persistence-fixture-'+randomUUID();
@@ -99,34 +109,132 @@ test('independently fenced scheduled pair restores scaled application data, memo
       assert.equal(archive.executionCount,runCount);
       assert.ok(archive.eventCount>=runCount);
     });
-    // The fixture process owns every application writer and memory writer. Close
-    // them before the fence; the only Temporal writer is this named isolated
-    // container, which the fence stops and checks throughout capture.
-    await appSource.end();appSource=undefined;
-    const checkpointId='paired-'+randomUUID().replaceAll('-','');
-    const root=join(temporary,checkpointId);
-    const fence={async withFence(work){
-      compose('stop','source-temporal');
-      const assertHeld=async()=>{
-        assert.equal(compose('ps','--status','running','-q','source-temporal'),'');
-      };
-      await assertHeld();
-      try{return await work(assertHeld);}finally{await assertHeld();}
-    }};
-    appSource=db('fixture_application');statePool=db('fixture_temporal_state');visibilityPool=db('fixture_temporal_visibility');
+    // External isolated management fixture owns every intake/app/memory/Temporal
+    // writer and can stop/start ONLY its named disposable project. PostgreSQL
+    // also closes actual client admission to all three source databases.
+    const plan={installationId:project,writers:[
+      {id:'fixture-intake',kind:'intake'},{id:'fixture-app',kind:'application'},
+      {id:'memory-writer',kind:'memory'},{id:'source-temporal',kind:'temporal'}],
+      sourceDatabases:['fixture_application','fixture_temporal_state','fixture_temporal_visibility']};
+    const running=service=>Boolean(compose('ps','--status','running','-q',service));
+    let intakeOpen=true,fenceHeld=false;
+    const lifecycle={
+      async snapshot(){return {installationId:project,intakeOpen,writers:plan.writers.map(item=>({...item,
+        running:item.kind==='intake'?intakeOpen:item.kind==='application'?Boolean(appSource):running(item.id)}))};},
+      async closeIntakeAndDrain(){intakeOpen=false;if(appSource){await appSource.end();appSource=undefined;}},
+      async stopAndFenceWriters(){
+        assert.equal(intakeOpen,false);assert.equal(appSource,undefined);
+        compose('stop','source-temporal','memory-writer');fenceHeld=true;
+      },
+      async assertFenced(){
+        assert.equal(fenceHeld,true);assert.equal(intakeOpen,false);assert.equal(appSource,undefined);
+        for(const service of ['source-temporal','memory-writer']){
+          assert.equal(running(service),false);
+          const id=compose('ps','-a','-q',service);
+          assert.ok(id);
+          const policy=execFileSync('docker',['inspect','--format','{{.HostConfig.RestartPolicy.Name}}',id],{encoding:'utf8'}).trim();
+          assert.ok(policy==='no'||policy==='');
+        }
+      },
+      async holdIntakeClosed(){intakeOpen=false;},
+      async restoreWriters(prior){
+        // Only restore previously running fixture writers; no production
+        // deployment adapter or generic shell command is installed.
+        const services=prior.writers.filter(w=>w.running&&['memory','temporal'].includes(w.kind)).map(w=>w.id);
+        assert.ok(services.every(name=>['source-temporal','memory-writer'].includes(name)));
+        if(services.length)compose('up','-d','--wait',...services);
+        if(prior.writers.find(w=>w.kind==='application')?.running&&!appSource)appSource=db('fixture_application');
+        fenceHeld=false;
+      },
+      async verifyRestored(prior){
+        for(const item of prior.writers.filter(w=>['memory','temporal'].includes(w.kind)))assert.equal(running(item.id),item.running);
+        assert.equal(Boolean(appSource),prior.writers.find(w=>w.kind==='application')?.running);
+        if(appSource)assert.equal((await appSource.query('SELECT 1 AS ok')).rows[0].ok,1);
+      },
+      async restoreIntake(prior){intakeOpen=prior.intakeOpen;},
+    };
+    const journal=new FileDowntimeJournal(join(temporary,'downtime-intent.json'));
+    management=db('postgres');
+    function freshAdmission(){
+      appReader=db('fixture_application');statePool=db('fixture_temporal_state');visibilityPool=db('fixture_temporal_visibility');
+      return new PostgresCheckpointAdmission({installationId:project,managementPool:management,sources:[
+        {name:'fixture_application',pool:appReader},{name:'fixture_temporal_state',pool:statePool},
+        {name:'fixture_temporal_visibility',pool:visibilityPool}]});
+    }
+    async function proveReconnectsDenied(){
+      for(const name of plan.sourceDatabases){
+        const independent=db(name);
+        try{await assert.rejects(()=>independent.query('SELECT 1'),/not currently accepting connections/i);}
+        finally{await independent.end();}
+      }
+    }
+    let admission=freshAdmission();
+    const common=()=>({plan,lifecycle,journal,admission,window:{installationId:project,windowId:'isolated-fixture-window',startsAt:new Date(Date.now()-60000).toISOString(),endsAt:new Date(Date.now()+900000).toISOString()},readLatest:()=>latestCoherentCheckpoint(temporary,key)});
+    const rivalManagement=db('postgres');
+    try{
+      const rival=new PostgresCheckpointAdmission({installationId:project+'-rival',managementPool:rivalManagement,sources:[
+        {name:'fixture_application',pool:appReader},{name:'fixture_temporal_state',pool:statePool},{name:'fixture_temporal_visibility',pool:visibilityPool}]});
+      await admission.withExclusive(async()=>assert.rejects(()=>rival.withExclusive(async()=>assert.fail('second management lock')),CheckpointCoordinatorBusy));
+    }finally{await rivalManagement.end();}
     await assert.rejects(()=>captureQuiescedTemporalPersistence({root:join(temporary,'unfenced'),checkpointId:'temporal-'+randomUUID().replaceAll('-',''),
       statePool,visibilityPool,stateDatabase:'fixture_temporal_state',visibilityDatabase:'fixture_temporal_visibility',key,confirmedQuiesced:false}));
-    const result=await runScheduledCheckpoint({latest:undefined,readLatest:()=>latestCoherentCheckpoint(temporary,key),now:new Date(),fence,capture:assertFence=>captureCoherentCheckpoint({
-      root,checkpointId,appPool:appSource,statePool,visibilityPool,appDatabase:'fixture_application',stateDatabase:'fixture_temporal_state',
-      visibilityDatabase:'fixture_temporal_visibility',memoryRepositories:[{name:'fixture',path:memoryRoot}],key,assertFence})});
+    // An unregistered pre-existing writer session cannot slip through merely
+    // because the known service inventory appears stopped. No capture runs;
+    // admissions and original services recover.
+    const unexpectedWriter=db('fixture_application');
+    try{
+      await unexpectedWriter.query('SELECT 1');
+      await assert.rejects(()=>runPlannedDowntimeCheckpoint({...common(),capture:async()=>assert.fail('capture with unregistered writer')}),/capture failed/i);
+      assert.equal(await journal.read(),undefined);assert.equal(intakeOpen,true);
+      assert.ok(running('source-temporal')&&running('memory-writer'));
+      assert.equal((await unexpectedWriter.query('SELECT 1 AS ok')).rows[0].ok,1);
+    }finally{await unexpectedWriter.end();}
+    // A failed capture must restore the actual admission policy and service
+    // states. It must never publish a successful pair.
+    await assert.rejects(()=>runPlannedDowntimeCheckpoint({...common(),capture:async assertHeld=>{
+      await assertHeld();await proveReconnectsDenied();throw Error('fixture capture interrupted');
+    }}),/capture failed/i);
+    assert.equal(await journal.read(),undefined);assert.equal(intakeOpen,true);assert.ok(running('source-temporal')&&running('memory-writer'));
+    assert.equal(await latestCoherentCheckpoint(temporary,key),undefined);
+    // Simulate abrupt supervisor death after fencing: persisted intent and DB
+    // barriers survive loss of the management lock and reader sessions.
+    await admission.withExclusive(async()=>{
+      const prior=await lifecycle.snapshot(),databases=await admission.prepare();
+      await journal.create({version:1,operationId:randomUUID().replaceAll('-',''),installationId:project,windowId:'isolated-fixture-window',snapshot:prior,databases});
+      await lifecycle.closeIntakeAndDrain(prior);await lifecycle.stopAndFenceWriters(prior);
+      await admission.closeAdmissions(databases);await proveReconnectsDenied();
+      await assert.rejects(()=>admission.restoreAdmissions(databases.map(row=>({...row,clusterIdentifier:'1'}))),/identity changed/i);
+      await proveReconnectsDenied();
+    });
+    await Promise.all([appReader.end(),statePool.end(),visibilityPool.end()]);
+    appReader=statePool=visibilityPool=undefined;
+    assert.ok(await journal.read());assert.equal(intakeOpen,false);
+    // A fresh supervisor does not need to connect to the closed sources to
+    // recover their original admission settings. It must recover, not start
+    // another capture.
+    admission=freshAdmission();
+    assert.equal((await runPlannedDowntimeCheckpoint({...common(),capture:async()=>assert.fail('capture before recovery')})).status,'recovery-required');
+    await proveReconnectsDenied();
+    assert.equal((await recoverPlannedDowntimeCheckpoint({plan,lifecycle,journal,admission})).status,'recovered');
+    assert.equal(await journal.read(),undefined);assert.equal(intakeOpen,true);
+    assert.ok(running('source-temporal')&&running('memory-writer'));
+    const windowStartedAt=Date.now();
+    const result=await runPlannedCoherentBackup({...common(),backupRoot:temporary,key,appPool:appReader,statePool,visibilityPool,
+      appDatabase:'fixture_application',stateDatabase:'fixture_temporal_state',visibilityDatabase:'fixture_temporal_visibility',
+      memoryRepositories:[{name:'fixture',path:memoryRoot}]});
+    const downtimeWindowMs=Date.now()-windowStartedAt;
     assert.equal(result.status,'captured');
     const captured=result.checkpoint;
+    const checkpointId=captured.checkpointId,root=join(temporary,checkpointId);
+    assert.equal(intakeOpen,true);assert.ok(running('source-temporal')&&running('memory-writer'));
+    assert.equal(await journal.read(),undefined);
     assert.ok(captured.stateTables>0&&captured.visibilityTables>0&&captured.applicationTables===3);
     const latest=await latestCoherentCheckpoint(temporary,key);
     assert.equal(latest.checkpointId,checkpointId);
     assert.equal((await readFile(join(root,'pair.json.gz.enc'))).includes('synthetic-known-input'),false);
-    const skipped=await runScheduledCheckpoint({latest,now:new Date(),fence:{withFence:async()=>{assert.fail('fence acquired before due');}},capture:async()=>{assert.fail('captured before due');}});
+    const skipped=await runPlannedDowntimeCheckpoint({...common(),capture:async()=>assert.fail('captured before due')});
     assert.equal(skipped.status,'not-due');
+    assert.equal(intakeOpen,true);assert.ok(running('source-temporal')&&running('memory-writer'));
     const recoveryStartedAt=Date.now(); // after authenticated pair selection, includes schema prep and startup
     createTarget('fixture_temporal_state','erwin_restore_temporal_state');
     createTarget('fixture_temporal_visibility','erwin_restore_temporal_visibility');
@@ -172,10 +280,10 @@ test('independently fenced scheduled pair restores scaled application data, memo
     console.log(JSON.stringify({verifiedAt:new Date().toISOString(),captureDurationMs:Date.parse(captured.completedAt)-Date.parse(captured.capturedAt),
       recoveryDurationMs,fixtureElapsedMs:Date.now()-startedAt,fixture:true,productionRtoClaim:false,
       temporalActiveExecutionsResumed:runCount,applicationRowsRestored:restored.app.rowsRestored,applicationPayloadApproxBytes:appRows*2048,
-      memoryFiles:restored.memoryFiles,stateTables:captured.stateTables,visibilityTables:captured.visibilityTables,sourceFence:'dedicated synthetic source container stopped and writer closed',
+      memoryFiles:restored.memoryFiles,stateTables:captured.stateTables,visibilityTables:captured.visibilityTables,downtimeWindowMs,sourceFence:'actual source services stopped, all three DB admissions closed; reconnect denial, unexpected-writer rejection, exclusive supervisor and interrupted recovery proven',
       postgresImage:'postgres:18',temporalImage:'temporalio/auto-setup:1.29.1'}));
   }finally{
-    await Promise.allSettled([statePool,visibilityPool,stateTarget,visibilityTarget,appSource,appTarget].filter(Boolean).map(pool=>pool.end()));
+    await Promise.allSettled([statePool,visibilityPool,stateTarget,visibilityTarget,appSource,appTarget,appReader,management].filter(Boolean).map(pool=>pool.end()));
     try{compose('down','--volumes','--remove-orphans');}finally{await rm(temporary,{recursive:true,force:true});}
   }
 });

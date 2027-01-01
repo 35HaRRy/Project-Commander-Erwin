@@ -138,6 +138,20 @@ export function verifyCsrfForPrincipal(
     && typeof headerToken === 'string' && constantTimeEqual(headerToken, principal.csrfToken);
 }
 
+/** A nonempty mismatched session token is retryable only on verified browser transport.
+ * Missing token, missing/foreign origin and invalid transport are never retryable. */
+export function isStaleCsrfForPrincipal(
+  request: FastifyRequest, principal: AuthPrincipal, publicOrigin: string, requireCanonicalTransport = false,
+): boolean {
+  const token = request.headers['x-csrf-token'];
+  return principal.kind === 'user'
+    && !['GET', 'HEAD', 'OPTIONS'].includes(request.method.toUpperCase())
+    && (!requireCanonicalTransport || canonicalBrowserTransport(request, publicOrigin))
+    && request.headers.origin === publicOrigin
+    && typeof token === 'string' && token.length > 0
+    && !constantTimeEqual(token, principal.csrfToken);
+}
+
 export async function registerAuthApi(app: FastifyInstance, options: AuthApiOptions): Promise<void> {
   const now = options.now ?? (() => new Date());
   const exchange = options.exchangeOAuthCode ?? defaultExchangeOAuthCode;

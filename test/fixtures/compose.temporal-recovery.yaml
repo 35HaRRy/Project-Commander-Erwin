@@ -33,6 +33,20 @@ services:
       interval: 3s
       timeout: 5s
       retries: 60
+  memory-writer:
+    # Disposable fixture only: no production mounts, credentials or restart.
+    image: postgres:18
+    restart: "no"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        while true; do
+          printf '%s' synthetic-memory-for-paired-restore > /fixture-memory/record.tmp
+          mv /fixture-memory/record.tmp /fixture-memory/record
+          sleep 1
+        done
+    volumes:
+      - "${ERWIN_RECOVERY_MEMORY_ROOT:?Set the disposable test fixture directory}:/fixture-memory"
   target-temporal:
     image: temporalio/auto-setup:1.29.1
     environment:

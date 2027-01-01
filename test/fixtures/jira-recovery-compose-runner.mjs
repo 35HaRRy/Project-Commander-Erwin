@@ -13,6 +13,8 @@ import { createWorkflowStepControlActivities } from '/app/dist/emergency-control
 import { jiraRunStore } from '/app/dist/jira-runs.js';
 import { createTaskPlan, taskPlanSha256 } from '/app/dist/planner.js';
 import { decisionUpdateName } from '/app/dist/human-decision.js';
+import { createActivities } from '/app/dist/activities.js';
+import { decisionStore } from '/app/dist/decision-store.js';
 import { TelemetryExporter } from '/app/dist/telemetry.js';
 import { withWorkerTelemetry } from '/app/dist/worker-telemetry.js';
 
@@ -98,6 +100,11 @@ const failImplementOnce = new Set([jiraKey, restartKey]);
 let injectedLiveScopeChange = false;
 let mergedCount = 0;
 let prApprovalCounter = 0;
+const discussionHead = 'd'.repeat(40);
+let discussionIssued = false;
+let discussionLive = true;
+let discussionCorrections = 0;
+const realDecisionActivities = createActivities(pool);
 
 const standards = {
   requiredSpecificationSections: ['Goal', 'Scope', 'Verification', 'Rollback'],
@@ -199,9 +206,12 @@ const activities = {
     const list = planRequests.get(run.jiraKey) ?? [];
     list.push(req);
     planRequests.set(run.jiraKey, list);
+    if (req.gate === 'review-discussion') await realDecisionActivities.recordHumanDecisionRequest(run, req);
   },
   async notifyHumanDecision() {},
-  async recordHumanDecision() {},
+  async recordHumanDecision(run, decision) {
+    if (decision.gate === 'review-discussion') await decisionStore(pool).recordHumanDecision(run, decision);
+  },
   async writeAcceptanceTests() {
     return { status: 'skipped' };
   },
@@ -224,8 +234,30 @@ const activities = {
     return { status: 'verified', detail: 'CI green' };
   },
   async notifyVerificationEscalation() {},
-  async reviewNativeChange() {
+  async reviewNativeChange(run, _index, _task, _plan, _tier, _sensitive, _refresh, decision) {
+    if (run.jiraKey === jiraKey && !discussionIssued) {
+      discussionIssued = true;
+      return {
+        status: 'blocked', currentRound: 1, detail: 'Needs Discussion',
+        context: { changeEvidence: { headSha: discussionHead } },
+        supervisorEscalation: { reason: 'needs-discussion' },
+        rounds: [{ round: 1, review: { status: 'needs-discussion', summary: 'Which outcome is required?',
+          findings: [{ severity: 'minor', location: { path: 'src/feature.ts', line: 2 }, detail: 'Clarify the requirement' }] } }],
+      };
+    }
+    if (decision) {
+      assert.equal(run.jiraKey, jiraKey);
+      assert.equal(decision.gate, 'review-discussion');
+      assert.equal(decision.revision, discussionHead);
+      assert.equal(decision.decisionRound, 1);
+      assert.equal(decision.action, 'grill');
+      assert.equal(decision.reason, 'Clarify outcome A');
+      discussionCorrections += 1;
+    }
     return { status: 'approved', detail: 'LGTM', findings: [] };
+  },
+  async validateReviewDiscussionDecision(run, request) {
+    return discussionLive && run.jiraKey === jiraKey && request.revision === discussionHead && request.decisionRound === 1;
   },
   async notifyIndependentReviewEscalation() {},
   async prepareNativePrApproval() {
@@ -468,6 +500,34 @@ try {
   assert.equal(duplicateContinue.status, 200);
   assert.equal(duplicateContinue.body.status, 'duplicate');
   assert.equal((await pool.query('SELECT count(*)::int AS count FROM run_recovery_commands WHERE command_id=$1', [continueInput.commandId])).rows[0].count, 1);
+
+  // Discussion gate: the same Run is held, exact SHA/round is mandatory,
+  // current-head validation precedes acceptance, no direct approval is offered.
+  const discussionReq = await until(
+    () => (planRequests.get(jiraKey) ?? []).find(r => r.gate === 'review-discussion'), Boolean,
+  );
+  assert.deepEqual(discussionReq.actions, ['grill', 'reject']);
+  assert.equal(mergedCount, 0);
+  assert.equal(discussionCorrections, 0);
+  assert.equal((planRequests.get(jiraKey) ?? []).some(r => r.gate === 'pr-approval'), false);
+  const discussionReply = { jiraKey, run:1, executionId, gate:discussionReq.gate,
+    revision:discussionReq.revision, decisionRound:discussionReq.decisionRound,
+    action:'grill',actor:'U123456',reason:'Clarify outcome A' };
+  const submitDiscussion = reply => handle.executeUpdate(decisionUpdateName,{args:[reply]});
+  assert.equal((await submitDiscussion({...discussionReply, revision:'e'.repeat(40)})).status,'stale');
+  assert.equal((await submitDiscussion({...discussionReply, decisionRound:2})).status,'stale');
+  assert.equal((await submitDiscussion({...discussionReply, actor:'U999999'})).status,'unauthorized');
+  assert.equal((await submitDiscussion({...discussionReply,action:'approve'})).status,'invalid');
+  discussionLive=false;
+  assert.equal((await submitDiscussion(discussionReply)).status,'stale');
+  assert.equal(discussionCorrections,0);
+  discussionLive=true;
+  const answers=await Promise.all([submitDiscussion(discussionReply),submitDiscussion(discussionReply)]);
+  assert.equal(answers.filter(x=>x.status==='accepted').length,1);
+  assert.ok(answers.every(x=>['accepted','duplicate','stale'].includes(x.status)));
+  assert.equal((await pool.query(`SELECT count(*)::int AS count FROM human_decisions WHERE execution_id=$1 AND gate='review-discussion'`,[executionId])).rows[0].count,1);
+  await until(()=>discussionCorrections,x=>x===1);
+  assert.equal(mergedCount,0);
 
   // 6. Approve PR round 1 -> pre-merge scope recheck detects live Jira scope change -> replans BEFORE merge!
   await until(

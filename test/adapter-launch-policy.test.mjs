@@ -230,6 +230,16 @@ test('validates workspace and credential directory containment including symlink
     (error) => error instanceof AdapterLaunchPolicyError && error.code === 'adapter-config-home-rejected',
   );
 
+  // A personal account directory must itself be canonical, including every existing ancestor.
+  const syntheticDirectory = join(box.configRoot,'canonical-account');
+  mkdirSync(syntheticDirectory);
+  const nonCanonicalDirectory = join(box.configRoot,'noncanonical-account');
+  symlinkSync(syntheticDirectory,nonCanonicalDirectory);
+  for (const configHome of [nonCanonicalDirectory,join(nonCanonicalDirectory,'future-child')]) {
+    await assert.rejects(() => resolveAdapterLaunch({provider:'claude-code',command:claudeBin,workspace:box.workspaceRoot,configHome},policy),
+      error=>error instanceof AdapterLaunchPolicyError&&error.code==='adapter-config-home-rejected');
+  }
+
   // configHome pointing to a regular file
   const regularFile = join(box.configRoot, 'not-a-dir');
   writeFileSync(regularFile, 'nope');

@@ -112,3 +112,19 @@ GRANT INSERT,UPDATE ON project_subscription_priority TO control_writer;
 -- Non-selected modes must never retain a hidden Project selection.
 ALTER TABLE subscription_accounts ADD CONSTRAINT subscription_access_selection_consistent
  CHECK (project_access_mode='selected-projects' OR cardinality(project_access_keys)=0);
+
+-- Preserve credential directory ownership after account removal; disconnect is not provider logout,
+-- and removing a record must not silently reassign a still-present local provider session.
+CREATE TABLE subscription_credential_allocations (
+  credential_home text PRIMARY KEY CHECK (length(credential_home) BETWEEN 2 AND 2000 AND left(credential_home,1)='/'),
+  owner_user_id text REFERENCES auth_users(user_id) ON DELETE SET NULL,
+  provider text CHECK (provider IS NULL OR provider IN ('claude-code','codex')),
+  account_alias text CHECK (account_alias IS NULL OR length(account_alias) BETWEEN 1 AND 200),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  CHECK (owner_user_id IS NULL OR (provider IS NOT NULL AND account_alias IS NOT NULL))
+);
+INSERT INTO subscription_credential_allocations(credential_home)
+ SELECT DISTINCT connection_config->>'configHome' FROM subscription_accounts
+ WHERE connection_config->>'configHome' LIKE '/_%'
+ ON CONFLICT DO NOTHING;
+GRANT SELECT,INSERT ON subscription_credential_allocations TO control_writer;

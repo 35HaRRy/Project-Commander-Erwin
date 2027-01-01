@@ -242,6 +242,7 @@ export async function registerSubscriptionAccounts(
     let actor: string;
     try {
       input = parseConnectInput(request.body, policy);
+      if(!input.configHome)throw new SubscriptionAccountError('Personal account requires an explicit isolated credential directory',400,'adapter-config-home-rejected');
       actor = requiredActor(request.body);
       if (!options.validateConnection) {
         const isBareCanonical = input.command === undefined
@@ -253,17 +254,18 @@ export async function registerSubscriptionAccounts(
     }
     if(request.auth?.kind!=='user')return reply.code(403).send({message:'Verified human subscription owner required'});
     const ownerUserId=request.auth.userId;
-    const accountId = await store.accountIdFor(input.provider, input.accountAlias,ownerUserId);
-    if (await store.configHomeInUse(input.provider, input.accountAlias, input.configHome)) {
-      return reply.code(409).send({
-        message: 'Another account for this provider uses the same credential-store location; choose a distinct configHome or remove the previous account first.',
-        code: 'credential-store-not-isolated',
+    try {
+      const allocation=await store.withConnectionAllocation(async client=>{
+        const accountId=await store.accountIdFor(input.provider,input.accountAlias,ownerUserId,client);
+        const configHome=input.configHome!;
+        if(await store.configHomeInUse(input.provider,input.accountAlias,configHome,ownerUserId,client))throw new SubscriptionAccountError('Credential directory is already reserved; choose a new isolated canonical directory.',409,'credential-store-not-isolated');
+        await store.reserveConfigHome(configHome,ownerUserId,input.provider,input.accountAlias,client);
+        return {accountId,priorRevision:await store.connectionRevision(accountId,client)};
       });
-    }
-    const priorRevision = await store.connectionRevision(accountId);
-    const result = await validate(connectionInputForValidation(accountId, input));
-    const account = await store.upsertValidation(accountId, input, result, actor, priorRevision, ownerUserId);
-    return reply.code(201).send(account);
+      const result=await validate(connectionInputForValidation(allocation.accountId,input));
+      const account=await store.upsertValidation(allocation.accountId,input,result,actor,allocation.priorRevision,ownerUserId);
+      return reply.code(201).send(account);
+    }catch(error){if(error instanceof SubscriptionAccountError||error instanceof AdapterLaunchPolicyError)return errorReply(error,reply);return reply.code(500).send({message:'Subscription connection could not be recorded'});}
   });
 
   app.post<{ Params: { accountId: string } }>('/subscription-accounts/:accountId/test', {

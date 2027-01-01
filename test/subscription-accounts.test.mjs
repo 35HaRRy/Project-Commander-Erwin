@@ -511,6 +511,11 @@ test('Project ownership grants deny empty, legacy, revoked, disconnected, and di
   const other=subscriptionOwnerHeaders({'content-type':'application/json'},'subscription-test-fixture-other-owner');
   const hidden=await fetch(baseUrl+'/subscription-accounts',{headers:other});assert.equal(hidden.status,200);assert.ok(!(await hidden.json()).accounts.some(a=>a.accountId===id));
   assert.equal((await fetch(baseUrl+`/subscription-accounts/${id}/test`,{method:'POST',headers:other,body:'{}'})).status,404);
+  const reservedHome=connectionPayload(`grants-${suffix}@example.test`).configHome;
+  const otherConnect=await fetch(baseUrl+'/subscription-accounts',{method:'POST',headers:other,body:JSON.stringify(connectionPayload(`other-grants-${suffix}@example.test`,{configHome:reservedHome}))});
+  assert.equal(otherConnect.status,409);
+  const nested=await request('/subscription-accounts',connectionPayload(`nested-grants-${suffix}@example.test`,{configHome:reservedHome+'/isolated-child'}));assert.equal(nested.status,409);
+  const missing=connectionPayload(`implicit-grants-${suffix}@example.test`);delete missing.configHome;assert.equal((await request('/subscription-accounts',missing)).status,400);
   const denied=await fetch(baseUrl+`/subscription-accounts/${id}/test`,{method:'POST',headers:{'content-type':'application/json'},body:'{}'});assert.equal(denied.status,403,'service identity cannot test owner account');
   const revoke=await request(`/subscription-accounts/${id}/grant`,{mode:'no-project-access',projectKeys:[],expectedRevision:grant.body.projectAccess.revision});assert.equal(revoke.status,200);assert.equal(allowed('ALPHA'),'f');
   const all=await request(`/subscription-accounts/${id}/grant`,{mode:'all-my-projects',projectKeys:[],expectedRevision:revoke.body.projectAccess.revision});assert.equal(all.status,200);assert.equal(allowed('ALPHA'),'t');
@@ -522,5 +527,6 @@ test('Project ownership grants deny empty, legacy, revoked, disconnected, and di
   assert.equal(allowed('ALPHA'),'t');
   const noAccess=await request(`/subscription-accounts/${id}/disconnect`,{actor:'forged'});assert.equal(noAccess.status,200);assert.equal(allowed('ALPHA'),'f');assert.equal(noAccess.body.projectAccess.mode,'no-project-access');
   const reconnected=await request('/subscription-accounts',connectionPayload(`grants-${suffix}@example.test`));assert.equal(reconnected.status,201);assert.equal(allowed('ALPHA'),'f');
-  await request(`/subscription-accounts/${id}?actor=synthetic-cleanup`,undefined,'DELETE');
+  assert.equal((await request(`/subscription-accounts/${id}?actor=synthetic-cleanup`,undefined,'DELETE')).status,200);
+  const removedHome=await fetch(baseUrl+'/subscription-accounts',{method:'POST',headers:other,body:JSON.stringify(connectionPayload(`removed-grants-${suffix}@example.test`,{configHome:reservedHome}))});assert.equal(removedHome.status,409,'removal never transfers directory ownership');
 });

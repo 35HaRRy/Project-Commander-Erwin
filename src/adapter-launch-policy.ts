@@ -436,6 +436,11 @@ async function resolveConfigHomeOnDisk(
     );
   }
 
+  // Credential directories are account identity boundaries, not merely containment boundaries.
+  // Even aliases inside an approved root are not independently owned credential stores.
+  if (realExisting !== current) {
+    throw new AdapterLaunchPolicyError('Adapter credential directory and its existing ancestors must be canonical.', 'adapter-config-home-rejected');
+  }
   return configHome;
 }
 

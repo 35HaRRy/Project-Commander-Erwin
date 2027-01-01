@@ -256,8 +256,8 @@ function isUniqueViolation(error: unknown): boolean {
 
 export function pgSubscriptionStore(pool: Pool) {
   return {
-    async accountIdFor(provider: AgentProvider, accountAlias: string, ownerUserId:string): Promise<string> {
-      const { rows } = await pool.query<{ account_id: string; owner_user_id:string|null }>(
+    async accountIdFor(provider: AgentProvider, accountAlias: string, ownerUserId:string,db:Queryable=pool): Promise<string> {
+      const { rows } = await db.query<{ account_id: string; owner_user_id:string|null }>(
         'SELECT account_id,owner_user_id FROM subscription_accounts WHERE provider = $1 AND account_alias = $2',
         [provider, accountAlias],
       );
@@ -265,29 +265,36 @@ export function pgSubscriptionStore(pool: Pool) {
       return rows[0]?.account_id ?? randomUUID();
     },
 
-    async connectionRevision(accountId: string): Promise<string | null> {
-      const { rows } = await pool.query<{ connection_revision: string }>(
+    async connectionRevision(accountId: string,db:Queryable=pool): Promise<string | null> {
+      const { rows } = await db.query<{ connection_revision: string }>(
         'SELECT connection_revision FROM subscription_accounts WHERE account_id = $1',
         [accountId],
       );
       return rows[0]?.connection_revision ?? null;
     },
 
-    async configHomeInUse(
-      provider: AgentProvider,
-      accountAlias: string,
-      configHome: string | undefined,
-    ): Promise<boolean> {
-      const { rows } = await pool.query<{ exists: boolean }>(
-        `SELECT EXISTS (
-           SELECT 1 FROM subscription_accounts
-           WHERE provider = $1
-             AND account_alias <> $2
-             AND connection_config->>'configHome' IS NOT DISTINCT FROM $3
-         ) AS exists`,
-        [provider, accountAlias, configHome ?? null],
-      );
-      return rows[0]?.exists === true;
+    // Connect is a rare, explicit human action. The transaction lock serializes only credential-directory
+    // allocation (not model execution, disconnect, grants or ordinary tests). Never wait on another validation.
+    async withConnectionAllocation<T>(work:(client:PoolClient)=>Promise<T>):Promise<T>{
+      return transact(pool,async client=>{
+        const {rows}=await client.query<{locked:boolean}>("SELECT pg_try_advisory_xact_lock(hashtext('subscription-credential-allocation')) AS locked");
+        if(rows[0]?.locked!==true)throw new SubscriptionAccountError('Another account connection is in progress. Try again after it finishes.',409,'connection-allocation-busy');
+        return work(client);
+      });
+    },
+    async configHomeInUse(provider:AgentProvider,accountAlias:string,configHome:string,ownerUserId:string,db:Queryable):Promise<boolean>{
+      const {rows}=await db.query<{exists:boolean}>(`SELECT EXISTS(
+        SELECT 1 FROM subscription_accounts a
+          WHERE (a.provider<>$1 OR a.account_alias<>$2)
+          AND (a.connection_config->>'configHome'=$3 OR starts_with(a.connection_config->>'configHome',$3||'/') OR starts_with($3,(a.connection_config->>'configHome')||'/'))
+        UNION ALL SELECT 1 FROM subscription_credential_allocations a
+          WHERE (a.credential_home=$3 OR starts_with(a.credential_home,$3||'/') OR starts_with($3,a.credential_home||'/'))
+            AND (a.credential_home<>$3 OR a.owner_user_id IS DISTINCT FROM $4 OR a.provider IS DISTINCT FROM $1 OR a.account_alias IS DISTINCT FROM $2)
+      ) AS exists`,[provider,accountAlias,configHome,ownerUserId]);
+      return rows[0]?.exists===true;
+    },
+    async reserveConfigHome(configHome:string,ownerUserId:string,provider:AgentProvider,accountAlias:string,db:Queryable):Promise<void>{
+      await db.query('INSERT INTO subscription_credential_allocations(credential_home,owner_user_id,provider,account_alias) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',[configHome,ownerUserId,provider,accountAlias]);
     },
 
     async upsertValidation(
@@ -299,7 +306,8 @@ export function pgSubscriptionStore(pool: Pool) {
       ownerUserId:string,
     ): Promise<PublicSubscriptionAccount> {
       try {
-        return await transact(pool, async (client) => {
+        return await transact(pool,async client=>{
+        if(priorRevision!==null && !(await client.query('SELECT account_id FROM subscription_accounts WHERE account_id=$1 AND owner_user_id=$2 FOR UPDATE',[accountId,ownerUserId])).rows.length) throw new SubscriptionAccountError('Account no longer exists',409,'account-alias-unavailable');
         const config = storedConfig(input);
         const { rows } = await client.query<AccountRow>(
           `INSERT INTO subscription_accounts (
@@ -386,7 +394,7 @@ export function pgSubscriptionStore(pool: Pool) {
       } catch (error) {
         if (isUniqueViolation(error)) {
           throw new SubscriptionAccountError(
-            'Another account for this provider uses the same credential-store location; choose a distinct configHome or remove the previous account first.',
+            'Credential directory is already reserved; choose a new isolated canonical directory.',
             409,
             'credential-store-not-isolated',
           );

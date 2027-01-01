@@ -14,17 +14,25 @@ async function main(): Promise<void> {
       || incoming.headers['transfer-encoding']!==undefined || Object.keys(incoming.headers).some(key=>/^(?:authorization|proxy-authorization|cookie|x-api-key|x-auth-token|forwarded|x-forwarded-.*)$/i.test(key))) {
       outgoing.writeHead(403,{'connection':'close'});outgoing.end();incoming.resume();return;
     }
-    const upstream = request({socketPath:'/run/erwin-provider.sock',method:'POST',path:endpoint.route,agent:false,timeout:30000,headers:{host:'erwin-provider-gateway','content-type':'application/json','content-length':length}}, response=>{
-      outgoing.writeHead(response.statusCode??502,{'content-type':'application/json','connection':'close'});response.pipe(outgoing);
+    // Validate and buffer the bounded local body before opening the broker
+    // connection. Do not pipe partial or unbounded input into the worker.
+    const chunks: Buffer[]=[];let size=0;
+    incoming.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>Number(length))incoming.destroy();else chunks.push(chunk);});
+    incoming.on('error',()=>outgoing.destroy());
+    incoming.once('end',()=>{
+      if(outgoing.destroyed||size!==Number(length)){outgoing.destroy();return;}
+      const upstream = request({socketPath:'/run/erwin-provider.sock',method:'POST',path:endpoint.route,agent:false,timeout:30000,headers:{host:'erwin-provider-gateway','content-type':'application/json','content-length':length}}, response=>{
+        outgoing.writeHead(response.statusCode??502,{'content-type':'application/json','connection':'close'});response.pipe(outgoing);
+      });
+      upstream.on('error',error=>{
+        const code=(error as NodeJS.ErrnoException).code;
+        // Stable transport category only; never raw path, headers, body or error.
+        const reason=['ENOENT','EACCES','EPERM','ECONNREFUSED','ECONNRESET','EPIPE','ETIMEDOUT'].includes(code??'')?code:'unavailable';
+        process.stderr.write(`native-provider-gateway-${reason}\n`);
+        if(!outgoing.headersSent)outgoing.writeHead(502);outgoing.end();
+      });
+      upstream.on('timeout',()=>upstream.destroy());outgoing.on('close',()=>upstream.destroy());upstream.end(Buffer.concat(chunks));
     });
-    upstream.on('error',error=>{
-      const code=(error as NodeJS.ErrnoException).code;
-      // Stable transport category only; never raw path, headers, body or error.
-      const reason=['ENOENT','EACCES','EPERM','ECONNREFUSED','ECONNRESET','EPIPE','ETIMEDOUT'].includes(code??'')?code:'unavailable';
-      process.stderr.write(`native-provider-gateway-${reason}\n`);
-      if(!outgoing.headersSent)outgoing.writeHead(502);outgoing.end();
-    });
-    upstream.on('timeout',()=>upstream.destroy());incoming.on('error',()=>upstream.destroy());outgoing.on('close',()=>upstream.destroy());incoming.pipe(upstream);
   });
   server.on('connect',(_r,s)=>s.destroy());server.on('upgrade',(_r,s)=>s.destroy());
   server.on('checkContinue',(_r,s)=>{s.writeHead(403);s.end();});

@@ -85,9 +85,14 @@ export async function startNativeProviderGateway(socketPath: string, name: Nativ
       // For a bounded, declared body allow the rejection response to flush;
       // destroying a socket while the peer writes the body can reset it.
       const length=request.headers['content-length'];
-      if (request.headers['transfer-encoding']===undefined && typeof length==='string' && /^\d{1,7}$/.test(length) && Number(length)<=maxBody) request.resume();
-      else response.once('finish',()=>request.destroy());
-      reject(response); return;
+      if (request.headers['transfer-encoding']===undefined && typeof length==='string' && /^\d{1,7}$/.test(length) && Number(length)<=maxBody) {
+        // Defer the denial until the bounded body ends: an early Connection: close
+        // can reset a peer still finishing its write to the Unix socket.
+        request.once('end',()=>reject(response));
+        request.once('error',()=>response.destroy());
+        request.resume();
+      } else { response.once('finish',()=>request.destroy()); reject(response); }
+      return;
     }
     const admitted = gate; const ceiling = tokenCeiling; active = admitted; consumed = true;
     const clear = () => { if (active===admitted) active=undefined; };

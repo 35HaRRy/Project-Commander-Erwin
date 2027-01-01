@@ -66,7 +66,7 @@ export async function ensureAcpModelSelection(
       value: options.model,
     }, options.timeoutMs ?? 60_000);
   } catch {
-    throw new Error(`The pinned ${options.role} model '${options.model}' cannot be selected because the agent rejected ACP model selection.`);
+    throw new Error('The agent rejected ACP model selection; cause unverified. Operator review required; no automatic fallback.');
   }
   const entries = configEntries(updated);
   if (!confirmedSelection(
@@ -75,6 +75,6 @@ export async function ensureAcpModelSelection(
     options.model,
     options.modelSelectionMode !== 'family',
   )) {
-    throw new Error(`The agent did not confirm pinned ${options.role} model '${options.model}'.`);
+    throw new Error('The agent did not confirm pinned model selection; cause unverified. Operator review required; no automatic fallback.');
   }
 }

@@ -232,10 +232,62 @@ test('pinned execution fails closed when the pin or executable decision-table ev
       'planner',
       {},
     ),
-    (error) => error instanceof AgentExecutionError && error.code === 'assignment-account-capability-unsupported',
+    (error) => error instanceof AgentExecutionError && error.code === 'assignment-capability-evidence-unverified',
   );
 });
 
+
+test('pinned execution distinguishes a verified unadvertised model from unverified metadata without suggesting fallback', async () => {
+  const { resolvePinnedAgentExecution, AgentExecutionError } = await import('../dist/agent-execution.js');
+  const { fallbackDenialProof } = await import('../dist/provider-fallback-policy.js');
+  const { providerCapacityRetryDelay } = await import('../dist/provider-capacity-retry.js');
+  const run = { jiraKey: 'PILOT-20', run: 1 };
+  const evidence = (availableModels) => ({
+    authentication: { status: 'verified' },
+    acp: { protocolVersion: 1, modelSelection: 'verified', availableModels },
+  });
+  const base = {
+    connection_revision: crypto.randomUUID(), validation_id: crypto.randomUUID(), validation_receipt_available: true,
+    account_alias: 'synthetic-private-account', model: 'private-unadvertised-model',
+    capabilities: evidence([{ value: 'Sonnet' }]),
+  };
+  const denied = async (overrides, expectedCode) => {
+    await assert.rejects(() => resolvePinnedAgentExecution(poolReturning([executablePinRow({ ...base, ...overrides })]), run, 'planner', {}), error => {
+      assert.ok(error instanceof AgentExecutionError);
+      assert.equal(error.code, expectedCode);
+      assert.match(error.message, /Operator review required/);
+      assert.doesNotMatch(error.message, /synthetic-private-account|private-unadvertised-model|Sonnet/);
+      assert.equal(fallbackDenialProof({ cause: error }, 'plan'), null);
+      assert.equal(providerCapacityRetryDelay({ cause: error }, Date.now(), 'plan'), null);
+      return true;
+    });
+  };
+  await denied({}, 'assignment-model-not-advertised');
+  for (const overrides of [
+    { validation_receipt_available: false }, { validation_id: null }, { connection_revision: null },
+    { capabilities: evidence([]) }, { capabilities: evidence([{ value: 'Sonnet' }, {}]) },
+    { capabilities: evidence(Array.from({length: 100}, (_, i) => ({value: `synthetic-${i}`}))) },
+    { validation_sample: { sessionCreated: true, modelSelectionVerified: false } },
+  ]) await denied(overrides, 'assignment-capability-evidence-unverified');
+});
+
+test('configured Test writer reports only verified unadvertised or unverified capability evidence before launch', async () => {
+  const { resolveConfiguredTestWriterExecution } = await import('../dist/agent-execution.js');
+  const run = { jiraKey: 'PILOT-20', run: 1 };
+  const row = executablePinRow({
+    account_alias: 'synthetic-test-writer',
+    connection_revision: crypto.randomUUID(), validation_id: crypto.randomUUID(), validation_receipt_available: true,
+    capabilities: { authentication: {status:'verified'}, acp: { protocolVersion: 1, modelSelection: 'verified', availableModels: [{value:'Haiku'}] } },
+  });
+  await assert.rejects(() => resolveConfiguredTestWriterExecution(poolReturning([row]), run, row.account_alias, {}), error => {
+    assert.equal(error.code, 'assignment-model-not-advertised');
+    assert.match(error.message, /Operator review required/);
+    assert.doesNotMatch(error.message, /synthetic-test-writer|Haiku/);
+    return true;
+  });
+  row.validation_receipt_available = false;
+  await assert.rejects(() => resolveConfiguredTestWriterExecution(poolReturning([row]), run, row.account_alias, {}), error => error.code === 'assignment-capability-evidence-unverified');
+});
 
 test('decision-table model evidence uses exact Codex model ids and Claude family aliases', async () => {
   const { accountSupportsModel } = await import('../dist/agent-assignments.js');
@@ -356,6 +408,21 @@ test('ACP model confirmation is exact for Codex and canonical for Claude family 
   }), /did not confirm/);
 });
 
+test('ACP model selection rejection and unconfirmed responses remain ambiguous and give a bounded non-payload review reason', async () => {
+  const { ensureAcpModelSelection } = await import('../dist/acp-model-selection.js');
+  const options = { sessionId: 'private-session', model: 'private-requested-model', role: 'planner' };
+  for (const client of [
+    { async request() { throw new Error('private-provider-error'); } },
+    { async request() { return { configOptions: [{ id: 'model', currentValue: 'private-provider-selection' }] }; } },
+  ]) {
+    await assert.rejects(() => ensureAcpModelSelection(client, {}, options), error => {
+      assert.match(error.message, /cause unverified.*Operator review required/);
+      assert.doesNotMatch(error.message, /private-/);
+      return true;
+    });
+  }
+});
+
 test('every model call rechecks the pinned policy and fails closed', async () => {
   const { resolvePinnedAgentExecution } = await import('../dist/agent-execution.js');
   const policy = { policy_missing: false, confidential: true, permitted_providers: ['anthropic'] };
@@ -370,6 +437,28 @@ test('every model call rechecks the pinned policy and fails closed', async () =>
   await assert.rejects(() => resolvePinnedAgentExecution(poolReturning([row], null), run, 'planner', box.env),
     (error) => error.code === 'project-policy-missing');
 });
+test('capability evidence changing after a pinned execution resolves denies the next prompt without retry or rebind', async () => {
+  const { resolvePinnedAgentExecution } = await import('../dist/agent-execution.js');
+  const { fallbackDenialProof } = await import('../dist/provider-fallback-policy.js');
+  const { providerCapacityRetryDelay } = await import('../dist/provider-capacity-retry.js');
+  const run = { jiraKey: 'PILOT-20', run: 1 };
+  const box = await createTrustedAdapterSandbox();
+  const row = executablePinRow({
+    connection_config: { command: box.command, args: ['--profile', 'planner'], configHome: box.configHome },
+    connection_revision: crypto.randomUUID(), validation_id: crypto.randomUUID(), validation_receipt_available: true,
+  });
+  const execution = await resolvePinnedAgentExecution(poolReturning([row]), run, 'planner', box.env);
+  row.capabilities.acp.availableModels = [{ value: 'Sonnet' }];
+  await assert.rejects(() => execution.authorize(), error => {
+    assert.equal(error.type, 'ModelCallNotAuthorized');
+    assert.equal(error.details[0].code, 'assignment-model-not-advertised');
+    assert.equal(error.nonRetryable, true);
+    assert.equal(fallbackDenialProof({ cause: error }, 'plan'), null);
+    assert.equal(providerCapacityRetryDelay({ cause: error }, Date.now(), 'plan'), null);
+    return true;
+  });
+});
+
 test('an independent Reviewer uses the Implementer pin identity without requiring the old account to execute', async () => {
   const { resolveReviewerExecution } = await import('../dist/agent-execution.js');
   const box = await createTrustedAdapterSandbox();

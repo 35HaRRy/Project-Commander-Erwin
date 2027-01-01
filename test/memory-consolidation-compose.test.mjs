@@ -246,10 +246,35 @@ test('consolidation coordinates task-close and weekly triggers, deduplicates, en
 
   // 6. Start an in-progress Run -> pins V1 context
   const inProgressKey = `${projectKey}-10`;
-  const pinV1Res = await api(`/runs/${inProgressKey}/1/memory-context/pin`, {
+  // A scoped service client must not use a body Project or query to select
+  // a foreign memory namespace for its authorized Run. No denied request
+  // may create a persistent pin or capture a retro.
+  const minted = await api('/api/auth/service-tokens', {
     method: 'POST',
+    body: JSON.stringify({ name: 'memory-context-scope-' + id, role: 'operator',
+      scopes: ['api:read', 'api:write'], projectKeys: [projectKey] }),
+  });
+  assert.equal(minted.status, 201);
+  const scopedHeaders = { authorization: 'Bearer ' + minted.body.token };
+  for (const action of ['memory-context/pin', 'retro']) {
+    const denied = await api(`/runs/${inProgressKey}/1/${action}?project=${projectKey}`, {
+      method: 'POST', headers: scopedHeaders, body: JSON.stringify({ projectKey: otherProjectKey }),
+    });
+    assert.equal(denied.status, 403, action);
+    assert.doesNotMatch(JSON.stringify(denied.body), new RegExp(topicSlug));
+  }
+  const wrongPath = await api(`/runs/${otherProjectKey}-10/1/memory-context/pin`, {
+    method: 'POST', headers: scopedHeaders, body: JSON.stringify({ projectKey }),
+  });
+  assert.equal(wrongPath.status, 403);
+  assert.equal(await psql(`SELECT count(*) FROM run_memory_context_pins WHERE jira_key IN (${sqlLiteral(inProgressKey)}, ${sqlLiteral(otherProjectKey + '-10')})`), '0');
+  assert.equal(await psql(`SELECT count(*) FROM retro_runs WHERE jira_key = ${sqlLiteral(inProgressKey)}`), '0');
+  const pinV1Res = await api(`/runs/${inProgressKey}/1/memory-context/pin`, {
+    method: 'POST', headers: scopedHeaders,
     body: JSON.stringify({ projectKey }),
   });
+  const revoked = await api('/api/auth/service-tokens/' + minted.body.tokenId, { method: 'DELETE' });
+  assert.equal(revoked.status, 200);
   assert.equal(pinV1Res.status, 200);
   assert.equal(
     pinV1Res.body.effectiveEntries.find((e) => e.topicKey === topicSlug)?.lesson,

@@ -443,7 +443,7 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
     INSERT INTO auth_sessions (session_id, user_id, token_hash, csrf_token, provider, expires_at)
     VALUES ('${sessionId}', '${userId}', '${tokenHash}', '${csrf}', 'github', now() + interval '1 hour');
   `);
-  const dashboardHeaders = {'content-type': 'application/json', cookie: `erwin_session=${sessionToken}`, 'x-csrf-token': csrf};
+  const dashboardHeaders = {'content-type': 'application/json', origin: api, cookie: `erwin_session=${sessionToken}`, 'x-csrf-token': csrf};
   async function dashboardAnswer(item, action, reason, overrides = {}, headers = dashboardHeaders) {
     const response = await fetch(`${api}/api/dashboard/decisions`, {
       method: 'POST', headers, signal: AbortSignal.timeout(5000),
@@ -471,9 +471,13 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   const staleDashboard = await dashboardAnswer(pendingRace, 'approve', null, {revision: 'deps-old'});
   assert.equal(staleDashboard.body.status, 'stale');
   const csrfMissing = await dashboardAnswer(pendingRace, 'approve', null, {}, {
-    'content-type': 'application/json', cookie: dashboardHeaders.cookie,
+    'content-type': 'application/json', origin: api, cookie: dashboardHeaders.cookie,
   });
   assert.equal(csrfMissing.status, 403);
+  const originMissing = await dashboardAnswer(pendingRace, 'approve', null, {}, {
+    'content-type': 'application/json', cookie: dashboardHeaders.cookie, 'x-csrf-token': csrf,
+  });
+  assert.equal(originMissing.status, 403);
   const button = {
     action_id: 'decision:approve', action_ts: '1760000001.000001',
     value: JSON.stringify({jiraKey: pendingRace.jiraKey, run: pendingRace.run, executionId: pendingRace.executionId,

@@ -128,7 +128,8 @@ The last column lists direct prerequisites, including completed ones. Read each 
 | [#118](https://github.com/35HaRRy/Project-Commander-Erwin/issues/118) | [C1] Authenticate users and services and enforce Project roles | Closed | critical | — |
 | [#127](https://github.com/35HaRRy/Project-Commander-Erwin/issues/127) | [C6] Harden HTTP and webhook boundaries | Open | high | #175 |
 | [#128](https://github.com/35HaRRy/Project-Commander-Erwin/issues/128) | [D3] Extend backup and recovery without paid overage | Open | high | #175 |
-| [#137](https://github.com/35HaRRy/Project-Commander-Erwin/issues/137) | [C2] Serve secure dashboard and evidence links | Open | critical | #118, #121, #122, #127 |
+| [#137](https://github.com/35HaRRy/Project-Commander-Erwin/issues/137) | [C2] Implement secure dashboard and evidence links; isolated HTTPS acceptance | Closed | critical | #118, #121, #122, #127 |
+| [#225](https://github.com/35HaRRy/Project-Commander-Erwin/issues/225) | [C2 operator proof] Verify public DNS, HTTPS, automatic certificate renewal and authorized live connectivity | Human | critical | #137 |
 | [#142](https://github.com/35HaRRy/Project-Commander-Erwin/issues/142) | [A5, A6] Allocate initial and reopened Jira Runs | In progress | high | #135 |
 | [#143](https://github.com/35HaRRy/Project-Commander-Erwin/issues/143) | [E3] Verify production contracts and streamline CI | Open | high | #118, #134, #137 |
 | [#147](https://github.com/35HaRRy/Project-Commander-Erwin/issues/147) | [C7] Complete the cross-channel approval queue | Open | high | #118, #140 |

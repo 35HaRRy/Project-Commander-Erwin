@@ -361,7 +361,10 @@ export const registerMemoryConsolidationApi: FastifyPluginAsync<MemoryConsolidat
     if (runNumber > 2_147_483_647) return reply.code(400).send({ message: 'Run number is out of range' });
     const key: RunKey = { jiraKey: request.params.jiraKey, run: runNumber };
     const body = request.body ?? {};
-    const projectKey = body.projectKey ?? deriveProjectKey(key.jiraKey);
+    const projectKey = deriveProjectKey(key.jiraKey);
+    if (body.projectKey !== undefined && body.projectKey !== projectKey) {
+      return reply.code(403).send({ message: 'Memory context Project must match the Run Task reference' });
+    }
     const workflowId = body.workflowId ?? workflowIdFor(key);
     const executionId = body.executionId && uuidRegex.test(body.executionId) ? body.executionId : randomUUID();
     return activities.pinRunMemoryContext({ ...key, workflowId, executionId }, projectKey);

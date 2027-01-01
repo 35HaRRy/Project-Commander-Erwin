@@ -90,7 +90,7 @@ test('the importable n8n workflow routes only the named POST webhook and forward
 const identity = { jiraKey: 'PILOT-1', run: 1, workflowId: 'jira-lead/PILOT-1/1', executionId: 'execution-1' };
 const jiraBase = 'https://pilot.atlassian.net';
 
-async function jiraFixture() {
+async function jiraFixture(publicOrigin) {
   const { createJiraActivities } = await import('../dist/jira-activities.js');
   const state = {
     record: { version: 1, readiness: { canAcceptWork: true }, project: { jira: { baseUrl: jiraBase, projectKey: 'PILOT' } } },
@@ -102,7 +102,7 @@ async function jiraFixture() {
   };
   const config = {
     runField: 'customfield_10001', stepField: 'customfield_10002',
-    temporalUi: 'http://127.0.0.1:8233', authorization: 'Basic synthetic',
+    temporalUi: 'http://127.0.0.1:8233', authorization: 'Basic synthetic', publicOrigin,
   };
   const store = {
     async claim(run) {
@@ -359,4 +359,18 @@ test('Lead revalidates the configured trigger label before claiming a scheduled 
   assert.equal(await activities.admitJiraRun(identity), null);
   state.issue.fields.labels.push('agent');
   assert.ok(await activities.admitJiraRun(identity));
+});
+
+test('production Jira remote link and idempotent comment point to authenticated Task detail instead of Temporal UI', async () => {
+  const { activities, state } = await jiraFixture('https://erwin.example.test');
+  const pilot = await activities.admitJiraRun(identity);
+  await activities.projectJiraIntake(identity, pilot, 'default');
+  await activities.projectJiraIntake(identity, pilot, 'default');
+  assert.equal(state.links.size, 1);
+  assert.equal(state.links.get('pc-erwin:' + identity.workflowId).url, 'https://erwin.example.test/dashboard/tasks/PILOT-1/1');
+  assert.equal(state.comments.length, 1);
+  const content = JSON.stringify(state.comments[0].body);
+  assert.match(content, /Erwin Task detail/);
+  assert.match(content, /https:\/\/erwin\.example\.test\/dashboard\/tasks\/PILOT-1\/1/);
+  assert.equal(content.includes('127.0.0.1'), false);
 });

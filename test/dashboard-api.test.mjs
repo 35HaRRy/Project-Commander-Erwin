@@ -404,7 +404,7 @@ test('decision posts require authenticated Operator session with CSRF and overwr
 
   const valid = await app.inject({
     method: 'POST', url: '/api/dashboard/decisions', payload,
-    headers: { cookie: `erwin_session=${session.rawToken}`, 'x-csrf-token': session.session.csrfToken },
+    headers: { cookie: `erwin_session=${session.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': session.session.csrfToken },
   });
   assert.equal(valid.statusCode, 200);
   assert.equal(submitted.length, 1);

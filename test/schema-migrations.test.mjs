@@ -427,12 +427,14 @@ test('budget CLI reviews legacy Projects individually before installing register
 });
 
 test('versioned Apps overlays stay restrictive and transactional across projects, budgets and child admission', async (t) => {
-  const url = await startPostgres(t);
+  let pool, second, worker;
+  const url = await startPostgres(t, [], async () => {
+    await Promise.all([pool?.end(), second?.end(), worker?.end()]);
+  });
   assertSucceeded(migrate(url));
-  const pool = new pg.Pool({connectionString:url, options:'-c role=control_writer'});
-  const second = new pg.Pool({connectionString:url, options:'-c role=control_writer'});
-  const worker = new pg.Pool({connectionString:url, options:'-c role=event_writer'});
-  t.after(async () => { await pool.end(); await second.end(); await worker.end(); });
+  pool = new pg.Pool({connectionString:url, options:'-c role=control_writer'});
+  second = new pg.Pool({connectionString:url, options:'-c role=control_writer'});
+  worker = new pg.Pool({connectionString:url, options:'-c role=event_writer'});
   const { pgAppsDefaultsStore } = await import('../dist/apps-defaults-store.js');
   const { pgProjectLifecycleStore } = await import('../dist/project-store.js');
   const { pgSharedBudgetStore } = await import('../dist/shared-budget-store.js');
@@ -513,6 +515,9 @@ test('versioned Apps overlays stay restrictive and transactional across projects
   assert.equal((await reserve('BETA-1',1,200_000)).status,'reserved');
   await assert.rejects(() => pgBudgetStore(pool).recordTaskBudgetDecision({
     jiraKey:'ALPHA-1',actor:'fixture-admin',action:'approve-increase',increaseMicros:1,
+    // Target the same registered hierarchy as the reservation above. Otherwise
+    // the existing hierarchy-mismatch guard rejects before testing the Apps cap.
+    budget:{globalAccountId:'global:simulation',projectAccountId:'project:ALPHA'},
   }),/parent budget ceiling/);
 
   const children = pgSubagentExecutionStore(worker);

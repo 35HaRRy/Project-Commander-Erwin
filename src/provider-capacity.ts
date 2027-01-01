@@ -1,3 +1,4 @@
+import { readingFreshness, type ReadingFreshness } from './provider-capacity-runtime.js';
 import { combineModelPolicies, modelPolicyViolation } from './provider-policy.js';
 
 export const FIVE_HOUR_WINDOW_MS = 5 * 60 * 60 * 1000;
@@ -37,6 +38,8 @@ export interface ProviderCapacityPolicy {
   provider: string;
   billingChoice: CapacityBillingChoice;
   quotaSource: CapacitySource;
+  lastReadingAt?: Date | null;
+  reliableLocalUsage?: boolean;
   fiveHourLimitTokens: number;
   fiveHourUsedTokens: number;
   fiveHourWindowStartedAt: Date;
@@ -73,6 +76,7 @@ export type CapacityLimitReason =
   | 'provider-limit-error'
   | 'interactive-reserve-reached'
   | 'weekly-pace-exceeded'
+  | 'quota-reading-unavailable'
   | 'pace-decision-move-to-fallback'
   | 'pace-decision-postpone-low-priority'
   | 'pace-decision-stop-all-new-work';
@@ -89,6 +93,7 @@ export interface ProviderCapacityEvaluation {
   fiveHourResetElapsed: boolean;
   weeklyResetElapsed: boolean;
   paceExceeded: boolean;
+  reading: ReadingFreshness;
 }
 
 export interface FallbackRejection {
@@ -238,7 +243,9 @@ export function evaluateProviderCapacity(input: {
   );
   const paceExceeded = effectiveWeeklyUsedTokens + estimatedTokens > paceAllowed;
 
+  const reading = readingFreshness(policy.lastReadingAt ?? null, now, policy.reliableLocalUsage ?? policy.quotaSource === 'token-estimate');
   const base = {
+    reading,
     effectiveFiveHourUsedTokens,
     effectiveWeeklyUsedTokens,
     interactiveReserveTokens: reserve,
@@ -311,6 +318,12 @@ export function evaluateProviderCapacity(input: {
       reason: 'interactive-reserve-reached',
       resetAt: policy.weeklyResetAt,
     };
+  }
+
+  // A reset is not a provider reading. If local usage is not reliable, an old reading
+  // cannot release the provider even when the counter rolled over.
+  if (reading.state === 'unavailable') {
+    return { ...base, status: 'limit-blocked', reason: 'quota-reading-unavailable' };
   }
 
   // 3. Remaining active pace decisions (move-to-fallback, postpone-low-priority for higher priorities, continue-past-pace)

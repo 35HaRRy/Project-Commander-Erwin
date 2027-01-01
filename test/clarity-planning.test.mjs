@@ -49,7 +49,7 @@ function pinnedPlannerPool(queries, connectionConfig = {}, triageInput = { jiraK
   return {
     query: async (text, params) => {
       queries.push({ text, params });
-      if (/FROM run_agent_assignment_pins/i.test(text)) return { rows: [pinRow] };
+      if (/FROM effective_run_agent_assignment_pins/i.test(text)) return { rows: [pinRow] };
       if (/FROM run_pinned_versions/i.test(text)) return { rows: [pin] };
       if (/FROM triage_decisions/i.test(text)) return { rows: [{
         ...pin, jiraKey, run: 1, decisionPoint: 'triage', inputs: triage.inputs, outcome: triage.outcome, decidedAt: new Date().toISOString(),

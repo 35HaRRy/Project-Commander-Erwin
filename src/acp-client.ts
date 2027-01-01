@@ -1,3 +1,4 @@
+import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { currentTelemetry, emitTelemetry, type EventFields } from './telemetry.js';
 import { RoleContractError, validateRoleLaunch, type RoleSessionGuard } from './role-contract.js';
@@ -35,6 +36,7 @@ export interface AcpClientOptions {
   roleGuard?: RoleSessionGuard;
   model?: string;
   costBillingMode?: 'subscription' | 'api';
+  capacityAccount?: CapacityAccountBinding;
   telemetryRole?: EventFields['role'];
   telemetryProvider?: EventFields['provider'];
   onNotification?: (method: string, params: unknown) => void;
@@ -180,7 +182,9 @@ export class AcpClient {
       timeoutMs = Math.min(timeoutMs, this.options.roleGuard.contract.budget.promptTimeoutMs);
     }
     const finish = method === 'session/prompt'
-      ? await beginModelCall(this.options.telemetryRole, this.options.telemetryProvider, this.options.model, this.options.costBillingMode)
+      ? await beginModelCall(this.options.telemetryRole, this.options.telemetryProvider, this.options.model,
+        this.options.costBillingMode ?? (['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY'].some(key => Boolean(this.options.env[key])) ? 'api' : undefined),
+        this.options.capacityAccount)
       : undefined;
     if (finish) this.modelOutputBytes = 0;
     let result: unknown;
@@ -189,7 +193,7 @@ export class AcpClient {
     } catch (error) {
       // Failed or cancelled prompts may still have incurred usage. Record their duration and
       // conservative unknown evidence without changing the original provider failure.
-      await finish?.(undefined).catch(() => undefined);
+      await finish?.(undefined, undefined, error).catch(() => undefined);
       throw error;
     }
     // Only retain numeric byte lengths, never prompt or completion content. This local approximation

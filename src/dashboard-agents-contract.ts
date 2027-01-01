@@ -32,8 +32,10 @@ export interface DashboardSubscriptionRunReference {
   pinnedAt: string;
 }
 
+export type DashboardSubscriptionGrantMode='selected-projects'|'all-my-projects'|'no-project-access';
 export interface DashboardSubscriptionAccount {
   accountId: string;
+  projectAccess?:{mode:DashboardSubscriptionGrantMode;projectKeys:string[];revision:string};
   provider: DashboardAgentProvider;
   accountAlias: string;
   connectionState: DashboardConnectionState;

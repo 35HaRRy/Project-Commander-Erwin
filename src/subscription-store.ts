@@ -1,3 +1,4 @@
+import { normalizeSubscriptionGrant, type SubscriptionGrantMode } from './subscription-grants.js';
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { AgentConnectionInput, AgentProvider } from './acp-validation.js';
@@ -26,6 +27,9 @@ interface StoredConnectionConfig {
 
 interface AccountRow {
   account_id: string;
+  owner_user_id: string | null;
+  project_access_mode: SubscriptionGrantMode;
+  project_access_keys: string[];
   provider: AgentProvider;
   account_alias: string;
   connection_state: SubscriptionConnectionState;
@@ -62,6 +66,7 @@ export interface SubscriptionRunReference {
 
 export interface PublicSubscriptionAccount {
   accountId: string;
+  projectAccess: { mode: SubscriptionGrantMode; projectKeys:string[]; revision:string };
   provider: AgentProvider;
   accountAlias: string;
   connectionState: SubscriptionConnectionState;
@@ -95,19 +100,17 @@ export class SubscriptionAccountError extends Error {
 
 type Queryable = Pick<Pool, 'query'> | Pick<PoolClient, 'query'>;
 
-async function transact<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
-  const client = await pool.connect();
+async function transactClient<T>(client:PoolClient,work:(client:PoolClient)=>Promise<T>):Promise<T>{
   try {
     await client.query('BEGIN');
-    const result = await work(client);
+    const result=await work(client);
     await client.query('COMMIT');
     return result;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
-  }
+  }catch(error){await client.query('ROLLBACK').catch(()=>undefined);throw error;}
+}
+async function transact<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client=await pool.connect();
+  try{return await transactClient(client,work);}finally{client.release();}
 }
 
 function reference(row: ReferenceRow): SubscriptionRunReference {
@@ -122,6 +125,7 @@ function reference(row: ReferenceRow): SubscriptionRunReference {
 function publicAccount(row: AccountRow, references: SubscriptionRunReference[]): PublicSubscriptionAccount {
   return {
     accountId: row.account_id,
+    projectAccess: {mode:row.project_access_mode,projectKeys:row.project_access_keys,revision:row.connection_revision},
     provider: row.provider,
     accountAlias: row.account_alias,
     connectionState: row.connection_state,
@@ -250,37 +254,69 @@ function isUniqueViolation(error: unknown): boolean {
 
 export function pgSubscriptionStore(pool: Pool) {
   return {
-    async accountIdFor(provider: AgentProvider, accountAlias: string): Promise<string> {
-      const { rows } = await pool.query<{ account_id: string }>(
-        'SELECT account_id FROM subscription_accounts WHERE provider = $1 AND account_alias = $2',
+    async accountIdFor(provider: AgentProvider, accountAlias: string, ownerUserId:string,db:Queryable=pool): Promise<string> {
+      const {rows:owners}=await db.query<{has_membership:boolean}>(`SELECT (u.global_role IS NOT NULL OR EXISTS (SELECT 1 FROM auth_project_roles r WHERE r.user_id=u.user_id)) AS has_membership FROM auth_users u WHERE u.user_id=$1 AND u.status='active'`,[ownerUserId]);
+      if(!owners[0])throw new SubscriptionAccountError('Active verified owner required',403,'account-owner-required');
+      const { rows } = await db.query<{ account_id: string; owner_user_id:string|null }>(
+        'SELECT account_id,owner_user_id FROM subscription_accounts WHERE provider = $1 AND account_alias = $2',
         [provider, accountAlias],
       );
+      // A role-less owner may reconnect their own alias, but receives the identical denial for
+      // unknown or other people's aliases. Do not turn self-service into alias discovery.
+      if(!owners[0].has_membership&&rows[0]?.owner_user_id!==ownerUserId)throw new SubscriptionAccountError('New account connections require current Project or global membership',403,'account-membership-required');
+      if(rows[0] && rows[0].owner_user_id!==ownerUserId) throw new SubscriptionAccountError('Account alias unavailable',409,'account-alias-unavailable');
       return rows[0]?.account_id ?? randomUUID();
     },
 
-    async connectionRevision(accountId: string): Promise<string | null> {
-      const { rows } = await pool.query<{ connection_revision: string }>(
+    async connectionRevision(accountId: string,db:Queryable=pool): Promise<string | null> {
+      const { rows } = await db.query<{ connection_revision: string }>(
         'SELECT connection_revision FROM subscription_accounts WHERE account_id = $1',
         [accountId],
       );
       return rows[0]?.connection_revision ?? null;
     },
 
-    async configHomeInUse(
-      provider: AgentProvider,
-      accountAlias: string,
-      configHome: string | undefined,
-    ): Promise<boolean> {
-      const { rows } = await pool.query<{ exists: boolean }>(
-        `SELECT EXISTS (
-           SELECT 1 FROM subscription_accounts
-           WHERE provider = $1
-             AND account_alias <> $2
-             AND connection_config->>'configHome' IS NOT DISTINCT FROM $3
-         ) AS exists`,
-        [provider, accountAlias, configHome ?? null],
-      );
-      return rows[0]?.exists === true;
+    // A short session lock spans two transactions: quarantine must commit before any potentially failing
+    // allocation, and concurrent onboarding must not interleave these stages. No provider validation under lock.
+    async withConnectionAllocation<T>(inventory:(client:PoolClient)=>Promise<boolean>,work:(client:PoolClient)=>Promise<T>):Promise<T>{
+      const client=await pool.connect();let locked=false;let discard=false;
+      try{
+        try{
+          const {rows}=await client.query<{locked:boolean}>("SELECT pg_try_advisory_lock(hashtext('subscription-credential-allocation')) AS locked");
+          locked=rows[0]?.locked===true;
+        }catch(error){discard=true;throw error;}
+        if(!locked)throw new SubscriptionAccountError('Another account connection is in progress. Try again after it finishes.',409,'connection-allocation-busy');
+        const resolved=await transactClient(client,inventory);
+        if(!resolved)throw new SubscriptionAccountError('Legacy credential inventory must be resolved by an authorized host operator before connecting accounts. Do not reuse or copy legacy credentials.',409,'legacy-credential-inventory-required');
+        return await transactClient(client,work);
+      }finally{
+        if(locked){try{const {rows}=await client.query<{unlocked:boolean}>("SELECT pg_advisory_unlock(hashtext('subscription-credential-allocation')) AS unlocked");if(rows[0]?.unlocked!==true)discard=true;}catch{discard=true;}}
+        client.release(discard);
+      }
+    },
+    async legacyCredentialHomes(db:Queryable):Promise<(string|null)[]>{
+      const {rows}=await db.query<{credential_home:string|null}>(`SELECT connection_config->>'configHome' AS credential_home FROM subscription_accounts WHERE owner_user_id IS NULL
+        UNION SELECT credential_home FROM subscription_credential_allocations WHERE owner_user_id IS NULL AND provider IS NULL AND account_alias IS NULL`);
+      return rows.map(row=>row.credential_home);
+    },
+    async quarantineLegacyCredentialHome(canonical:string,db:Queryable):Promise<void>{
+      await db.query('INSERT INTO subscription_legacy_credential_reservations(credential_home) VALUES($1) ON CONFLICT DO NOTHING',[canonical]);
+    },
+    async configHomeInUse(provider:AgentProvider,accountAlias:string,configHome:string,ownerUserId:string,db:Queryable):Promise<boolean>{
+      const {rows}=await db.query<{exists:boolean}>(`SELECT EXISTS(
+        SELECT 1 FROM subscription_accounts a
+          WHERE (a.provider<>$1 OR a.account_alias<>$2)
+          AND (a.connection_config->>'configHome'=$3 OR starts_with(a.connection_config->>'configHome',$3||'/') OR starts_with($3,(a.connection_config->>'configHome')||'/'))
+        UNION ALL SELECT 1 FROM subscription_credential_allocations a
+          WHERE (a.credential_home=$3 OR starts_with(a.credential_home,$3||'/') OR starts_with($3,a.credential_home||'/'))
+            AND (a.credential_home<>$3 OR a.owner_user_id IS DISTINCT FROM $4 OR a.provider IS DISTINCT FROM $1 OR a.account_alias IS DISTINCT FROM $2)
+        UNION ALL SELECT 1 FROM subscription_legacy_credential_reservations a
+          WHERE a.credential_home=$3 OR starts_with(a.credential_home,$3||'/') OR starts_with($3,a.credential_home||'/')
+      ) AS exists`,[provider,accountAlias,configHome,ownerUserId]);
+      return rows[0]?.exists===true;
+    },
+    async reserveConfigHome(configHome:string,ownerUserId:string,provider:AgentProvider,accountAlias:string,db:Queryable):Promise<void>{
+      await db.query('INSERT INTO subscription_credential_allocations(credential_home,owner_user_id,provider,account_alias) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',[configHome,ownerUserId,provider,accountAlias]);
     },
 
     async upsertValidation(
@@ -289,16 +325,18 @@ export function pgSubscriptionStore(pool: Pool) {
       result: ValidationConnection,
       actor: string,
       priorRevision: string | null,
+      ownerUserId:string,
     ): Promise<PublicSubscriptionAccount> {
       try {
-        return await transact(pool, async (client) => {
+        return await transact(pool,async client=>{
+        if(priorRevision!==null && !(await client.query('SELECT account_id FROM subscription_accounts WHERE account_id=$1 AND owner_user_id=$2 FOR UPDATE',[accountId,ownerUserId])).rows.length) throw new SubscriptionAccountError('Account no longer exists',409,'account-alias-unavailable');
         const config = storedConfig(input);
         const { rows } = await client.query<AccountRow>(
           `INSERT INTO subscription_accounts (
              account_id, provider, account_alias, connection_state, validation_status,
              billing, connection_config, capabilities, validation_sample, unavailable_reasons,
-             validation_id, validated_at
-           ) VALUES ($1, $2, $3, $4, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11)
+             validation_id, validated_at,owner_user_id
+           ) VALUES ($1, $2, $3, $4, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11,$13)
            ON CONFLICT (provider, account_alias) DO UPDATE SET
              connection_state = CASE
                WHEN subscription_accounts.connection_state = 'disconnected'
@@ -307,6 +345,8 @@ export function pgSubscriptionStore(pool: Pool) {
                ELSE EXCLUDED.connection_state
              END,
              validation_status = EXCLUDED.validation_status,
+             project_access_mode = CASE WHEN subscription_accounts.billing IS DISTINCT FROM EXCLUDED.billing OR subscription_accounts.connection_config IS DISTINCT FROM EXCLUDED.connection_config THEN 'selected-projects' ELSE subscription_accounts.project_access_mode END,
+             project_access_keys = CASE WHEN subscription_accounts.billing IS DISTINCT FROM EXCLUDED.billing OR subscription_accounts.connection_config IS DISTINCT FROM EXCLUDED.connection_config THEN '{}'::text[] ELSE subscription_accounts.project_access_keys END,
              billing = EXCLUDED.billing,
              connection_config = EXCLUDED.connection_config,
              capabilities = EXCLUDED.capabilities,
@@ -340,6 +380,7 @@ export function pgSubscriptionStore(pool: Pool) {
              END,
              connection_revision = gen_random_uuid(),
              updated_at = clock_timestamp()
+           WHERE subscription_accounts.owner_user_id=$13 AND subscription_accounts.account_id=$1
            RETURNING *`,
           [
             accountId,
@@ -353,11 +394,11 @@ export function pgSubscriptionStore(pool: Pool) {
             JSON.stringify(result.unavailableReasons),
             result.validationId,
             result.validatedAt,
-            priorRevision,
+            priorRevision,ownerUserId,
           ],
         );
         const row = rows[0];
-        if (!row) throw new Error('Subscription account could not be stored');
+        if (!row) throw new SubscriptionAccountError('Account alias unavailable',409,'account-alias-unavailable');
         await insertValidation(client, row.account_id, result);
         await insertAudit(client, {
           action: 'subscription-connect',
@@ -375,7 +416,7 @@ export function pgSubscriptionStore(pool: Pool) {
       } catch (error) {
         if (isUniqueViolation(error)) {
           throw new SubscriptionAccountError(
-            'Another account for this provider uses the same credential-store location; choose a distinct configHome or remove the previous account first.',
+            'Credential directory is already reserved; choose a new isolated canonical directory.',
             409,
             'credential-store-not-isolated',
           );
@@ -384,9 +425,13 @@ export function pgSubscriptionStore(pool: Pool) {
       }
     },
 
-    async readForValidation(accountId: string): Promise<AgentConnectionInput | null> {
+    async owns(accountId:string,ownerUserId:string):Promise<boolean>{
+      const {rows}=await pool.query(`SELECT 1 FROM subscription_accounts a JOIN auth_users u ON u.user_id=a.owner_user_id WHERE a.account_id=$1 AND u.user_id=$2 AND u.status='active'`,[accountId,ownerUserId]);
+      return rows.length===1;
+    },
+    async readForValidation(accountId: string, ownerUserId:string): Promise<AgentConnectionInput | null> {
       const row = await readRow(pool, accountId);
-      return row ? validationInput(accountId, row) : null;
+      return row?.owner_user_id===ownerUserId ? validationInput(accountId, row) : null;
     },
 
     async connectionState(accountId: string): Promise<SubscriptionConnectionState | null> {
@@ -436,13 +481,57 @@ export function pgSubscriptionStore(pool: Pool) {
       });
     },
 
-    async list(includeDisconnected: boolean): Promise<PublicSubscriptionAccount[]> {
+    async list(includeDisconnected: boolean,ownerUserId:string): Promise<PublicSubscriptionAccount[]> {
       const { rows } = await pool.query<AccountRow>(
         `SELECT * FROM subscription_accounts
-         ${includeDisconnected ? '' : "WHERE connection_state <> 'disconnected'"}
-         ORDER BY provider, account_alias`,
+         WHERE owner_user_id=$1 ${includeDisconnected ? '' : "AND connection_state <> 'disconnected'"}
+         ORDER BY provider, account_alias`,[ownerUserId]
       );
       return Promise.all(rows.map(async (row) => publicAccount(row, await referencesFor(pool, row.account_id))));
+    },
+
+    async consumption(accountId:string,ownerUserId:string) {
+      const {rows}=await pool.query(`SELECT count(m.call_id)::text AS "recordedCalls",count(m.call_id) FILTER(WHERE m.finished_at IS NULL)::text AS "unfinishedCalls",
+          COALESCE(sum(m.input_tokens),0)::text AS "reportedInputTokens",COALESCE(sum(m.output_tokens),0)::text AS "reportedOutputTokens",
+          COALESCE(sum(m.cost_micros),0)::text AS "recordedCostMicros",count(m.call_id) FILTER(WHERE m.input_tokens IS NULL OR m.output_tokens IS NULL)::text AS "callsMissingUsage"
+        FROM subscription_accounts a LEFT JOIN provider_capacity_steps c ON c.native_account_id=a.account_id
+        LEFT JOIN model_call_costs m ON m.call_id=c.native_call_id WHERE a.account_id=$1 AND a.owner_user_id=$2 GROUP BY a.account_id`,[accountId,ownerUserId]);
+      return rows[0]??null;
+    },
+    async projectPriority(projectKey:string){
+      const {rows}=await pool.query<{ordered_accounts:string[];revision:string}>('SELECT ordered_accounts,revision FROM project_subscription_priority WHERE project_key=$1',[projectKey]);
+      return {accountIds:rows[0]?.ordered_accounts??[],revision:rows[0]?.revision??null};
+    },
+    async changeProjectPriority(projectKey:string,accountIds:string[],expectedRevision:string|null,actor:string){
+      if(new Set(accountIds).size!==accountIds.length)return null;
+      return transact(pool,async client=>{
+        await client.query("SELECT pg_advisory_xact_lock(hashtext('subscription-project-priority'),hashtext($1))",[projectKey]);
+        const {rows:current}=await client.query<{revision:string}>('SELECT revision FROM project_subscription_priority WHERE project_key=$1',[projectKey]);
+        if((current[0]?.revision??null)!==expectedRevision)return null;
+        const {rows}=await client.query<{allowed:boolean}>(`SELECT NOT EXISTS(SELECT 1 FROM unnest($1::uuid[]) ids(account_id) WHERE NOT subscription_project_authorized(ids.account_id,$2)) AS allowed`,[accountIds,projectKey]);
+        if(rows[0]?.allowed!==true)return null;
+        const {rows:updated}=await client.query<{ordered_accounts:string[];revision:string}>(`INSERT INTO project_subscription_priority(project_key,ordered_accounts) VALUES($1,$2)
+          ON CONFLICT(project_key) DO UPDATE SET ordered_accounts=excluded.ordered_accounts,revision=gen_random_uuid(),updated_at=clock_timestamp() RETURNING ordered_accounts,revision`,[projectKey,accountIds]);
+        await client.query(`INSERT INTO auth_audit_events(actor,action,target_type,target_id,detail) VALUES($1,'subscription-priority','project',$2,$3::jsonb)`,[actor,projectKey,JSON.stringify({accountIds})]);
+        return {accountIds:updated[0].ordered_accounts,revision:updated[0].revision};
+      });
+    },
+    async projectStatus(projectKey:string) {
+      const {rows}=await pool.query(`SELECT account_id AS "accountId",provider,connection_state AS "connectionState",validation_status AS "validationStatus"
+        FROM subscription_accounts WHERE subscription_project_granted(account_id,$1) ORDER BY provider,account_id`,[projectKey]);
+      return rows;
+    },
+    async changeGrant(accountId:string,ownerUserId:string,actor:string,mode:unknown,keys:unknown,expectedRevision:string) {
+      const grant=normalizeSubscriptionGrant(mode,keys);
+      return transact(pool,async client=>{
+        const {rows}=await client.query<AccountRow>(`UPDATE subscription_accounts a SET project_access_mode=$3,project_access_keys=$4,connection_revision=gen_random_uuid(),updated_at=clock_timestamp()
+        WHERE a.account_id=$1 AND a.owner_user_id=$2 AND a.connection_revision=$5::uuid AND a.connection_state<>'disconnected'
+          AND EXISTS (SELECT 1 FROM auth_users u WHERE u.user_id=$2 AND u.status='active' AND (u.global_role IS NOT NULL OR NOT EXISTS (SELECT 1 FROM unnest($4::text[]) p(key) WHERE NOT EXISTS (SELECT 1 FROM auth_project_roles r WHERE r.user_id=u.user_id AND r.project_key=p.key))))
+        RETURNING *`,[accountId,ownerUserId,grant.mode,grant.projectKeys,expectedRevision]);
+        if(!rows[0])return null;
+        await client.query(`INSERT INTO auth_audit_events(actor,action,target_type,target_id,detail) VALUES($1,'subscription-grant','subscription-account',$2,$3::jsonb)`,[actor,accountId,JSON.stringify(grant)]);
+        return publicAccount(rows[0],await referencesFor(client,accountId));
+      });
     },
 
     async disconnect(
@@ -457,6 +546,7 @@ export function pgSubscriptionStore(pool: Pool) {
         await client.query(
           `UPDATE subscription_accounts SET
              connection_state = 'disconnected',
+             project_access_mode='no-project-access',project_access_keys='{}',
              disconnected_at = COALESCE(disconnected_at, clock_timestamp()),
              disconnect_actor = COALESCE(disconnect_actor, $2),
              disconnect_reason = COALESCE(disconnect_reason, $3),
@@ -493,6 +583,7 @@ export function pgSubscriptionStore(pool: Pool) {
           await client.query(
             `UPDATE subscription_accounts SET
                connection_state = 'disconnected',
+             project_access_mode='no-project-access',project_access_keys='{}',
                disconnected_at = COALESCE(disconnected_at, clock_timestamp()),
                disconnect_actor = COALESCE(disconnect_actor, $2),
                disconnect_reason = COALESCE(disconnect_reason, $3),

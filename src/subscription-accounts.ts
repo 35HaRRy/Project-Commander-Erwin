@@ -1,3 +1,4 @@
+import { hasProjectPermission } from './auth.js';
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import {
@@ -10,6 +11,7 @@ import {
   AdapterLaunchPolicyError,
   adapterLaunchPolicyFromEnv,
   resolveAdapterLaunch,
+  inspectLegacyCredentialHome,
   validateAdapterLaunchInput,
   type AdapterLaunchPolicy,
 } from './adapter-launch-policy.js';
@@ -151,6 +153,14 @@ export async function registerSubscriptionAccounts(
   const store = pgSubscriptionStore(options.pool);
   const policy = options.launchPolicy ?? adapterLaunchPolicyFromEnv(process.env);
   const validate = options.validateConnection ?? defaultValidateFor(policy);
+  // A verified human owns all lifecycle actions; administrators cannot impersonate owners.
+  app.addHook('preHandler',async(request,reply)=>{
+    if (!request.url.startsWith('/subscription-accounts')) return;
+    const user=request.auth;
+    if(user?.kind!=='user')return reply.code(403).send({message:'Verified human subscription owner required'});
+    const params=request.params as {accountId?:string};
+    if(params.accountId && !await store.owns(params.accountId,user.userId))return reply.code(404).send({message:'Subscription account not found'});
+  });
 
   app.get<{ Querystring: { includeDisconnected?: string } }>('/subscription-accounts', {
     schema: {
@@ -163,8 +173,34 @@ export async function registerSubscriptionAccounts(
       },
     },
   }, async (request) => ({
-    accounts: await store.list(request.query.includeDisconnected === 'true'),
+    accounts: await store.list(request.query.includeDisconnected === 'true',request.auth?.kind==='user'?request.auth.userId:''),
   }));
+
+  app.get<{Params:{projectKey:string}}>('/subscription-accounts/projects/:projectKey/status',async(request,reply)=>{
+    if(request.auth?.kind!=='user' || !hasProjectPermission(request.auth,'admin',request.params.projectKey))return reply.code(403).send({message:'Project administrator required'});
+    return {accounts:await store.projectStatus(request.params.projectKey),priority:await store.projectPriority(request.params.projectKey)};
+  });
+  app.post<{Params:{projectKey:string};Body:{accountIds:string[];expectedRevision:string|null}}>('/subscription-accounts/projects/:projectKey/priority',{
+    schema:{params:{type:'object',required:['projectKey'],properties:{projectKey:{type:'string',pattern:'^[A-Z][A-Z0-9_]{0,39}$'}}},body:{type:'object',required:['accountIds','expectedRevision'],additionalProperties:false,properties:{accountIds:{type:'array',maxItems:100,items:{type:'string',format:'uuid'}},expectedRevision:{anyOf:[{type:'string',format:'uuid'},{type:'null'}]}}}}
+  },async(request,reply)=>{
+    if(request.auth?.kind!=='user'||!hasProjectPermission(request.auth,'admin',request.params.projectKey))return reply.code(403).send({message:'Verified Project administrator required'});
+    const updated=await store.changeProjectPriority(request.params.projectKey,request.body.accountIds,request.body.expectedRevision,request.auth.actor);
+    return updated??reply.code(409).send({message:'Account ordering stale or outside current grants'});
+  });
+  app.get<{Params:{accountId:string}}>('/subscription-accounts/:accountId/consumption',{schema:{params:accountIdSchema}},async(request,reply)=>{
+    if(request.auth?.kind!=='user')return reply.code(403).send({message:'Verified human owner required'});
+    const usage=await store.consumption(request.params.accountId,request.auth.userId);
+    return usage??reply.code(404).send({message:'Account unavailable'});
+  });
+  app.post<{Params:{accountId:string};Body:{mode:unknown;projectKeys:unknown;expectedRevision:string}}>('/subscription-accounts/:accountId/grant',{
+    schema:{params:accountIdSchema,body:{type:'object',required:['mode','projectKeys','expectedRevision'],additionalProperties:false,properties:{mode:{type:'string',enum:['selected-projects','all-my-projects','no-project-access']},projectKeys:{type:'array',maxItems:1000,items:{type:'string',pattern:'^[A-Z][A-Z0-9_]{0,39}$'}},expectedRevision:{type:'string',format:'uuid'}}}}
+  },async(request,reply)=>{
+    if(request.auth?.kind!=='user')return reply.code(403).send({message:'Verified human owner required'});
+    try {
+      const updated=await store.changeGrant(request.params.accountId,request.auth.userId,request.auth.actor,request.body.mode,request.body.projectKeys,request.body.expectedRevision);
+      return updated??reply.code(409).send({message:'Project grant unavailable, stale, or outside owner membership'});
+    }catch(error){return errorReply(error,reply);}
+  });
 
   app.post<{ Body: unknown }>('/subscription-accounts', {
     schema: {
@@ -207,32 +243,43 @@ export async function registerSubscriptionAccounts(
     let actor: string;
     try {
       input = parseConnectInput(request.body, policy);
+      if(!input.configHome)throw new SubscriptionAccountError('Personal account requires an explicit isolated credential directory',400,'adapter-config-home-rejected');
       actor = requiredActor(request.body);
-      if (!options.validateConnection) {
-        const isBareCanonical = input.command === undefined
-          || input.command === providerProfiles[input.provider].defaultCommand;
-        await resolveAdapterLaunch(input, policy, { verifyBinaryOnDisk: !isBareCanonical });
-      }
     } catch (error) {
       return errorReply(error, reply);
     }
-    const accountId = await store.accountIdFor(input.provider, input.accountAlias);
-    if (await store.configHomeInUse(input.provider, input.accountAlias, input.configHome)) {
-      return reply.code(409).send({
-        message: 'Another account for this provider uses the same credential-store location; choose a distinct configHome or remove the previous account first.',
-        code: 'credential-store-not-isolated',
+    if(request.auth?.kind!=='user')return reply.code(403).send({message:'Verified human subscription owner required'});
+    const ownerUserId=request.auth.userId;
+    try {
+      const allocation=await store.withConnectionAllocation(async client=>{
+        let complete=true;
+        for(const home of await store.legacyCredentialHomes(client)){
+          const canonical=await inspectLegacyCredentialHome(home,policy);
+          if(canonical===null){complete=false;continue;}
+          await store.quarantineLegacyCredentialHome(canonical,client);
+        }
+        return complete;
+      },async client=>{
+        const accountId=await store.accountIdFor(input.provider,input.accountAlias,ownerUserId,client);
+        if(!options.validateConnection){
+          const isBareCanonical=input.command===undefined||input.command===providerProfiles[input.provider].defaultCommand;
+          await resolveAdapterLaunch(input,policy,{verifyBinaryOnDisk:!isBareCanonical});
+        }
+        const configHome=input.configHome!;
+        if(await store.configHomeInUse(input.provider,input.accountAlias,configHome,ownerUserId,client))throw new SubscriptionAccountError('Credential directory is already reserved; choose a new isolated canonical directory.',409,'credential-store-not-isolated');
+        await store.reserveConfigHome(configHome,ownerUserId,input.provider,input.accountAlias,client);
+        return {accountId,priorRevision:await store.connectionRevision(accountId,client)};
       });
-    }
-    const priorRevision = await store.connectionRevision(accountId);
-    const result = await validate(connectionInputForValidation(accountId, input));
-    const account = await store.upsertValidation(accountId, input, result, actor, priorRevision);
-    return reply.code(201).send(account);
+      const result=await validate(connectionInputForValidation(allocation.accountId,input));
+      const account=await store.upsertValidation(allocation.accountId,input,result,actor,allocation.priorRevision,ownerUserId);
+      return reply.code(201).send(account);
+    }catch(error){if(error instanceof SubscriptionAccountError||error instanceof AdapterLaunchPolicyError)return errorReply(error,reply);return reply.code(500).send({message:'Subscription connection could not be recorded'});}
   });
 
   app.post<{ Params: { accountId: string } }>('/subscription-accounts/:accountId/test', {
     schema: { params: accountIdSchema },
   }, async (request, reply) => {
-    const input = await store.readForValidation(request.params.accountId);
+    const input = await store.readForValidation(request.params.accountId,request.auth?.kind==='user'?request.auth.userId:'');
     if (!input) return reply.code(404).send({ message: 'Subscription account not found' });
     if (await store.connectionState(request.params.accountId) === 'disconnected') {
       return reply.code(409).send({ message: 'Disconnected accounts must be reconnected before testing' });
@@ -268,7 +315,7 @@ export async function registerSubscriptionAccounts(
       },
     },
     async (request, reply) => {
-      const input = await store.readForValidation(request.params.accountId);
+      const input = await store.readForValidation(request.params.accountId,request.auth?.kind==='user'?request.auth.userId:'');
       if (!input) return reply.code(404).send({ message: 'Subscription account not found' });
       if (await store.connectionState(request.params.accountId) === 'disconnected') {
         return reply.code(409).send({ message: 'Disconnected accounts must be reconnected before provider sign-in' });
@@ -315,7 +362,7 @@ export async function registerSubscriptionAccounts(
       },
     },
     async (request, reply) => {
-      const input = await store.readForValidation(request.params.accountId);
+      const input = await store.readForValidation(request.params.accountId,request.auth?.kind==='user'?request.auth.userId:'');
       if (!input) return reply.code(404).send({ message: 'Subscription account not found' });
       try {
         assertSupplementalTextCredentialFree(request.body.actor, request.body.reason);

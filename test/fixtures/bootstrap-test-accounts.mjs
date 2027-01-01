@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { testAuthHeaders } from './test-auth.mjs';
+import { subscriptionOwnerHeaders } from './subscription-owner-auth.mjs';
 
 const baseUrl = process.env.PC_ERWIN_TEST_API_URL ?? 'http://127.0.0.1:3000';
 const fixture = 'test/fixtures/fake-acp-agent.mjs';
@@ -16,7 +16,7 @@ async function request(path, body) {
   const response = await fetch(baseUrl + path, {
     method: body === undefined ? 'GET' : 'POST',
     signal: AbortSignal.timeout(15_000),
-    headers: testAuthHeaders(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    headers: subscriptionOwnerHeaders(body !== undefined ? { 'content-type': 'application/json' } : {}),
     ...(body !== undefined && {
       body: JSON.stringify(body),
     }),
@@ -39,7 +39,7 @@ for (const [provider, command] of Object.entries(targets)) {
   if (existing.body.accounts?.some((account) => account.provider === provider
     && account.accountAlias === accountAlias
     && account.connectionState === 'available'
-    && account.validationStatus === 'available')) {
+    && account.validation?.status === 'available' && account.projectAccess?.mode === 'all-my-projects')) {
     continue;
   }
   const created = await request('/subscription-accounts', {
@@ -62,6 +62,8 @@ for (const [provider, command] of Object.entries(targets)) {
   if (created.status !== 201 || created.body.connectionState !== 'available') {
     throw new Error(`Cannot connect ${provider} test account: ${created.status} ${JSON.stringify(created.body)}`);
   }
+  const grant=await request(`/subscription-accounts/${created.body.accountId}/grant`,{mode:'all-my-projects',projectKeys:[],expectedRevision:created.body.projectAccess.revision});
+  if(grant.status!==200)throw new Error(`Cannot grant synthetic fixture: ${grant.status}`);
 }
 
 console.log('Test subscription accounts are connected.');

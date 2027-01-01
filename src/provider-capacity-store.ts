@@ -1181,8 +1181,8 @@ export function pgProviderCapacityStore(pool: Pool) {
             `SELECT 1 FROM subscription_accounts a
              JOIN subscription_account_validations v ON v.account_id=a.account_id AND v.validation_id=a.validation_id AND v.status='available'
              WHERE a.account_id=$1 AND a.account_alias=$2 AND a.provider=$3 AND a.connection_revision=$4 AND a.validation_id=$5
-               AND a.connection_state='available' AND a.validation_status='available' AND a.billing->>'choice'=$6`,
-            [native.accountId,native.accountAlias,native.adapter,native.connectionRevision,native.validationId,requestedBillingChoice],
+               AND a.connection_state='available' AND a.validation_status='available' AND a.billing->>'choice'=$6 AND subscription_project_authorized(a.account_id,split_part($7,'-',1))`,
+            [native.accountId,native.accountAlias,native.adapter,native.connectionRevision,native.validationId,requestedBillingChoice,input.jiraKey],
           );
           if (!account.rows.length) return blockNative('account-or-billing-changed');
         }

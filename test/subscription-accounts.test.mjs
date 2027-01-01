@@ -1,7 +1,8 @@
+import { subscriptionOwnerHeaders } from './fixtures/subscription-owner-auth.mjs';
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomBytes, randomInt } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -18,10 +19,8 @@ async function request(path, body, method = body === undefined ? 'GET' : 'POST')
   const response = await fetch(baseUrl + path, {
     method,
     signal: AbortSignal.timeout(10_000),
-    ...(body !== undefined && {
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
+    headers: path.startsWith('/subscription-accounts') ? subscriptionOwnerHeaders(body!==undefined?{'content-type':'application/json'}:{}) : (body!==undefined?{'content-type':'application/json'}:{}),
+    ...(body !== undefined && {body: JSON.stringify(body)}),
   });
   return { status: response.status, body: await response.json() };
 }
@@ -105,7 +104,7 @@ test('connect, test, disconnect, reconnect, referenced removal and same-provider
   assert.deepEqual(account.validation.unavailableReasons, []);
   assert.equal(psql(`SELECT count(*) FROM subscription_account_validations WHERE account_id = '${account.accountId}'`), '1');
   assert.equal(psql(`SELECT count(*) FROM subscription_account_validations WHERE account_id = '${account.accountId}' AND report ? 'log'`), '0');
-  assert.equal(psql(`SELECT count(*) FROM control_actions WHERE action = 'subscription-connect' AND actor = 'service:local-dev-cli' AND detail->>'accountId' = '${account.accountId}'`), '1');
+  assert.equal(psql(`SELECT count(*) FROM control_actions WHERE action = 'subscription-connect' AND actor = 'subscription-test-fixture-owner@example.test' AND detail->>'accountId' = '${account.accountId}'`), '1');
 
   const tested = await request(`/subscription-accounts/${account.accountId}/test`, {});
   assert.equal(tested.status, 200, JSON.stringify(tested.body));
@@ -235,7 +234,7 @@ test('provider-managed sign-in and sign-out revalidate and disconnect the linked
   assert.equal(created.body.capabilities.authentication.logout, 'supported');
 
   const noBodyResponse = await fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/sign-in`, {
-    method: 'POST', signal: AbortSignal.timeout(10_000),
+    method:'POST',signal:AbortSignal.timeout(10_000),headers:subscriptionOwnerHeaders(),
   });
   assert.equal(noBodyResponse.status, 400);
 
@@ -271,7 +270,7 @@ test('a validation already in flight cannot reconnect a disconnected account', a
 
   const pendingValidation = fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/test`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: subscriptionOwnerHeaders({'content-type':'application/json'}),
     body: '{}',
     signal: AbortSignal.timeout(10_000),
   });
@@ -299,7 +298,7 @@ test('disconnect during a pending reconnect remains effective', async () => {
 
   const pendingConnect = fetch(`${baseUrl}/subscription-accounts`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: subscriptionOwnerHeaders({'content-type':'application/json'}),
     body: JSON.stringify(connectionPayload(alias, {
       args: ['slow-validation', '/dev/null', progressPath],
     })),
@@ -330,7 +329,7 @@ test('a pending test does not block reconnect after disconnect', async () => {
 
   const pendingTest = fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/test`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: subscriptionOwnerHeaders({'content-type':'application/json'}),
     body: '{}',
     signal: AbortSignal.timeout(10_000),
   });
@@ -343,7 +342,7 @@ test('a pending test does not block reconnect after disconnect', async () => {
 
   const pendingConnect = fetch(`${baseUrl}/subscription-accounts`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: subscriptionOwnerHeaders({'content-type':'application/json'}),
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(10_000),
   });
@@ -369,7 +368,7 @@ test('stale validation evidence does not overwrite replacement settings', async 
 
   const pendingTest = fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/test`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: subscriptionOwnerHeaders({'content-type':'application/json'}),
     body: '{}',
     signal: AbortSignal.timeout(10_000),
   });
@@ -490,4 +489,137 @@ test('rejects untrusted adapter commands, symlink escapes, arguments, workspaces
   } finally {
     copyFixture();
   }
+});
+
+test('Project ownership grants deny empty, legacy, revoked, disconnected, and different-owner use',async()=>{
+  copyFixture();
+  const account=(await request('/subscription-accounts',connectionPayload(`grants-${suffix}@example.test`))).body;
+  assert.equal(account.projectAccess.mode,'selected-projects');assert.deepEqual(account.projectAccess.projectKeys,[]);
+  const id=account.accountId;
+  const allowed=project=>psql(`SELECT subscription_project_authorized('${id}','${project}')`);
+  assert.equal(allowed('ALPHA'),'f');
+  const grant=await request(`/subscription-accounts/${id}/grant`,{mode:'selected-projects',projectKeys:['ALPHA'],expectedRevision:account.projectAccess.revision});
+  assert.equal(grant.status,200,JSON.stringify(grant.body));assert.equal(allowed('ALPHA'),'t');assert.equal(allowed('BETA'),'f');assert.equal(psql(`SELECT subscription_global_project_granted('${id}')`),'f');
+  assert.equal(psql(`SELECT has_column_privilege('maintenance_writer','subscription_accounts','owner_user_id','SELECT'),has_column_privilege('maintenance_writer','subscription_accounts','connection_config','SELECT')`),'f|f');
+  assert.match(psql(`SET ROLE maintenance_writer; SELECT subscription_account_owned('${id}'),subscription_project_authorized('${id}','ALPHA'),subscription_project_authorized('${id}','BETA')`),/t\|t\|f$/);
+  assert.match(psql(`SET ROLE maintenance_reader; SELECT subscription_global_project_granted('${id}'),subscription_project_authorized('${id}','ALPHA'),subscription_project_authorized('${id}','BETA')`),/f\|t\|f$/);
+  assert.equal(psql(`SELECT count(*) FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.proname IN ('subscription_account_owned','subscription_project_granted','subscription_project_authorized','subscription_global_project_granted') AND a.grantee=0 AND a.privilege_type='EXECUTE'`),'0');
+  const stale=await request(`/subscription-accounts/${id}/grant`,{mode:'all-my-projects',projectKeys:[],expectedRevision:account.projectAccess.revision});assert.equal(stale.status,409);
+  const projectStatus=await request('/subscription-accounts/projects/ALPHA/status');assert.equal(projectStatus.status,200);const shared=projectStatus.body.accounts.find(a=>a.accountId===id);assert.equal(shared.provider,'claude-code');assert.equal('billing' in shared,false);assert.equal('connectionConfig' in shared,false);assert.equal('accountAlias' in shared,false);
+  const priority=await request('/subscription-accounts/projects/ALPHA/priority',{accountIds:[id],expectedRevision:projectStatus.body.priority.revision});assert.equal(priority.status,200);assert.deepEqual(priority.body.accountIds,[id]);
+  const cross=await request('/subscription-accounts/projects/BETA/priority',{accountIds:[id],expectedRevision:null});assert.equal(cross.status,409);
+  const consumption=await request(`/subscription-accounts/${id}/consumption`);assert.equal(consumption.status,200);assert.equal(consumption.body.recordedCalls,'0');
+  const other=subscriptionOwnerHeaders({'content-type':'application/json'},'subscription-test-fixture-other-owner');
+  const hidden=await fetch(baseUrl+'/subscription-accounts',{headers:other});assert.equal(hidden.status,200);assert.ok(!(await hidden.json()).accounts.some(a=>a.accountId===id));
+  assert.equal((await fetch(baseUrl+`/subscription-accounts/${id}/test`,{method:'POST',headers:other,body:'{}'})).status,404);
+  const reservedHome=connectionPayload(`grants-${suffix}@example.test`).configHome;
+  const otherConnect=await fetch(baseUrl+'/subscription-accounts',{method:'POST',headers:other,body:JSON.stringify(connectionPayload(`other-grants-${suffix}@example.test`,{configHome:reservedHome}))});
+  assert.equal(otherConnect.status,409);
+  const nested=await request('/subscription-accounts',connectionPayload(`nested-grants-${suffix}@example.test`,{configHome:reservedHome+'/isolated-child'}));assert.equal(nested.status,409);
+  const missing=connectionPayload(`implicit-grants-${suffix}@example.test`);delete missing.configHome;assert.equal((await request('/subscription-accounts',missing)).status,400);
+  const denied=await fetch(baseUrl+`/subscription-accounts/${id}/test`,{method:'POST',headers:{'content-type':'application/json'},body:'{}'});assert.equal(denied.status,403,'service identity cannot test owner account');
+  const revoke=await request(`/subscription-accounts/${id}/grant`,{mode:'no-project-access',projectKeys:[],expectedRevision:grant.body.projectAccess.revision});assert.equal(revoke.status,200);assert.equal(allowed('ALPHA'),'f');
+  const all=await request(`/subscription-accounts/${id}/grant`,{mode:'all-my-projects',projectKeys:[],expectedRevision:revoke.body.projectAccess.revision});assert.equal(all.status,200);assert.equal(allowed('ALPHA'),'t');assert.equal(psql(`SELECT subscription_global_project_granted('${id}')`),'t');
+  // Change no real identity or provider credentials: these synthetic fixture rows only.
+  psql(`UPDATE subscription_accounts SET owner_user_id=NULL WHERE account_id='${id}'`);assert.equal(allowed('ALPHA'),'f');assert.equal(psql(`SELECT subscription_global_project_granted('${id}')`),'f');
+  assert.equal((await request(`/subscription-accounts/${id}/test`,{})).status,404);
+  const attack=await request('/subscription-accounts',connectionPayload(`grants-${suffix}@example.test`));assert.equal(attack.status,409,'unclaimed alias cannot be silently assigned');
+  psql(`UPDATE subscription_accounts SET owner_user_id='subscription-test-fixture-owner' WHERE account_id='${id}'`);
+  assert.equal(allowed('ALPHA'),'t');
+  const noAccess=await request(`/subscription-accounts/${id}/disconnect`,{actor:'forged'});assert.equal(noAccess.status,200);assert.equal(allowed('ALPHA'),'f');assert.equal(noAccess.body.projectAccess.mode,'no-project-access');
+  const reconnected=await request('/subscription-accounts',connectionPayload(`grants-${suffix}@example.test`));assert.equal(reconnected.status,201);assert.equal(allowed('ALPHA'),'f');
+  assert.equal((await request(`/subscription-accounts/${id}?actor=synthetic-cleanup`,undefined,'DELETE')).status,200);
+  const removedHome=await fetch(baseUrl+'/subscription-accounts',{method:'POST',headers:other,body:JSON.stringify(connectionPayload(`removed-grants-${suffix}@example.test`,{configHome:reservedHome}))});assert.equal(removedHome.status,409,'removal never transfers directory ownership');
+});
+
+
+test('legacy canonical targets remain quarantined through denial, retarget and retirement; unresolved inventory denies onboarding',async(t)=>{
+  copyFixture();
+  // Disposable empty directories only; no provider config or credentials are copied/read.
+  const root=`/tmp/erwin-legacy-inventory-${suffix}`,first=`${root}/first`,second=`${root}/second`,alias=`${root}/legacy`,fresh=`${root}/fresh`,orphan=`${root}/unresolved-orphan`;
+  const legacyId=randomUUID(),legacyAlias=`legacy-inventory-${suffix}@example.test`,freshAlias=`fresh-inventory-${suffix}@example.test`;
+  const attempt=(name,home)=>request('/subscription-accounts',connectionPayload(`${name}-${suffix}@example.test`,{configHome:home}));
+  compose('exec','-T','api','mkdir','-p',first,second);
+  compose('exec','-T','api','ln','-s',first,alias);
+  t.after(()=>{
+    psql(`DELETE FROM subscription_accounts WHERE account_id='${legacyId}' OR account_alias='${freshAlias}'; DELETE FROM subscription_credential_allocations WHERE credential_home IN ('${alias}','${fresh}','${orphan}'); DELETE FROM subscription_legacy_credential_reservations WHERE credential_home IN ('${first}','${second}')`);
+    compose('exec','-T','api','rm','-rf',root);
+  });
+  psql(`INSERT INTO subscription_accounts(account_id,provider,account_alias,connection_state,validation_status,billing,connection_config,capabilities,validation_sample,unavailable_reasons)
+    VALUES ('${legacyId}','claude-code','${legacyAlias}','unavailable','unavailable','{}',jsonb_build_object('configHome','${alias}'),'{}','{}','[]');
+    INSERT INTO subscription_credential_allocations(credential_home) VALUES ('${alias}'),('${orphan}')`);
+  const partial=await attempt('legacy-partial-inventory',`${root}/other`);assert.equal(partial.status,409);assert.equal(partial.body.code,'legacy-credential-inventory-required');assert.equal(JSON.stringify(partial.body).includes(root),false);
+  assert.equal(psql(`SELECT count(*) FROM subscription_legacy_credential_reservations WHERE credential_home='${first}'`),'1','resolved metadata survives a different unresolved legacy reservation');
+  psql(`DELETE FROM subscription_credential_allocations WHERE credential_home='${orphan}'`); // Disposable fixture-only remediation.
+  const denied=await attempt('legacy-first',first);
+  assert.equal(denied.status,409);assert.equal(denied.body.code,'credential-store-not-isolated');assert.equal(JSON.stringify(denied.body).includes(root),false);
+  // The denied allocation must not roll back the canonical quarantine.
+  assert.equal(psql(`SELECT count(*) FROM subscription_legacy_credential_reservations WHERE credential_home='${first}'`),'1');
+  assert.equal(psql(`SELECT subscription_project_authorized('${legacyId}','ALPHA')`),'f');
+  assert.equal((await request('/subscription-accounts',connectionPayload(legacyAlias,{configHome:fresh}))).status,409,'legacy alias cannot be claimed');
+  compose('exec','-T','api','rm',alias);compose('exec','-T','api','ln','-s',second,alias);
+  assert.equal((await attempt('legacy-second',second)).status,409);
+  assert.equal((await attempt('legacy-first-retargeted',first)).status,409);
+  assert.equal(psql(`SELECT count(*) FROM subscription_legacy_credential_reservations WHERE credential_home IN ('${first}','${second}')`),'2');
+  const created=await request('/subscription-accounts',connectionPayload(freshAlias,{configHome:fresh}));assert.equal(created.status,201,JSON.stringify(created.body));
+  const id=created.body.accountId;
+  const permitted=await request(`/subscription-accounts/${id}/grant`,{mode:'selected-projects',projectKeys:['ALPHA'],expectedRevision:created.body.projectAccess.revision});assert.equal(permitted.status,200);
+  assert.equal((await request(`/subscription-accounts/${id}/disconnect`,{actor:'synthetic'})).status,200);assert.equal(psql(`SELECT subscription_project_authorized('${id}','ALPHA')`),'f');
+  compose('exec','-T','api','rm',alias);compose('exec','-T','api','ln','-s',`${root}/missing`,alias);
+  const unresolved=await attempt('legacy-unresolved',`${root}/other`);assert.equal(unresolved.status,409);assert.equal(unresolved.body.code,'legacy-credential-inventory-required');assert.equal(JSON.stringify(unresolved.body).includes(root),false);
+  assert.equal((await request('/subscription-accounts',connectionPayload(freshAlias,{configHome:fresh}))).status,409,'unresolved inventory also blocks new reconnect validation');
+  compose('exec','-T','api','rm',alias);compose('exec','-T','api','ln','-s',second,alias);
+  psql(`UPDATE subscription_accounts SET connection_config='{}' WHERE account_id='${legacyId}'`);
+  const implicit=await attempt('legacy-implicit',`${root}/other`);assert.equal(implicit.status,409);assert.equal(implicit.body.code,'legacy-credential-inventory-required');
+  // Fixture-only retirement of the old row and its lexical reservation: the permanent canonical quarantine remains.
+  psql(`DELETE FROM subscription_accounts WHERE account_id='${legacyId}'; DELETE FROM subscription_credential_allocations WHERE credential_home='${alias}'`);
+  assert.equal((await attempt('legacy-first-retired',first)).status,409);assert.equal((await attempt('legacy-second-retired',second)).status,409);
+  const reconnect=await request('/subscription-accounts',connectionPayload(freshAlias,{configHome:fresh}));assert.equal(reconnect.status,201);assert.equal(reconnect.body.projectAccess.mode,'no-project-access');assert.equal(psql(`SELECT subscription_project_authorized('${id}','ALPHA')`),'f');
+});
+
+test('active owner can manage existing personal subscription after last membership is removed, without new account or Project authority',async(t)=>{
+  copyFixture();
+  const ownerId=`subscription-test-fixture-roleless-${suffix}`,otherId=`subscription-test-fixture-cross-roleless-${suffix}`;
+  const ownerHeaders=subscriptionOwnerHeaders({'content-type':'application/json'},ownerId);
+  const otherHeaders=subscriptionOwnerHeaders({'content-type':'application/json'},otherId);
+  const alias=`roleless-owner-${suffix}@example.test`,payload=connectionPayload(alias),newAlias=`roleless-new-${suffix}@example.test`;
+  const invoke=async(path,method='GET',body,headers=ownerHeaders)=>{
+    const requestHeaders=new Headers(headers);if(body===undefined)requestHeaders.delete('content-type');
+    const response=await fetch(baseUrl+path,{method,headers:requestHeaders,signal:AbortSignal.timeout(10000),...(body!==undefined?{body:JSON.stringify(body)}:{})});
+    return {status:response.status,body:await response.json()};
+  };
+  const created=await invoke('/subscription-accounts','POST',payload);assert.equal(created.status,201,JSON.stringify(created.body));
+  const id=created.body.accountId,path=`/subscription-accounts/${id}`;
+  t.after(()=>psql(`DELETE FROM subscription_accounts WHERE account_id='${id}' OR account_alias='${newAlias}'; DELETE FROM subscription_credential_allocations WHERE owner_user_id='${ownerId}'; DELETE FROM auth_users WHERE user_id IN ('${ownerId}','${otherId}')`));
+  const granted=await invoke(path+'/grant','POST',{mode:'selected-projects',projectKeys:['ALPHA'],expectedRevision:created.body.projectAccess.revision});assert.equal(granted.status,200);
+  assert.equal(psql(`SELECT subscription_project_authorized('${id}','ALPHA')`),'t');
+  // Verified fixture user remains active, but the last role has been removed.
+  psql(`UPDATE auth_users SET global_role=NULL WHERE user_id='${ownerId}'; DELETE FROM auth_project_roles WHERE user_id='${ownerId}'`);
+  assert.equal(psql(`SELECT subscription_project_authorized('${id}','ALPHA')`),'f');
+  const own=await invoke('/subscription-accounts');assert.equal(own.status,200);assert.deepEqual(own.body.accounts.map(a=>a.accountId),[id]);
+  assert.equal((await invoke(path+'/consumption')).status,200);
+  assert.equal((await invoke(path+'/test','POST',{})).status,200);
+  const revoked=await invoke(path+'/grant','POST',{mode:'no-project-access',projectKeys:[],expectedRevision:granted.body.projectAccess.revision});assert.equal(revoked.status,200);assert.equal(revoked.body.projectAccess.mode,'no-project-access');
+  assert.equal((await invoke('/subscription-accounts/projects/ALPHA/status')).status,403);
+  assert.equal((await invoke('/subscription-accounts/projects/ALPHA/priority','POST',{accountIds:[],expectedRevision:null})).status,403);
+  assert.equal((await invoke('/agent-assignment-decision-table')).status,403);
+  const denied=await invoke('/subscription-accounts','POST',connectionPayload(newAlias));assert.equal(denied.status,403);assert.equal(denied.body.code,'account-membership-required');
+  const foreignAlias=await invoke('/subscription-accounts','POST',connectionPayload('test-bootstrap-claude-code@example.test'));assert.equal(foreignAlias.status,403);assert.deepEqual(foreignAlias.body,denied.body);
+  assert.equal(psql(`SELECT count(*) FROM subscription_accounts WHERE account_alias='${newAlias}'`),'0');
+  assert.equal(psql(`SELECT count(*) FROM subscription_credential_allocations WHERE account_alias='${newAlias}'`),'0');
+  assert.equal((await invoke(path+'/consumption','GET',undefined,otherHeaders)).status,404);
+  assert.equal((await invoke(path+'/disconnect','POST',{actor:'forged'},otherHeaders)).status,404);
+  assert.equal((await invoke(path+'/disconnect','POST',{actor:'forged'},{...ownerHeaders,'x-csrf-token':'wrong'})).status,403);
+  psql(`UPDATE auth_sessions SET authenticated_at=clock_timestamp()-interval '20 minutes' WHERE user_id='${ownerId}'`);
+  const stale=await invoke(path+'/disconnect','POST',{actor:'forged'});assert.equal(stale.status,403);assert.equal(stale.body.code,'FRESH_AUTH_REQUIRED');
+  psql(`UPDATE auth_sessions SET authenticated_at=clock_timestamp() WHERE user_id='${ownerId}'`);
+  const disconnected=await invoke(path+'/disconnect','POST',{actor:'forged'});assert.equal(disconnected.status,200);assert.equal(disconnected.body.connectionState,'disconnected');
+  const listed=await invoke('/subscription-accounts?includeDisconnected=true');assert.equal(listed.status,200);assert.equal(listed.body.accounts[0].accountId,id);
+  const reconnected=await invoke('/subscription-accounts','POST',payload);assert.equal(reconnected.status,201,JSON.stringify(reconnected.body));assert.equal(reconnected.body.accountId,id);assert.equal(reconnected.body.projectAccess.mode,'no-project-access');
+  const signedOut=await invoke(path+'/sign-out','POST',{actor:'forged'});assert.equal(signedOut.status,200,JSON.stringify(signedOut.body));assert.equal(signedOut.body.account.connectionState,'disconnected');
+  psql(`UPDATE auth_users SET status='disabled' WHERE user_id='${ownerId}'`);
+  assert.equal((await invoke('/subscription-accounts?includeDisconnected=true')).status,401);
+  assert.equal((await invoke(path+'/disconnect','POST',{actor:'forged'})).status,401);
+  psql(`UPDATE auth_users SET status='active' WHERE user_id='${ownerId}'`); // Synthetic cleanup only.
+  assert.equal((await invoke(path+'?actor=synthetic-cleanup','DELETE')).status,200);
 });

@@ -96,3 +96,24 @@ test('project separation with older held Runs explains the cancel and restart pa
   assert.match(copy.body, /cancel it and start a new Run/);
   assert.doesNotMatch(describeReviewConsent({ ...state, holds: [] }).body, /cancel it/);
 });
+
+test('granted interrupted account discovery retains outage classification but not executable access',async()=>{
+  const {readReviewerCandidates}=await import('../dist/review-consent-store.js');
+  const available={authentication:{status:'verified'},acp:{protocolVersion:1,modelSelection:'verified',availableModels:[{value:'Opus'}]}};
+  const sample={sessionCreated:true,modelSelectionVerified:true};
+  const rows=[
+    {agent:'claude-code',model:'Opus',model_provider:'anthropic',tier:'top',default_rank:1,account_id:'a',account_alias:'claude',connection_state:'available',validation_status:'available',billing:{choice:'subscription'},capabilities:available,validation_sample:sample,health:'healthy'},
+    {agent:'codex',model:'gpt-5.1-codex',model_provider:'openai',tier:'top',default_rank:1,account_id:'b',account_alias:'codex',connection_state:'unavailable',validation_status:'available',billing:{choice:'subscription'},capabilities:{},validation_sample:sample,health:'healthy'},
+  ];
+  const db={query:async(sql,params)=>{
+    assert.deepEqual(params,['ALPHA']);
+    assert.match(sql,/subscription_project_granted\(account\.account_id,\$1\)/);
+    assert.match(sql,/account\.connection_state <> 'disconnected'/);
+    return {rows};
+  }};
+  const candidates=await readReviewerCandidates(db,'ALPHA');
+  const interrupted=candidates.find(candidate=>candidate.accountAlias==='codex');
+  assert.equal(interrupted.interrupted,true);assert.equal(interrupted.executable,false);
+  const held=await select({candidates});assert.equal(held.reason,'provider-outage');
+  const continued=await select({candidates,consent:outage});assert.equal(continued.status,'selected');assert.equal(continued.candidate.modelProvider,'anthropic');
+});

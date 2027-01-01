@@ -5,6 +5,8 @@ import { ApplicationFailure, Context } from '@temporalio/activity';
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import type { Pool } from 'pg';
+import { decisionStore } from './decision-store';
+import type { DecisionOutcome, DecisionRequest } from './human-decision';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
 import { recordOutcome, recordStart } from './events';
 import type { Tier, Effort } from './triage-rules';
@@ -23,6 +25,8 @@ import { runVerificationLoop, TransientVerificationError, type VerificationLoopR
 import { ReviewConsentChangedError, ReviewerAccountInterruptedError, runReadOnlyReviewer, ReviewerCancelledError } from './codex-reviewer';
 import {
   runIndependentReviewLoop,
+  reviewDiscussionRequest,
+  validDiscussionDecision,
   type IndependentReviewContext,
   type IndependentReviewLoopRecord,
 } from './independent-review';
@@ -330,6 +334,30 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
   const verificationStore = pgVerificationStore(pool);
   const reviewStore = pgIndependentReviewStore(pool);
   return {
+    async validateReviewDiscussionDecision(run: RunIdentity, request: DecisionRequest): Promise<boolean> {
+      const [record, implementation, verified] = await Promise.all([
+        reviewStore.read(run), implementationStore.read(run), verificationStore.read(run),
+      ]);
+      const pending = record && reviewDiscussionRequest(record, '');
+      if (!pending || record?.mode !== 'native' || record.executionId !== run.executionId || pending.gate !== request.gate
+        || pending.revision !== request.revision || pending.decisionRound !== request.decisionRound
+        || !implementation?.pullRequest || !implementation.branch || !verifiedNativeHead(verified, pending.revision)
+        || record.target.number !== implementation.pullRequest.number || record.target.url !== implementation.pullRequest.url
+        || record.target.branch !== implementation.branch) return false;
+      const resolved = implementationConfig.projectDelivery
+        ? await implementationConfig.projectDelivery.resolveDelivery(run, {
+          operation: 'read', pullRequestUrl: implementation.pullRequest.url,
+          repositoryPath: implementationConfig.repositoryPath, workspaceRoot: implementationConfig.workspaceRoot,
+          baseBranch: implementationConfig.github?.baseBranch, apiUrl: implementationConfig.github?.apiUrl,
+          pushRemote: implementationConfig.github?.pushRemote, environmentFile: implementationConfig.environmentFile,
+          protectedBranches: implementationConfig.protectedBranches,
+        }) : null;
+      const github = resolved?.github ?? implementationConfig.github;
+      if (!github) return false;
+      assertPullRequestRepositoryMatch(github.repository, implementation.pullRequest.url);
+      const head = await githubCiVerificationProvider(github).getCurrentHeadSha(record.target);
+      return head === pending.revision;
+    },
     async reviewNativeChange(
       run: RunIdentity,
       index: number,
@@ -338,6 +366,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       implementationTier: Tier,
       securitySensitive: boolean,
       forceRefresh = false,
+      discussionDecision?: DecisionOutcome,
     ): Promise<IndependentReviewLoopRecord | { status: 'unavailable'; detail?: string } | { status: 'held' | 'reselect-reviewer' }> {
       const command = implementationConfig.command;
       const reviewerCommand = implementationConfig.reviewerCommand;
@@ -347,7 +376,23 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       const verifiedHeadSha = latestVerificationHead(verified);
       const previousHeadSha = previous?.mode === 'native' ? independentReviewRecordHeadSha(previous) : null;
       const previousMatchesVerifiedHead = Boolean(previousHeadSha && verifiedHeadSha && previousHeadSha === verifiedHeadSha);
-      const resumeRecord = previous?.mode === 'native' && previous.status === 'in-progress'
+      const pendingDiscussion = previous && reviewDiscussionRequest(previous, '');
+      let acceptedDiscussion: DecisionOutcome | undefined;
+      if (discussionDecision) {
+        const binding = { ...run, gate: discussionDecision.gate, revision: discussionDecision.revision, decisionRound: discussionDecision.decisionRound };
+        const stored = await decisionStore(pool).readHumanDecision(binding);
+        const historical = previous?.rounds.some(round => round.discussionDecision?.gate === discussionDecision.gate
+          && round.discussionDecision.revision === discussionDecision.revision && round.discussionDecision.decisionRound === discussionDecision.decisionRound);
+        const exact = stored && stored.gate === discussionDecision.gate && stored.revision === discussionDecision.revision
+          && stored.decisionRound === discussionDecision.decisionRound && stored.actor === discussionDecision.actor
+          && stored.action === discussionDecision.action && stored.reason === discussionDecision.reason && stored.decidedAt === discussionDecision.decidedAt;
+        if (previous?.executionId !== run.executionId || !exact || (!historical && (!pendingDiscussion
+          || !previousMatchesVerifiedHead || !validDiscussionDecision(pendingDiscussion, stored)))) {
+          throw ApplicationFailure.nonRetryable('Review discussion decision is stale or not durably authorized', 'ReviewDiscussionDecisionStale');
+        }
+        if (!historical) acceptedDiscussion = stored;
+      }
+      const resumeRecord = previous?.mode === 'native' && (previous.status === 'in-progress' || Boolean(acceptedDiscussion))
         && (previousMatchesVerifiedHead || correctionProducedHead(previous, verifiedHeadSha))
         ? previous
         : null;
@@ -414,6 +459,11 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         title: implementation.pullRequest.title,
         branch: implementation.branch,
       };
+      if (acceptedDiscussion && (previous?.target.number !== target.number || previous.target.url !== target.url
+        || previous.target.branch !== target.branch
+        || await githubCiVerificationProvider(github).getCurrentHeadSha(target) !== acceptedDiscussion.revision)) {
+        throw ApplicationFailure.nonRetryable('Review discussion target changed before correction', 'ReviewDiscussionDecisionStale');
+      }
       const resolveCurrentReviewBaseRef = async () => resolveIndependentReviewBaseRef({
         repositoryPath,
         remote: github.pushRemote ?? 'origin',
@@ -631,8 +681,9 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         // approve; the next fresh Reviewer uses the new target's standards.
         const resumeCorrection = resumableCorrectionHeadSha(resumeRecord) !== null;
         const usableResume = resumeRecord && (previousStandardsMatch || resumeCorrection) ? resumeRecord : null;
+        if (acceptedDiscussion && !usableResume) throw ApplicationFailure.nonRetryable('Review discussion standards changed before correction', 'ReviewDiscussionDecisionStale');
         if (previous?.mode === 'native' && previousMatchesVerifiedHead
-          && ((previous.status === 'approved' && previousStandardsMatch) || (previous.status === 'blocked' && !forceRefresh))) {
+          && ((previous.status === 'approved' && previousStandardsMatch) || (previous.status === 'blocked' && !acceptedDiscussion && (!forceRefresh || Boolean(pendingDiscussion))))) {
           await fetchVerifiedIndependentReviewHead({
             repositoryPath, remote: github.pushRemote ?? 'origin', branch: implementation.branch,
             headSha: initialHeadSha, secret: github.token,
@@ -640,7 +691,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           if (await resolveCurrentReviewBaseRef() !== reviewBaseRef) {
             throw new Error('The PR target changed while validating cached review standards.');
           }
-          await recordOutcome(pool, run, index, previous.status === 'approved' ? 'succeeded' : 'failed', previous.detail, false);
+          if (!pendingDiscussion) await recordOutcome(pool, run, index, previous.status === 'approved' ? 'succeeded' : 'failed', previous.detail, false);
           return previous;
         }
         await fetchVerifiedIndependentReviewHead({
@@ -823,6 +874,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           },
           persist,
           resume: usableResume,
+          discussionDecision: acceptedDiscussion,
           preservedRounds: previous?.mode === 'native'
             && ((!previousStandardsMatch && !usableResume) || ((previous.status === 'approved' || previous.status === 'blocked')
             && (!previousMatchesVerifiedHead || forceRefresh)))
@@ -831,7 +883,9 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
           allowExtraRound: forceRefresh || Boolean(previous?.mode === 'native' && previous.status === 'approved' && !previousStandardsMatch),
         });
         await persist(result);
-        await recordOutcome(pool, run, index, result.status === 'approved' ? 'succeeded' : 'failed', result.detail, false);
+        if (!reviewDiscussionRequest(result, '')) {
+          await recordOutcome(pool, run, index, result.status === 'approved' ? 'succeeded' : 'failed', result.detail, false);
+        }
         return result;
       } catch (error) {
         if (error instanceof ImplementerCancelledError || error instanceof ReviewerCancelledError || error instanceof TransientVerificationError) throw error;

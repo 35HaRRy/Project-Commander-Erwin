@@ -788,3 +788,38 @@ test('confirmed build proposal reserves before creation and reconciles repeated 
   assert.deepEqual([...outbox], ['DEMO-200']);
   await assert.rejects(() => processConfirmedBuildPrerequisite(identity(), fingerprint, 'U123', { ...deps, projectKey: 'OTHER' }), /Project tracker/);
 });
+
+test('confirmed Jira create releases only definitive HTTP rejections for a later Run', async () => {
+  const { processConfirmedBuildPrerequisite } = await import('../dist/build-prerequisite-proposals.js');
+  const { inMemoryAgentTaskProposalStore, createJiraAgentTaskClient } = await import('../dist/agent-task-proposals.js');
+  for (const rejectedStatus of [400, 401, 403, 429]) {
+    const store = inMemoryAgentTaskProposalStore();
+    const sourceStore = {
+      ...store,
+      read: async (run, fingerprint) => await store.read(run, fingerprint) ?? await store.read(identity(), fingerprint),
+    };
+    let creates = 0;
+    const jira = createJiraAgentTaskClient({
+      baseUrl: 'https://jira.example.test', projectKey: 'DEMO', authorization: 'synthetic', runField: 'customfield_123',
+      async send(url, init) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/search/jql')) return Response.json({ issues: [] });
+        if (path.endsWith('/issue') && init.method === 'POST') {
+          creates++;
+          if (creates === 1) return new Response('', { status: rejectedStatus });
+          return Response.json({ key: 'DEMO-200' }, { status: 201 });
+        }
+        if (path.endsWith('/DEMO-200')) return Response.json({ fields: { status: { name: 'Awaiting Human' }, labels: ['disengaged'] } });
+        throw new Error('Unexpected fixture request');
+      },
+    });
+    const notified = new Set();
+    const deps = { projectKey: 'DEMO', store: sourceStore, jira, notifier: { async notify({ taskKey }) { notified.add(taskKey); } } };
+    await assert.rejects(() => processConfirmedBuildPrerequisite(identity(), 'c'.repeat(64), 'U123', deps), /HTTP/);
+    assert.equal((await store.list(identity()))[0].status, 'create-rejected');
+    const recovered = await processConfirmedBuildPrerequisite({ ...identity(), run: 2 }, 'c'.repeat(64), 'U123', deps);
+    assert.equal(recovered.results[0].createdTaskKey, 'DEMO-200');
+    assert.equal(creates, 2);
+    assert.deepEqual([...notified], ['DEMO-200']);
+  }
+});

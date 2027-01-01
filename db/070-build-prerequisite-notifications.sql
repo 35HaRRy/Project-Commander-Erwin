@@ -1,3 +1,9 @@
+-- Definitive Jira create rejection is retryable; do not conflate it with an
+-- uncertain/lost acknowledgement. Preserve every previously valid status.
+ALTER TABLE agent_task_proposals DROP CONSTRAINT agent_task_proposals_status_check;
+ALTER TABLE agent_task_proposals ADD CONSTRAINT agent_task_proposals_status_check
+    CHECK (status IN ('kept-in-run', 'existing', 'created', 'create-uncertain', 'create-rejected'));
+
 -- Separately queued, deduplicated supervisor notifications for confirmed build
 -- prerequisite proposals. No external send occurs in the implementation step.
 CREATE TABLE build_prerequisite_notifications (

@@ -99,9 +99,20 @@ test('a fresh volume applies every migration once and repeated runs change nothi
   // Prove source-level dedupe across independent writer pools and runs, using
   // only synthetic tracker and durable outbox records. No network sends.
   const { submitConfirmedBuildPrerequisite } = await import('../dist/build-prerequisite-proposals.js');
-  const writerUrl = new URL(url);
-  writerUrl.username = 'event_writer'; writerUrl.password = 'local-event-writer';
-  const workers = [new pg.Pool({ connectionString: writerUrl.href }), new pg.Pool({ connectionString: writerUrl.href })];
+  // Migration 041 intentionally clears legacy role passwords. Use the fixture
+  // administrator connection only to assume the restricted role, not to modify
+  // passwords or run the proposal operations as the database owner.
+  const workers = [new pg.Pool({ connectionString: url }), new pg.Pool({ connectionString: url })];
+  const writerPools = workers.map(pool => ({
+    async connect() {
+      const client = await pool.connect();
+      try {
+        await client.query('SET ROLE event_writer');
+        assert.equal((await client.query('SELECT current_user AS role')).rows[0].role, 'event_writer');
+        return client;
+      } catch (error) { client.release(true); throw error; }
+    },
+  }));
   const source = { jiraKey: 'PREREQ-100', run: 1, workflowId: 'lead/PREREQ-100/1', executionId: crypto.randomUUID() };
   let creates = 0;
   const tasks = [];
@@ -117,14 +128,28 @@ test('a fresh volume applies every migration once and repeated runs change nothi
   };
   try {
     const results = await Promise.all([
-      submitConfirmedBuildPrerequisite(workers[0], source, 'b'.repeat(64), 'U123', jira, 'PREREQ'),
-      submitConfirmedBuildPrerequisite(workers[1], { ...source, run: 2, executionId: crypto.randomUUID() }, 'b'.repeat(64), 'U123', jira, 'PREREQ'),
+      submitConfirmedBuildPrerequisite(writerPools[0], source, 'b'.repeat(64), 'U123', jira, 'PREREQ'),
+      submitConfirmedBuildPrerequisite(writerPools[1], { ...source, run: 2, executionId: crypto.randomUUID() }, 'b'.repeat(64), 'U123', jira, 'PREREQ'),
     ]);
     assert.equal(creates, 1);
     assert.ok(results.every(result => result.results[0].createdTaskKey === 'PREREQ-200'));
     assert.deepEqual(await query(url, "SELECT count(*)::int AS count FROM build_prerequisite_notifications WHERE source_jira_key='PREREQ-100'"), [{ count: 1 }]);
     assert.deepEqual(await query(url, "SELECT count(*)::int AS count FROM agent_task_proposals WHERE jira_key='PREREQ-100' AND created_task_key='PREREQ-200' AND slack_notified_at IS NULL"), [{ count: 2 }]);
-    await assert.rejects(() => workers[0].query("DELETE FROM build_prerequisite_notifications WHERE source_jira_key='PREREQ-100'"), /permission denied/);
+    await assert.rejects(() => queryAs(url, 'event_writer', "DELETE FROM build_prerequisite_notifications WHERE source_jira_key='PREREQ-100'"), /permission denied/);
+    const { DefinitiveAgentTaskJiraRejection } = await import('../dist/agent-task-proposals.js');
+    const rejectedSource = { ...source, jiraKey: 'PREREQ-101', executionId: crypto.randomUUID() };
+    const rejectedJira = { ...jira, async searchSimilar() { return []; }, async createProposal() {
+      throw new DefinitiveAgentTaskJiraRejection(429);
+    } };
+    await assert.rejects(() => submitConfirmedBuildPrerequisite(writerPools[0], rejectedSource,
+      'c'.repeat(64), 'U123', rejectedJira, 'PREREQ'), /429/);
+    assert.deepEqual(await query(url, "SELECT status FROM agent_task_proposals WHERE jira_key='PREREQ-101'"), [{ status: 'create-rejected' }]);
+    assert.deepEqual(await query(url, "SELECT count(*)::int AS count FROM build_prerequisite_notifications WHERE source_jira_key='PREREQ-101'"), [{ count: 0 }]);
+    const recovered = await submitConfirmedBuildPrerequisite(writerPools[1], { ...rejectedSource, run: 2 },
+      'c'.repeat(64), 'U123', { ...jira, async searchSimilar() { return []; }, async createProposal() { return { key: 'PREREQ-201' }; } }, 'PREREQ');
+    assert.equal(recovered.results[0].createdTaskKey, 'PREREQ-201');
+    assert.deepEqual(await query(url, "SELECT count(*)::int AS count FROM build_prerequisite_notifications WHERE source_jira_key='PREREQ-101'"), [{ count: 1 }]);
+
   } finally { await Promise.all(workers.map(pool => pool.end())); }
 
   const second = migrate(url);

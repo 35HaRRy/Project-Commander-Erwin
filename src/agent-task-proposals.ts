@@ -9,6 +9,13 @@ export class UncertainAgentTaskJiraError extends Error {
   }
 }
 
+export class DefinitiveAgentTaskJiraRejection extends Error {
+  constructor(readonly status: number) {
+    super(`Jira request failed (HTTP ${status})`);
+    this.name = 'DefinitiveAgentTaskJiraRejection';
+  }
+}
+
 export const creatableAgentTaskKinds = [
   'unrelated-finding',
   'split',
@@ -33,7 +40,7 @@ export interface AgentTaskProposalInput {
   evidenceUrl?: string;
 }
 
-export type AgentTaskProposalStatus = 'kept-in-run' | 'existing' | 'created' | 'create-uncertain';
+export type AgentTaskProposalStatus = 'kept-in-run' | 'existing' | 'created' | 'create-uncertain' | 'create-rejected';
 
 export interface AgentTaskProposalRecord {
   jiraKey: string;
@@ -291,6 +298,11 @@ export async function processAgentTaskProposals(
               ...baseRecord(run, proposal, 'create-uncertain', `Jira create response was uncertain for ${proposal.title}; retry reconciles by fingerprint`),
               fingerprint,
             });
+          } else if (confirmed && error instanceof DefinitiveAgentTaskJiraRejection && !targetKey) {
+            // The server definitely rejected creation. Make subsequent Runs
+            // eligible for another attempt rather than treating it as lost ack.
+            await dependencies.store.save(baseRecord(run, proposal, 'create-rejected',
+              `Jira definitively rejected proposal creation (HTTP ${error.status}); retry after the cause is resolved`));
           }
           throw error;
         }
@@ -402,8 +414,14 @@ export function createJiraAgentTaskClient(config: {
     }
     if (!response.ok) {
       const message = `Jira request failed (HTTP ${response.status})`;
-      if (uncertainWrite && (response.status === 408 || response.status >= 500)) {
-        throw new UncertainAgentTaskJiraError(message);
+      if (uncertainWrite) {
+        if ([400, 401, 403, 404, 405, 422, 429].includes(response.status)) {
+          throw new DefinitiveAgentTaskJiraRejection(response.status);
+        }
+        if (response.status === 408 || response.status >= 500) throw new UncertainAgentTaskJiraError(message);
+        // Other responses keep the legacy error contract. A confirmed-build
+        // preclaim stays uncertain unless the rejection is explicitly known.
+
       }
       throw new Error(message);
     }

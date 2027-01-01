@@ -21,7 +21,7 @@ Encrypted v2 retention authenticates the encrypted manifest before trusting its 
 - **RPO target:** 24 hours for daily backups of the application database, history and memory. Alert at 26 hours since the last successful encrypted backup, including the absence of one.
 - **RTO target:** 4 hours after selection of a verified backup and matching recovery schema. Record measured elapsed time, image/schema versions and sizes during isolated rehearsal rather than claim production RTO from tiny synthetic data.
 - **Restore assurance:** monthly restore rehearsals authenticate encrypted streams, stage exact JSONL rows in a transaction-isolated temporary PostgreSQL table and compare their readback hash/count, verify memory hashes without retaining plaintext copies, and verify archived Temporal history records. Legacy JSON backups are still readable by the rehearsal.
-- Temporal history archive verification is **not active execution recovery**. Live Temporal state and visibility require a coordinated quiesced persistence checkpoint (runbook below) or a separately approved coherent database snapshot. Daily online backups do not establish a 24-hour RPO for active server persistence.
+- Temporal history archive verification is **not active execution recovery**. A separate authenticated paired checkpoint binds application PostgreSQL, memory, Temporal state and visibility to one independently fenced capture point. Its due time is 23 hours after the capture point (NOT completion), with a 26-hour stale alert independent of the online history archive. A 23-hour threshold leaves a one-hour budget for scheduling jitter, fencing, capture and failures; an actual 24-hour RPO still requires an activated, tested external all-writer fence and timely successful captures.
 - Recovery is terminal-only by a global administrator on fresh isolated targets. Dashboard buttons start backups and integrity rehearsals, never overwrite a live database or restart live workflows.
 
 ## Backup destinations
@@ -55,7 +55,15 @@ Temporal schedules created idempotently by the maintenance worker, preserving ex
 - `pc-erwin-cleanup-daily` — retention;
 - `pc-erwin-backup-health` — every 30 minutes check 26-hour staleness and export/off-site failures.
 
-Backup alerts use the durable shared background notification reservation from #126. The scheduled worker reserves sanitized pending alerts visible in the Admin dashboard, deduplicated across replicas and retained through failures. Synthetic delivery tests exercise the existing reservation/delivery contract. Live Slack/n8n delivery for this new alert kind is deliberately not wired pending explicit authorization; no new external credentials, message, or transport.
+Backup alerts use the durable shared background notification reservation from #126. The scheduled worker reserves sanitized pending alerts, including separate paired-checkpoint failure/staleness, visible in the Admin dashboard, deduplicated across replicas and retained through failures. A failed external capture writes an authenticated opaque failure marker; the next health scan reserves it, with a 48-hour discovery window. If the backup volume or the entire maintenance service is unavailable, this internal monitor cannot provide an independent external alert.
+
+### Private pull-only delivery interface
+
+On the existing private maintenance API (not the public dashboard origin), an independently authorized consumer with a global Admin/Owner **maintenance:write** service identity may:
+- `POST /maintenance/backup-alerts/claim` with an empty body. Receive 204 if no pending alert; otherwise receive a single opaque notification ID, ephemeral claim token, allowlisted event type and fixed redacted message. There are no source paths, database/backup contents, provider information, arbitrary text or recipient fields.
+- `POST /maintenance/backup-alerts/settle` with the exact returned `notificationId`, `claimToken`, and one of `delivered`, `rejected`, `delivery-uncertain`. Only authoritative proof of non-delivery qualifies as rejected; normal errors/timeouts/lost ACKs must be uncertain. The existing durable claim lease and state machine prevent blind retries, including interrupted consumers. A mismatched or replayed acknowledgment is rejected (409); a late definitive receipt for the same retained claim may settle the uncertain attempt. Otherwise uncertain messages require human reconciliation, not automatic resend.
+
+The server does not initiate any network call, store Slack credentials, select a Slack channel, or introduce a direct Slack/n8n sender. The synthetic consumer and the API/DB tests exercise the claim/ack boundary only. Actual Slack delivery must be explicitly authorized and configured by the operator using the existing approved delivery environment. It is **not** exercised or claimed here. Do not expose the maintenance service or place service tokens in a browser/client workflow. Verify that all recipients and the delivery destination are authorized before a live activation.
 
 ## Terminal-only recovery runbook
 
@@ -72,7 +80,29 @@ Backup alerts use the durable shared background notification reservation from #1
    The output directory must be new, private and separate from the protected backup. The CLI verifies authenticated encrypted artifacts and stages memory plus history archive, then restores application rows transactionally, verifies inserted values/counts, revalidates all foreign keys and restores sequence next values transactionally. It rejects a nonempty or mismatched target and active connections. The Temporal JSONL output is a history archive, not executable state. For legacy plain JSON only, use the legacy integrity rehearsal and a separately reviewed administrator import; do not pretend the old array format contains sequence state.
 4. Review dated verification output, check application read-only access, required credentials, account policy, and data/sample checks. Do not switch production endpoints or start dispatch automatically.
 
-### Actual Temporal state and visibility recovery
+### Scheduled coherent application + state + visibility checkpoint
+
+Use the **external** scheduler, not a workflow on the Temporal server that it would need to fence. Every 30 minutes, the scheduler can run the read-only due check against the dedicated backup volume:
+```sh
+node dist/coherent-checkpoint-cli.js due /backups
+```
+The result is based on the most recent authenticated paired capture point, not a successful history archive. A due result does not give permission to stop a live service. In a separately approved maintenance window, an external coordinator must acquire an exclusive all-writer fence: disable/hold intake, drain in-flight actions and visibility projection, stop all application/maintenance workers and API writers, stop every Temporal server node, fence reconnection for the application database and both Temporal databases, and freeze all memory writers. Hold that **continuous** fence until capture returns. A process-local flag, transient absence of client connections, or the CLI confirmation is not sufficient. Keep recovery keys and source SELECT-only credentials outside the backup volume. The repository deliberately does not provision a privileged Docker socket, production stop/start script, database ACL changer or systemd service to enforce a deployment-specific fence.
+
+Only inside that independently enforced fence, supply the application and the two Temporal SELECT-only DB URLs (respectively `MAINTENANCE_CHECKPOINT_APPLICATION_DATABASE_URL`, `MAINTENANCE_TEMPORAL_STATE_DATABASE_URL`, `MAINTENANCE_TEMPORAL_VISIBILITY_DATABASE_URL`) naming three distinct sources and invoke, replacing examples:
+```sh
+node dist/coherent-checkpoint-cli.js capture-if-due /backups erwin temporal temporal_visibility --confirm-externally-fenced:erwin,temporal,temporal_visibility
+```
+The capture rechecks due under the external fence, checks each source for other client connections at stream boundaries, captures app data and memory plus both Temporal persistence DBs, then atomically publishes one encrypted `paired-<32hex>/pair.json.gz.enc` manifest after the final fence check. Only work from the same authenticated pair ID can restore together. Partial or corrupt manifests, missing artifacts and mismatched encrypted inventory sizes cannot advance the RPO clock. Full stream authentication and digest checks occur during isolated rehearsals. All complete authenticated pairs share the 35-day/13-month monthly retention rule; corrupt/incomplete evidence is retained for operator inspection. These additional pairs remain local encrypted protection only; provision enough dedicated volume for both online history archives and paired checkpoints. No paid or remote copy is enabled by this change.
+
+In a failure the coordinator must keep intake stopped until it has established that the capture is abandoned or safe, release the fence according to its separately approved recovery procedure, and report the failure. A missing checkpoint is stale at 26h even if online backups continue succeeding. No production scheduler/fencing mechanism has been activated by this repository; **actual production 24h RPO is unproven until that orchestration is independently configured and measured**. Monitor the external scheduler separately from the service it backs up.
+
+For isolated recovery, select exactly one verified pair, prepare fresh matching schema-only application, state and visibility databases with `erwin_restore_` names and no connected workers/servers, and provide the three isolated administrator URLs (application via `MAINTENANCE_RESTORE_DATABASE_URL`). Choose a new private memory output directory distinct from the source:
+```sh
+node dist/coherent-checkpoint-cli.js restore /read-only/paired-<32hex> erwin_restore_app erwin_restore_state erwin_restore_visibility --confirm-isolated:erwin_restore_app,erwin_restore_state,erwin_restore_visibility /isolated/new-output
+```
+If ANY part fails, discard/reprepare **all three** isolated targets, never start a partially restored server. The CLI never starts services. Start only an isolated matching Temporal server after success; verify app links correspond to the same Run IDs, visibility and active execution recovery, then independently authorize any real cut-over. CI measures isolated recovery from authenticated pair selection through schema setup/startup and same-Run resume using scaled synthetic application rows, memory and multiple active executions. The representative fixture is not a measured production RTO; operator must schedule monthly isolated rehearsals with representative deployment sizes, and record dated duration/versions/size/selection assurance before GA. The existing monthly logical rehearsal remains useful but is not full service recovery.
+
+### Actual Temporal state and visibility recovery (legacy separately collected checkpoint)
 
 A coherent terminal checkpoint requires **all Temporal server nodes stopped and fenced from reconnecting** across both persistence databases throughout capture. Stop API/workers/other writers and preserve a paired application checkpoint and memory state at the same coordinated maintenance point. Temporal's history API backups alone cannot resume an active execution.
 

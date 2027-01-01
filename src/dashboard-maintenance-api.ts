@@ -14,7 +14,7 @@ export async function registerDashboardMaintenanceApi(app: FastifyInstance, pool
     ]);
     return { backups: backups.rows, rehearsals: rehearsals.rows, notifications: notifications.rows,
       protectionNotice: 'Local encrypted protection only; device loss may destroy the service and backup.',
-      recoveryNotice: 'Integrity rehearsal verifies isolated logical data. Actual service restore is terminal-only.' };
+      recoveryNotice: 'Integrity rehearsal verifies isolated logical data. Active-state recovery needs an independently fenced paired checkpoint; actual service restore is terminal-only.' };
   });
   const bodySchema = {
     type: 'object', additionalProperties: false,

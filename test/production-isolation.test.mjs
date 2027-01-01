@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac, randomBytes } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -81,30 +82,36 @@ function runMigrate(env) {
   });
 }
 
+// Runtime-only synthetic credentials for disposable Compose fixtures. They
+// are never sourced from a user account, reused outside this test, or committed.
+const fixtureCredential = () => 'fixture#' + randomBytes(16).toString('hex') + '@1:2/3?4%5!';
+function fixtureDatabaseUrl(role) {
+  return `postgresql://${role}:${encodeURIComponent(fixtureCredential())}@postgres:5432/erwin`;
+}
 function validProductionEnv() {
   return {
     ERWIN_DEPLOYMENT_MODE: 'production',
     POSTGRES_USER: 'erwin',
     POSTGRES_DB: 'erwin',
-    POSTGRES_PASSWORD: 'prod#owner@secret:value-01',
-    EVENT_WRITER_PASSWORD: 'prod#event@writer:secret-02',
-    EVENT_READER_PASSWORD: 'prod#event@reader:secret-03',
-    CONTROL_WRITER_PASSWORD: 'prod#control@writer:secret-04',
-    MAINTENANCE_WRITER_PASSWORD: 'prod#maint@writer:secret-05',
-    MAINTENANCE_READER_PASSWORD: 'prod#maint@reader:secret-06',
-    MAINTENANCE_API_TOKEN: 'prod-maint-api-token-07',
-    MAINTENANCE_BACKUP_KEY: Buffer.alloc(32,7).toString('base64'),
+    POSTGRES_PASSWORD: fixtureCredential(),
+    EVENT_WRITER_PASSWORD: fixtureCredential(),
+    EVENT_READER_PASSWORD: fixtureCredential(),
+    CONTROL_WRITER_PASSWORD: fixtureCredential(),
+    MAINTENANCE_WRITER_PASSWORD: fixtureCredential(),
+    MAINTENANCE_READER_PASSWORD: fixtureCredential(),
+    MAINTENANCE_API_TOKEN: fixtureCredential(),
+    MAINTENANCE_BACKUP_KEY: randomBytes(32).toString('base64'),
     ERWIN_SERVICE_TOKENS: JSON.stringify([
       {
         id: 'prod-cli',
         name: 'prod-cli',
-        token: 'prod-service-token-08',
+        token: fixtureCredential(),
         role: 'owner',
         scopes: ['api:read', 'api:write', 'maintenance:read', 'maintenance:write', 'control:kill-switch', 'auth:admin'],
         projectKeys: null,
       },
     ]),
-    AGENT_ASSIGNMENT_GITHUB_TOKEN: 'ghp_prod_real_token_09',
+    AGENT_ASSIGNMENT_GITHUB_TOKEN: fixtureCredential(),
     AGENT_ASSIGNMENT_GITHUB_REPOSITORY: '35HaRRy/Project-Commander-Erwin',
     PC_ERWIN_PUBLIC_API_URL: 'https://erwin.example.com',
   };
@@ -120,9 +127,9 @@ test('assertProductionRuntimeConfig retires owner-level maintenance migrations i
   assert.throws(
     () => assertProductionRuntimeConfig('maintenance-worker', {
       ERWIN_DEPLOYMENT_MODE: 'production',
-      MAINTENANCE_MIGRATION_DATABASE_URL: 'postgresql://erwin:prod-owner@postgres:5432/erwin',
-      MAINTENANCE_WRITER_PASSWORD: 'prod-writer-secret',
-      MAINTENANCE_READER_PASSWORD: 'prod-reader-secret',
+      MAINTENANCE_MIGRATION_DATABASE_URL: fixtureDatabaseUrl('erwin'),
+      MAINTENANCE_WRITER_PASSWORD: fixtureCredential(),
+      MAINTENANCE_READER_PASSWORD: fixtureCredential(),
     }),
     /retired|migrate service/i,
   );
@@ -147,11 +154,11 @@ test('assertProductionRuntimeConfig rejects missing secrets, legacy defaults, an
     () => assertProductionRuntimeConfig('migrate', {
       ERWIN_DEPLOYMENT_MODE: 'production',
       MIGRATION_DATABASE_URL: 'postgresql://erwin:local-postgres@postgres:5432/erwin',
-      EVENT_WRITER_PASSWORD: 'prod-event-writer',
-      EVENT_READER_PASSWORD: 'prod-event-reader',
-      CONTROL_WRITER_PASSWORD: 'prod-control-writer',
-      MAINTENANCE_WRITER_PASSWORD: 'prod-maint-writer',
-      MAINTENANCE_READER_PASSWORD: 'prod-maint-reader',
+      EVENT_WRITER_PASSWORD: fixtureCredential(),
+      EVENT_READER_PASSWORD: fixtureCredential(),
+      CONTROL_WRITER_PASSWORD: fixtureCredential(),
+      MAINTENANCE_WRITER_PASSWORD: fixtureCredential(),
+      MAINTENANCE_READER_PASSWORD: fixtureCredential(),
     }),
     /legacy|default/i,
   );
@@ -159,8 +166,8 @@ test('assertProductionRuntimeConfig rejects missing secrets, legacy defaults, an
   assert.throws(
     () => assertProductionRuntimeConfig('migrate', {
       ERWIN_DEPLOYMENT_MODE: 'production',
-      MIGRATION_DATABASE_URL: 'postgresql://erwin:prod-owner-secret@postgres:5432/erwin',
-      EVENT_WRITER_PASSWORD: 'prod-event-writer',
+      MIGRATION_DATABASE_URL: fixtureDatabaseUrl('erwin'),
+      EVENT_WRITER_PASSWORD: fixtureCredential(),
     }),
     /EVENT_READER_PASSWORD|required/i,
   );
@@ -168,10 +175,10 @@ test('assertProductionRuntimeConfig rejects missing secrets, legacy defaults, an
   assert.throws(
     () => assertProductionRuntimeConfig('api', {
       ERWIN_DEPLOYMENT_MODE: 'production',
-      DATABASE_URL: 'postgresql://control_writer:prod-control-writer@postgres:5432/erwin',
+      DATABASE_URL: fixtureDatabaseUrl('control_writer'),
       ERWIN_SERVICE_TOKENS: JSON.stringify([{ id: 'x', name: 'x', token: 'local-erwin-service-token', role: 'owner', scopes: ['api:read'], projectKeys: null }]),
       AGENT_ASSIGNMENT_GITHUB_API_URL: 'https://api.github.com',
-      AGENT_ASSIGNMENT_GITHUB_TOKEN: 'ghp_prod_token',
+      AGENT_ASSIGNMENT_GITHUB_TOKEN: fixtureCredential(),
     }),
     /legacy|default/i,
   );
@@ -179,10 +186,10 @@ test('assertProductionRuntimeConfig rejects missing secrets, legacy defaults, an
   assert.throws(
     () => assertProductionRuntimeConfig('api', {
       ERWIN_DEPLOYMENT_MODE: 'production',
-      DATABASE_URL: 'postgresql://control_writer:prod-control-writer@postgres:5432/erwin',
-      ERWIN_SERVICE_TOKENS: JSON.stringify([{ id: 'x', name: 'x', token: 'prod-token', role: 'owner', scopes: ['api:read'], projectKeys: null }]),
+      DATABASE_URL: fixtureDatabaseUrl('control_writer'),
+      ERWIN_SERVICE_TOKENS: JSON.stringify([{ id: 'x', name: 'x', token: fixtureCredential(), role: 'owner', scopes: ['api:read'], projectKeys: null }]),
       AGENT_ASSIGNMENT_GITHUB_API_URL: 'http://github-stub:3000',
-      AGENT_ASSIGNMENT_GITHUB_TOKEN: 'ghp_prod_token',
+      AGENT_ASSIGNMENT_GITHUB_TOKEN: fixtureCredential(),
     }),
     /GitHub API URL|https|stub/i,
   );
@@ -190,13 +197,14 @@ test('assertProductionRuntimeConfig rejects missing secrets, legacy defaults, an
   assert.doesNotThrow(() => assertProductionRuntimeConfig('api', {
     ERWIN_DEPLOYMENT_MODE: 'production',
     DATABASE_URL: 'postgresql://control_writer@postgres:5432/erwin',
-    DATABASE_PASSWORD: 'prod#control@1:2/3?4%5!',
-    ERWIN_SERVICE_TOKENS: JSON.stringify([{ id: 'x', name: 'x', token: 'prod-token', role: 'owner', scopes: ['api:read'], projectKeys: null }]),
+    DATABASE_PASSWORD: fixtureCredential(),
+    ERWIN_SERVICE_TOKENS: JSON.stringify([{ id: 'x', name: 'x', token: fixtureCredential(), role: 'owner', scopes: ['api:read'], projectKeys: null }]),
     AGENT_ASSIGNMENT_GITHUB_API_URL: 'https://api.github.com',
-    AGENT_ASSIGNMENT_GITHUB_TOKEN: 'ghp_prod_token',
+    AGENT_ASSIGNMENT_GITHUB_TOKEN: fixtureCredential(),
   }));
-  const resolved = resolveDatabaseConnectionString('postgresql://erwin@postgres:5432/erwin', 'prod#owner@1:2/3?4%5!');
-  assert.equal(decodeURIComponent(new URL(resolved).password), 'prod#owner@1:2/3?4%5!');
+  const encodedFixturePassword=fixtureCredential();
+  const resolved=resolveDatabaseConnectionString('postgresql://erwin@postgres:5432/erwin',encodedFixturePassword);
+  assert.equal(decodeURIComponent(new URL(resolved).password),encodedFixturePassword);
 });
 
 test('fresh production migration strips embedded passwords, sets role secrets, and enforces least privilege', async (t) => {
@@ -393,6 +401,32 @@ test('compose.production.yaml boots fresh, rejects legacy tokens, and restarts w
 
   const apiHealth = await fetch('http://127.0.0.1:13000/health', { signal: AbortSignal.timeout(5_000) });
   assert.equal(apiHealth.status, 200);
+  assert.equal(apiHealth.headers.get('x-content-type-options'), 'nosniff');
+  const syntheticEdit = JSON.stringify({
+    webhookEvent: 'jira:issue_updated', issue: { key: 'TEST-123', fields: { customfield_10001: 1, description: 'new' } },
+    changelog: { id: 'forged-edit', items: [{ field: 'description', fromString: 'old', toString: 'new' }] },
+  });
+  const emptySecretSignature = 'sha256=' + createHmac('sha256', '').update(syntheticEdit).digest('hex');
+  for (const signature of [undefined, emptySecretSignature]) {
+    const forged = await fetch('http://127.0.0.1:13000/webhooks/jira', {
+      method: 'POST', body: syntheticEdit, signal: AbortSignal.timeout(5_000),
+      headers: { 'content-type': 'application/json', ...(signature ? { 'x-hub-signature': signature } : {}) },
+    });
+    assert.equal(forged.status, 401, 'missing production Jira secret cannot enable unsigned or empty-key webhooks');
+  }
+  const fakeEdit = await fetch('http://127.0.0.1:13000/tasks/TEST-123/jira-edits', {
+    method: 'POST', body: syntheticEdit, signal: AbortSignal.timeout(5_000),
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${JSON.parse(env.ERWIN_SERVICE_TOKENS)[0].token}` },
+  });
+  assert.equal(fakeEdit.status, 401, 'even authenticated production API callers cannot submit unsigned Jira edits');
+  const spoofedTransport = await fetch('http://127.0.0.1:13000/dashboard/', {
+    headers: { 'x-forwarded-proto': 'https' }, signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(spoofedTransport.status, 200);
+  assert.equal(spoofedTransport.headers.get('strict-transport-security'), null);
+  assert.equal(spoofedTransport.headers.get('x-frame-options'), 'DENY');
+  assert.match(spoofedTransport.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+
 
   const legacyMaint = await fetch('http://127.0.0.1:13001/maintenance/health', {
     signal: AbortSignal.timeout(5_000),

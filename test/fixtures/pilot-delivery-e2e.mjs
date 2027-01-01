@@ -1175,7 +1175,10 @@ try {
     body: jiraPayload,
   });
   assert.equal(duplicateWebhook.status, 202, `duplicate Jira webhook failed: ${await duplicateWebhook.text()}`);
-  const allocation = await temporal.workflow.getHandle(`jira-intake/${jiraKey}`).result();
+  assert.equal(duplicateWebhook.headers.get('x-erwin-webhook-replay'), 'true');
+  const allocationHandle = temporal.workflow.getHandle(`jira-intake/${jiraKey}`);
+  const allocation = await allocationHandle.result();
+  const allocationRunId = (await allocationHandle.describe()).runId;
   assert.equal(allocation.status, 'succeeded');
   const scheduled = await pgTaskSchedulerStore(maintenancePool).listTasks();
   assert.deepEqual(scheduled.filter(task => task.jiraKey === jiraKey).map(task => task.run), [runNumber]);
@@ -1326,9 +1329,9 @@ try {
     body: jiraPayload,
   });
   assert.equal(postCloseDuplicate.status, 202);
-  const terminalReconciliation = await temporal.workflow.getHandle(`jira-intake/${jiraKey}`).result();
-  assert.equal(terminalReconciliation.status, 'succeeded');
-  assert.equal(terminalReconciliation.summary.intakeStarted, 0, 'A stale Ready delivery cannot dispatch a closed Task');
+  assert.equal(postCloseDuplicate.headers.get('x-erwin-webhook-replay'), 'true');
+  assert.equal((await temporal.workflow.getHandle(`jira-intake/${jiraKey}`).describe()).runId, allocationRunId,
+    'A replayed Ready delivery cannot even start another allocation reconciliation');
 
   // 7. Verify final state across Jira, GitHub, PostgreSQL, and APIs
   assert.equal(jiraState.status, 'Done', `Expected Jira status Done, got ${jiraState.status}`);

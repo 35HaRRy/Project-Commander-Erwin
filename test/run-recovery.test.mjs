@@ -1,3 +1,4 @@
+import { fixtureWebhookDeliveryStore } from '../dist/webhook-delivery.js';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
@@ -187,7 +188,7 @@ test('signed Slack recovery button clicks verify signature, supervisor, duplicat
   const now = 1_766_000_000;
   const submitted = [];
   const app = Fastify();
-  await app.register(registerSlackDecision, {
+  await app.register(registerSlackDecision, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     team: 'T123456',
     supervisor: 'U123456',
@@ -215,7 +216,7 @@ test('signed Slack recovery button clicks verify signature, supervisor, duplicat
     step: 'implement',
   };
 
-  function postSigned(payload, userId = 'U123456', signSecret = secret) {
+  function postSigned(payload, userId = 'U123456', signSecret = secret, timestamp = now) {
     const body = new URLSearchParams({
       payload: JSON.stringify({
         type: 'block_actions',
@@ -225,13 +226,13 @@ test('signed Slack recovery button clicks verify signature, supervisor, duplicat
         ...payload,
       }),
     }).toString();
-    const signature = 'v0=' + createHmac('sha256', signSecret).update(`v0:${now}:${body}`).digest('hex');
+    const signature = 'v0=' + createHmac('sha256', signSecret).update(`v0:${timestamp}:${body}`).digest('hex');
     return app.inject({
       method: 'POST',
       url: '/webhooks/slack/decisions',
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
-        'x-slack-request-timestamp': String(now),
+        'x-slack-request-timestamp': String(timestamp),
         'x-slack-signature': signature,
       },
       payload: body,
@@ -252,8 +253,14 @@ test('signed Slack recovery button clicks verify signature, supervisor, duplicat
     assert.equal(first.statusCode, 200);
     assert.match(first.json().response.text, /Recovery command accepted \(continue\)/);
 
-    // Retry with identical action_ts produces identical commandId -> duplicate
-    const retry = await postSigned({ actions: [{ action_id: 'recovery:continue', value: JSON.stringify(binding), action_ts: '1766000001.0001' }] });
+    // Exact transport retry is acknowledged without another command or feedback.
+    const transportReplay = await postSigned({ actions: [{ action_id: 'recovery:continue', value: JSON.stringify(binding), action_ts: '1766000001.0001' }] });
+    assert.equal(transportReplay.statusCode, 200);
+    assert.equal(transportReplay.headers['x-erwin-webhook-replay'], 'true');
+    assert.deepEqual(transportReplay.json(), { response: {} });
+    assert.equal(submitted.length, 1);
+    // A separately signed provider delivery for the same action retains the domain command ID.
+    const retry = await postSigned({ trigger_id: 'distinct-signed-delivery', actions: [{ action_id: 'recovery:continue', value: JSON.stringify(binding), action_ts: '1766000001.0001' }] }, 'U123456', secret, now + 1);
     assert.equal(retry.statusCode, 200);
     assert.match(retry.json().response.text, /Recovery command already applied \(continue\)/);
     assert.equal(submitted[0].commandId, submitted[1].commandId);
@@ -275,7 +282,7 @@ test('signed Jira webhook routes description edits, cancellations, reopens, and 
   const edits = [];
   const routed = [];
   const app = Fastify();
-  await app.register(registerJiraWebhook, {
+  await app.register(registerJiraWebhook, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     runField: 'customfield_10001',
     async routeRun(run) { routed.push(run); },
@@ -775,4 +782,81 @@ test('createTaskPlan incorporates planRejectionReasons so reasoned rejection pro
   });
   assert.match(revisedPlan.specification, /dual-key overlap window/);
   assert.notEqual(taskPlanSha256(basePlan), taskPlanSha256(revisedPlan));
+});
+
+test('recovery command duplicates cannot expose or acknowledge another Project or checkpoint', async () => {
+  const { createRunRecoveryController } = await import('../dist/run-recovery-api.js');
+  const prior = {
+    commandId: 'known-id', jiraKey: 'OTHER-1', run: 2, checkpointId: 'budget:5:1',
+    command: 'continue', actor: 'operator@example.test', channel: 'api',
+    outcome: 'accepted', budgetDecisionId: 'private-budget-id', detail: 'private checkpoint detail',
+  };
+  let readCheckpoint = 0;
+  const controller = createRunRecoveryController({
+    pool: {}, client: {}, cancellationStore: {},
+    store: {
+      async readCommand() { return prior; },
+      async readCheckpoint() { readCheckpoint++; return {executionId: 'exec-1'}; },
+      async readLatestCheckpoint() { readCheckpoint++; return {executionId: 'exec-1'}; },
+    },
+  });
+  const input = {jiraKey: 'ALPHA-2', run: 2, checkpointId: prior.checkpointId,
+    executionId: 'exec-1', command: prior.command, actor: prior.actor, channel: 'api', commandId: prior.commandId};
+  for (const mismatch of [
+    {}, {jiraKey: prior.jiraKey, checkpointId: 'budget:5:2'},
+    {jiraKey: prior.jiraKey, actor: 'another@example.test'}, {jiraKey: prior.jiraKey, channel: 'slack'},
+    {jiraKey: prior.jiraKey, command: 'cancel'},
+  ]) {
+    const result = await controller.submitRecoveryCommand({...input, ...mismatch});
+    assert.equal(result.status, 'stale');
+    assert.equal(result.checkpoint, null);
+    assert.ok(!JSON.stringify(result).includes('private'));
+  }
+  assert.equal(readCheckpoint, 0);
+  const wrongExecution = await controller.submitRecoveryCommand({...input, jiraKey: prior.jiraKey, executionId: 'exec-2'});
+  assert.equal(wrongExecution.status, 'stale');
+  assert.equal(wrongExecution.checkpoint, null);
+  const duplicate = await controller.submitRecoveryCommand({...input, jiraKey: prior.jiraKey});
+  assert.equal(duplicate.status, 'duplicate');
+  assert.equal(duplicate.budgetDecisionId, 'private-budget-id');
+  prior.outcome = 'invalid';
+  assert.equal((await controller.submitRecoveryCommand({...input, jiraKey: prior.jiraKey})).status, 'invalid');
+});
+
+test('verified Project Operator cannot use a forged recovery command ID to read another Project', async t => {
+  const { default: Fastify } = await import('fastify');
+  const { registerRunRecoveryRoutes, createRunRecoveryController } = await import('../dist/run-recovery-api.js');
+  const { registerAuthGuard } = await import('../dist/auth-middleware.js');
+  const { createInMemoryAuthStore } = await import('../dist/auth-store.js');
+  const store = createInMemoryAuthStore();
+  const user = await store.createUser({email: 'alpha-op@example.test', displayName: 'ALPHA Operator', projectRoles: {ALPHA: 'operator'}});
+  const session = await store.createSession({userId: user.userId, provider: 'github'});
+  let reads = 0;
+  const controller = createRunRecoveryController({
+    pool: {}, client: {}, cancellationStore: {},
+    store: {
+      async readCommand() {
+        return {commandId: 'foreign', jiraKey: 'BETA-1', run: 1, checkpointId: 'budget:1:1', actor: user.email,
+          command: 'continue', channel: 'api', outcome: 'accepted', budgetDecisionId: 'private-budget', detail: 'private BETA data'};
+      },
+      async readCheckpoint() { reads++; throw Error('cross-Project checkpoint must not be read'); },
+    },
+  });
+  const app = Fastify();
+  t.after(() => app.close());
+  await registerAuthGuard(app, {store});
+  await app.register(registerRunRecoveryRoutes, {controller});
+  const payload = {command: 'continue', actor: 'forged@example.test', channel: 'slack', commandId: 'foreign',
+    checkpointId: 'budget:1:1', executionId: '11111111-2222-4333-8444-555555555555'};
+  const cookie = `erwin_session=${session.rawToken}`;
+  assert.equal((await app.inject({method: 'POST', url: '/runs/ALPHA-1/1/recovery', headers: {cookie}, payload})).statusCode, 403);
+  const response = await app.inject({
+    method: 'POST', url: '/runs/ALPHA-1/1/recovery', payload,
+    headers: {cookie, 'x-csrf-token': session.session.csrfToken},
+  });
+  assert.equal(response.statusCode, 409);
+  assert.equal(response.json().status, 'stale');
+  assert.equal(response.json().checkpoint, null);
+  assert.doesNotMatch(response.body, /private|BETA/);
+  assert.equal(reads, 0);
 });

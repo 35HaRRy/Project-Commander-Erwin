@@ -957,3 +957,11 @@ test('agents and subscriptions AI Studio workspace helpers parse views, summariz
 
 
 
+
+test('missing-information answer validates required text independently of rejection', async () => {
+  const { validateDecisionInput } = await import('../dist/dashboard-ui-contract.js');
+  assert.equal(validateDecisionInput({action: 'grill', reason: '  '}), 'Readiness answers are required.');
+  assert.equal(validateDecisionInput({action: 'grill', reason: 'x'.repeat(2001)}), 'Readiness answers must be 2000 characters or fewer.');
+  assert.equal(validateDecisionInput({action: 'grill', reason: 'Scope: bounded fixture.'}), null);
+  assert.equal(validateDecisionInput({action: 'start-as-is', reason: ''}), null);
+});

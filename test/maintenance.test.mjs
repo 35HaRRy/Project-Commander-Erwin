@@ -269,3 +269,29 @@ test('backup failure alerts use durable reservations and never duplicate across 
     psql(`DELETE FROM background_notifications WHERE event_key='backup-failed:${id}'; DELETE FROM maintenance_backup_runs WHERE backup_id='${id}'`);
   }
 });
+
+test('private authenticated backup pull/ack uses real durable leases, never sends external messages or retries uncertain attempts',async t=>{
+  if(process.env.REPLAY_CHECK==='1')return t.skip('replay check does not exercise maintenance');
+  const id='backup-pull-fixture-'+randomUUID();
+  // This test runs only against the disposable Compose installation. Make the
+  // fixture first in the queue without disturbing any other notification.
+  const notificationId=psql(`INSERT INTO background_notifications(event_key,kind,scope_key,payload,available_at)
+    VALUES('${id}','backup-health','installation','{"type":"checkpoint-failed","secret":"synthetic-redacted"}','1900-01-01') RETURNING notification_id`);
+  try{
+    const unauthorized=await fetch(baseUrl+'/maintenance/backup-alerts/claim',{method:'POST',signal:AbortSignal.timeout(5000)});
+    assert.equal(unauthorized.status,401);
+    // Synthetic consumer only obtains fixed text and reports a deliberately
+    // uncertain acknowledgement; no actual Slack/n8n interaction.
+    const claimed=await request('/maintenance/backup-alerts/claim',{});
+    assert.equal(claimed.status,200);
+    assert.equal(claimed.body.notificationId,notificationId);
+    assert.equal(claimed.body.type,'checkpoint-failed');
+    assert.ok(!JSON.stringify(claimed.body).includes('synthetic-redacted'));
+    const receipt={notificationId,claimToken:claimed.body.claimToken,outcome:'delivery-uncertain'};
+    const settled=await request('/maintenance/backup-alerts/settle',receipt);
+    assert.equal(settled.status,200);
+    const replay=await request('/maintenance/backup-alerts/settle',receipt);
+    assert.equal(replay.status,409);
+    assert.equal(psql(`SELECT state||':'||attempts FROM background_notifications WHERE notification_id='${notificationId}'`),'uncertain:1');
+  }finally{psql(`DELETE FROM background_notifications WHERE notification_id='${notificationId}'`);}
+});

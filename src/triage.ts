@@ -241,6 +241,15 @@ type RoutingSelectionResult =
     error: string;
   };
 
+/** A native Planner may propose scope, not silently widen the risk approval
+ * class of a Run. Reuse the pinned path rules, independent of project text.
+ * A previously risk-labelled Run already requires both existing human gates. */
+export function nativePlanExpandsRiskScope(risk: RiskClassification, intendedFiles: readonly string[], pinned: PinnedStage1Bundle): boolean {
+  if (risk.requiresPlanApproval === true && risk.requiresTestWriter === true) return false;
+  return uniqueSorted(intendedFiles, normalizePath).some(path =>
+    pinned.bundle.rules.riskTriggers.some(rule => rule.pathPatterns.some(pattern => new RegExp(pattern, 'i').test(path))));
+}
+
 function selectRouting(input: NormalizedTriageInput, bundle: Stage1Bundle): RoutingSelectionResult {
   const { tier: requestedTier, reason: tierReason } = resolveRequestedTier(input.workType, bundle);
   const startIndex = TIER_ORDER.indexOf(requestedTier);

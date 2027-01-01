@@ -184,7 +184,7 @@ async function main(): Promise<void> {
       workflowsPath: require.resolve('./maintenance-workflows'),
       activities: {
         async scanMaintenanceBackupHealth() {
-          return observeMaintenance(telemetry,'backup-health',() => scanBackupHealth(writerPool));
+          return observeMaintenance(telemetry,'backup-health',() => scanBackupHealth(writerPool,new Date(),{root:process.env.MAINTENANCE_BACKUP_ROOT??'/backups',key:backupKey}));
         },
         ...createBackgroundWorkActivities({ pool: writerPool, temporal, env: process.env, telemetry }),
         ...createMaintenanceActivities({

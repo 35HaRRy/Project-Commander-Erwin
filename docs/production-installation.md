@@ -19,6 +19,12 @@ Copy `.env.production.example` to a secret `.env.production` file outside versio
 
 In production mode (`ERWIN_DEPLOYMENT_MODE=production`), all runtime services (`migrate`, `api`, `worker`, `maintenance-worker`, `maintenance-api`) fail fast at startup if any required secret is missing, uses a legacy local default (`local-*`), or points GitHub API URLs at a local/non-HTTPS stub.
 
+## HTTP and webhook boundaries
+
+Before exposing the service, configure the trusted TLS proxy and retain the signed webhook receipt
+database as described in [HTTP/webhook security](http-webhook-security.md). The unsigned Jira edit
+fixture is always disabled in production, even with no Jira signing secret configured.
+
 ## Starting a fresh production installation
 
 `compose.production.yaml` sets `name: pc-erwin-production` so its containers, networks, and volumes stay isolated from the default local checkout project (`project-commander-erwin`). Pass `-p <project>` only if you intentionally run multiple production stacks or upgrade an existing stack under its previous Compose project name.

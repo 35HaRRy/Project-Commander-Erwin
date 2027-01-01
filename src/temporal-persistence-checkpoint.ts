@@ -19,7 +19,7 @@ function validateName(name: string): void {
 function validateCheckpointId(id: string): void {
   if (!/^temporal-[a-f0-9]{32}$/.test(id)) throw new Error('Invalid Temporal checkpoint identity.');
 }
-async function assertQuiesced(pool: Pool, expected: string): Promise<void> {
+export async function assertQuiesced(pool: Pool, expected: string): Promise<void> {
   const client = await pool.connect();
   try {
     const result = await client.query<{ name: string; connections: string }>(`SELECT current_database() AS name,
@@ -61,7 +61,7 @@ export async function captureQuiescedTemporalPersistence(input: {
     throw error;
   }
 }
-async function loadCheckpoint(root:string,id:string,key:Buffer):Promise<PersistenceCheckpoint> {
+export async function readPersistenceCheckpoint(root:string,id:string,key:Buffer):Promise<PersistenceCheckpoint> {
   validateCheckpointId(id);
   const chunks:Buffer[]=[];
   let bytes=0;
@@ -105,7 +105,7 @@ export async function restoreQuiescedTemporalPersistence(input:{
 }) {
   if (!/^erwin_restore_[a-z0-9_]{1,40}$/.test(input.stateTarget) || !/^erwin_restore_[a-z0-9_]{1,40}$/.test(input.visibilityTarget)
     || input.stateTarget===input.visibilityTarget)throw new Error('Distinct isolated restore targets required.');
-  const checkpoint=await loadCheckpoint(input.root,input.checkpointId,input.key);
+  const checkpoint=await readPersistenceCheckpoint(input.root,input.checkpointId,input.key);
   if(input.stateTarget===checkpoint.stateDatabase||input.stateTarget===checkpoint.visibilityDatabase
     ||input.visibilityTarget===checkpoint.stateDatabase||input.visibilityTarget===checkpoint.visibilityDatabase)
     throw new Error('Temporal restore targets must be distinct from both sources.');

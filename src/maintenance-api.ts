@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { Client, Connection, ScheduleClient } from '@temporalio/client';
 import Fastify from 'fastify';
+import { registerHttpSecurity, trustedHttpProxies } from './http-security';
+import { createIngressAudit } from './ingress-observability';
+import { telemetryFromEnv } from './telemetry';
 import { createBoundedPool } from './db-pool';
 import { createHealthChecks, registerHealthRoutes } from './health';
 import {
@@ -14,6 +17,8 @@ import {
 } from './auth';
 import { pgAuthStore } from './auth-store';
 import { assertProductionRuntimeConfig } from './deployment-security';
+import { registerBackupAlertDeliveryApi } from './backup-alert-delivery-api';
+import { pgBackgroundNotifications } from './background-notifications';
 import { maintenanceDatabaseConfig, maintenanceTaskQueue } from './maintenance';
 
 type JobRow = {
@@ -57,7 +62,11 @@ async function main(): Promise<void> {
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
   const schedules = new ScheduleClient({ connection });
-  const app = Fastify({ logger: true });
+  const app = Fastify({
+    logger: { serializers: { req: (request) => ({ method: request.method, id: request.id }) } },
+    trustProxy: trustedHttpProxies(process.env),
+  });
+  registerHttpSecurity(app, { audit: createIngressAudit(app.log, telemetryFromEnv(process.env)) });
   const authStore = pgAuthStore(pool);
   const envServiceTokens = parseEnvServiceTokenEntries(process.env.ERWIN_SERVICE_TOKENS);
   const legacyToken = process.env.MAINTENANCE_API_TOKEN?.trim() || null;
@@ -91,6 +100,7 @@ async function main(): Promise<void> {
     if (!principal) {
       return reply.code(401).send({ message: 'Maintenance API bearer token is missing or invalid' });
     }
+    request.auth = principal;
     const isRead = request.method === 'GET' || request.method === 'HEAD';
     const requiredScope = isRead ? 'maintenance:read' : 'maintenance:write';
     if (!hasScope(principal, requiredScope)) {
@@ -104,6 +114,14 @@ async function main(): Promise<void> {
           : 'Global Admin role is required for maintenance mutations',
       });
     }
+  });
+
+  // The existing private Maintenance API bearer/role guard above applies.
+  await registerBackupAlertDeliveryApi(app, {
+    store: pgBackgroundNotifications(pool),
+    belongsToInstallationBackup: async id => Boolean((await pool.query(
+      "SELECT 1 FROM background_notifications WHERE notification_id=$1::uuid AND kind='backup-health' AND scope_key='installation'",[id])).rowCount),
+    audit: event => app.log.info(event),
   });
 
   registerHealthRoutes(app, {

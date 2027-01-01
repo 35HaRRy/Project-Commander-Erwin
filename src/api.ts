@@ -1,19 +1,22 @@
 import { randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError } from '@temporalio/client';
 import Fastify from 'fastify';
 import { createApiPool } from './api-pool';
 import { createHealthChecks, registerHealthRoutes } from './health';
-import { hasProjectPermission, parseEnvServiceTokenEntries, type UserPrincipal } from './auth';
+import { parseEnvServiceTokenEntries } from './auth';
+import { authorizeLinkedSlackOperator } from './decision-authorization';
 import { registerAuthApi } from './auth-api';
 import { registerAuthGuard } from './auth-middleware';
+import { allowUnsignedJiraEditsForTest, registerHttpSecurity, trustedHttpProxies } from './http-security';
+import { pgWebhookDeliveryStore } from './webhook-delivery';
+import { createIngressAudit } from './ingress-observability';
+import { telemetryFromEnv } from './telemetry';
 import { oauthConfigFromEnv } from './auth-oauth';
 import { bootstrapPreauthorizedUsers, pgAuthStore } from './auth-store';
 import { jiraDeliverySignal, workflowIdFor } from './contracts';
 import { maintenanceTaskQueue } from './maintenance';
-import { decisionStore } from './decision-store';
 import { assertProductionRuntimeConfig, resolveDatabaseConnectionString } from './deployment-security';
-import { decisionUpdateName, type DecisionReply, type DecisionResult } from './human-decision';
+import { createDecisionSubmitter } from './decision-service';
 import { findJiraExecution } from './jira-runs';
 import { enqueueJiraRun } from './jira-scheduler-intake';
 import { jiraFieldPattern, registerJiraWebhook } from './jira-webhook';
@@ -79,7 +82,14 @@ async function main() {
   assertProductionRuntimeConfig('api', process.env);
   const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
   const temporal = new Client({ connection });
-  const app = Fastify({ logger: true, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
+  const app = Fastify({
+    logger: { serializers: { req: (request) => ({ method: request.method, id: request.id }) } },
+    trustProxy: trustedHttpProxies(process.env),
+    ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
+  });
+  const ingressTelemetry = telemetryFromEnv(process.env);
+  const ingressAudit = createIngressAudit(app.log, ingressTelemetry);
+  registerHttpSecurity(app, { audit: ingressAudit });
   const databaseUrl = resolveDatabaseConnectionString(process.env.DATABASE_URL, process.env.DATABASE_PASSWORD);
   const pool = createApiPool(
     databaseUrl,
@@ -93,6 +103,7 @@ async function main() {
   );
 
   const authStore = pgAuthStore(pool);
+  const webhookDeliveryStore = pgWebhookDeliveryStore(pool);
   await bootstrapPreauthorizedUsers(authStore, process.env.ERWIN_PREAUTHORIZED_USERS);
   const envServiceTokens = parseEnvServiceTokenEntries(process.env.ERWIN_SERVICE_TOKENS);
   const oauthConfig = oauthConfigFromEnv(process.env);
@@ -128,7 +139,7 @@ async function main() {
   });
   await app.register(registerRunRecoveryRoutes, {
     controller: recoveryController,
-    allowUnsignedJiraEdits: !JIRA_WEBHOOK_SECRET,
+    allowUnsignedJiraEdits: allowUnsignedJiraEditsForTest(process.env),
   });
   await app.register(registerAgentAssignments, { pool });
   await app.register(registerReviewConsentApi, { pool, temporal });
@@ -170,13 +181,15 @@ async function main() {
     decisionEvidenceBaseUrl,
   });
 
-  if (JIRA_WEBHOOK_SECRET || JIRA_RUN_FIELD) {
-    if (!JIRA_WEBHOOK_SECRET || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
+  if (JIRA_WEBHOOK_SECRET?.trim() || JIRA_RUN_FIELD?.trim()) {
+    if (!JIRA_WEBHOOK_SECRET?.trim() || !JIRA_RUN_FIELD || !jiraFieldPattern.test(JIRA_RUN_FIELD)) {
       throw new Error('Set JIRA_WEBHOOK_SECRET and a valid JIRA_RUN_FIELD together to enable Jira intake.');
     }
     await app.register(registerJiraWebhook, {
       secret: JIRA_WEBHOOK_SECRET,
       runField: JIRA_RUN_FIELD,
+      deliveryStore: webhookDeliveryStore,
+      audit: ingressAudit,
       async recordStatus(jiraKey, status, occurredAt, transitionedTo) {
         await taskSchedulerStore.recordJiraBlocker(jiraKey, status, 'jira-webhook', occurredAt, transitionedTo);
       },
@@ -233,6 +246,15 @@ async function main() {
         }
       },
     });
+  } else {
+    // Explicitly fail closed on unsigned/empty-key deliveries even when Jira is unconfigured.
+    await app.register(registerJiraWebhook, {
+      secret: undefined,
+      runField: 'customfield_10001',
+      deliveryStore: webhookDeliveryStore,
+      audit: ingressAudit,
+      async routeRun() { throw new Error('Jira intake is unconfigured'); },
+    });
   }
   const taskSchedulerDispatch = createTaskSchedulerDispatcher({
     temporal,
@@ -249,36 +271,7 @@ async function main() {
     leaseProbe: createTaskSchedulerLeaseProbe({ temporal, cancellationStore }),
     allowSimulatedWrites: simulationPolicy.allowSimulatedWrites,
   });
-  const { readHumanDecision } = decisionStore(pool);
-  const submitLeadDecision = async (input: DecisionReply): Promise<DecisionResult> => {
-    const recorded = await pool.query<{ workflow_id: string }>(
-      `SELECT workflow_id FROM lead_events_with_archive
-       WHERE jira_key = $1 AND run = $2 AND execution_id = $3 AND step_number = 1
-       LIMIT 1`,
-      [input.jiraKey, input.run, input.executionId],
-    );
-    const workflowId = recorded.rows[0]?.workflow_id ?? workflowIdFor(input);
-    const handle = temporal.workflow.getHandle(workflowId, input.executionId);
-    try {
-      const deadline = Date.now() + 2000;
-      const retryUntil = Math.min(Date.now() + 750, deadline);
-      let result = await connection.withDeadline(deadline,
-        () => handle.executeUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName, { args: [input] }));
-      while (result.status === 'stale' && !result.current && Date.now() + 75 < retryUntil) {
-        await delay(75);
-        result = await connection.withDeadline(deadline,
-          () => handle.executeUpdate<DecisionResult, [DecisionReply]>(decisionUpdateName, { args: [input] }));
-      }
-      return result;
-    } catch (error) {
-      if (!(error instanceof WorkflowNotFoundError)) throw error;
-      const current = await readHumanDecision(input);
-      if (!input.verifiedByServer && current && current.actor !== input.actor) return { status: 'unauthorized' };
-      const exact = current?.gate === input.gate && current.revision === input.revision
-        && (current.decisionRound ?? 1) === (input.decisionRound ?? 1);
-      return { status: exact ? 'duplicate' : 'stale', current };
-    }
-  };
+  const submitLeadDecision = createDecisionSubmitter({pool, connection, temporal});
   await registerDashboardMaintenanceApi(app, pool, temporal);
   await registerDashboardApi(app, {
     pool,
@@ -297,30 +290,11 @@ async function main() {
     }
     await app.register(registerSlackDecision, {
       secret: SLACK_SIGNING_SECRET,
+      deliveryStore: webhookDeliveryStore,
+      audit: ingressAudit,
       team: SLACK_TEAM_ID,
       supervisor: SLACK_SUPERVISOR_ID,
-      async authorizeSlackUser({ teamId, slackUserId: incomingSlackUserId, projectKey }) {
-        const mapped = await authStore.findUserBySlack(teamId, incomingSlackUserId);
-        if (mapped) {
-          if (mapped.status !== 'active') return null;
-          const principal: UserPrincipal = {
-            kind: 'user',
-            userId: mapped.userId,
-            email: mapped.email,
-            displayName: mapped.displayName,
-            actor: mapped.email,
-            globalRole: mapped.globalRole,
-            projectRoles: mapped.projectRoles,
-            sessionId: 'slack-decision',
-            authenticatedAt: new Date().toISOString(),
-          };
-          return hasProjectPermission(principal, 'operator', projectKey) ? { actor: mapped.email } : null;
-        }
-        if (incomingSlackUserId === SLACK_SUPERVISOR_ID && teamId === SLACK_TEAM_ID) {
-          return { actor: incomingSlackUserId };
-        }
-        return null;
-      },
+      authorizeSlackUser: authorizeLinkedSlackOperator(authStore),
       submit: submitLeadDecision,
       submitRecovery: recoveryController.submitRecoveryCommand,
     });
@@ -361,6 +335,7 @@ async function main() {
     'incident_triage_runs',
     'skill_invocation_events',
     'human_decision_requests',
+    'tool_permission_requests',
     'step_budget_reservations',
     'implementation_runs',
     'subscription_accounts',
@@ -382,8 +357,9 @@ async function main() {
     'control_holds',
     'paused_runs',
     'intake_hold_queue',
+    'verified_webhook_deliveries',
     ...(JIRA_WEBHOOK_SECRET ? ['jira_runs'] : []),
-    ...(SLACK_SIGNING_SECRET ? ['human_decisions'] : []),
+    'human_decisions',
   ];
   registerHealthRoutes(app, {
     checks: createHealthChecks({

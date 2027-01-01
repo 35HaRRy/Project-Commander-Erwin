@@ -7,6 +7,7 @@ import type { Client } from '@temporalio/client';
 import type { Pool, PoolClient } from 'pg';
 import { digestIdentifier, type TelemetryExporter } from './telemetry';
 import { copyBackupOffsiteIfFree, type OffsiteBackupAdapter } from './backup-artifact';
+import { removeExpiredCoherentCheckpoints } from './coherent-checkpoint';
 import { encryptedBackupFormat, exportEncryptedPostgres, exportEncryptedTemporal, exportEncryptedMemory,
   writeEncryptedManifest, readEncryptedManifest, verifyEncryptedBackup, type EncryptedManifest } from './maintenance-streaming';
 
@@ -584,7 +585,8 @@ async function runCleanup(config: MaintenanceActivityConfig, input: MaintenanceJ
       Math.max(input.eventHistoryOlderThanDays ?? maintenanceRetention.eventHistoryDays, maintenanceRetention.eventHistoryDays),
     );
     const artifacts = await removeExpiredBackupArtifacts(config.backupRoot, config.backupKey);
-    const details = { cleanupId, eventHistory, artifacts };
+    const coherentCheckpointDirectoriesRemoved=await removeExpiredCoherentCheckpoints(config.backupRoot,config.backupKey,new Date());
+    const details = { cleanupId, eventHistory, artifacts: {...artifacts,coherentCheckpointDirectoriesRemoved} };
     await completeJob(config.writerPool, 'maintenance_cleanup_runs', 'cleanup_id', cleanupId, 'succeeded', details);
     return details;
   } catch (error) {

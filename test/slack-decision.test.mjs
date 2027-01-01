@@ -1,3 +1,4 @@
+import { fixtureWebhookDeliveryStore } from '../dist/webhook-delivery.js';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -61,7 +62,7 @@ test('Slack verifies the raw signature, freshness, workspace and supervisor befo
   const app = Fastify();
   t.after(() => app.close());
   const calls = [];
-  await app.register(registerSlackDecision, { secret, supervisor, team, now: () => now * 1000,
+  await app.register(registerSlackDecision, { deliveryStore: fixtureWebhookDeliveryStore(), secret, supervisor, team, now: () => now * 1000,
     submit: async (reply) => { calls.push(reply); return { status: 'duplicate', current: outcome }; } });
   assert.equal((await inject(app, interaction(), { invalidSignature: true })).statusCode, 401);
   assert.equal((await inject(app, interaction(), { timestamp: now - 301 })).statusCode, 401);
@@ -82,7 +83,7 @@ test('Slack decisions accept underscore-bearing Jira keys', async (t) => {
   t.after(() => app.close());
   const calls = [];
   const underscoreBinding = { ...binding, jiraKey: 'DEMO_TEST-7' };
-  await app.register(registerSlackDecision, { secret, supervisor, team, now: () => now * 1000,
+  await app.register(registerSlackDecision, { deliveryStore: fixtureWebhookDeliveryStore(), secret, supervisor, team, now: () => now * 1000,
     submit: async (reply) => { calls.push(reply); return { status: 'accepted', current: outcome }; } });
   const payload = interaction();
   payload.actions[0].value = JSON.stringify(underscoreBinding);
@@ -96,7 +97,7 @@ test('Slack rejection uses a reason modal and stale submissions show the current
   const app = Fastify();
   t.after(() => app.close());
   const calls = [];
-  await app.register(registerSlackDecision, { secret, supervisor, team, now: () => now * 1000,
+  await app.register(registerSlackDecision, { deliveryStore: fixtureWebhookDeliveryStore(), secret, supervisor, team, now: () => now * 1000,
     submit: async (reply) => {
       calls.push(reply);
       return { status: calls.length === 1 ? 'stale' : 'accepted', current: outcome };
@@ -116,7 +117,11 @@ test('Slack rejection uses a reason modal and stale submissions show the current
   assert.equal(stale.response_action, 'update');
   assert.match(stale.view.blocks[0].text.text, /stale.*approve/i);
   assert.deepEqual(calls, [{ ...binding, actor: supervisor, action: 'reject', reason: 'Please revise' }]);
-  const accepted = await inject(app, rejection);
+  const replay = await inject(app, rejection);
+  assert.equal(replay.headers['x-erwin-webhook-replay'], 'true');
+  assert.deepEqual(replay.json(), { response: {} });
+  assert.equal(calls.length, 1);
+  const accepted = await inject(app, { ...rejection, trigger_id: 'distinct-signed-submission' }, { timestamp: now + 1 });
   assert.equal(accepted.statusCode, 200);
   assert.deepEqual(accepted.json().response, { response_action: 'clear' });
 });
@@ -128,7 +133,7 @@ test('Slack grilling uses an answer modal and submits the grill decision with it
   t.after(() => app.close());
   const calls = [];
   const grillBinding = { ...binding, gate: 'clarity-gate', revision: 'missing-items' };
-  await app.register(registerSlackDecision, { secret, supervisor, team, now: () => now * 1000,
+  await app.register(registerSlackDecision, { deliveryStore: fixtureWebhookDeliveryStore(), secret, supervisor, team, now: () => now * 1000,
     submit: async (reply) => { calls.push(reply); return { status: 'accepted', current: { ...outcome, action: 'grill', reason: reply.reason } }; } });
 
   const opened = await inject(app, interaction('grill'));
@@ -250,7 +255,7 @@ test('Slack decision buttons and callbacks preserve the decision round', async (
   const app = Fastify();
   t.after(() => app.close());
   const submissions = [];
-  await app.register(registerSlackDecision, { secret, supervisor, team, now: () => now * 1000,
+  await app.register(registerSlackDecision, { deliveryStore: fixtureWebhookDeliveryStore(), secret, supervisor, team, now: () => now * 1000,
     submit: async (reply) => { submissions.push(reply); return { status: 'accepted', current: outcome }; } });
   const payload = interaction();
   payload.actions[0].value = JSON.stringify(roundedBinding);

@@ -1,3 +1,4 @@
+import { fixtureWebhookDeliveryStore } from '../dist/webhook-delivery.js';
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
@@ -16,7 +17,7 @@ test('the private webhook verifies raw Jira bytes before routing a Run to Tempor
   t.after(() => app.close());
   const routes = [];
   const statuses = [];
-  await app.register(registerJiraWebhook, {
+  await app.register(registerJiraWebhook, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     runField: 'customfield_10001',
     async routeRun(run) { routes.push(run); },
@@ -50,7 +51,7 @@ test('the Jira webhook acknowledges only after the Run is durably routed and acc
   t.after(() => app.close());
   const routed = Promise.withResolvers();
   let attempts = 0;
-  await app.register(registerJiraWebhook, {
+  await app.register(registerJiraWebhook, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     runField: 'customfield_10001',
     async routeRun() {
@@ -284,7 +285,7 @@ test('the Jira webhook distinguishes an actual Ready transition from a current-s
   const app = Fastify();
   t.after(() => app.close());
   const statuses = [];
-  await app.register(registerJiraWebhook, {
+  await app.register(registerJiraWebhook, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     runField: 'customfield_10001',
     async routeRun() {},
@@ -328,7 +329,7 @@ test('signed Ready webhooks route allocation and never directly start a stale re
   const allocations = [];
   const routed = [];
   const edits = [];
-  await app.register(registerJiraWebhook, {
+  await app.register(registerJiraWebhook, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret, runField: 'customfield_10001',
     routeRun: async (run) => { routed.push(run); },
     routeAllocation: async (key) => { allocations.push(key); },

@@ -1,10 +1,12 @@
+import type { DecisionAction } from './human-decision';
+
 export const fixtureNow = '2026-12-16T12:00:00.000Z';
 
-export type DashboardGate = 'plan-approval' | 'pr-approval' | 'task-budget';
-export type DashboardAction = 'approve' | 'reject';
+export type DashboardGate = 'plan-approval' | 'pr-approval' | 'task-budget' | 'clarity-gate' | 'dependency-approval' | 'rollback-approval' | 'tool-permission';
+export type DashboardAction = DecisionAction;
 
 export interface DashboardQueueItem {
-  kind: 'plan' | 'pr' | 'budget';
+  kind: 'plan' | 'pr' | 'budget' | 'clarity' | 'dependency' | 'rollback' | 'budget-hold' | 'tool-permission';
   jiraKey: string;
   run: number;
   projectKey: string;
@@ -297,6 +299,9 @@ export function fixtureTaskDetail(jiraKey: string, run: number): DashboardTaskDe
 
 export function validateDecisionInput(input: { action: DashboardAction; reason: string }): string | null {
   if (input.action === 'reject' && !input.reason.trim()) return 'A rejection reason is required.';
+  if (input.action === 'grill' && !input.reason.trim()) return 'Readiness answers are required.';
+  if (input.action === 'grill' && input.reason.trim().length > 2000) return 'Readiness answers must be 2000 characters or fewer.';
+  if (input.action === 'reject' && input.reason.trim().length > 500) return 'A rejection reason must be 500 characters or fewer.';
   return null;
 }
 

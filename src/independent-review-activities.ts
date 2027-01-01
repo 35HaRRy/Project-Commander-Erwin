@@ -20,7 +20,7 @@ import { restoreWorkspaceCheckpoint } from './workspace-checkpoint';
 import { pgVerificationStore } from './verification-store';
 import { githubCiVerificationProvider } from './github-verification';
 import { defaultRequiredVerificationChecks } from './verification-simulation';
-import { correctionAcpEnv, type VerificationActivityConfig } from './verification-activities';
+import { correctionAcpEnv, buildPrerequisiteHandling, type BuildPrerequisiteContext, type VerificationActivityConfig } from './verification-activities';
 import { runVerificationLoop, TransientVerificationError, type VerificationLoopRecord } from './verification';
 import { ReviewConsentChangedError, ReviewerAccountInterruptedError, runReadOnlyReviewer, ReviewerCancelledError } from './codex-reviewer';
 import {
@@ -367,6 +367,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
       securitySensitive: boolean,
       forceRefresh = false,
       discussionDecision?: DecisionOutcome,
+      prerequisiteContext?: BuildPrerequisiteContext,
     ): Promise<IndependentReviewLoopRecord | { status: 'unavailable'; detail?: string } | { status: 'held' | 'reselect-reviewer' }> {
       const command = implementationConfig.command;
       const reviewerCommand = implementationConfig.reviewerCommand;
@@ -558,6 +559,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         // A completed implementation can be reviewed while its account is unavailable.
         // Only an actual correction model call needs current Implementer execution authorization.
         const pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task, index);
+        const prerequisite = buildPrerequisiteHandling(implementationConfig, prerequisiteContext, run, 'independent-review', index, activity?.cancellationSignal);
         const skills = await createRunSkillRecorder(pool, {
           run, index, step: 'independent-review', roleVersion: pinnedImplementer.roleContractVersion,
           revision: correctionKey, model: pinnedImplementer.model, provider: pinnedImplementer.agent,
@@ -614,6 +616,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
             decidedAt: approval.decidedAt,
           } : undefined,
           cancellationSignal: activity?.cancellationSignal,
+          buildPrerequisiteProposalsEnabled: prerequisite.enabled,
           resume: {
             branch: latest.branch,
             baseRef: latest.baseRef,
@@ -623,6 +626,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
             pullRequest: latest.pullRequest,
           },
         }, {
+          onConfirmedBuildPrerequisite: prerequisite.onConfirmed,
           artifactRegistrar: async (artifact) => {
             await cancellationStore.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail);
           },

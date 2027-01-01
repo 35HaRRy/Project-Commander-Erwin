@@ -9,6 +9,21 @@ export class UncertainAgentTaskJiraError extends Error {
   }
 }
 
+export class DefinitiveAgentTaskJiraRejection extends Error {
+  constructor(readonly status: number) {
+    super(`Jira request failed (HTTP ${status})`);
+    this.name = 'DefinitiveAgentTaskJiraRejection';
+  }
+}
+
+/** Raised only by the local guard before invoking the remote create client. */
+export class AgentTaskJiraCreateNotDispatched extends Error {
+  constructor() {
+    super('Jira proposal creation cancelled before dispatch');
+    this.name = 'AgentTaskJiraCreateNotDispatched';
+  }
+}
+
 export const creatableAgentTaskKinds = [
   'unrelated-finding',
   'split',
@@ -33,7 +48,7 @@ export interface AgentTaskProposalInput {
   evidenceUrl?: string;
 }
 
-export type AgentTaskProposalStatus = 'kept-in-run' | 'existing' | 'created' | 'create-uncertain';
+export type AgentTaskProposalStatus = 'kept-in-run' | 'existing' | 'created' | 'create-uncertain' | 'create-rejected';
 
 export interface AgentTaskProposalRecord {
   jiraKey: string;
@@ -95,6 +110,8 @@ export interface AgentTaskProposalDependencies {
   supervisor: string;
   now?: () => Date;
   sleep?: (delayMs: number) => Promise<void>;
+  /** Host-confirmed, source-scoped build evidence. Not available to model proposals. */
+  confirmedBuildPrerequisite?: { projectKey: string };
 }
 
 export function agentTaskIntakeEligible(task: { status: string; labels: readonly string[] }): boolean {
@@ -116,7 +133,7 @@ function similarTitle(first: string, second: string): boolean {
   return overlap / smaller >= 0.75;
 }
 
-function proposalFingerprint(input: AgentTaskProposalInput): string {
+export function proposalFingerprint(input: AgentTaskProposalInput): string {
   return createHash('sha256')
     .update(`${input.kind}\n${normalizeText(input.title)}\n${normalizeText(input.summary)}`)
     .digest('hex');
@@ -205,8 +222,21 @@ export async function processAgentTaskProposals(
     }
     const fingerprint = proposalFingerprint(proposal);
     const prior = await dependencies.store.read(run, fingerprint);
+    const confirmed = dependencies.confirmedBuildPrerequisite;
+    const sameProject = (key: string) => !confirmed || (
+      /^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/.test(key) && key.split('-')[0] === confirmed.projectKey
+    );
+    if (prior?.createdTaskKey && !sameProject(prior.createdTaskKey)) throw new Error('Proposal source project mismatch');
     if (prior?.status === 'existing' && prior.createdTaskKey && prior.detail.startsWith('Similar existing Task ')) {
-      results.push(prior);
+      const linked = prior.run === run.run ? prior : await dependencies.store.save({
+        ...baseRecord(run, proposal, prior.status, prior.detail),
+        createdTaskKey: prior.createdTaskKey,
+        slackNotifiedAt: prior.slackNotifiedAt,
+      });
+      if (confirmed && sameProject(prior.createdTaskKey)) await dependencies.notifier.notify({
+        run, proposal, taskKey: prior.createdTaskKey, supervisor: dependencies.supervisor,
+      });
+      results.push(linked);
       continue;
     }
     let targetKey = prior?.createdTaskKey ?? null;
@@ -215,7 +245,7 @@ export async function processAgentTaskProposals(
     if (!targetKey) {
       let similar: SimilarAgentTask[] = [];
       for (let attempt = 0;; attempt += 1) {
-        similar = await dependencies.jira.searchSimilar({ fingerprint, title: proposal.title });
+        similar = (await dependencies.jira.searchSimilar({ fingerprint, title: proposal.title })).filter(task => sameProject(task.key));
         const indexed = similar.some((task) => task.labels.includes(fingerprintLabel(fingerprint)));
         if (prior?.status !== 'create-uncertain' || indexed || attempt === 3) break;
         await (dependencies.sleep ?? defaultSleep)(500 * 2 ** attempt);
@@ -224,7 +254,9 @@ export async function processAgentTaskProposals(
       if (prior?.status === 'create-uncertain' && !fingerprintMatch) {
         throw new Error(`Jira has not indexed the uncertain proposal create for ${proposal.title}; retrying later avoids a duplicate Task`);
       }
-      const titleMatch = similar.find((task) => similarTitle(task.title, proposal.title));
+      const titleMatch = similar.find((task) => confirmed
+        ? normalizeText(task.title) === normalizeText(proposal.title)
+        : similarTitle(task.title, proposal.title));
       if (!fingerprintMatch && titleMatch) {
         const record = await dependencies.store.save({
           ...baseRecord(
@@ -236,6 +268,9 @@ export async function processAgentTaskProposals(
           fingerprint,
           createdTaskKey: titleMatch.key,
         });
+        if (confirmed) await dependencies.notifier.notify({
+          run, proposal, taskKey: titleMatch.key, supervisor: dependencies.supervisor,
+        });
         results.push(record);
         continue;
       }
@@ -244,6 +279,11 @@ export async function processAgentTaskProposals(
         targetUrl = fingerprintMatch.url;
         status = prior?.status === 'create-uncertain' ? 'created' : 'existing';
       } else {
+        // A worker can lose its response after Jira creates the proposal.
+        // Reserve uncertain state before dispatch, so a retry reconciles rather
+        // than sending a second creation request during indexing lag.
+        if (confirmed) await dependencies.store.save(baseRecord(run, proposal, 'create-uncertain',
+          'Confirmed prerequisite create reserved; reconcile by fingerprint before retry'));
         try {
           const created = await dependencies.jira.createProposal({
             fingerprint,
@@ -252,20 +292,34 @@ export async function processAgentTaskProposals(
             ...(proposal.evidenceUrl ? { evidenceUrl: proposal.evidenceUrl } : {}),
             labels: ['disengaged', 'pc-erwin-proposal', fingerprintLabel(fingerprint)],
           });
+          if (!sameProject(created.key)) throw new Error('Proposal response project mismatch');
           targetKey = created.key;
           targetUrl = created.url;
           status = 'created';
+          if (confirmed) await dependencies.store.save({
+            ...baseRecord(run, proposal, status, 'Confirmed prerequisite created; checking inactive state'),
+            createdTaskKey: targetKey,
+          });
         } catch (error) {
           if (error instanceof UncertainAgentTaskJiraError) {
             await dependencies.store.save({
               ...baseRecord(run, proposal, 'create-uncertain', `Jira create response was uncertain for ${proposal.title}; retry reconciles by fingerprint`),
               fingerprint,
             });
+          } else if (confirmed && !targetKey
+            && (error instanceof DefinitiveAgentTaskJiraRejection || error instanceof AgentTaskJiraCreateNotDispatched)) {
+            // Release only a definitive server rejection or a host-local
+            // cancellation proven to precede invocation of the create client.
+            const detail = error instanceof DefinitiveAgentTaskJiraRejection
+              ? `Jira definitively rejected proposal creation (HTTP ${error.status}); retry after the cause is resolved`
+              : 'Jira proposal creation cancelled before dispatch; a later authorized Run may retry';
+            await dependencies.store.save(baseRecord(run, proposal, 'create-rejected', detail));
           }
           throw error;
         }
       }
     }
+    if (!sameProject(targetKey)) throw new Error('Proposal source project mismatch');
     const state = await dependencies.jira.ensureProposalState(targetKey, true);
     const inactive = state.status === 'Awaiting Human' && state.labels.includes('disengaged');
     if (!inactive) {
@@ -298,7 +352,10 @@ export async function processAgentTaskProposals(
         ...(targetUrl ?? state.url ? { taskUrl: targetUrl ?? state.url } : {}),
         supervisor: dependencies.supervisor,
       });
-      record = await dependencies.store.save({
+      if (confirmed) {
+        // A durable outbox reservation is not a confirmed Slack delivery.
+        record = await dependencies.store.save({ ...record, detail: detail + '; supervisor notification queued' });
+      } else record = await dependencies.store.save({
         ...record,
         slackNotifiedAt: (dependencies.now?.() ?? new Date()).toISOString(),
       });
@@ -368,8 +425,14 @@ export function createJiraAgentTaskClient(config: {
     }
     if (!response.ok) {
       const message = `Jira request failed (HTTP ${response.status})`;
-      if (uncertainWrite && (response.status === 408 || response.status >= 500)) {
-        throw new UncertainAgentTaskJiraError(message);
+      if (uncertainWrite) {
+        if ([400, 401, 403, 404, 405, 422, 429].includes(response.status)) {
+          throw new DefinitiveAgentTaskJiraRejection(response.status);
+        }
+        if (response.status === 408 || response.status >= 500) throw new UncertainAgentTaskJiraError(message);
+        // Other responses keep the legacy error contract. A confirmed-build
+        // preclaim stays uncertain unless the rejection is explicitly known.
+
       }
       throw new Error(message);
     }
@@ -540,6 +603,21 @@ export function pgAgentTaskProposalStore(pool: {
       return rows.map((row) => proposalRowToRecord(row, run));
     },
   };
+}
+
+/** Read a prior attempt for the source Task across Runs. The caller serializes
+ * source+fingerprint using a scoped database advisory lock. */
+export async function readSourceAgentTaskProposal(
+  pool: { query<T = unknown>(text: string, values?: unknown[]): Promise<{ rows: T[] }> },
+  run: RunKey, fingerprint: string,
+): Promise<AgentTaskProposalRecord | null> {
+  const { rows } = await pool.query<AgentTaskProposalRow & { run: number }>(
+    `SELECT run, ${proposalColumns} FROM agent_task_proposals
+      WHERE jira_key = $1 AND fingerprint = $2 ORDER BY
+        (created_task_key IS NOT NULL) DESC, updated_at DESC LIMIT 1`,
+    [run.jiraKey, fingerprint],
+  );
+  return rows[0] ? proposalRowToRecord(rows[0], { ...run, run: rows[0].run }) : null;
 }
 
 export function createAgentTaskProposalNotifier(

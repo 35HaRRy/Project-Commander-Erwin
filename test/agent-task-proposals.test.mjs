@@ -725,3 +725,154 @@ test('disabled proposal creation ignores creatable output while kept-in-run evid
   assert.equal(result.results[0].kind, 'rejection');
   assert.equal(writes.length, 1);
 });
+
+test('confirmed build diagnostics are redacted, source-scoped and ordinary failures are not identified', async () => {
+  const { reportedBuildPrerequisite, confirmedBuildPrerequisiteProposal } = await import('../dist/build-prerequisite.js');
+  const marker = { code: 'build-prerequisite', detail: 'Missing synthetic-sensitive token fixture', action: 'do not transmit synthetic-sensitive' };
+  const report = {
+    status: 'failed', failure: { step: 'build', exitCode: 1 },
+    workspace: { head: 'a'.repeat(40) }, run: identity(),
+    steps: [{ phase: 'build', status: 'failed', exitCode: 1, timedOut: false }],
+    prerequisites: [marker],
+    evidence: { sha256: 'a'.repeat(64), summary: { testsFailed: null, testsPassed: null } },
+  };
+  const fingerprint = reportedBuildPrerequisite(report);
+  assert.match(fingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(reportedBuildPrerequisite({ ...report, prerequisites: [{ ...marker, detail: '  MISSING  synthetic-sensitive token fixture  ' }] }), fingerprint);
+  assert.notEqual(reportedBuildPrerequisite({ ...report, run: { ...identity(), jiraKey: 'DEMO-101' } }), fingerprint);
+  assert.equal(reportedBuildPrerequisite({ ...report, status: 'blocked' }), undefined);
+  assert.equal(reportedBuildPrerequisite({ ...report, steps: [{ ...report.steps[0], timedOut: true }] }), undefined);
+  assert.equal(reportedBuildPrerequisite({ ...report, prerequisites: [{ ...marker, code: 'build-failed' }] }), undefined);
+  assert.equal(reportedBuildPrerequisite({ ...report, evidence: { ...report.evidence, summary: { testsFailed: 1 } } }), undefined);
+  const proposal = confirmedBuildPrerequisiteProposal(identity(), fingerprint);
+  assert.equal(proposal.kind, 'prerequisite');
+  assert.match(proposal.title, /DEMO-100/);
+  assert.doesNotMatch(JSON.stringify(proposal), /synthetic-sensitive|token fixture/);
+});
+
+test('confirmed build proposal reserves before creation and reconciles repeated Runs with one outbox reservation', async () => {
+  const { processConfirmedBuildPrerequisite } = await import('../dist/build-prerequisite-proposals.js');
+  const { inMemoryAgentTaskProposalStore, UncertainAgentTaskJiraError } = await import('../dist/agent-task-proposals.js');
+  const store = inMemoryAgentTaskProposalStore();
+  const sourceStore = {
+    ...store,
+    read: async (run, fingerprint) => await store.read(run, fingerprint) ?? await store.read(identity(), fingerprint),
+  };
+  const jiraTasks = [];
+  const outbox = new Set();
+  let creates = 0;
+  const deps = {
+    projectKey: 'DEMO', store: sourceStore,
+    jira: {
+      async searchSimilar() { return jiraTasks; },
+      async createProposal(input) {
+        creates++;
+        const pending = (await store.list(identity()))[0];
+        assert.equal(pending.status, 'create-uncertain');
+        assert.ok(input.labels.includes('disengaged'));
+        jiraTasks.push({ key: 'DEMO-200', title: input.title, labels: input.labels, status: 'Awaiting Human' });
+        throw new UncertainAgentTaskJiraError('synthetic lost acknowledgement');
+      },
+      async ensureProposalState(key) { assert.equal(key, 'DEMO-200'); return { status: 'Awaiting Human', labels: ['disengaged'] }; },
+    },
+    notifier: { async notify({ taskKey }) { outbox.add(taskKey); } },
+  };
+  const fingerprint = 'b'.repeat(64);
+  await assert.rejects(() => processConfirmedBuildPrerequisite(identity(), fingerprint, 'U123', deps), /lost acknowledgement/);
+  const second = await processConfirmedBuildPrerequisite({ ...identity(), run: 2 }, fingerprint, 'U123', deps);
+  const third = await processConfirmedBuildPrerequisite({ ...identity(), run: 2 }, fingerprint, 'U123', deps);
+  assert.equal(creates, 1);
+  assert.equal(second.results[0].createdTaskKey, 'DEMO-200');
+  assert.equal(third.results[0].slackNotifiedAt, null);
+  assert.match(third.results[0].detail, /notification queued/);
+  assert.deepEqual([...outbox], ['DEMO-200']);
+  await assert.rejects(() => processConfirmedBuildPrerequisite(identity(), fingerprint, 'U123', { ...deps, projectKey: 'OTHER' }), /Project tracker/);
+});
+
+test('confirmed Jira create releases only definitive HTTP rejections for a later Run', async () => {
+  const { processConfirmedBuildPrerequisite } = await import('../dist/build-prerequisite-proposals.js');
+  const { inMemoryAgentTaskProposalStore, createJiraAgentTaskClient } = await import('../dist/agent-task-proposals.js');
+  for (const rejectedStatus of [400, 401, 403, 429]) {
+    const store = inMemoryAgentTaskProposalStore();
+    const sourceStore = {
+      ...store,
+      read: async (run, fingerprint) => await store.read(run, fingerprint) ?? await store.read(identity(), fingerprint),
+    };
+    let creates = 0;
+    const jira = createJiraAgentTaskClient({
+      baseUrl: 'https://jira.example.test', projectKey: 'DEMO', authorization: 'synthetic', runField: 'customfield_123',
+      async send(url, init) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/search/jql')) return Response.json({ issues: [] });
+        if (path.endsWith('/issue') && init.method === 'POST') {
+          creates++;
+          if (creates === 1) return new Response('', { status: rejectedStatus });
+          return Response.json({ key: 'DEMO-200' }, { status: 201 });
+        }
+        if (path.endsWith('/DEMO-200')) return Response.json({ fields: { status: { name: 'Awaiting Human' }, labels: ['disengaged'] } });
+        throw new Error('Unexpected fixture request');
+      },
+    });
+    const notified = new Set();
+    const deps = { projectKey: 'DEMO', store: sourceStore, jira, notifier: { async notify({ taskKey }) { notified.add(taskKey); } } };
+    await assert.rejects(() => processConfirmedBuildPrerequisite(identity(), 'c'.repeat(64), 'U123', deps), /HTTP/);
+    assert.equal((await store.list(identity()))[0].status, 'create-rejected');
+    const recovered = await processConfirmedBuildPrerequisite({ ...identity(), run: 2 }, 'c'.repeat(64), 'U123', deps);
+    assert.equal(recovered.results[0].createdTaskKey, 'DEMO-200');
+    assert.equal(creates, 2);
+    assert.deepEqual([...notified], ['DEMO-200']);
+  }
+});
+
+test('cancellation after preclaim but before Jira dispatch releases the reservation without creating a Task', async () => {
+  const { processConfirmedBuildPrerequisite, cancellationAwarePrerequisiteJira } = await import('../dist/build-prerequisite-proposals.js');
+  const { inMemoryAgentTaskProposalStore, UncertainAgentTaskJiraError } = await import('../dist/agent-task-proposals.js');
+  const store = inMemoryAgentTaskProposalStore();
+  const cancel = new AbortController();
+  let creates = 0;
+  const notifications = new Set();
+  const sourceStore = {
+    ...store,
+    read: async (run, fingerprint) => await store.read(run, fingerprint) ?? await store.read(identity(), fingerprint),
+    async save(record) {
+      const saved = await store.save(record);
+      if (record.status === 'create-uncertain' && record.run === 1) cancel.abort();
+      return saved;
+    },
+  };
+  const jira = {
+    async searchSimilar() { return []; },
+    async createProposal() { creates++; return { key: 'DEMO-200' }; },
+    async ensureProposalState() { return { status: 'Awaiting Human', labels: ['disengaged'] }; },
+  };
+  const deps = { projectKey: 'DEMO', store: sourceStore, notifier: { async notify({ taskKey }) { notifications.add(taskKey); } } };
+  const fp = 'd'.repeat(64);
+  await assert.rejects(() => processConfirmedBuildPrerequisite(identity(), fp, 'U123', {
+    ...deps, jira: cancellationAwarePrerequisiteJira(jira, cancel.signal),
+  }), /abort|cancel/i);
+  assert.equal(creates, 0, 'the underlying create transport was never invoked');
+  assert.equal(notifications.size, 0);
+  assert.equal((await store.list(identity()))[0].status, 'create-rejected');
+  const recovered = await processConfirmedBuildPrerequisite({ ...identity(), run: 2 }, fp, 'U123', {
+    ...deps, jira: cancellationAwarePrerequisiteJira(jira),
+  });
+  assert.equal(recovered.results[0].createdTaskKey, 'DEMO-200');
+  assert.equal(creates, 1);
+  assert.equal(notifications.size, 1);
+
+  // Once the underlying client was invoked, a cancellation or lost response
+  // cannot prove that a remote write did not happen.
+  const inFlight = new AbortController();
+  const later = { ...identity(), run: 3 };
+  await assert.rejects(() => processConfirmedBuildPrerequisite(later, 'e'.repeat(64), 'U123', {
+    ...deps, jira: cancellationAwarePrerequisiteJira({
+      ...jira, async createProposal() {
+        creates++;
+        inFlight.abort();
+        throw new UncertainAgentTaskJiraError('synthetic response lost after dispatch');
+      },
+    }, inFlight.signal),
+  }), /response lost/);
+  assert.equal((await store.list(later))[0].status, 'create-uncertain');
+  assert.equal(creates, 2);
+});

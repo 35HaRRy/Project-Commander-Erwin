@@ -22,7 +22,7 @@ import {
   type MergeQueueInspection,
   type MergeQueueSnapshot,
 } from './merge-queue';
-import { correctionAcpEnv, type VerificationActivityConfig } from './verification-activities';
+import { correctionAcpEnv, buildPrerequisiteHandling, type BuildPrerequisiteContext, type VerificationActivityConfig } from './verification-activities';
 import { createSerializedMergeCoordinator } from './serialized-merge-activities';
 import { inMemorySerializedMergeStore, pgSerializedMergeStore, type SerializedMergeRunRecord, type SerializedMergeStore } from './serialized-merge-store';
 import type { SerializedMergeProvider } from './serialized-merge';
@@ -597,6 +597,7 @@ export function createMergeQueueActivities(
       produced: { record: TaskPlanRecord },
       input: { round: number; revision: string; detail: string; handoff: string },
       effort: Effort,
+      prerequisiteContext?: BuildPrerequisiteContext,
     ): Promise<CorrectMergeQueueConflictResult> {
       const command = implementationConfig.command;
       if (!command || !implementationStore) {
@@ -674,6 +675,7 @@ export function createMergeQueueActivities(
       try {
         const correctionHeadSha = serializedExisting?.mergeHeadSha ?? input.revision;
         const correctionKey = `merge:${input.round}:${correctionHeadSha}`;
+        const prerequisite = buildPrerequisiteHandling(implementationConfig, prerequisiteContext, run, 'merge-and-deploy', 9, activity?.cancellationSignal);
         const correction = await implementationRunner({
           run,
           task: {
@@ -725,6 +727,7 @@ export function createMergeQueueActivities(
             decidedAt: implementation.dependency.approval.decidedAt,
           } : undefined,
           cancellationSignal: activity?.cancellationSignal,
+          buildPrerequisiteProposalsEnabled: prerequisite.enabled,
           mergeTargetBranch: {
             branch: existing?.target.baseBranch ?? serializedExisting?.targetBranch ?? github.baseBranch,
           },
@@ -737,6 +740,7 @@ export function createMergeQueueActivities(
             pullRequest: implementation.pullRequest,
           },
         }, {
+          onConfirmedBuildPrerequisite: prerequisite.onConfirmed,
           artifactRegistrar: async (artifact) => {
             await cancellationStore?.registerRunArtifact(artifact.run, artifact.artifactType, artifact.artifactKey, artifact.detail);
           },

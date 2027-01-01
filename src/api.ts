@@ -343,6 +343,7 @@ async function main() {
     'acceptance_test_runs',
     'subagent_execution_runs',
     'agent_task_proposals',
+    'build_prerequisite_notifications',
     'subagent_child_runs',
     'task_scheduler_tasks',
     'task_scheduler_config',

@@ -26,3 +26,12 @@ Set `AGENT_TASK_PROPOSALS_ENABLED=true` on the worker together with the followin
 - `N8N_DECISION_URL` and `N8N_DECISION_TOKEN` — the existing Slack delivery webhook.
 
 Proposal processing fails closed when creatable proposals exist without this configuration. Runs that only record prohibited proposal kinds do not call Jira or Slack.
+
+
+## Confirmed missing isolated-build prerequisites (#179)
+
+Unlike ordinary follow-ups, a prerequisite may block implementation **before** any PR publication or merge, including risk Test Writer acceptance builds and CI, independent-review, human-rejection and merge-conflict corrections. An explicit `PREREQUISITE:` diagnostic from a completed failing isolated command is only a candidate. The worker must observe the same candidate twice on the unchanged clean Git checkpoint, with distinct retained build evidence. Test failures, timeouts, sandbox/credential/resource failures, ambiguous or changing diagnostics do not qualify. An ordinary failing test still follows the existing TDD/correction gates.
+
+The code creates a source-Task-scoped proposal using the existing Jira proposal contract only if the configured tracker and supervisor match the source Project. The title and summary are code-owned and contain the Task reference and diagnostic fingerprint, never command output, raw diagnostics, paths or credentials. Inspect the source Run's private build evidence before any activation. A failed or unconfigured proposal handoff never allows implementation to proceed. A linked proposal created by Erwin remains **Awaiting Human** with **disengaged**; only an authorized human can activate it.
+
+The source Task and fingerprint are serialized in PostgreSQL across Runs. A create reservation is recorded before a remote create attempt; a lost response reconciles the fingerprint instead of re-creating blindly, while definitive Jira rejection or host-proven cancellation before create dispatch releases the reservation for a later authorized retry. The distinct supervisor notification is stored in `build_prerequisite_notifications` as a pending private outbox entry, with no delivery claim: live delivery through an authorized consumer is a separate operational gate. GitHub tracker parity and stable Task identity remain dependent on #149–152. The synthetic CI fixtures do not make real Jira or Slack calls.

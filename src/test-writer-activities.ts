@@ -10,6 +10,8 @@ import { invokeCredentialBroker } from './credential-broker';
 import { restoreWorkspaceCheckpoint, assertWorkspaceClean, pinWorkspaceRevision, invalidateWorkspaceInitialization, readWorkspaceRevision, type WorkspaceCheckpointScope, type WorkspaceRevision } from './workspace-checkpoint';
 import { configuredClaudeAuthorization, resolveConfiguredRoleContext, resolveConfiguredTestWriterExecution, roleContractFailure } from './agent-execution';
 import { runIsolatedBuild, type CredentialScope, type IsolatedBuildInput, type IsolatedRunArtifact } from './isolated-build';
+import { confirmedPrerequisiteFingerprint, isBuildPrerequisiteCandidate, reportedBuildPrerequisite } from './build-prerequisite';
+import { buildPrerequisiteHandling, type BuildPrerequisiteContext, type VerificationActivityConfig } from './verification-activities';
 import type { ProjectDeliveryResolver } from './project-delivery';
 import type { TaskPlanRecord } from './planner-store';
 import {
@@ -38,6 +40,7 @@ export interface AcceptanceTestBuildReport {
     summary: { testsPassed: number | null; testsFailed: number | null };
   };
   failure: null | { detail: string };
+  buildPrerequisiteFingerprint?: string;
 }
 
 export type AcceptanceTestBuildRunner = (input: IsolatedBuildInput) => Promise<AcceptanceTestBuildReport>;
@@ -56,6 +59,7 @@ export interface TestWriterActivityConfig {
   projectDelivery?: ProjectDeliveryResolver;
   artifactRegistrar?: (artifact: IsolatedRunArtifact) => Promise<void> | void;
   buildRunner?: AcceptanceTestBuildRunner;
+  handleBuildPrerequisite?: VerificationActivityConfig['handleBuildPrerequisite'];
 }
 
 export interface TestWriterPlanInput {
@@ -174,18 +178,22 @@ export function createTestWriterActivities(
   store?: AcceptanceTestStore,
 ) {
   const acceptanceTestStore = store ?? pgAcceptanceTestStore(pool as Pool);
-  const buildRunner: AcceptanceTestBuildRunner = config.buildRunner ?? ((input) => runIsolatedBuild(input, {
-    credentialBroker: config.credentialBrokerCommand
-      ? (request) => invokeCredentialBroker(config.credentialBrokerCommand!, request)
-      : undefined,
-    artifactRegistrar: config.artifactRegistrar,
-  }));
+  const buildRunner: AcceptanceTestBuildRunner = config.buildRunner ?? (async (input) => {
+    const report = await runIsolatedBuild(input, {
+      credentialBroker: config.credentialBrokerCommand
+        ? (request) => invokeCredentialBroker(config.credentialBrokerCommand!, request)
+        : undefined,
+      artifactRegistrar: config.artifactRegistrar,
+    });
+    return { ...report, buildPrerequisiteFingerprint: reportedBuildPrerequisite(report) };
+  });
   return {
     async writeAcceptanceTests(
       run: RunIdentity,
       index: number,
       produced: TestWriterPlanInput,
       task?: SimulatedTaskInput,
+      prerequisiteContext?: BuildPrerequisiteContext,
     ) {
       const record = produced.record;
       const existing = await acceptanceTestStore.readRun(run, record.planSha256);
@@ -308,7 +316,7 @@ export function createTestWriterActivities(
           if (error instanceof TestWriterCancelledError) throw error;
           nonRetryable(error);
         }
-        report = await buildRunner({
+        const buildInput: IsolatedBuildInput = {
           repositoryPath,
           ref: revision.commitSha,
           jiraKey: run.jiraKey,
@@ -318,9 +326,34 @@ export function createTestWriterActivities(
           environmentFile,
           cleanup: false,
           credentialScope,
-        });
+        };
+        report = await buildRunner(buildInput);
         throwIfTestWriterCancelled(cancellationSignal);
         await assertWorkspaceClean(worktree, revision);
+        const prerequisite = buildPrerequisiteHandling(config, prerequisiteContext, run, 'implement', index, cancellationSignal);
+        const evidence = (value: AcceptanceTestBuildReport) => ({
+          status: value.status,
+          testsPassed: value.evidence.summary.testsPassed,
+          testsFailed: value.evidence.summary.testsFailed,
+          evidencePath: value.evidence.path,
+          evidenceSha256: value.evidence.sha256,
+          buildPrerequisiteFingerprint: value.buildPrerequisiteFingerprint,
+        });
+        if (prerequisite.enabled && isBuildPrerequisiteCandidate(evidence(report))) {
+          const repeated = await buildRunner(buildInput);
+          throwIfTestWriterCancelled(cancellationSignal);
+          await assertWorkspaceClean(worktree, revision);
+          const fingerprint = confirmedPrerequisiteFingerprint(evidence(report), evidence(repeated));
+          if (fingerprint) {
+            const detail = await prerequisite.onConfirmed?.(fingerprint)
+              ?? 'The isolated Test Writer build prerequisite was reproduced; human resolution is required.';
+            throwIfTestWriterCancelled(cancellationSignal);
+            throw ApplicationFailure.nonRetryable(detail, 'BuildPrerequisiteBlocked');
+          }
+          // A genuine failed acceptance test may have appeared after a transient
+          // setup fault. The existing positive-failure guard still decides.
+          report = repeated;
+        }
         if (report.status === 'failed' && (report.evidence.summary.testsFailed ?? 0) > 0) {
           await pinWorkspaceRevision(repositoryPath, worktree, checkpointScope);
         }

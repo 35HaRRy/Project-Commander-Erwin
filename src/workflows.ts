@@ -1408,6 +1408,26 @@ function dependencyApprovalRequest(
   };
 }
 
+function verifyWithPrerequisite(
+  supervisor: string | undefined, ...args: Parameters<typeof verifyNativeChange>
+) {
+  if (patched('confirmed-build-prerequisite-proposals-v1')) {
+    const [run, index, task, produced, effort, force] = args;
+    return verifyNativeChange(run, index, task, produced, effort, force ?? false, { supervisor });
+  }
+  return verifyNativeChange(...args);
+}
+
+function reviewWithPrerequisite(
+  supervisor: string | undefined, ...args: Parameters<typeof reviewNativeChange>
+) {
+  if (patched('confirmed-build-prerequisite-proposals-v1')) {
+    const [run, index, task, produced, tier, security, force, decision] = args;
+    return reviewNativeChange(run, index, task, produced, tier, security, force ?? false, decision, { supervisor });
+  }
+  return reviewNativeChange(...args);
+}
+
 async function refreshReviewedNativePr(
   input: Simulation,
   identity: RunIdentity,
@@ -1421,7 +1441,7 @@ async function refreshReviewedNativePr(
   }
   const verifyIndex = steps.indexOf('verify') + 1;
   await planning.reviewHolds.stepGate?.('verify');
-  const verification = await verifyNativeChange(
+  const verification = await verifyWithPrerequisite(supervisor,
     identity,
     verifyIndex,
     input.task,
@@ -1439,10 +1459,10 @@ async function refreshReviewedNativePr(
   }
 
   const reviewIndex = steps.indexOf('independent-review') + 1;
-  const review = await reviewWithDiscussion(planning.reviewHolds, supervisor, evidenceBaseUrl, (decision) => decision ? reviewNativeChange(
+  const review = await reviewWithDiscussion(planning.reviewHolds, supervisor, evidenceBaseUrl, (decision) => decision ? reviewWithPrerequisite(supervisor,
     identity, reviewIndex, input.task, planning.plan!, planning.triageOutcome?.routing.tier ?? 'mid',
     planning.triageOutcome?.risk.isRisky === true, false, decision,
-  ) : reviewNativeChange(
+  ) : reviewWithPrerequisite(supervisor,
     identity,
     reviewIndex,
     input.task,
@@ -1514,6 +1534,7 @@ async function runNativePrApprovalLoop(
       planning.plan,
       decision,
       planning.triageOutcome?.routing.effort ?? 'medium',
+      ...(patched('confirmed-build-prerequisite-proposals-v1') ? [{ supervisor }] : []),
     );
     if (correction.status === 'stale') {
       const staleRefresh = await refreshReviewedNativePr(input, identity, supervisor, registry, planning, evidenceBaseUrl);
@@ -1704,7 +1725,9 @@ async function runBudgetedStep(
         if (approvalProblem) {
           await failUnstartedStep(identity, index, step, approvalProblem, 'PlanApprovalRevisionInvalid');
         }
-        await writeAcceptanceTests(identity, index, producedPlan, input.task);
+        if (patched('confirmed-build-prerequisite-proposals-v1')) {
+          await writeAcceptanceTests(identity, index, producedPlan, input.task, { supervisor });
+        } else await writeAcceptanceTests(identity, index, producedPlan, input.task);
       }
     }
 
@@ -1735,9 +1758,12 @@ async function runBudgetedStep(
         : planning.plan.reassessment.mode === 'native')) {
       const forceReimplement = planning.forceReimplement === true;
       planning.forceReimplement = false;
-      let implementation = forceReimplement
-        ? await implementNativeChange(identity, index, input.task, planning.plan, undefined, true)
-        : await implementNativeChange(identity, index, input.task, planning.plan);
+      const confirmedPrerequisiteProposals = patched('confirmed-build-prerequisite-proposals-v1');
+      let implementation = confirmedPrerequisiteProposals
+        ? await implementNativeChange(identity, index, input.task, planning.plan, undefined, forceReimplement, { supervisor })
+        : forceReimplement
+          ? await implementNativeChange(identity, index, input.task, planning.plan, undefined, true)
+          : await implementNativeChange(identity, index, input.task, planning.plan);
       if (implementation.status !== 'unavailable') {
         if (implementation.status === 'dependency-approval-required') {
           const initialAgentTaskProposals = implementation.agentTaskProposals ?? [];
@@ -1759,7 +1785,9 @@ async function runBudgetedStep(
             registry,
             postMergeCloseEnabled,
           );
-          const resumedImplementation = await implementNativeChange(identity, index, input.task, planning.plan, approval);
+          const resumedImplementation = confirmedPrerequisiteProposals
+            ? await implementNativeChange(identity, index, input.task, planning.plan, approval, false, { supervisor })
+            : await implementNativeChange(identity, index, input.task, planning.plan, approval);
           if (resumedImplementation.status !== 'unavailable' && initialAgentTaskProposals.length) {
             resumedImplementation.agentTaskProposals = [
               ...initialAgentTaskProposals,
@@ -1789,7 +1817,7 @@ async function runBudgetedStep(
       const forceVerify = planning.forceVerify === true;
       planning.forceVerify = false;
       const verification = forceVerify
-        ? await verifyNativeChange(
+        ? await verifyWithPrerequisite(supervisor,
           identity,
           index,
           input.task,
@@ -1797,7 +1825,7 @@ async function runBudgetedStep(
           planning.triageOutcome?.routing.effort ?? 'medium',
           true,
         )
-        : await verifyNativeChange(
+        : await verifyWithPrerequisite(supervisor,
           identity,
           index,
           input.task,
@@ -1830,11 +1858,11 @@ async function runBudgetedStep(
     if (patched('independent-review-loop') && step === 'independent-review' && planning.implementation?.pullRequest) {
       const forceReview = planning.forceReview === true;
       planning.forceReview = false;
-      const review = await reviewWithDiscussion(planning.reviewHolds, supervisor, evidenceBaseUrl, (decision) => decision ? reviewNativeChange(
+      const review = await reviewWithDiscussion(planning.reviewHolds, supervisor, evidenceBaseUrl, (decision) => decision ? reviewWithPrerequisite(supervisor,
         identity, index, input.task, planning.plan!, planning.triageOutcome?.routing.tier ?? 'mid',
         planning.triageOutcome?.risk.isRisky === true, false, decision,
       ) : (forceReview
-        ? reviewNativeChange(
+        ? reviewWithPrerequisite(supervisor,
           identity,
           index,
           input.task,
@@ -1843,7 +1871,7 @@ async function runBudgetedStep(
           planning.triageOutcome?.risk.isRisky === true,
           true,
         )
-        : reviewNativeChange(
+        : reviewWithPrerequisite(supervisor,
           identity,
           index,
           input.task,
@@ -1939,6 +1967,7 @@ async function runBudgetedStep(
               planning.plan!,
               request,
               planning.triageOutcome?.routing.effort ?? 'medium',
+              ...(patched('confirmed-build-prerequisite-proposals-v1') ? [{ supervisor }] : []),
             );
           },
           verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, registry, planning, evidenceBaseUrl),

@@ -11,6 +11,7 @@ import type { AgentTaskProposalInput, RunIdentity, SimulatedTaskInput } from './
 import type { DecisionOutcome } from './human-decision';
 import { runClaudeCodeImplementer, throwIfImplementerCancelled, type ImplementerPhaseResult, type ModelUsageUpdate } from './claude-implementer';
 import { runIsolatedBuild, type CredentialScope, type IsolatedRunArtifact } from './isolated-build';
+import { confirmedPrerequisiteFingerprint, isBuildPrerequisiteCandidate, reportedBuildPrerequisite } from './build-prerequisite';
 import { invokeCredentialBroker } from './credential-broker';
 import {
   assertGitRemoteRepositoryMatch,
@@ -80,6 +81,7 @@ export interface NativeImplementationInput {
   projectDelivery?: ProjectDeliveryResolver;
   dependencyApproval?: DecisionOutcome;
   agentTaskProposalsEnabled?: boolean;
+  buildPrerequisiteProposalsEnabled?: boolean;
   cancellationSignal?: AbortSignal;
   resetWorkspace?: boolean;
   skillsVersion?: string;
@@ -102,6 +104,14 @@ export interface VerificationEvidence {
   testsPassed: number | null;
   testsFailed: number | null;
   detail: string;
+  buildPrerequisiteFingerprint?: string;
+}
+
+export class BuildPrerequisiteBlocked extends Error {
+  constructor(readonly fingerprint: string, detail = 'A missing isolated build prerequisite was reproduced; the affected step is blocked pending human resolution.') {
+    super(detail);
+    this.name = 'BuildPrerequisiteBlocked';
+  }
 }
 
 export type VerificationRunner = (
@@ -122,6 +132,7 @@ export interface PullRequestClient {
 
 export interface NativeImplementationOptions {
   verificationRunner?: VerificationRunner;
+  onConfirmedBuildPrerequisite?: (fingerprint: string) => Promise<string>;
   pullRequestClient?: PullRequestClient;
   artifactRegistrar?: (artifact: IsolatedRunArtifact) => Promise<void> | void;
   pushBranch?: (workspace: string, branch: string, remote: string, secret?: string) => Promise<void>;
@@ -661,7 +672,9 @@ async function defaultVerificationRunner(
     artifactRegistrar: options.artifactRegistrar,
     credentialBroker: brokerCommand ? (request) => invokeCredentialBroker(brokerCommand, request) : undefined,
   });
+  const buildPrerequisiteFingerprint = reportedBuildPrerequisite(report);
   return {
+    ...(buildPrerequisiteFingerprint ? { buildPrerequisiteFingerprint } : {}),
     status: report.status,
     evidencePath: report.evidence.path || null,
     evidenceSha256: report.evidence.sha256 || null,
@@ -1122,7 +1135,26 @@ export async function runNativeImplementation(
     }
     const revision = await readWorkspaceRevision(workspace);
     await assertWorkspaceClean(workspace, revision);
-    const evidence = await verifier(phase, workspace, input);
+    let evidence = await verifier(phase, workspace, input);
+    if (input.buildPrerequisiteProposalsEnabled && isBuildPrerequisiteCandidate(evidence)) {
+      // A diagnostic line alone is not sufficient. Reproduce it once with
+      // independent evidence and the exact same clean checkpoint.
+      await assertWorkspaceClean(workspace, revision);
+      throwIfImplementerCancelled(input.cancellationSignal);
+      const repeated = await verifier(phase, workspace, input);
+      await assertWorkspaceClean(workspace, revision);
+      throwIfImplementerCancelled(input.cancellationSignal);
+      const fingerprint = confirmedPrerequisiteFingerprint(evidence, repeated);
+      if (fingerprint) {
+        const detail = await options.onConfirmedBuildPrerequisite?.(fingerprint);
+        throwIfImplementerCancelled(input.cancellationSignal);
+        throw new BuildPrerequisiteBlocked(fingerprint, detail);
+      }
+      if (repeated.status !== 'succeeded' && !((repeated.testsFailed ?? 0) > 0)) {
+        throw new ImplementationError('The isolated prerequisite diagnostic was not reproducible; no follow-up Task was proposed.', 'ImplementationVerificationBlocked');
+      }
+      evidence = repeated;
+    }
     verifyCheckpoint(phase, evidence);
     await assertWorkspaceClean(workspace, revision);
     await pinWorkspaceRevision(input.repositoryPath, workspace, checkpointScope(phase));

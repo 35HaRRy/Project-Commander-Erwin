@@ -643,3 +643,57 @@ test('native Test writer passes exact account scope and API billing into pre-dis
   assert.equal(keys[1],'anthropic:'+binding.accountId);
   assert.equal(denials[0][4],'test-writer');
 });
+
+test('Test Writer repeats only a confirmed isolated prerequisite and never records it as failing acceptance tests', async () => {
+  const { createTestWriterActivities } = await import('../dist/test-writer-activities.js');
+  const { inMemoryAcceptanceTestStore } = await import('../dist/test-writer-store.js');
+  const { fileURLToPath } = await import('node:url');
+  const { mkdtemp } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { execFileSync } = await import('node:child_process');
+  const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
+  const repo = await mkdtemp(join(tmpdir(), 'erwin-test-writer-prereq-repo-'));
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-test-writer-prereq-workspaces-'));
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  execFileSync('git', ['config', 'user.email', 'fixture@example.test'], { cwd: repo });
+  execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: repo });
+  execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'initial'], { cwd: repo });
+  const run = { jiraKey, run: 51, workflowId: `lead/${jiraKey}/51`, executionId: crypto.randomUUID() };
+  const produced = { record: {
+    ...run, plannerAgent: 'claude-code', plannerMode: 'simulated', planSha256: 'f'.repeat(64), plan,
+    appliedStandards: {}, clarity: { status: 'complete', action: null, answer: null }, writeScope: [],
+    createdAt: new Date(0).toISOString(),
+  }, reassessment: { mode: 'subagent-driven' } };
+  const store = inMemoryAcceptanceTestStore();
+  const builds = [];
+  const notices = [];
+  const activities = createTestWriterActivities(null, {
+    command: process.execPath, args: [fixture, 'test-writer'], repositoryPath: repo, workspaceRoot,
+    env: { ...process.env, FAKE_ACP_TEST_FILE: 'test/acceptance/RISK-32/webhook.test.mjs',
+      FAKE_ACP_TEST_CONTENT: 'import test from "node:test";\ntest("synthetic acceptance", () => { throw new Error("not implemented"); });\n' },
+    async buildRunner(input) {
+      builds.push(input);
+      return { status: 'failed', buildPrerequisiteFingerprint: 'c'.repeat(64),
+        evidence: { path: '/private/evidence/' + builds.length, sha256: String(builds.length).repeat(64), summary: { testsPassed: null, testsFailed: null } },
+        failure: { detail: 'synthetic raw diagnostic' } };
+    },
+    async handleBuildPrerequisite(value, fingerprint, supervisor, step, index) {
+      notices.push({ value, fingerprint, supervisor, step, index });
+      return 'Linked inactive proposal RISK-99; human resolution required.';
+    },
+  }, store);
+  await assert.rejects(() => activities.writeAcceptanceTests(run, 5, produced,
+    { project: { confidential: true, permittedProviders: ['anthropic'] } }, { supervisor: 'U123' }),
+  error => {
+    assert.equal(error.type, 'BuildPrerequisiteBlocked');
+    assert.match(error.message, /RISK-99/);
+    assert.doesNotMatch(error.message, /synthetic raw diagnostic/);
+    return true;
+  });
+  assert.equal(builds.length, 2);
+  assert.equal(builds[0].ref, builds[1].ref);
+  assert.equal(builds[0].role, 'test-writer');
+  assert.deepEqual(notices, [{ value: run, fingerprint: 'c'.repeat(64), supervisor: 'U123', step: 'implement', index: 5 }]);
+  assert.equal(await store.readLatestRun(run), null, 'a missing prerequisite is not a verified failing acceptance test');
+});

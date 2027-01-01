@@ -68,3 +68,22 @@ CREATE FUNCTION can_apply_provider_fallback(p_actor text,p_project text,p_global
 $$;
 REVOKE ALL ON FUNCTION can_apply_provider_fallback(text,text,boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION can_apply_provider_fallback(text,text,boolean) TO event_writer;
+
+-- The durable scheduler runs under the isolated maintenance_writer role, not
+-- control_writer. Give its read-only eligibility queries only their required
+-- account evidence (never connection_config or validation report). Receipt and
+-- rollover updates may change counters and pace state, not billing, reserve
+-- policy, consent, account bindings or admission reservations.
+GRANT SELECT ON provider_capacity_policies, provider_routing_models, provider_routing_health,
+  agent_assignment_decision_options, run_policy_pins TO maintenance_writer;
+GRANT SELECT (account_id, provider, account_alias, connection_state, connection_revision,
+  validation_status, validation_id, billing, capabilities, validation_sample) ON subscription_accounts TO maintenance_writer;
+GRANT SELECT (account_id, validation_id, status) ON subscription_account_validations TO maintenance_writer;
+GRANT UPDATE (quota_source, five_hour_limit_tokens, five_hour_used_tokens,
+  five_hour_window_started_at, five_hour_reset_at, five_hour_full_until,
+  weekly_limit_tokens, weekly_used_tokens, week_started_at, weekly_reset_at, weekly_full_until,
+  pace_status, active_pace_decision, pace_decision_actor, pace_decision_reason, pace_decided_at,
+  last_reading_at, updated_at) ON provider_capacity_policies TO maintenance_writer;
+GRANT SELECT, INSERT ON provider_capacity_notifications TO maintenance_writer;
+GRANT INSERT ON provider_pace_resets TO maintenance_writer;
+GRANT SELECT (provider, next_week_started_at) ON provider_pace_resets TO maintenance_writer;

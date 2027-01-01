@@ -857,7 +857,8 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
     const run={jiraKey:${JSON.stringify(budget.jiraKey)},run:1,workflowId:'fixture',executionId:randomUUID()};
     const reservationId=${JSON.stringify(reservationId)}, alias='zz-paid-capacity-${suffix}@example.test', accountId=randomUUID(), revision=randomUUID(), validationId=randomUUID();
     const writerAccountId=randomUUID(), writerRevision=randomUUID(), writerValidation=randomUUID(), writerAlias='zz-paid-writer-${suffix}@example.test';
-    const scheduler=pgTaskSchedulerStore(control), paceVersionId=randomUUID(), paceRun={...run,run:4};
+    const maintenance=new Pool({connectionString:'postgresql://maintenance_writer:local-maintenance-writer@postgres:5432/erwin'});
+    const scheduler=pgTaskSchedulerStore(control), maintenanceScheduler=pgTaskSchedulerStore(maintenance), paceVersionId=randomUUID(), paceRun={...run,run:4};
     let client;
     try {
       const source=(await control.query("SELECT * FROM subscription_accounts WHERE provider='codex' AND validation_status='available' AND account_alias LIKE 'test-bootstrap-%' LIMIT 1")).rows[0];
@@ -929,6 +930,8 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
       assert.equal(writerOutput.writes.length,1);assert.equal(writerOutput.writes[0].path,'test/acceptance/'+run.jiraKey+'/webhook.test.mjs');
       const writerQuota=await pgProviderCapacityStore(writer).readOverview(writerProvider);assert.equal(writerQuota.providers[0].fiveHourUsedTokens,5);
       assert.equal((await writer.query("SELECT 1 FROM model_call_costs WHERE reservation_id=$1 AND billing_mode='api' AND role='test-writer'",[${JSON.stringify(writerReservationId)}])).rowCount,1);
+      const maintenancePrivileges=(await maintenance.query("SELECT has_column_privilege(current_user,'subscription_accounts','connection_config','SELECT') AS config,has_column_privilege(current_user,'provider_capacity_policies','billing_choice','UPDATE') AS billing,has_table_privilege(current_user,'provider_capacity_steps','INSERT') AS reserve")).rows[0];
+      assert.deepEqual(maintenancePrivileges,{config:false,billing:false,reserve:false});
       // The actual scheduler must expose a pace decision even when the held Run
       // never reaches the worker's budget/capacity transaction. Two ticks = one notice.
       await control.query(\`INSERT INTO agent_assignment_versions (version_id,scope_type,project_key,status,assignments,project_policy,pull_request,created_by,activated_at,activated_by)
@@ -938,7 +941,7 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
         fiveHourWindowStartedAt:new Date(now-60*60000).toISOString(),fiveHourResetAt:new Date(now+240*60000).toISOString(),weekStartedAt:new Date(now-3*86400000).toISOString(),weeklyResetAt:new Date(now+4*86400000).toISOString()});
       await enqueueJiraRun(scheduler,{jiraKey:paceRun.jiraKey,run:4,projectKey:${JSON.stringify(projectKey)},priority:'highest',readyAt:new Date(now-1000).toISOString()});
       for(let tick=0;tick<2;tick++) {
-        const leases=await scheduler.leaseEligible({batchSize:5});
+        const leases=await maintenanceScheduler.leaseEligible({batchSize:5});
         assert.equal(leases.some(task=>task.jiraKey===paceRun.jiraKey && task.run===4),false);
       }
       let pace=await pgProviderCapacityStore(control).readOverview(provider);
@@ -948,9 +951,9 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
       assert.equal((await control.query('SELECT 1 FROM step_budget_reservations WHERE jira_key=$1 AND run=4',[paceRun.jiraKey])).rowCount,0);
       await pgProviderCapacityStore(control).recordPaceDecision({provider,decision:'continue-past-pace',actor:'synthetic-operator'});
       await scheduler.configureLimit({scope:'project',key:${JSON.stringify(projectKey)},limit:0,actor:'synthetic-operator'});
-      assert.equal((await scheduler.leaseEligible({batchSize:5})).some(task=>task.jiraKey===paceRun.jiraKey && task.run===4),false);
+      assert.equal((await maintenanceScheduler.leaseEligible({batchSize:5})).some(task=>task.jiraKey===paceRun.jiraKey && task.run===4),false);
       await scheduler.configureLimit({scope:'project',key:${JSON.stringify(projectKey)},limit:1,actor:'synthetic-operator'});
-      assert.ok((await scheduler.leaseEligible({batchSize:5})).some(task=>task.jiraKey===paceRun.jiraKey && task.run===4));
+      assert.ok((await maintenanceScheduler.leaseEligible({batchSize:5})).some(task=>task.jiraKey===paceRun.jiraKey && task.run===4));
       pace=await pgProviderCapacityStore(control).readOverview(provider);
       assert.equal(pace.providers[0].paceStatus,'decided');
       assert.equal(pace.notifications.filter(n=>n.eventType==='weekly-pace-exceeded').length,1);
@@ -983,7 +986,7 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
       await scheduler.finish(paceRun,'cancelled','synthetic pace test cleanup').catch(()=>undefined);
       await control.query("UPDATE agent_assignment_versions SET status='superseded',superseded_at=clock_timestamp() WHERE version_id=$1",[paceVersionId]).catch(()=>undefined);
       await control.query("UPDATE subscription_accounts SET connection_state='disconnected', disconnected_at=clock_timestamp() WHERE account_id = ANY($1::uuid[])",[[accountId,writerAccountId]]).catch(()=>undefined);
-      await writer.end();await control.end();
+      await writer.end();await control.end();await maintenance.end();
     }
   `;
   const result=execFileSync('docker',['compose','exec','-T','worker','node','--input-type=module','-'],{encoding:'utf8',timeout:60_000,input:script});

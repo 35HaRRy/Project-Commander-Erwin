@@ -8,7 +8,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
  SELECT EXISTS (SELECT 1 FROM public.subscription_accounts a JOIN public.auth_users u ON u.user_id=a.owner_user_id WHERE a.account_id=target_account AND u.status='active')
 $$;
 REVOKE ALL ON FUNCTION subscription_account_owned(uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION subscription_account_owned(uuid) TO control_writer,event_writer,event_reader,maintenance_writer;
+GRANT EXECUTE ON FUNCTION subscription_account_owned(uuid) TO control_writer,event_writer,event_reader,maintenance_writer,maintenance_reader;
 CREATE OR REPLACE FUNCTION subscription_project_granted(target_account uuid, target_project text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
  SELECT EXISTS (SELECT 1 FROM public.subscription_accounts a JOIN public.auth_users u ON u.user_id=a.owner_user_id
@@ -23,7 +23,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
  SELECT EXISTS (SELECT 1 FROM public.subscription_accounts a WHERE a.account_id=target_account AND a.connection_state='available' AND a.validation_status='available' AND public.subscription_project_granted(target_account,target_project))
 $$;
 REVOKE ALL ON FUNCTION subscription_project_authorized(uuid,text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION subscription_project_authorized(uuid,text) TO control_writer,event_writer,event_reader,maintenance_writer;
+GRANT EXECUTE ON FUNCTION subscription_project_authorized(uuid,text) TO control_writer,event_writer,event_reader,maintenance_writer,maintenance_reader;
 
 CREATE OR REPLACE FUNCTION effective_review_billing_account(changed_project text, wanted_role text)
 RETURNS TABLE(agent text, account_alias text)

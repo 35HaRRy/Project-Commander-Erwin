@@ -1083,7 +1083,7 @@ test('real PostgreSQL fallback settings are revision-bound and controlled/automa
       assert.equal((await client.request('fixture/count',{})).prompts,0);
     }finally{if(previousHealth!==undefined)await control.query("UPDATE provider_routing_health SET state=$1,reason=$2,updated_by=$3,updated_at=COALESCE($4,clock_timestamp()) WHERE provider='openai'",[previousHealth?.state??'healthy',previousHealth?.reason??null,previousHealth?.updated_by??'system',previousHealth?.updated_at??null]);const previous=await readProviderFallbackSettings(control);await changeProviderFallbackSettings(control,{mode:'controlled',candidates:[]},previous.revision,actor);await Promise.allSettled([client?.shutdown(),targetClient?.shutdown()]);await writer.end();await control.end();}
   `;
-  await execFileAsync('docker',['compose','exec','-T','api','node','-e',script],{timeout:120000,maxBuffer:1024*1024});
+  await execFileAsync('docker',['compose','exec','-T','api','node','--input-type=module','-e',script],{timeout:120000,maxBuffer:1024*1024});
 });
 
 test('authoritative weekly reset earlier than local estimate releases old usage and pace at genuine reset',async()=>{

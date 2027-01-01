@@ -131,3 +131,12 @@ test('subscription authentication and sign-out deliver the selected provider to 
   assert.deepEqual(seen,['/approved/claude-code','/approved/claude-code','/approved/codex','/approved/codex']);
   assert.deepEqual(methods,['initialize','authenticate','initialize','logout','initialize','authenticate','initialize','logout']);
 });
+
+
+test('provider gateway cannot open without an admitted capacity lease and approved prompt',async t=>{
+  const methods=[];let opens=0;
+  installNativeFixtureTransport(async()=>({child:rpcFixture(method=>{methods.push(method);return{};}),close:async()=>{},openPrompt:()=>{opens++;return()=>{};}}));
+  t.after(()=>installNativeFixtureTransport(undefined));
+  const client=await AcpClient.start({...input,roleGuard:new RoleSessionGuard(getRoleContract('implementer')),telemetryRole:'implementer',model:'synthetic-model'});
+  try {await assert.rejects(client.request('session/prompt',{sessionId:'fixture',prompt:[{type:'text',text:'synthetic'}]}),/native-provider-prompt-not-authorized/);assert.equal(opens,0);assert.deepEqual(methods,[]);} finally {await client.shutdown();}
+});

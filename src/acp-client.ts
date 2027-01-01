@@ -65,6 +65,9 @@ export class AcpClient {
   private traceEnded = false;
   private closeNativeTelemetry: (() => void) | undefined;
   private closeRuntime: (() => Promise<void>) | undefined;
+  private openRuntimePrompt: ((model: string | undefined, admittedTokens: number) => () => void) | undefined;
+  private closeRuntimePrompt: (() => void) | undefined;
+  private promptCancelled: Error | undefined;
   private adapterSessionId: string | undefined;
   private modelOutputBytes = 0;
   private readonly livePolicyRequests = new Map<string | number, string>();
@@ -165,6 +168,7 @@ export class AcpClient {
       const runtime = await startNativeRuntime({ ...options, env: native?.env ?? options.env });
       const client = new AcpClient(runtime.child, options);
       client.closeRuntime = runtime.close;
+      client.openRuntimePrompt = runtime.openPrompt;
       client.closeNativeTelemetry = native?.close;
       client.adapterSessionId = native?.correlationId;
       return client;
@@ -176,6 +180,7 @@ export class AcpClient {
 
   async request(method: string, params: unknown, timeoutMs = 60_000): Promise<unknown> {
     if (this.spawnError) throw this.spawnError;
+    if (method === 'session/prompt' && this.promptCancelled) throw this.promptCancelled;
     if (method === 'session/prompt' && this.options.roleGuard) {
       this.options.roleGuard.beginPrompt();
       timeoutMs = Math.min(timeoutMs, this.options.roleGuard.contract.budget.promptTimeoutMs);
@@ -187,13 +192,24 @@ export class AcpClient {
       : undefined;
     if (finish) this.modelOutputBytes = 0;
     let result: unknown;
+    let releasePrompt: (() => void) | undefined;
+    const closePrompt = () => { if (releasePrompt) { releasePrompt(); if(this.closeRuntimePrompt===releasePrompt)this.closeRuntimePrompt=undefined; releasePrompt=undefined; } };
     try {
+      if (method === 'session/prompt' && this.promptCancelled) throw this.promptCancelled;
+      if (method === 'session/prompt' && this.openRuntimePrompt) {
+        if (!finish?.capacityAdmittedTokens || !this.options.capacityAccount || !this.options.roleGuard) throw new Error('native-provider-prompt-not-authorized');
+        releasePrompt = this.openRuntimePrompt(this.options.model,finish.capacityAdmittedTokens);
+        this.closeRuntimePrompt = releasePrompt;
+      }
       result = await this.requestInternal(method, params, timeoutMs);
     } catch (error) {
       // Failed or cancelled prompts may still have incurred usage. Record their duration and
       // conservative unknown evidence without changing the original provider failure.
+      closePrompt();
       await finish?.(undefined, undefined, error).catch(() => undefined);
       throw error;
+    } finally {
+      closePrompt();
     }
     // Only retain numeric byte lengths, never prompt or completion content. This local approximation
     // deliberately excludes invisible provider context/tools and is marked as estimated.
@@ -240,10 +256,14 @@ export class AcpClient {
   }
 
   cancelPending(error: Error): void {
+    this.promptCancelled=error;
+    this.closeRuntimePrompt?.(); this.closeRuntimePrompt=undefined;
     this.rejectAll(error);
   }
 
   async shutdown(graceMs = 1_000): Promise<{ exit: AcpProcessExit; forced: boolean }> {
+    this.promptCancelled ??= new Error('ACP agent is shutting down.');
+    this.closeRuntimePrompt?.(); this.closeRuntimePrompt=undefined;
     try {
       this.child.stdin.end();
     } catch {

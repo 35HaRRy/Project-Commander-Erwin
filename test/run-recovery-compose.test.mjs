@@ -411,7 +411,7 @@ test('real jiraLead workflow routes recovery and edits to active stored executio
       '-e', 'DATABASE_URL=postgresql://erwin:local-postgres@postgres:5432/erwin',
       '-e', 'TEMPORAL_ADDRESS=temporal:7233',
       '-e', 'API_URL=http://api:3000',
-      'worker', 'node', '--input-type=module', '-',
+      'worker', 'node', '-',
     ],
     { input: fixture, encoding: 'utf8', timeout: 180_000 },
   );

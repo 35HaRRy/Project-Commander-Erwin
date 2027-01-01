@@ -1,3 +1,4 @@
+import './fixtures/native-transport-preload.mjs';
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -22,7 +23,7 @@ async function until(read, predicate) {
 }
 function worker(script) {
   return new Promise((resolve, reject) => {
-    const process = execFile('docker', ['compose', 'exec', '-T', 'worker', 'node', '--input-type=module', '-'],
+    const process = execFile('docker', ['compose', 'exec', '-T', 'worker', 'node', '-'],
       { timeout: 120_000, maxBuffer: 1_000_000 }, (error, stdout, stderr) => {
         if (error) reject(new Error(String(error) + '\n' + stderr)); else resolve(stdout);
       });

@@ -1,3 +1,4 @@
+import { assertUnlinkedWorkspaceParent } from './workspace-protection';
 import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
 import { rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
@@ -103,6 +104,7 @@ async function writeScopedPlanFile(cwd: string, jiraKey: string, rel: string, co
   }
   const path = resolve(cwd, rel);
   const parent = dirname(path);
+  await assertUnlinkedWorkspaceParent(root, rel);
   await mkdir(parent, { recursive: true });
   const realParent = await realpath(parent);
   if (!insidePath(root, realParent)) throw new Error('The Planner write parent escapes the project workspace.');
@@ -172,7 +174,7 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
   let responseText = '';
   let sessionId = '';
   let closeSupported = false;
-  const client = AcpClient.start({
+  const client = await AcpClient.start({
     roleGuard,
     model: options.costModel ?? options.model,
     costBillingMode: options.costBillingMode,
@@ -199,6 +201,9 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
   const abortPlanner = () => client.cancelPending(cancellation);
   options.cancellationSignal?.addEventListener('abort', abortPlanner, { once: true });
   try {
+    // Startup awaits the isolated runtime, so the signal may already be aborted.
+    // Check inside finally-protected scope before sending any RPC.
+    throwIfPlannerCancelled(options.cancellationSignal);
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: roleClientCapabilities(definition),
@@ -229,6 +234,7 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
       timeoutMs: options.timeoutMs,
     });
     await options.authorize?.();
+    throwIfPlannerCancelled(options.cancellationSignal);
     const prompt = await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: options.prompt }],

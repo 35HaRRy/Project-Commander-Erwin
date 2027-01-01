@@ -176,7 +176,7 @@ test('repeatable end-to-end pilot delivery runs from Jira intake through correct
   try {
     const output = execFileSync(
       'docker',
-      ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'worker', '--input-type=module', '-'],
+      ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'worker', '-'],
       { input: fixture, encoding: 'utf8', timeout: 150_000 },
     );
     assert.match(output, /Pilot delivery end-to-end acceptance scenario passed\./);
@@ -211,7 +211,7 @@ test('a substantive description edit after PR approval replans and needs a new a
   try {
     const output = execFileSync(
       'docker',
-      ['compose', 'run', '--rm', '--no-deps', '-T', '-e', 'EDIT_DESCRIPTION_BEFORE_MERGE=1', '--entrypoint', 'node', 'worker', '--input-type=module', '-'],
+      ['compose', 'run', '--rm', '--no-deps', '-T', '-e', 'EDIT_DESCRIPTION_BEFORE_MERGE=1', '--entrypoint', 'node', 'worker', '-'],
       { input: fixture, encoding: 'utf8', timeout: 210_000 },
     );
     assert.match(output, /PRE_MERGE_DESCRIPTION_EDIT_OK/);

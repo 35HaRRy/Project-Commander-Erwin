@@ -1,3 +1,4 @@
+import './fixtures/native-transport-preload.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { pinStage1Bundle } from '../dist/triage-rules.js';

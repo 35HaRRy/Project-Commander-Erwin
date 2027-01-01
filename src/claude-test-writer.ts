@@ -149,7 +149,7 @@ export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptio
   let sessionId = '';
   let closeSupported = false;
   const filesystem = testWriterFileSystemHandlers(options.cwd, options.jiraKey, () => sessionId);
-  const client = AcpClient.start({
+  const client = await AcpClient.start({
     roleGuard,
     model: configuredModel,
     capacityAccount: options.capacityAccount,
@@ -176,6 +176,9 @@ export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptio
   const abortWriter = () => client.cancelPending(cancellation);
   options.cancellationSignal?.addEventListener('abort', abortWriter, { once: true });
   try {
+    // Startup awaits the isolated runtime, so the signal may already be aborted.
+    // Check inside finally-protected scope before sending any RPC.
+    throwIfTestWriterCancelled(options.cancellationSignal);
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: roleClientCapabilities(definition),
@@ -192,6 +195,7 @@ export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptio
     if (!model) throw new Error('The configured Test writer adapter does not advertise the required Sonnet model.');
     await ensureAcpModelSelection(client, created, { sessionId, model, modelSelectionMode: 'exact', role: 'test-writer', timeoutMs: options.timeoutMs });
     await options.authorize?.();
+    throwIfTestWriterCancelled(options.cancellationSignal);
     const prompt = await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: options.prompt }],

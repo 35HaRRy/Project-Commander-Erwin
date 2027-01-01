@@ -120,7 +120,7 @@ export async function beginModelCall(role: string | undefined, adapter: string |
     await lease?.complete(0);
     throw new Error('Model prompt cannot dispatch after its bound step reservation settled');
   }
-  return async (result: unknown, localEstimate?: TokenUsage, error?: unknown) => {
+  return Object.assign(async (result: unknown, localEstimate?: TokenUsage, error?: unknown) => {
     const evidence = resolveModelCost({ reservationMicros: 0, usage: terminalTokenUsage(result), localEstimate, price });
     const updated = await pool.query(
       `UPDATE model_call_costs SET cost_source = $2, cost_micros = $3, input_tokens = $4,
@@ -145,5 +145,5 @@ export async function beginModelCall(role: string | undefined, adapter: string |
       await pgBudgetStore(pool).settleStep({run, stepNumber, step: row.step, attempt: row.attempt, actualCostMicros: 0,
         terminalOutcome: row.terminal_outcome, useModelCalls: true, recomputeModelCalls: true});
     }
-  };
+  }, { capacityAdmittedTokens: lease?.estimatedTokens });
 }

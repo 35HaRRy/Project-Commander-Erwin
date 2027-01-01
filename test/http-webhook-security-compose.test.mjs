@@ -110,7 +110,7 @@ test('real HTTP: shared PostgreSQL webhook receipts reject forged/replayed deliv
       await Promise.all(pools.map(pool => pool.end()));
     }
   `;
-  const output = execFileSync('docker', ['compose', 'exec', '-T', 'worker', 'node', '--input-type=module', '-'], {
+  const output = execFileSync('docker', ['compose', 'exec', '-T', 'worker', 'node', '-'], {
     encoding: 'utf8', timeout: 45_000, input: fixture,
   });
   assert.match(output, /webhook-replica-fixture: PASS/);

@@ -1,6 +1,7 @@
 import { constants as fsConstants } from 'node:fs';
 import { access, lstat, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, posix } from 'node:path';
+import { parseNativeRuntimeProfile } from './native-runtime.js';
 import { providerProfiles, type AgentProvider } from './acp-validation.js';
 
 export type AdapterLaunchPolicyErrorCode =
@@ -28,6 +29,7 @@ export interface AdapterLaunchPolicy {
   allowedConfigHomes: string[];
   allowedArgs: string[];
   allowCiFixtureArgs: boolean;
+  runtimeProfiles?: string;
 }
 
 export interface AdapterLaunchInput {
@@ -119,6 +121,7 @@ export function adapterLaunchPolicyFromEnv(env: NodeJS.ProcessEnv = process.env)
     allowedWorkspaces: parsePathList(env.PC_ERWIN_ALLOWED_WORKSPACES),
     allowedConfigHomes: parsePathList(env.PC_ERWIN_ALLOWED_CONFIG_HOMES),
     allowedArgs: parseArgList(env.PC_ERWIN_ALLOWED_ADAPTER_ARGS),
+    runtimeProfiles: env.PC_ERWIN_NATIVE_RUNTIME_PROFILES || undefined,
     allowCiFixtureArgs: env.PC_ERWIN_ALLOW_CI_FIXTURE_ARGS?.trim().toLowerCase() === 'true',
   };
 }
@@ -452,7 +455,10 @@ export async function resolveAdapterLaunch(
   const configHomeLexical = validateConfigHomeLexical(input.configHome, policy);
 
   let resolvedCommand = command;
-  if (options.verifyBinaryOnDisk !== false) {
+  if (policy.runtimeProfiles) {
+    try { parseNativeRuntimeProfile(policy.runtimeProfiles, { command, args, cwd: workspaceLexical ?? '/tmp', env: {}, telemetryProvider: input.provider }); }
+    catch { throw new AdapterLaunchPolicyError('The approved isolated native runtime profile does not match this adapter.', 'provider-command-rejected'); }
+  } else if (options.verifyBinaryOnDisk !== false) {
     if (isBareCanonical) {
       let found: string | null = null;
       for (const dir of policy.allowedAdapterDirs) {

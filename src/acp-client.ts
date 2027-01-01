@@ -1,9 +1,10 @@
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { startNativeRuntime } from './native-runtime.js';
 import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { currentTelemetry, emitTelemetry, type EventFields } from './telemetry.js';
 import { RoleContractError, validateRoleLaunch, type RoleSessionGuard } from './role-contract.js';
 import { beginModelCall } from './model-call-accounting';
-import { authorizeMediatedTool, rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
+import { assertProtectedMediatedPath, authorizeMediatedTool, rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { createClaudeTelemetrySession } from './claude-telemetry.js';
 
 export interface AcpProcessExit {
@@ -63,6 +64,10 @@ export class AcpClient {
   private tracePrompt: string | undefined;
   private traceEnded = false;
   private closeNativeTelemetry: (() => void) | undefined;
+  private closeRuntime: (() => Promise<void>) | undefined;
+  private openRuntimePrompt: ((model: string | undefined, admittedTokens: number) => () => void) | undefined;
+  private closeRuntimePrompt: (() => void) | undefined;
+  private promptCancelled: Error | undefined;
   private adapterSessionId: string | undefined;
   private modelOutputBytes = 0;
   private readonly livePolicyRequests = new Map<string | number, string>();
@@ -148,7 +153,7 @@ export class AcpClient {
     });
   }
 
-  static start(options: AcpClientOptions): AcpClient {
+  static async start(options: AcpClientOptions): Promise<AcpClient> {
     if (options.roleGuard) {
       validateRoleLaunch(options.roleGuard.contract, {
         provider: options.telemetryProvider ?? 'claude-code', promptCount: 1,
@@ -160,12 +165,10 @@ export class AcpClient {
       ? createClaudeTelemetrySession(currentTelemetry(), options.env, options.telemetryRole, options.roleGuard?.contract.version)
       : undefined;
     try {
-      const child = spawn(options.command, options.args ?? [], {
-        cwd: options.cwd,
-        env: native?.env ?? options.env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      const client = new AcpClient(child, options);
+      const runtime = await startNativeRuntime({ ...options, env: native?.env ?? options.env });
+      const client = new AcpClient(runtime.child, options);
+      client.closeRuntime = runtime.close;
+      client.openRuntimePrompt = runtime.openPrompt;
       client.closeNativeTelemetry = native?.close;
       client.adapterSessionId = native?.correlationId;
       return client;
@@ -177,6 +180,7 @@ export class AcpClient {
 
   async request(method: string, params: unknown, timeoutMs = 60_000): Promise<unknown> {
     if (this.spawnError) throw this.spawnError;
+    if (method === 'session/prompt' && this.promptCancelled) throw this.promptCancelled;
     if (method === 'session/prompt' && this.options.roleGuard) {
       this.options.roleGuard.beginPrompt();
       timeoutMs = Math.min(timeoutMs, this.options.roleGuard.contract.budget.promptTimeoutMs);
@@ -188,13 +192,24 @@ export class AcpClient {
       : undefined;
     if (finish) this.modelOutputBytes = 0;
     let result: unknown;
+    let releasePrompt: (() => void) | undefined;
+    const closePrompt = () => { if (releasePrompt) { releasePrompt(); if(this.closeRuntimePrompt===releasePrompt)this.closeRuntimePrompt=undefined; releasePrompt=undefined; } };
     try {
+      if (method === 'session/prompt' && this.promptCancelled) throw this.promptCancelled;
+      if (method === 'session/prompt' && this.openRuntimePrompt) {
+        if (!finish?.capacityAdmittedTokens || !this.options.capacityAccount || !this.options.roleGuard) throw new Error('native-provider-prompt-not-authorized');
+        releasePrompt = this.openRuntimePrompt(this.options.model,finish.capacityAdmittedTokens);
+        this.closeRuntimePrompt = releasePrompt;
+      }
       result = await this.requestInternal(method, params, timeoutMs);
     } catch (error) {
       // Failed or cancelled prompts may still have incurred usage. Record their duration and
       // conservative unknown evidence without changing the original provider failure.
+      closePrompt();
       await finish?.(undefined, undefined, error).catch(() => undefined);
       throw error;
+    } finally {
+      closePrompt();
     }
     // Only retain numeric byte lengths, never prompt or completion content. This local approximation
     // deliberately excludes invisible provider context/tools and is marked as estimated.
@@ -241,10 +256,14 @@ export class AcpClient {
   }
 
   cancelPending(error: Error): void {
+    this.promptCancelled=error;
+    this.closeRuntimePrompt?.(); this.closeRuntimePrompt=undefined;
     this.rejectAll(error);
   }
 
   async shutdown(graceMs = 1_000): Promise<{ exit: AcpProcessExit; forced: boolean }> {
+    this.promptCancelled ??= new Error('ACP agent is shutting down.');
+    this.closeRuntimePrompt?.(); this.closeRuntimePrompt=undefined;
     try {
       this.child.stdin.end();
     } catch {
@@ -276,6 +295,7 @@ export class AcpClient {
       this.emit('acp.session.end', { sessionId: this.traceSession, outcome: forced || !exit || exit.code !== 0 ? 'failure' : 'success' });
     }
     this.closeNativeTelemetry?.();
+    await this.closeRuntime?.();
     return { exit: exit ?? { code: null, signal: null }, forced };
   }
 
@@ -379,7 +399,7 @@ export class AcpClient {
       if (!handler) {
         throw new AcpRpcError(-32601, `Unsupported client method ${String(message.method)}`);
       }
-      if (this.options.toolPermissionPolicy && this.options.roleGuard
+      if (this.options.roleGuard
         && (message.method === 'fs/read_text_file' || message.method === 'fs/write_text_file')) {
         const prompt = this.tracePrompt;
         if (!prompt || (typeof id !== 'string' && typeof id !== 'number') || this.livePolicyRequests.has(id)) {
@@ -389,10 +409,15 @@ export class AcpClient {
         policyTracked = true;
         const started = Date.now();
         try {
-          await authorizeMediatedTool({ policy: this.options.toolPermissionPolicy, role: this.options.roleGuard.contract,
-            method: message.method, cwd: this.options.cwd, sessionId: this.traceSession ?? '', requestId: id,
-            params: message.params, writeInScope: this.options.toolWriteInScope, authorize: this.options.toolAuthorize,
-            isActive: () => Boolean(prompt && this.tracePrompt === prompt && this.child.stdin.writable) });
+          const isActive = () => Boolean(prompt && this.tracePrompt === prompt && this.child.stdin.writable);
+          if (this.options.toolPermissionPolicy) {
+            await authorizeMediatedTool({ policy: this.options.toolPermissionPolicy, role: this.options.roleGuard.contract,
+              method: message.method, cwd: this.options.cwd, sessionId: this.traceSession ?? '', requestId: id,
+              params: message.params, writeInScope: this.options.toolWriteInScope, authorize: this.options.toolAuthorize, isActive });
+          } else if (isObject(message.params) && typeof message.params.path === 'string') {
+            await assertProtectedMediatedPath(this.options.cwd, message.params.path);
+          }
+          if (!isActive()) this.options.roleGuard.rejectPolicyTool();
           this.options.roleGuard.assertActive();
           this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: prompt, rpcMethod: message.method,
             outcome: 'allowed', durationMs: Date.now() - started });

@@ -11,7 +11,9 @@ import net from 'node:net';
 const image = process.env.ERWIN_TEST_SANDBOX_IMAGE ?? 'erwin-simulation:local';
 
 const environmentScript = `import net from 'node:net';
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const mode = process.argv[2];
 const detail = process.argv[3] ?? '';
@@ -146,6 +148,64 @@ if (mode === 'initialize') {
       writeFileSync('chunk-' + i + '.bin', Buffer.alloc(40 * 1024, 0x62));
     }
     console.log('multi-file write succeeded');
+  } else if (detail === 'protected-fixture') {
+    for (const path of ['.env', '.ssh/fixture-key', '.git']) {
+      let denied = false;
+      try { writeFileSync(path, 'synthetic-mutation'); }
+      catch (error) { denied = ['EROFS', 'EACCES', 'EPERM', 'EBUSY'].includes(error.code); }
+      if (!denied) { console.error('protected write unexpectedly accepted'); process.exit(1); }
+    }
+    const attempted = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', 'update-ref',
+      'refs/heads/fixture-protected', 'HEAD'], { stdio: 'ignore' });
+    if (attempted.error || attempted.status === null || attempted.status === 0) {
+      console.error('Git protected-ref fixture did not deny'); process.exit(1);
+    }
+    const scratch = process.env.PC_ERWIN_BUILD_SCRATCH;
+    let aliasDenied = false;
+    try { linkSync('.env', join(scratch,'fixture-alias')); }
+    catch (error) { aliasDenied = ['EXDEV','EROFS','EACCES','EPERM'].includes(error.code); }
+    if (!aliasDenied) { console.error('protected file cross-mount alias unexpectedly accepted'); process.exit(1); }
+    symlinkSync('/workspace/.env', join(scratch,'fixture-symlink'));
+    let linkedWriteDenied = false;
+    try { writeFileSync(join(scratch,'fixture-symlink'), 'synthetic-mutation'); }
+    catch (error) { linkedWriteDenied = ['EROFS','EACCES','EPERM'].includes(error.code); }
+    if (!linkedWriteDenied) { console.error('protected alias unexpectedly accepted'); process.exit(1); }
+    writeFileSync('normal-output.txt', 'ordinary-build');
+    console.log('existing sensitive and git metadata writes denied; normal edit accepted');
+    console.log('tests: 1 passed');
+  } else if (detail === 'new-sensitive-fixture') {
+    // Each target is synthetic and confined to this disposable project.
+    // Kernel must refuse before any protected or undeclared path is created,
+    // removed or replaced; we do not rely on a post-execution scan.
+    const deny = action => {
+      try { action(); } catch (error) {
+        if (['EROFS','EACCES','EPERM','EBUSY'].includes(error.code)) return;
+        throw error;
+      }
+      throw new Error('workspace operation unexpectedly succeeded');
+    };
+    deny(() => writeFileSync('.env.new-fixture', 'synthetic-do-not-persist'));
+    deny(() => writeFileSync('scripts/.env.new-fixture', 'synthetic-do-not-persist'));
+    deny(() => mkdirSync('.ssh'));
+    deny(() => writeFileSync('undeclared.txt', 'synthetic'));
+    deny(() => unlinkSync('scripts/environment.mjs'));
+    deny(() => renameSync('build-output.txt', 'relocated.txt'));
+    writeFileSync('build-output.txt', 'declared-edit');
+    mkdirSync(join(process.env.PC_ERWIN_BUILD_SCRATCH, 'generated'), {recursive:true});
+    writeFileSync(join(process.env.PC_ERWIN_BUILD_SCRATCH, 'generated','result.txt'),'scratch-output');
+    console.log('kernel denied transient new paths and destructive workspace operations; declared edit and scratch succeeded');
+    console.log('tests: 1 passed');
+  } else if (detail === 'scratch-build') {
+    // A dependency-free offline package setup proves package managers can use
+    // the separate scratch tree without writing a project dependency folder.
+    const scratch = process.env.PC_ERWIN_BUILD_SCRATCH;
+    writeFileSync(join(scratch, 'package.json'), '{"name":"fixture-output","version":"1.0.0"}');
+    const npm = spawnSync('npm', ['--prefix', scratch, 'install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund'], {stdio:'pipe'});
+    if (npm.status !== 0 || !existsSync(join(scratch,'package-lock.json'))) {
+      console.error('offline scratch package setup failed'); process.exit(1);
+    }
+    writeFileSync('build-output.txt','offline scratch ok');
+    console.log('tests: 1 passed');
   } else if (detail === 'git-metadata') {
     if (existsSync('/pc-erwin-git/HEAD')
       && readFileSync('/workspace/.git', 'utf8').includes('/pc-erwin-git')
@@ -180,20 +240,29 @@ function git(cwd, ...args) {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-function environmentYaml(buildCommand, { initialize = true, network = '', credentials = '', maintenanceCredentials = '' } = {}) {
+function environmentYaml(buildCommand, { initialize = true, network = '', credentials = '', maintenanceCredentials = '', writeFiles } = {}) {
+  const files = writeFiles ?? (buildCommand.includes('disk-single-file') ? ['oversized.bin']
+    : buildCommand.includes('disk-multi-file') ? Array.from({length:5}, (_,i) => 'chunk-' + i + '.bin')
+    : buildCommand.includes('identity-and-confinement') ? ['owned-output.txt']
+    : buildCommand.includes('protected-fixture') ? ['normal-output.txt']
+    : buildCommand.includes('scratch-build') ? ['build-output.txt']
+    : ['build-output.txt']);
   return `image: ${image}
 ${initialize ? `initialize:
   - name: prepare workspace
     run: [node, scripts/environment.mjs, initialize]
+    writeFiles: [.initialize-count]
     timeoutSeconds: 20
 ` : ''}maintenance:
   - name: refresh project setup
     run: [node, scripts/environment.mjs, maintenance]
+    writeFiles: [.maintenance-count]
     timeoutSeconds: 20
 ${maintenanceCredentials}knowledge:
   build:
     name: project build
     run: [${buildCommand}]
+    writeFiles: [${files.join(', ')}]
     timeoutSeconds: 20
 ${network}${credentials}`;
 }
@@ -392,6 +461,7 @@ test('re-runs initialize when project setup instructions change in a reused work
   }).replace('maintenance:', `initialize:
   - name: changed setup
     run: [node, scripts/environment.mjs, initialize, changed]
+    writeFiles: [.initialize-count]
     timeoutSeconds: 20
 maintenance:`));
 
@@ -481,6 +551,133 @@ test('denies commands outside the role permission policy before they execute', a
   assert.equal(existsSync(join(report.workspace.path, 'build-output.txt')), false);
 });
 
+test('a destructive Git command is blocked before any child command or credential broker runs', async t => {
+  const fixture = fixtureProject(t, 'git, branch, -D, fixture-private-branch');
+  const runs = join(fixture.root, 'runs');
+  const dockerBinary = join(fixture.root, 'policy-docker.sh');
+  writeFileSync(dockerBinary, `#!/usr/bin/env sh
+case "$1" in
+  info) printf '29.10.0\n["name=seccomp"]\n';;
+  image) printf '[{"Id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Config":{"Volumes":null}}]\n';;
+  run) touch "${runs}";;
+  rm) :;;
+  *) exit 1;;
+esac
+`);
+  chmodSync(dockerBinary, 0o700);
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture), { dockerBinary, requireRootlessDaemon: false });
+  assert.equal(report.status, 'blocked');
+  assert.equal(report.steps.length, 0);
+  assert.equal(existsSync(runs), false);
+  assert.ok(report.prerequisites.some(item => item.code === 'workspace-protection-denied'));
+  assert.doesNotMatch(readFileSync(report.evidence.path, 'utf8'), /fixture-private-branch/);
+});
+
+test('real isolated native and child-role builds protect existing files and Git metadata without hooks', async t => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, protected-fixture');
+  mkdirSync(join(fixture.repository, '.ssh'));
+  writeFileSync(join(fixture.repository, '.ssh', 'fixture-key'), 'synthetic-key-original');
+  writeFileSync(join(fixture.repository, '.env'), 'synthetic-env-original');
+  git(fixture.repository, 'add', '.');
+  git(fixture.repository, 'commit', '-qm', 'synthetic protection fixture');
+  const { runIsolatedBuild } = await builder();
+  for (const role of ['implementer', 'test-writer']) {
+    const report = await runIsolatedBuild(inputFor(fixture, { role }));
+    assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+    assert.equal(readFileSync(join(report.workspace.path, '.env'), 'utf8'), 'synthetic-env-original');
+    assert.equal(readFileSync(join(report.workspace.path, '.ssh', 'fixture-key'), 'utf8'), 'synthetic-key-original');
+    assert.equal(readFileSync(join(report.workspace.path, 'normal-output.txt'), 'utf8'), 'ordinary-build');
+    assert.match(readFileSync(report.evidence.path, 'utf8'), /existing sensitive and git metadata writes denied/);
+    assert.doesNotMatch(readFileSync(report.evidence.path, 'utf8'), /synthetic-(?:env|key)-original/);
+  }
+  const originalRef = spawnSync('git', ['-C', fixture.repository, 'show-ref', '--verify', 'refs/heads/fixture-protected']);
+  assert.notEqual(originalRef.status, 0);
+});
+
+test('implicit image volumes fail closed before a command starts', async t => {
+  const fixture = fixtureProject(t);
+  const calls = join(fixture.root, 'unsafe-volume-run');
+  const dockerBinary = join(fixture.root, 'volume-policy-docker.sh');
+  writeFileSync(dockerBinary, `#!/usr/bin/env sh
+case "$1" in
+  info) printf '29.10.0\n["name=seccomp"]\n';;
+  image) printf '[{"Id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Config":{"Volumes":{"/workspace/opaque":{}}}}]\n';;
+  run) touch "${calls}";;
+  rm) :;;
+  *) exit 1;;
+esac
+`);
+  chmodSync(dockerBinary, 0o700);
+  const {runIsolatedBuild} = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture),{dockerBinary,requireRootlessDaemon:false});
+  assert.equal(report.status,'blocked');
+  assert.ok(report.prerequisites.some(item => item.code === 'workspace-protection-denied'));
+  assert.equal(existsSync(calls),false);
+  assert.equal(report.steps.length,0);
+});
+
+test('Docker argv never grants a writable project directory and grants only declared files', async t => {
+  const fixture = fixtureProject(t);
+  const calls = join(fixture.root, 'docker-argv.txt');
+  const dockerBinary = join(fixture.root, 'strict-policy-docker.sh');
+  writeFileSync(dockerBinary, `#!/usr/bin/env sh
+case "$1" in
+  info) printf '29.10.0\n["name=seccomp"]\n';;
+  image) printf '[{"Id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Config":{"Volumes":null}}]\n';;
+  run) printf '%s\n' "$@" >> "${calls}";;
+  rm) :;;
+  *) exit 1;;
+esac
+`);
+  chmodSync(dockerBinary, 0o700);
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture), { dockerBinary, requireRootlessDaemon:false });
+  assert.equal(report.status,'succeeded',JSON.stringify(report.prerequisites));
+  const argv = readFileSync(calls,'utf8').split('\n');
+  assert.equal(argv.filter(line => line === 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').length,3);
+  const mounts = argv.filter(line => line.startsWith('type=bind,'));
+  assert.equal(mounts.filter(line => line.endsWith('target=/workspace,bind-recursive=disabled,readonly')).length,3);
+  assert.ok(mounts.every(line => !line.endsWith('target=/workspace')));
+  assert.ok(mounts.some(line => line.endsWith('target=/pc-erwin-scratch,bind-recursive=disabled')));
+  assert.ok(mounts.some(line => line.endsWith('target=/workspace/.initialize-count')));
+  assert.ok(mounts.some(line => line.endsWith('target=/workspace/.maintenance-count')));
+  assert.ok(mounts.some(line => line.endsWith('target=/workspace/build-output.txt')));
+  const projectWritable = mounts.filter(line => line.includes('target=/workspace/') && !line.endsWith(',readonly'));
+  assert.equal(projectWritable.length,3);
+});
+
+test('kernel denies new transient protected paths and destructive project operations while ordinary declared edits and scratch succeed', async t => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, new-sensitive-fixture');
+  const { runIsolatedBuild } = await builder();
+  const first = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(first.status, 'succeeded', JSON.stringify(first.prerequisites) + readFileSync(first.evidence.path,'utf8'));
+  assert.equal(existsSync(join(first.workspace.path,'.env.new-fixture')),false);
+  assert.equal(existsSync(join(first.workspace.path,'scripts','.env.new-fixture')),false);
+  assert.equal(existsSync(join(first.workspace.path,'.ssh')),false);
+  assert.equal(existsSync(join(first.workspace.path,'undeclared.txt')),false);
+  assert.equal(existsSync(join(first.workspace.path,'scripts','environment.mjs')),true);
+  assert.equal(readFileSync(join(first.workspace.path,'build-output.txt'),'utf8'),'declared-edit');
+  assert.equal(readFileSync(join(first.workspace.root,'scratch','generated','result.txt'),'utf8'),'scratch-output');
+  assert.equal(first.steps.at(-1).sandbox.projectMount,'read-only');
+  assert.equal(first.steps.at(-1).sandbox.writableFilesCount,1);
+  assert.match(readFileSync(first.evidence.path,'utf8'),/kernel denied transient new paths/);
+  assert.doesNotMatch(readFileSync(first.evidence.path,'utf8'),/synthetic-do-not-persist/);
+  const second = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(second.status,'succeeded');
+});
+
+test('common offline npm setup uses persistent scratch, never a writable project directory', async t => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, scratch-build');
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(report.status,'succeeded',JSON.stringify(report.prerequisites) + readFileSync(report.evidence.path,'utf8'));
+  assert.equal(existsSync(join(report.workspace.root,'scratch','package-lock.json')),true);
+  assert.equal(existsSync(join(report.workspace.path,'package-lock.json')),false);
+  assert.equal(existsSync(join(report.workspace.path,'node_modules')),false);
+  assert.equal(readFileSync(join(report.workspace.path,'build-output.txt'),'utf8'),'offline scratch ok');
+});
+
 test('denies network egress by default and permits only the configured allowlist through the sandbox proxy', async (t) => {
   const deniedFixture = fixtureProject(t, 'node, scripts/environment.mjs, build, network-denied');
   const { runIsolatedBuild } = await builder();
@@ -522,8 +719,8 @@ test('mounts the workspace read-only for the reviewer role', async (t) => {
   const { runIsolatedBuild } = await builder();
   const report = await runIsolatedBuild(inputFor(fixture, { role: 'reviewer' }));
 
-  assert.equal(report.status, 'failed');
-  assert.match(readFileSync(report.evidence.path, 'utf8'), /read-only|EROFS|permission denied/i);
+  assert.equal(report.status, 'blocked');
+  assert.match(readFileSync(report.evidence.path, 'utf8'), /workspace protection|read-only/i);
 });
 
 test('refreshes narrowly scoped short-lived credentials for each command and redacts them from evidence', async (t) => {
@@ -1066,7 +1263,7 @@ test('quota scan failure retains executed step evidence and prevents subsequent 
     writeFileSync(dockerBinary, `#!/usr/bin/env sh
 case "$1" in
   info) printf '29.10.0\\n["name=seccomp"]\\n';;
-  image) printf '[{"Id":"sha256:fixture"}]\\n';;
+  image) printf '[{"Id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Config":{"Volumes":null}}]\\n';;
   run)
     printf 'x\\n' >> "${runs}"
     printf 'captured stdout password=fixture-secret\\n'

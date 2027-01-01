@@ -79,6 +79,8 @@ jobs:
       # Synthetic ACP fixture accounts only; production admission ignores this exception.
       PC_ERWIN_TEST_UNCONFIGURED_CAPACITY: 'true'
       ERWIN_ALLOW_UNSIGNED_JIRA_EDITS: 'true' # isolated synthetic recovery fixtures only
+      ERWIN_NATIVE_FIXTURE_HARNESS: isolated-ci
+      ERWIN_NATIVE_FIXTURE_NODE_OPTIONS: --import /fixtures/native-transport-preload.mjs
     steps:
       - uses: actions/checkout@v6
         with:

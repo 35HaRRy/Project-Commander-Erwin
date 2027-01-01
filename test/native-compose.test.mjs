@@ -9,7 +9,11 @@ const escaped = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 test('native compose override runs unprivileged worker alongside its dedicated rootless daemon without privileged host Docker socket', () => {
   const dockerfile = readFileSync('Dockerfile', 'utf8');
-  assert.match(dockerfile, /apt-get install -y --no-install-recommends git docker\.io openssh-client/);
+  assert.match(dockerfile, /FROM docker:29\.10\.2-cli AS sandbox-docker-cli/);
+  assert.match(dockerfile, /COPY --from=sandbox-docker-cli \/usr\/local\/bin\/docker \/usr\/local\/bin\/docker/);
+  assert.match(dockerfile, /RUN docker --version \| grep -F 29\.10\.2/);
+  assert.match(dockerfile, /apt-get install -y --no-install-recommends git openssh-client/);
+  assert.doesNotMatch(dockerfile, /apt-get install[^\n]*docker\.io/);
   assert.match(dockerfile, /\r?\nUSER node(?:\r?\n)?$/);
   const config = execFileSync('docker', ['compose', '-f', 'compose.yaml', '-f', 'compose.native.yaml', 'config'], {
     encoding: 'utf8',
@@ -27,6 +31,8 @@ test('native compose override runs unprivileged worker alongside its dedicated r
   assert.match(config, /source: \/run\/user\/1000\/docker\.sock/);
   assert.match(config, /target: \/run\/erwin-rootless\/docker\.sock/);
   assert.doesNotMatch(config, /privileged:\s*true/);
+  assert.doesNotMatch(config, /NODE_OPTIONS:\s*--import/);
+  assert.doesNotMatch(config, /ERWIN_NATIVE_FIXTURE_HARNESS:\s*isolated-ci/);
   assert.match(config, /user:\s*"?1000:1000"?/);
   assert.match(config, /DOCKER_HOST:\s*unix:\/\/\/run\/erwin-rootless\/docker\.sock/);
   assert.match(config, /PC_ERWIN_SANDBOX_REQUIRE_ROOTLESS:\s*"?true"?/);

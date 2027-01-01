@@ -1,3 +1,4 @@
+import './fixtures/native-transport-preload.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';

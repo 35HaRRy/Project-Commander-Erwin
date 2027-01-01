@@ -2,6 +2,7 @@ import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
 import { rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
 import { emitTelemetry } from './telemetry.js';
+import { assertUnlinkedWorkspaceParent, protectedWorkspacePath } from './workspace-protection';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
@@ -127,9 +128,11 @@ function scopedWritePaths(paths: readonly string[]): Set<string> {
 async function writeScopedImplementationFile(cwd: string, rel: string, content: string, allowed: ReadonlySet<string>): Promise<void> {
   const root = await realpath(cwd);
   assertWorkerCannotWriteSharedMemory([rel], 'implementer');
+  if (protectedWorkspacePath(rel)) throw new Error('workspace-protection-denied');
   if (!allowed.has(rel)) throw new Error(`${rel} is outside the Implementer write scope.`);
   const path = resolve(cwd, rel);
   const parent = dirname(path);
+  await assertUnlinkedWorkspaceParent(root, rel);
   await mkdir(parent, { recursive: true });
   const realParent = await realpath(parent);
   if (!insidePath(root, realParent)) throw new Error('The Implementer write parent escapes the project workspace.');
@@ -197,7 +200,7 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
   let sessionId = '';
   let closeSupported = false;
   const phaseResults: ImplementerPhaseResult[] = [];
-  const client = AcpClient.start({
+  const client = await AcpClient.start({
     roleGuard,
     model: options.costModel ?? options.model,
     costBillingMode: options.costBillingMode,
@@ -229,6 +232,9 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
   const abortImplementer = () => client.cancelPending(cancellation);
   options.cancellationSignal?.addEventListener('abort', abortImplementer, { once: true });
   try {
+    // Startup awaits the isolated runtime, so the signal may already be aborted.
+    // Check inside finally-protected scope before sending any RPC.
+    throwIfImplementerCancelled(options.cancellationSignal);
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: roleClientCapabilities(definition),
@@ -269,6 +275,7 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
       phaseResults.push(phase);
       phase.sessionId = sessionId;
       await options.authorize?.();
+      throwIfImplementerCancelled(options.cancellationSignal);
       const result = await client.request('session/prompt', {
         sessionId,
         prompt: [{ type: 'text', text: prompt.text }],

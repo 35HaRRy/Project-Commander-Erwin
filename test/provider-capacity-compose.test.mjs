@@ -876,7 +876,7 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
       const input={jiraKey:run.jiraKey,run:1,adapter:'codex',model:'gpt-5.1-codex',accountAlias:alias};
       const quote=await previewTaskPaidCost(control,input,actor);assert.ok(quote?.estimatedAdditionalCostMicros>0);
       const fake=\"let prompts=0; require('readline').createInterface({input:process.stdin}).on('line',line=>{const r=JSON.parse(line);if(r.method==='session/prompt')prompts++;process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:r.id,result:r.method==='session/prompt'?{stopReason:'end_turn',usage:{inputTokens:3,outputTokens:2}}:{prompts}})+'\\\\n')})\";
-      client=AcpClient.start({command:process.execPath,args:['-e',fake],cwd:process.cwd(),env:{PATH:process.env.PATH},telemetryRole:'planner',telemetryProvider:'codex',model:'gpt-5.1-codex',costBillingMode:'api',capacityAccount:{accountAlias:alias,accountId,connectionRevision:revision,validationId}});
+      client=await AcpClient.start({command:process.execPath,args:['-e',fake],cwd:process.cwd(),env:{PATH:process.env.PATH},telemetryRole:'planner',telemetryProvider:'codex',model:'gpt-5.1-codex',costBillingMode:'api',capacityAccount:{accountAlias:alias,accountId,connectionRevision:revision,validationId}});
       const worker=withModelCallAccounting({async produceTaskPlan(){return client.request('session/prompt',{sessionId:'fixture',prompt:[]});}},writer,()=>({activityId:'fixture-paid'}),{ERWIN_DEPLOYMENT_MODE:'production'});
       await assert.rejects(()=>worker.produceTaskPlan(run,4),/task-paid-consent-required/);
       assert.equal((await client.request('fixture/count',{})).prompts,0);
@@ -989,7 +989,7 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
       await writer.end();await control.end();await maintenance.end();
     }
   `;
-  const result=execFileSync('docker',['compose','exec','-T','worker','node','--input-type=module','-'],{encoding:'utf8',timeout:60_000,input:script});
+  const result=execFileSync('docker',['compose','exec','-T','worker','node','-'],{encoding:'utf8',timeout:60_000,input:script});
   assert.match(result,/native paid admission fixture passed/);
 });
 
@@ -1032,8 +1032,8 @@ test('real PostgreSQL fallback settings are revision-bound and controlled/automa
       }
       const primary=await account('primary',true),target=await account('target',false),outageTarget=await account('outage-target',false,'claude-code');
       const fake=\"let prompts=0;require('readline').createInterface({input:process.stdin}).on('line',l=>{const r=JSON.parse(l);if(r.method==='session/prompt')prompts++;process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:r.id,result:r.method==='session/prompt'?{stopReason:'end_turn',usage:{inputTokens:2,outputTokens:3}}:{prompts}})+'\\\\n')})\";
-      client=AcpClient.start({command:process.execPath,args:['-e',fake],cwd:process.cwd(),env:{PATH:process.env.PATH},telemetryRole:'planner',telemetryProvider:'codex',model:'gpt-5.1-codex',costBillingMode:'subscription',capacityAccount:primary});
-      targetClient=AcpClient.start({command:process.execPath,args:['-e',fake],cwd:process.cwd(),env:{PATH:process.env.PATH},telemetryRole:'planner',telemetryProvider:'codex',model:'gpt-5.1-codex',costBillingMode:'subscription',capacityAccount:target});
+      client=await AcpClient.start({command:process.execPath,args:['-e',fake],cwd:process.cwd(),env:{PATH:process.env.PATH},telemetryRole:'planner',telemetryProvider:'codex',model:'gpt-5.1-codex',costBillingMode:'subscription',capacityAccount:primary});
+      targetClient=await AcpClient.start({command:process.execPath,args:['-e',fake],cwd:process.cwd(),env:{PATH:process.env.PATH},telemetryRole:'planner',telemetryProvider:'codex',model:'gpt-5.1-codex',costBillingMode:'subscription',capacityAccount:target});
       const worker=withModelCallAccounting({async produceTaskPlan(){return client.request('session/prompt',{sessionId:'fixture',prompt:[]});}},writer,()=>({activityId:'fallback-fixture'}),{ERWIN_DEPLOYMENT_MODE:'production'});
       const targetWorker=withModelCallAccounting({async produceTaskPlan(){return targetClient.request('session/prompt',{sessionId:'fixture',prompt:[]});}},writer,()=>({activityId:'fallback-target-fixture'}),{ERWIN_DEPLOYMENT_MODE:'production'});
       const alternative={role:'planner',adapter:'codex',model:'gpt-5.1-codex',accountAlias:target.accountAlias};

@@ -181,6 +181,7 @@ interface NativeAdmission {
 }
 
 export interface NativeCapacityLease {
+  estimatedTokens: number;
   complete(tokens?: number, error?: unknown): Promise<void>;
 }
 
@@ -224,6 +225,7 @@ export async function admitNativeCapacity(pool: Pool, input: NativeAdmission, en
   emitTelemetry('lead.capacity.decision', {outcome:'allowed'});
   const id = checked.stepCheckId;
   return {
+    estimatedTokens,
     async complete(tokens, error) {
       // Unknown usage consumes the conservative estimate. A durable unfinished lease is
       // kept across crashes, so restart cannot silently restore quota within the window.

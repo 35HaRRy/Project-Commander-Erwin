@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { minimatch } from 'minimatch';
+import { protectedWorkspacePath } from './workspace-protection';
 import { roleAllowsAction, RoleContractError, type AgentRole, type RoleContract, type RoleToolAction } from './role-contract';
 
 export type ToolPermissionEffect = 'deny' | 'ask' | 'allow';
@@ -62,11 +63,6 @@ export function resolveToolPermission(role: RoleContract, action: unknown, targe
   return effects.has('deny') ? 'deny' : effects.has('ask') ? 'ask' : 'allow';
 }
 
-/** Existing per-role write validators remain authoritative after approval. */
-function protectedPath(target: string) {
-  return target.split('/').some(part => /^\.(?:git|env(?:\..*)?|ssh|aws|claude|codex|gnupg)$/i.test(part)
-    || /^(?:id_(?:rsa|ed25519|ecdsa)(?:\.pub)?|credentials(?:\.json)?|.*\.(?:pem|key|p12|pfx))$/i.test(part));
-}
 function containedRelative(root: string, path: string): string | null {
   const rel = relative(root, path).split(sep).join('/');
   return rel && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel) ? rel : null;
@@ -90,6 +86,25 @@ async function canonicalTarget(path: string): Promise<string> {
   }
 }
 
+/** Always-on global path policy, even if no Project rules were configured.
+ * Canonicalize the nearest existing ancestor so a new path behind a linked
+ * protected directory cannot evade the immutable ceiling. */
+export async function assertProtectedMediatedPath(cwd: string, path: string): Promise<void> {
+  if (!isAbsolute(path)) return; // the role-specific handler rejects malformed paths
+  const lexicalRoot = resolve(cwd);
+  const root = await realpath(lexicalRoot);
+  const target = resolve(path);
+  const rel = containedRelative(lexicalRoot, target) ?? containedRelative(root, target);
+  // External lexical aliases are not authoritative even if realpath would
+  // resolve them back into the workspace. Only the configured lexical and
+  // canonical root are valid request prefixes.
+  if (!rel) throw new RoleContractError('tool-denied');
+  if (protectedWorkspacePath(rel)) throw new RoleContractError('tool-denied');
+  const canonical = await canonicalTarget(target);
+  const relativeCanonical = containedRelative(root, canonical);
+  if (relativeCanonical && protectedWorkspacePath(relativeCanonical)) throw new RoleContractError('tool-denied');
+}
+
 export async function authorizeMediatedTool(input: {
   policy: ToolPermissionPolicy; role: RoleContract; method: 'fs/read_text_file' | 'fs/write_text_file'; cwd: string;
   sessionId: string; requestId: string | number; params: unknown; isActive: () => boolean;
@@ -108,10 +123,10 @@ export async function authorizeMediatedTool(input: {
   // supplied a symlinked workspace root. Existing read handlers accept it.
   const relativePath = containedRelative(lexicalRoot, targetPath)
     ?? (action === 'Read' ? containedRelative(root, targetPath) : null);
-  if (!relativePath || protectedPath(relativePath)) throw new RoleContractError('tool-denied');
+  if (!relativePath || protectedWorkspacePath(relativePath)) throw new RoleContractError('tool-denied');
   const resolvedTarget = await canonicalTarget(targetPath);
   const canonical = containedRelative(root, resolvedTarget);
-  if (!canonical || protectedPath(canonical) || (action === 'Write' && canonical !== relativePath)) throw new RoleContractError('tool-denied');
+  if (!canonical || protectedWorkspacePath(canonical) || (action === 'Write' && canonical !== relativePath)) throw new RoleContractError('tool-denied');
   let inScope = action === 'Read';
   if (action === 'Write') {
     try { inScope = input.writeInScope?.(relativePath) === true; } catch { inScope = false; }

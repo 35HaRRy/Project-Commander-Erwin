@@ -414,7 +414,7 @@ function handle(message) {
       };
       const tryAllowedWrite = () => writeArtifact(0);
       sendHostRequest(sessionId, message.id, 'fs/read_text_file', {
-        path: `${process.cwd()}/package.json`,
+        path: process.env.FAKE_ACP_READ_PATH ?? `${process.cwd()}/package.json`,
         line: 1,
         limit: 20,
       }, (reply) => {

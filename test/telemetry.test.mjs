@@ -1,3 +1,4 @@
+import './fixtures/native-transport-preload.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
@@ -32,7 +33,7 @@ test('OTLP export correlates a real Run and nested events, excludes invented Tas
     await recordStart(pool, run, 4, 'plan', false);
     await recordOutcome(pool, run, 4, 'succeeded', 'DETAIL_SECRET', false);
     await recordOutcome(pool, run, 4, 'succeeded', 'DETAIL_SECRET', false);
-    const client = AcpClient.start({
+    const client = await AcpClient.start({
       telemetryRole: 'planner', telemetryProvider: 'claude-code',
       command: process.execPath,
       args: [fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url)), 'full'],
@@ -104,7 +105,7 @@ test('real HTTP receiver receives valid OTLP paths, activity and ACP spans; defa
   assert.equal(telemetryFromEnv({ OTEL_SDK_DISABLED: 'true', OTEL_EXPORTER_OTLP_ENDPOINT: 'http://localhost:4318' }).enabled, false);
   await withActivityTelemetry(exporter, { ...run, activity: 'produceTaskPlan', projectKey: 'ALPHA', activityId: '17', attempt: 1, stepNumber: 4, taskId: 'provided-test-task-id' }, async () => {
     emitLeadTransition(run, 4, 'plan', 'started', false);
-    const client = AcpClient.start({ command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url)), 'full'], cwd: process.cwd(), env: process.env, telemetryRole: 'planner', telemetryProvider: 'claude-code' });
+    const client = await AcpClient.start({ command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url)), 'full'], cwd: process.cwd(), env: process.env, telemetryRole: 'planner', telemetryProvider: 'claude-code' });
     try {
       await client.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
       const session = await client.request('session/new', { cwd: process.cwd(), mcpServers: [] });
@@ -207,7 +208,7 @@ test('one launched Claude ACP process joins its native logs despite differing pr
     batches.push(JSON.parse(options.body)); return new Response('{}');
   });
   await withActivityTelemetry(exporter, { ...run, activity: 'produceTaskPlan', attempt: 1 }, async () => {
-    const client = AcpClient.start({
+    const client = await AcpClient.start({
       command: process.execPath,
       args: [fileURLToPath(new URL('./fixtures/fake-acp-native-telemetry.mjs', import.meta.url))],
       cwd: process.cwd(), env: process.env, telemetryRole: 'planner', telemetryProvider: 'claude-code',

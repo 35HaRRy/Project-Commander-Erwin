@@ -1,3 +1,4 @@
+import './fixtures/native-transport-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -549,7 +550,7 @@ test('implementer cannot write git metadata even when prompted to', async () => 
     verificationRunner: verification().runner,
     pullRequestClient: prClient().client,
     pushBranch: async () => {},
-  }), /implementer ACP request failed/);
+  }), /tool-denied/);
   const gitLink = await readFile(join(workspaceRoot, 'PILOT-13', '1', 'implementer', 'worktree', '.git'), 'utf8');
   assert.match(gitLink, /^gitdir: /);
 });

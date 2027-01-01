@@ -48,10 +48,10 @@ instructions and model output are not authorization.
 
 The ACP host exposes only the role's fixed filesystem RPCs and a
 permission-denial control method. It does not expose a terminal or MCP servers.
-Planner and Reviewer native provider sessions are configured read-only
+All native provider sessions are configured read-only
 (Claude's restricted Read/Glob/Grep tool set, no Project setting source; Codex's
-read-only sandbox, no approval, no web search, network access disabled for workspace-write, and multi-agent disabled). The Lead itself
-materializes the validated plan artifacts. Native agent spawning/nesting is
+read-only sandbox, no approval, no web search, and multi-agent disabled). The Lead itself
+materializes the validated plan artifacts; Implementer and Test Writer writes are serviced by the scoped host handlers. Native agent spawning/nesting is
 disabled; only the Lead can schedule child work. Provider/Project tool overrides
 cannot expand these permissions. The trusted adapter allowlist and existing
 scope/evidence checks remain in place; this does not claim to isolate an
@@ -150,8 +150,7 @@ provider reuses its request ID. Rejection is a permanent role policy error,
 not an account interruption, provider fallback or transient retry. Existing
 model-call reservations and settlement remain authoritative.
 
-Without a configured rule set existing mediated role behavior is retained.
+Without a configured rule set ordinary scoped mediated role behavior is retained; the global protected-path floor is still applied independently.
 Configured rule precedence and one-off consent apply at host RPC entry
 points; provider-native operations outside ACP mediation are not made safe
-by these rules. Real provider adapter compliance and full workspace/
-command protection remain separate #138/#177 acceptance work.
+by these rules. Real provider adapter compliance and OS enforcement remain separate from the host RPC boundary. See the #177 workspace protection controls and limitations in [isolated-build.md](isolated-build.md).

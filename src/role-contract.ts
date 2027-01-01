@@ -198,16 +198,17 @@ export function validateRoleInput(definition: RoleContract, input: unknown): voi
  * are serviced/staged by the host ACP handler instead. */
 export function roleSessionMetadata(definition: RoleContract, provider: Provider, effort?: 'medium' | 'high') {
   definition = validateRoleDefinition(definition);
-  const readOnly = definition.role === 'planner' || definition.role === 'reviewer';
-  const forbidden = ['Bash', 'NotebookEdit', 'Task', 'Agent', 'WebFetch', 'WebSearch', ...(readOnly ? ['Edit', 'MultiEdit', 'Write'] : [])];
+  // All native provider tools are read-only. Host ACP handlers still service
+  // scoped writes and apply the workspace protection policy independently.
+  const forbidden = ['Bash', 'NotebookEdit', 'Task', 'Agent', 'WebFetch', 'WebSearch', 'Edit', 'MultiEdit', 'Write'];
   return {
     ...(provider === 'claude-code' ? {
       claudeCode: { options: {
-        tools: readOnly ? ['Read', 'Glob', 'Grep'] : ['Read', 'Glob', 'Grep', 'Edit', 'MultiEdit', 'Write'],
+        tools: ['Read', 'Glob', 'Grep'],
         disallowedTools: forbidden, settingSources: [], persistSession: false,
       } },
     } : {
-      codex: { sandbox: readOnly ? 'read-only' : 'workspace-write', approvalPolicy: 'never', ephemeral: true,
+      codex: { sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true,
         config: { features: { multi_agent: false }, web_search: 'disabled', project_doc_max_bytes: 0, project_doc_fallback_filenames: [], sandbox_workspace_write: { network_access: false }, ...(effort ? { model_reasoning_effort: effort } : {}) } },
     }),
   };

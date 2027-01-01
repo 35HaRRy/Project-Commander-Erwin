@@ -224,7 +224,7 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
   throwIfReviewerCancelled(options.cancellationSignal);
   const roleGuard = new RoleSessionGuard(definition, options.reservedCostMicros);
   emitTelemetry('lead.role.validated', { role: definition.role, roleVersion: definition.version, outcome: 'success' });
-  const client = AcpClient.start({
+  const client = await AcpClient.start({
     roleGuard,
     model: options.costModel ?? options.model,
     costBillingMode: options.costBillingMode,
@@ -251,6 +251,9 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
   const abortReviewer = () => client.cancelPending(cancellation);
   options.cancellationSignal?.addEventListener('abort', abortReviewer, { once: true });
   try {
+    // Startup awaits the isolated runtime, so the signal may already be aborted.
+    // Check inside finally-protected scope before sending any RPC.
+    throwIfReviewerCancelled(options.cancellationSignal);
     const initialized = await client.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: roleClientCapabilities(definition),
@@ -282,6 +285,7 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
       timeoutMs: options.timeoutMs,
     });
     await options.authorize?.();
+    throwIfReviewerCancelled(options.cancellationSignal);
     await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: createCodexReviewPrompt(options.request) }],

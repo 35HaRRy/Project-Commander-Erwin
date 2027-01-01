@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
 import type { RunIdentity, RunKey } from './contracts';
 import {
+  nativePlanExpandsRiskScope,
   reassessExecutionMode,
   TriageRoutingError,
   triageTask,
@@ -283,6 +284,18 @@ export function inMemoryTriageStore(): TriageStore {
   };
 }
 
+/** Stable failure for an untrusted proposed file scope, never include file
+ * names or model text in the error/event. Existing approval flow must not be
+ * skipped by attaching a risk path to an initially low-risk Run. */
+export class NativePlanRiskScopeError extends Error {
+  constructor(readonly reason: 'risk-scope-expanded' | 'risk-scope-unverified') {
+    super(reason === 'risk-scope-expanded'
+      ? 'Native plan expanded the risk scope beyond initial triage. Review and re-triage the Task under the existing risk-labelled plan approval policy.'
+      : 'Native plan risk scope cannot be verified because pinned triage evidence is missing.');
+    this.name = 'NativePlanRiskScopeError';
+  }
+}
+
 export function createTriageRunner(
   store: TriageStore,
   getCurrentBundle: () => Stage1Bundle | Promise<Stage1Bundle>,
@@ -304,6 +317,20 @@ export function createTriageRunner(
           await store.recordDecision(run, 'triage', pinned, error.inputs, error.outcome);
         }
         throw error;
+      }
+    },
+    async assertNativePlanRiskScope(run: RunKey, intendedFiles: readonly string[]): Promise<void> {
+      const view = await store.readRunTriage(run);
+      const triage = view?.decisions.find(item => item.decisionPoint === 'triage');
+      if (!view || !triage || !triage.outcome || typeof triage.outcome !== 'object' || !('risk' in triage.outcome)) {
+        throw new NativePlanRiskScopeError('risk-scope-unverified');
+      }
+      const risk = (triage.outcome as TriageOutcome).risk;
+      if (!risk || typeof risk.requiresPlanApproval !== 'boolean' || typeof risk.requiresTestWriter !== 'boolean') {
+        throw new NativePlanRiskScopeError('risk-scope-unverified');
+      }
+      if (nativePlanExpandsRiskScope(risk, intendedFiles, view.pinned)) {
+        throw new NativePlanRiskScopeError('risk-scope-expanded');
       }
     },
     async runPlanReassessment(run: RunIdentity, plan: PlanInput): Promise<{

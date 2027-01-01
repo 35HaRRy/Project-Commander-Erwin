@@ -1,6 +1,6 @@
 # Task scheduling across projects
 
-The scheduler queues ready Jira Tasks and starts their deterministic Lead workflows only when Jira blockers, planner module conflicts, and concurrency limits allow. The API service evaluates the queue every `SCHEDULER_POLL_MS` milliseconds (default 5000); `POST /scheduler/evaluate` remains available for explicit reconciliation. It is a control-plane capability: Jira remains the source of work and the workflow remains the source of execution progress.
+The scheduler queues ready Jira Tasks and starts their deterministic Lead workflows only when Jira blockers, planner module conflicts, and concurrency limits allow. The maintenance worker registers one durable Temporal Schedule, `pc-erwin-task-scheduler`, every `SCHEDULER_POLL_MS` milliseconds (default 5000) at creation. Its workflow evaluates the queue with SKIP overlap; the API no longer starts a per-replica timer. `POST /scheduler/evaluate` remains available for explicit reconciliation. See [background work](background-work.md) for upgrades and schedule operations. It is a control-plane capability: Jira remains the source of work and the workflow remains the source of execution progress.
 
 ## Ordering and eligibility
 

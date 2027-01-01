@@ -37,21 +37,21 @@ function reject(reason: string, retryAfter?: string | null): never {
   throw ApplicationFailure.nonRetryable(`Provider capacity admission denied: ${reason}${retryAfter ? `; next reset ${retryAfter}` : ''}`, 'ProviderCapacityHeld', {reason, retryAfter:retryAfter??null});
 }
 
-async function readEligibleModel(db: Queryable, adapter: string, model: string, billingChoice: 'paid-api' | 'subscription'): Promise<VerifiedModel | null> {
+export async function readEligibleModel(db: Queryable, adapter: string, model: string, billingChoice: 'paid-api' | 'subscription', ignoreHealth=false): Promise<VerifiedModel | null> {
   const {rows} = await db.query<VerifiedModel>(
     `SELECT provider, is_free, trains_on_customer_data, input_price_micro_usd_per_million, output_price_micro_usd_per_million
      FROM provider_routing_models WHERE adapter = $1 AND model = $2 AND $3 = ANY(billing_choices)
-       AND NOT EXISTS (SELECT 1 FROM provider_routing_health h WHERE h.provider = provider_routing_models.provider AND h.state <> 'healthy')
+       AND ($4::boolean OR NOT EXISTS (SELECT 1 FROM provider_routing_health h WHERE h.provider = provider_routing_models.provider AND h.state <> 'healthy'))
        AND enabled AND adapter_supported AND adapter_verified_at IS NOT NULL
        AND terms_verified AND terms_verified_at IS NOT NULL AND terms_reference IS NOT NULL
        AND pricing_verified AND pricing_verified_at IS NOT NULL
        AND input_price_micro_usd_per_million > 0 AND output_price_micro_usd_per_million > 0
        AND data_use_policy_verified AND data_use_verified_at IS NOT NULL AND data_retention_policy IS NOT NULL
-       AND (NOT is_optional OR (evaluation_passed AND evaluated_at IS NOT NULL))`, [adapter, model, billingChoice]);
+       AND (NOT is_optional OR (evaluation_passed AND evaluated_at IS NOT NULL))`, [adapter, model, billingChoice, ignoreHealth]);
   return rows.length === 1 ? rows[0] : null;
 }
 
-async function readAccount(db: Queryable, adapter: string, accountAlias: string): Promise<Account | null> {
+export async function readAccount(db: Queryable, adapter: string, accountAlias: string): Promise<Account | null> {
   const {rows} = await db.query<Account>(
     `SELECT a.account_id, a.connection_revision, a.validation_id, a.billing,
             jsonb_build_object('accountId',a.account_id,'provider',a.provider,'accountAlias',a.account_alias,'connectionState',a.connection_state,
@@ -59,6 +59,13 @@ async function readAccount(db: Queryable, adapter: string, accountAlias: string)
       FROM subscription_accounts a JOIN subscription_account_validations v ON v.account_id=a.account_id AND v.validation_id=a.validation_id AND v.status='available'
       WHERE a.provider = $1 AND a.account_alias = $2 AND a.connection_state = 'available' AND a.validation_status = 'available'`, [adapter, accountAlias]);
   return rows.length === 1 && accountHasExecutableEvidence(rows[0].evidence) ? rows[0] : null;
+}
+
+/** Only a recent explicit outage recorded by a current global human administrator,
+ * rather than a model error or generic connection failure, is a fallback trigger. */
+export async function verifiedProviderOutage(db:Queryable,provider:string):Promise<boolean>{
+  const {rows}=await db.query(`SELECT 1 FROM provider_routing_health WHERE provider=$1 AND state='outage' AND updated_at<=clock_timestamp() AND updated_at>clock_timestamp()-interval '15 minutes' AND can_apply_provider_fallback(updated_by,'',true)`,[provider]);
+  return rows.length===1;
 }
 
 export function providerCapacityKey(provider: string, accountId: string): string {
@@ -69,7 +76,7 @@ export function adapterProvider(adapter: string): string | null {
 }
 
 interface PolicySelection { provider: string; last_reading_at: Date | null; reliable_local_usage: boolean; quota_source: string }
-async function findCapacityPolicy(db: Queryable, provider: string, accountId?: string): Promise<PolicySelection | null> {
+export async function findCapacityPolicy(db: Queryable, provider: string, accountId?: string): Promise<PolicySelection | null> {
   const key = accountId ? providerCapacityKey(provider, accountId) : provider;
   const {rows} = await db.query<PolicySelection>(
     `SELECT provider, last_reading_at, reliable_local_usage, quota_source FROM provider_capacity_policies
@@ -195,10 +202,13 @@ export async function admitNativeCapacity(pool: Pool, input: NativeAdmission, en
   if (input.account && (!account || !accountSupportsModel(account.evidence,input.model) || account.billing.choice !== billingChoice || account.account_id !== input.account.accountId
       || account.connection_revision !== input.account.connectionRevision || account.validation_id !== input.account.validationId)) reject('account-or-billing-changed');
   if (billingChoice === 'paid-api' && !account) reject('task-paid-consent-required');
-  const model = await readEligibleModel(pool, input.adapter, input.model, billingChoice);
+  const healthyModel = await readEligibleModel(pool, input.adapter, input.model, billingChoice);
+  const outage = !healthyModel && billingChoice==='subscription' && await verifiedProviderOutage(pool,modelProvider);
+  const model = healthyModel ?? (outage ? await readEligibleModel(pool,input.adapter,input.model,billingChoice,true) : null);
   if (!model || model.provider !== modelProvider) reject('model-eligibility-unverified');
   const project = await resolveRunPolicy(pool, input.run);
   if (modelPolicyViolation(project, {provider:model.provider, model:input.model, free:model.is_free}) || (project.confidential && model.trains_on_customer_data)) reject('model-policy-denied');
+  if(outage)reject('verified-provider-outage');
   const price: TokenPrice = {inputMicrosPerMillionTokens: Number(model.input_price_micro_usd_per_million), outputMicrosPerMillionTokens: Number(model.output_price_micro_usd_per_million)};
   const estimatedTokens = estimateCapacityTokens(input.reservedMicros, price);
   if (!estimatedTokens) reject('capacity-estimate-unavailable');

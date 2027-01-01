@@ -63,6 +63,10 @@ export class AgentExecutionError extends Error {
 interface ExecutionRow {
   role: AssignmentRole;
   assignment?: unknown;
+  fallback_account_id?:string|null;
+  fallback_connection_revision?:string|null;
+  fallback_validation_id?:string|null;
+  fallback_execution_id?:string|null;
   agent: AgentProvider;
   model: string;
   account_alias: string | null;
@@ -181,7 +185,7 @@ export async function resolveRoleContext(
 export async function resolveConfiguredRoleContext(pool: Pool | null, run: RunKey, role: 'test-writer', stepNumber: number): Promise<RoleContext> {
   if (!pool) return { roleContractVersion: resolvePinnedRoleVersion(undefined, role) };
   const { rows } = await pool.query<{ assignment: unknown }>(
-    'SELECT assignment FROM run_agent_assignment_pins WHERE jira_key = $1 AND run = $2 AND role = $3',
+    'SELECT assignment FROM effective_run_agent_assignment_pins WHERE jira_key = $1 AND run = $2 AND role = $3',
     [run.jiraKey, run.run, 'planner'],
   );
   return resolveRoleContext(pool, run, role, rows[0]?.assignment, stepNumber);
@@ -259,12 +263,13 @@ export async function resolvePinnedAgentExecution(
     `SELECT
        pin.role,
        pin.assignment,
+       pin.fallback_account_id,pin.fallback_connection_revision,pin.fallback_validation_id,pin.fallback_execution_id,
        pin.agent,
        pin.model,
        pin.account_alias,
        pin.model_provider,
        ${executionColumns}
-     FROM run_agent_assignment_pins pin
+     FROM effective_run_agent_assignment_pins pin
      LEFT JOIN subscription_accounts account
        ON account.provider = pin.agent AND account.account_alias = pin.account_alias
      LEFT JOIN agent_assignment_decision_options decision
@@ -274,12 +279,16 @@ export async function resolvePinnedAgentExecution(
   );
   const row = rows[0];
   if (!row) fail('assignment-pin-missing', `No ${role} assignment pin exists for ${run.jiraKey} Run ${run.run}.`);
+  if(row.fallback_account_id && (row.account_id!==row.fallback_account_id || row.connection_revision!==row.fallback_connection_revision || row.validation_id!==row.fallback_validation_id || row.billing?.choice!=='subscription' || !('executionId' in run) || run.executionId!==row.fallback_execution_id)) fail('fallback-binding-stale','The approved same-Run fallback account or execution has changed. Manual recovery required.');
   const roleContext = await resolveRoleContext(pool, run, role, row.assignment, stepNumber);
   const execution = await executionFromRow(row, env, roleContext);
   await assertRunPolicy(pool, run, row, task);
   return {
     ...execution,
-    authorize: nonRetryableAuthorization(() => resolvePinnedAgentExecution(pool, run, role, env, task, stepNumber)),
+    authorize: nonRetryableAuthorization(async()=>{
+      const current=await resolvePinnedAgentExecution(pool, run, role, env, task, stepNumber);
+      if(current.agent!==execution.agent || current.model!==execution.model || current.accountAlias!==execution.accountAlias || current.costBillingMode!==execution.costBillingMode || JSON.stringify(current.capacityAccount)!==JSON.stringify(execution.capacityAccount)) fail('assignment-binding-stale','The role account binding changed before dispatch.');
+    }),
   };
 }
 
@@ -293,7 +302,7 @@ export async function resolveReviewerExecution(
   stepNumber?: number,
 ): Promise<ReviewerExecution> {
   const { rows: pins } = await pool.query<{ role: AssignmentRole; agent: AgentProvider; model: string; account_alias: string | null; model_provider: string; configured: RoleAssignment | null; assignment?: unknown }>(
-    `SELECT role, agent, model, account_alias, model_provider, assignment, assignment -> 'configured' AS configured FROM run_agent_assignment_pins
+    `SELECT role, agent, model, account_alias, model_provider, assignment, assignment -> 'configured' AS configured FROM effective_run_agent_assignment_pins
       WHERE jira_key = $1 AND run = $2 AND role IN ('implementer', 'reviewer')`,
     [run.jiraKey, run.run],
   );

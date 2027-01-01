@@ -1,3 +1,4 @@
+import { createRunToolPermissionPolicy } from './tool-permission-store';
 import { resolveReviewStandards, reviewStandardsMatch, standardPaths, type StandardPath } from './review-standards';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import { spawn } from 'node:child_process';
@@ -532,6 +533,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
             reservedCostMicros: pinnedImplementer.reservedCostMicros,
             modelProvider: pinnedImplementer.modelProvider,
             authorize: pinnedImplementer.authorize,
+            toolPermissionPolicy: createRunToolPermissionPolicy(pool, run, index),
           },
           repositoryPath,
           workspaceRoot,
@@ -720,6 +722,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 modelConfigId: pinnedReviewer.modelConfigId,
                 modelSelectionMode: pinnedReviewer.agent === 'codex' ? 'exact' : 'family',
                 roleContractVersion: pinnedReviewer.roleContractVersion,
+                toolPermissionPolicy: createRunToolPermissionPolicy(pool, run, index),
                 reservedCostMicros: pinnedReviewer.reservedCostMicros,
                 authorize: async () => {
                   await pinnedReviewer.authorize();

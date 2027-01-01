@@ -4,7 +4,8 @@ import {
 } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { createBoundedPool } from './db-pool';
-import { assertProductionRuntimeConfig } from './deployment-security';
+import { assertProductionRuntimeConfig, isProductionMode } from './deployment-security';
+import { configuredPublicOrigin } from './public-origin';
 import {
   createMaintenanceActivities, maintenanceDatabaseConfig, maintenanceTaskQueue,
   type MemoryRepositorySource,
@@ -19,6 +20,9 @@ import { createJiraReconciliationActivities, type JiraReconciliationConfig } fro
 import { pgJiraReconciliationStore } from './jira-reconciliation-store';
 import { jiraFieldPattern } from './jira-webhook';
 import { pgTaskSchedulerStore } from './task-scheduler-store';
+import { ensureBackgroundSchedules } from './background-schedules';
+import { createBackgroundWorkActivities } from './background-work-activities';
+import { telemetryFromEnv } from './telemetry';
 
 function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
   if (!env.MAINTENANCE_MEMORY_REPOSITORIES) return [];
@@ -33,20 +37,22 @@ function memoryRepositories(env: NodeJS.ProcessEnv): MemoryRepositorySource[] {
 
 function jiraReconciliationConfig(env: NodeJS.ProcessEnv): JiraReconciliationConfig | null {
   const { JIRA_RUN_FIELD, JIRA_STEP_FIELD, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_CLOUD_ID, TEMPORAL_UI_URL } = env;
-  if (!JIRA_RUN_FIELD || !JIRA_STEP_FIELD || !JIRA_EMAIL || !JIRA_API_TOKEN || !TEMPORAL_UI_URL) {
+  const publicOrigin = isProductionMode(env) ? configuredPublicOrigin(env.PC_ERWIN_PUBLIC_API_URL, true) : undefined;
+  if (!JIRA_RUN_FIELD || !JIRA_STEP_FIELD || !JIRA_EMAIL || !JIRA_API_TOKEN || (!publicOrigin && !TEMPORAL_UI_URL)) {
     return null;
   }
   if (!jiraFieldPattern.test(JIRA_RUN_FIELD) || !jiraFieldPattern.test(JIRA_STEP_FIELD) || JIRA_STEP_FIELD === JIRA_RUN_FIELD) {
     throw new Error('Jira reconciliation requires distinct valid JIRA_RUN_FIELD and JIRA_STEP_FIELD IDs.');
   }
-  const ui = URL.parse(TEMPORAL_UI_URL);
-  if (!ui || !['https:', 'http:'].includes(ui.protocol) || ui.username || ui.password || ui.search || ui.hash) {
+  const ui = TEMPORAL_UI_URL ? URL.parse(TEMPORAL_UI_URL) : null;
+  if (!publicOrigin && (!ui || !['https:', 'http:'].includes(ui.protocol) || ui.username || ui.password || ui.search || ui.hash)) {
     throw new Error('TEMPORAL_UI_URL must be an HTTP(S) URL without credentials, query or fragment.');
   }
   return {
     runField: JIRA_RUN_FIELD,
     stepField: JIRA_STEP_FIELD,
-    temporalUi: ui.href.replace(/\/$/, ''),
+    temporalUi: publicOrigin ? '' : ui!.href.replace(/\/$/, ''),
+    publicOrigin,
     authorization: 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64'),
     ...(JIRA_CLOUD_ID ? { cloudId: JIRA_CLOUD_ID } : {}),
     supervisor: env.SLACK_SUPERVISOR_ID || undefined,
@@ -159,13 +165,18 @@ async function main(): Promise<void> {
   const connection = await Connection.connect({ address: temporalAddress });
   const temporal = new Client({ connection });
   const scheduleClient = new ScheduleClient({ connection });
+  const telemetry = telemetryFromEnv(process.env);
   try {
-    if (process.env.MAINTENANCE_SCHEDULES_DISABLED !== '1') await ensureSchedules(scheduleClient);
+    if (process.env.MAINTENANCE_SCHEDULES_DISABLED !== '1') {
+      await ensureSchedules(scheduleClient);
+      await ensureBackgroundSchedules(scheduleClient, process.env);
+    }
     const worker = await Worker.create({
       connection: nativeConnection,
       taskQueue: maintenanceTaskQueue,
       workflowsPath: require.resolve('./maintenance-workflows'),
       activities: {
+        ...createBackgroundWorkActivities({ pool: writerPool, temporal, env: process.env, telemetry }),
         ...createMaintenanceActivities({
           writerPool,
           readerPool,
@@ -185,6 +196,7 @@ async function main(): Promise<void> {
     });
     await worker.run();
   } finally {
+    await telemetry.flush();
     await Promise.all([writerPool.end(), readerPool.end(), nativeConnection.close(), connection.close()]);
   }
 }

@@ -119,6 +119,8 @@ function poolWith({
   monthlySpendRows = [],
   budgetEvents = [],
   openBudgetDecisions = [],
+  openDecisionRequests = openBudgetDecisions,
+  budgetCheckpoints = [],
   approvedTaskIncreases = [],
   providerPolicies = [],
   providerSteps = [],
@@ -134,13 +136,14 @@ function poolWith({
       if (text.includes('FROM task_scheduler_tasks')) return { rows: queuedTasks };
       if (text.includes('FROM task_plans tp')) return { rows: plans };
       if (text.includes('FROM pr_approval_runs') && text.includes("status = 'awaiting-decision'")) return { rows: approvals };
+      if (text.includes('FROM run_recovery_checkpoints')) return { rows: budgetCheckpoints };
       if (text.includes('FROM human_decision_requests')) {
         if (values.length >= 2) {
           return {
             rows: openBudgetDecisions.filter((row) => row.jira_key === values[0] && Number(row.run) === Number(values[1])),
           };
         }
-        return { rows: openBudgetDecisions };
+        return { rows: openDecisionRequests };
       }
       if (text.includes('FROM lead_events_with_archive')) return { rows: timeline };
       if (text.includes('FROM run_pinned_versions')) return { rows: [] };
@@ -401,7 +404,7 @@ test('decision posts require authenticated Operator session with CSRF and overwr
 
   const valid = await app.inject({
     method: 'POST', url: '/api/dashboard/decisions', payload,
-    headers: { cookie: `erwin_session=${session.rawToken}`, 'x-csrf-token': session.session.csrfToken },
+    headers: { cookie: `erwin_session=${session.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': session.session.csrfToken },
   });
   assert.equal(valid.statusCode, 200);
   assert.equal(submitted.length, 1);
@@ -774,7 +777,10 @@ test('health endpoint classifies unanswered clarity-gate requests as Awaiting Hu
   ]);
 
   const app = await dashboardApp({
-    pool: poolWith(),
+    pool: poolWith({openDecisionRequests: [{
+      jira_key: 'ALPHA-202', run: 1, execution_id: '9f341c33-ff90-4ece-9382-d3efb39d4f49',
+      gate: 'clarity-gate', revision: 'rev-1', decision_round: 1, requested_at: '2026-12-16T11:00:00.000Z',
+    }]}),
     reportStore,
     stuckWorkStore: { async listActive() { return []; } },
   });
@@ -2039,4 +2045,69 @@ test('reports endpoint returns project-filtered run reports, usage, role scoreca
   assert.deepEqual(beta.projects, ['ALPHA', 'BETA']);
   assert.equal(beta.runs.length, 1);
   assert.equal(beta.runs[0].jiraKey, 'BETA-42');
+});
+
+test('queue includes the four missing gates, prioritizes rollback ahead of older decisions, and exposes exact request evidence', async () => {
+  const request = (gate, overrides = {}) => ({
+    jira_key: 'ALPHA-101', run: 1, execution_id: executionId,
+    workflow_id: 'jira-lead/ALPHA-101/1', gate,
+    revision: 'bound-revision', decision_round: 2,
+    requested_at: new Date('2026-12-16T11:50:00.000Z'),
+    ...overrides,
+  });
+  const app = await dashboardApp({ pool: poolWith({
+    plans: [planRow()], approvals: [prRow()],
+    openDecisionRequests: [
+      request('clarity-gate', { reason: 'What are the acceptance criteria?', actions: ['grill', 'start-as-is'] }),
+      request('dependency-approval', { jira_key: 'ALPHA-102', reason: 'Add dependency xyz', actions: ['approve', 'reject'] }),
+      request('task-budget', { jira_key: 'ALPHA-103', revision: '5-2000000-15000000' }),
+      request('rollback-approval', { jira_key: 'ALPHA-104', reason: 'Rollback to safe revision' }),
+    ],
+  }) });
+  const response = await app.inject({ method: 'GET', url: '/api/dashboard/queue' });
+  assert.equal(response.statusCode, 200);
+  const items = response.json().items;
+  assert.equal(items[0].gate, 'rollback-approval');
+  assert.equal(items.length, 6);
+  const clarity = items.find(item => item.gate === 'clarity-gate');
+  assert.deepEqual(clarity.actions, ['grill', 'start-as-is']);
+  assert.equal(clarity.reason, 'What are the acceptance criteria?');
+  assert.equal(clarity.workflowId, 'jira-lead/ALPHA-101/1');
+  assert.equal(clarity.decisionRound, 2);
+  assert.equal(items.find(item => item.gate === 'dependency-approval').reason, 'Add dependency xyz');
+  assert.match(items.find(item => item.gate === 'task-budget').title, /\$2\.00/);
+  await app.close();
+});
+
+test('queue shows current budget recovery checkpoints without exposing a generic approve button', async () => {
+  const checkpoint = {
+    jira_key: 'ALPHA-109', run: 4, workflow_id: 'jira-lead/ALPHA-109/4',
+    execution_id: executionId, checkpoint_id: 'budget:2:1',
+    detail: 'Task budget limit reached', step: 'plan', step_number: 2,
+    required_budget_increase_micros: 100, budget_hold: {scope: 'task'},
+    created_at: new Date('2026-12-16T11:00:00.000Z'),
+  };
+  const app = await dashboardApp({ pool: poolWith({ budgetCheckpoints: [checkpoint] }) });
+  const queue = await app.inject({ method: 'GET', url: '/api/dashboard/queue' });
+  assert.equal(queue.statusCode, 200);
+  const item = queue.json().items[0];
+  assert.equal(item.kind, 'budget-hold');
+  assert.equal(item.revision, 'budget:2:1');
+  assert.equal(item.executionId, executionId);
+  assert.deepEqual(item.actions, []);
+  const detail = await app.inject({ method: 'GET', url: '/api/dashboard/tasks/ALPHA-109/4' });
+  assert.equal(detail.statusCode, 200);
+  assert.equal(detail.json().pendingDecision.revision, 'budget:2:1');
+  await app.close();
+});
+
+test('plan queue exposes the actual current durable approval round, even for an identical plan revision', async () => {
+  const app = await dashboardApp({pool: poolWith({plans: [planRow({
+    decision_round: 3, requested_at: new Date('2026-12-16T11:25:00.000Z'),
+  })]})});
+  const queue = await app.inject({method: 'GET', url: '/api/dashboard/queue'});
+  assert.equal(queue.statusCode, 200);
+  assert.equal(queue.json().items[0].decisionRound, 3);
+  assert.equal(queue.json().items[0].requestedAt, '2026-12-16T11:25:00.000Z');
+  await app.close();
 });

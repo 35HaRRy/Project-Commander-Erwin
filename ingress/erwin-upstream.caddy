@@ -1,0 +1,12 @@
+# Only the immediate ingress proxy is trusted by Fastify. Never forward a
+# client's supplied proxy metadata, including spoofed multiple-hop values.
+(erwin_upstream) {
+	reverse_proxy api:3000 {
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-For {http.request.remote.host}
+		header_up -Forwarded
+		header_up -X-Real-IP
+	}
+}

@@ -124,3 +124,18 @@ test('read-only admission carries native in-flight reservations through both vir
   inFlight.native_call_id=null;
   assert.equal((await readCapacityForAdmission(db,'openai',now)).status,'allowed');
 });
+
+test('fallback defaults to controlled, explicit settings never enable paid or unpristine fallback',async()=>{
+  const {defaultFallbackSettings,validateFallbackSettings,fallbackDenialProof}=await import('../dist/provider-fallback-policy.js');
+  assert.deepEqual(defaultFallbackSettings(),{revision:0,mode:'controlled',candidates:[]});
+  const candidate={role:'planner',adapter:'codex',model:'gpt-5.1-codex',accountAlias:'fixture'};
+  for(const mode of ['new-run','controlled','automatic']) assert.equal(validateFallbackSettings({mode,candidates:[candidate]}).mode,mode);
+  assert.throws(()=>validateFallbackSettings({mode:'automatic',candidates:[{...candidate,billing:'paid-api'}]}));
+  assert.throws(()=>validateFallbackSettings({mode:'automatic',candidates:[candidate,candidate]}));
+  const proof={type:'ProviderCapacityHeld',details:[{reason:'five-hour-window-full',firstPrompt:true,denialCallId:'11111111-1111-4111-8111-111111111111'}]};
+  assert.equal(fallbackDenialProof(proof,'plan')?.callId,'11111111-1111-4111-8111-111111111111');
+  assert.equal(fallbackDenialProof(proof,'verify'),null);
+  assert.equal(fallbackDenialProof({...proof,details:[{...proof.details[0],reason:'verified-provider-outage'}]},'plan')?.reason,'verified-provider-outage');
+  for (const reason of ['safety-refusal','policy-denied','quota-reading-unavailable','weekly-pace-exceeded','task-paid-consent-required']) assert.equal(fallbackDenialProof({...proof,details:[{...proof.details[0],reason}]},'plan'),null);
+  assert.equal(fallbackDenialProof({...proof,details:[{...proof.details[0],firstPrompt:false}]},'plan'),null);
+});

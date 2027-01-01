@@ -1,3 +1,4 @@
+import { fixtureWebhookDeliveryStore } from '../dist/webhook-delivery.js';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
@@ -353,7 +354,7 @@ test('OAuth sign-in allows only preauthorized users, rejects unregistered users,
   const revokeOk = await replicaB.inject({
     method: 'DELETE',
     url: `/api/auth/sessions/${sessionBody.sessionId}`,
-    headers: { cookie: cookiePair, 'x-csrf-token': sessionBody.csrfToken },
+    headers: { cookie: cookiePair, origin: 'https://erwin.example.com', 'x-csrf-token': sessionBody.csrfToken },
   });
   assert.equal(revokeOk.statusCode, 200);
 
@@ -405,7 +406,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
 
   // Review consent needs Project admin; naming another Project in the query does not help.
   const consentAs = (rawToken, url) => app.inject({
-    method: 'POST', url, headers: { cookie: `erwin_session=${rawToken}`, 'x-csrf-token': rawToken === adminSession.rawToken ? adminSession.session.csrfToken : alphaSession.session.csrfToken },
+    method: 'POST', url, headers: { cookie: `erwin_session=${rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': rawToken === adminSession.rawToken ? adminSession.session.csrfToken : alphaSession.session.csrfToken },
   });
   assert.equal((await consentAs(alphaSession.rawToken, '/agent-assignments/review-consent/ALPHA')).statusCode, 403);
   assert.equal((await consentAs(alphaSession.rawToken, '/agent-assignments/review-consent/BETA?projectKey=ALPHA')).statusCode, 403);
@@ -445,7 +446,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const betaCancel = await app.inject({
     method: 'POST',
     url: '/runs/BETA-9/1/cancel',
-    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, 'x-csrf-token': alphaSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': alphaSession.session.csrfToken },
     payload: { actor: 'forged-owner@example.com' },
   });
   assert.equal(betaCancel.statusCode, 403);
@@ -454,7 +455,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const alphaCancel = await app.inject({
     method: 'POST',
     url: '/runs/ALPHA-1/1/cancel',
-    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, 'x-csrf-token': alphaSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': alphaSession.session.csrfToken },
     payload: { actor: 'forged-owner@example.com' },
   });
   assert.equal(alphaCancel.statusCode, 200);
@@ -465,7 +466,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const nonGlobalKill = await app.inject({
     method: 'POST',
     url: '/kill-switch',
-    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, 'x-csrf-token': alphaSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${alphaSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': alphaSession.session.csrfToken },
     payload: { actor: 'forged-admin@example.com' },
   });
   assert.equal(nonGlobalKill.statusCode, 403);
@@ -498,7 +499,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const freshCfg = await app.inject({
     method: 'PUT',
     url: '/scheduler/config',
-    headers: { cookie: `erwin_session=${adminSession.rawToken}`, 'x-csrf-token': adminSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${adminSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': adminSession.session.csrfToken },
     payload: { scope: 'global', key: 'global', actor: 'ignored' },
   });
   assert.equal(freshCfg.statusCode, 200);
@@ -509,7 +510,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const staleCfg = await app.inject({
     method: 'PUT',
     url: '/scheduler/config',
-    headers: { cookie: `erwin_session=${adminSession.rawToken}`, 'x-csrf-token': adminSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${adminSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': adminSession.session.csrfToken },
     payload: { scope: 'global', key: 'global', actor: 'ignored' },
   });
   assert.equal(staleCfg.statusCode, 403);
@@ -520,7 +521,7 @@ test('auth middleware enforces RBAC, blocks cross-Project access, overwrites for
   const refreshedCfg = await app.inject({
     method: 'PUT',
     url: '/scheduler/config',
-    headers: { cookie: `erwin_session=${adminSession.rawToken}`, 'x-csrf-token': adminSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${adminSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': adminSession.session.csrfToken },
     payload: { scope: 'global', key: 'global', actor: 'ignored' },
   });
   assert.equal(refreshedCfg.statusCode, 200);
@@ -553,27 +554,12 @@ test('Slack identity mapping enforces current Project permissions and accepts fi
 
   const secret = 'slack-test-secret';
   const app = Fastify();
-  await app.register(registerSlackDecision, {
+  await app.register(registerSlackDecision, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     team: 'T111',
     supervisor: 'ULEGACY',
     now: () => Date.parse('2026-04-01T12:00:00.000Z'),
-    async authorizeSlackUser({ teamId, slackUserId, projectKey }) {
-      const user = await store.findUserBySlack(teamId, slackUserId);
-      if (!user || user.status !== 'active') return null;
-      const principal = {
-        kind: 'user',
-        userId: user.userId,
-        email: user.email,
-        displayName: user.displayName,
-        actor: user.email,
-        globalRole: user.globalRole,
-        projectRoles: user.projectRoles,
-        sessionId: 'slack',
-        authenticatedAt: '2026-04-01T12:00:00.000Z',
-      };
-      return hasProjectPermission(principal, 'operator', projectKey) ? { actor: user.email } : null;
-    },
+    authorizeSlackUser: (await import('../dist/decision-authorization.js')).authorizeLinkedSlackOperator(store),
     async submit(reply) {
       return gate.submit(reply);
     },
@@ -638,6 +624,7 @@ test('Slack identity mapping enforces current Project permissions and accepts fi
   assert.equal(dashSecond.status, 'duplicate');
   assert.equal(dashSecond.current.action, 'approve');
   assert.equal(dashSecond.current.actor, 'slack-op@example.com');
+  assert.equal(dashSecond.current.channel, 'slack');
 
   await app.close();
 });
@@ -738,7 +725,7 @@ test('Jira reconciliation repair routes enforce auth, Project isolation, operato
   const viewerApprove = await app.inject({
     method: 'POST',
     url: '/reconciliation/jira/repairs/approve',
-    headers: { cookie: `erwin_session=${viewerSession.rawToken}`, 'x-csrf-token': viewerSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${viewerSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': viewerSession.session.csrfToken },
     payload: { repairIds: [alphaRepairId], actor: 'forged' },
   });
   assert.equal(viewerApprove.statusCode, 403);
@@ -747,7 +734,7 @@ test('Jira reconciliation repair routes enforce auth, Project isolation, operato
   const crossProjectApprove = await app.inject({
     method: 'POST',
     url: '/reconciliation/jira/repairs/approve',
-    headers: { cookie: `erwin_session=${opSession.rawToken}`, 'x-csrf-token': opSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${opSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': opSession.session.csrfToken },
     payload: { repairIds: [betaRepairId], actor: 'forged' },
   });
   assert.equal(crossProjectApprove.statusCode, 403);
@@ -756,7 +743,7 @@ test('Jira reconciliation repair routes enforce auth, Project isolation, operato
   const validApprove = await app.inject({
     method: 'POST',
     url: '/reconciliation/jira/repairs/approve',
-    headers: { cookie: `erwin_session=${opSession.rawToken}`, 'x-csrf-token': opSession.session.csrfToken },
+    headers: { cookie: `erwin_session=${opSession.rawToken}`, origin: 'http://127.0.0.1:3000', 'x-csrf-token': opSession.session.csrfToken },
     payload: { repairIds: [alphaRepairId], actor: 'forged-owner@example.com' },
   });
   assert.equal(validApprove.statusCode, 200);
@@ -794,7 +781,7 @@ test('backlog approval requires a fresh human Project admin, CSRF, exact action 
   });
   const headers = (session, csrf = true) => ({
     cookie: `erwin_session=${session.rawToken}`,
-    ...(csrf ? { 'x-csrf-token': session.session.csrfToken } : {}),
+    ...(csrf ? { origin: 'http://127.0.0.1:3000', 'x-csrf-token': session.session.csrfToken } : {}),
   });
   const approve = (project = 'ALPHA', h = {}, payload = { actionIds: ['1'] }) =>
     app.inject({ method: 'POST', url: `/reconciliation/jira/backlog/${project}/approve`, headers: h, payload });
@@ -839,4 +826,101 @@ test('Task paid-cost estimate is scoped to a verified Project admin, not a globa
   assert.equal(inspected,0);
   const quote=await request(adminSession,'ALPHA-1');
   assert.equal(quote.statusCode,200);assert.deepEqual(quote.json(),{estimatedAdditionalCostMicros:10000});
+});
+
+test('decision authorization never treats a configured Slack recipient as granted permission and rechecks revoked Project roles', async () => {
+  const { authorizeLinkedSlackOperator } = await import('../dist/decision-authorization.js');
+  const auth = createInMemoryAuthStore();
+  const authorize = authorizeLinkedSlackOperator(auth);
+  const input = { teamId: 'T123', slackUserId: 'URECIPIENT', projectKey: 'ALPHA' };
+  assert.equal(await authorize(input), null, 'An unlinked notification recipient has no approval authority');
+  const user = await auth.createUser({
+    email: 'linked@example.test', displayName: 'Linked operator',
+    projectRoles: { ALPHA: 'operator' }, slackTeamId: 'T123', slackUserId: 'URECIPIENT',
+  });
+  assert.deepEqual(await authorize(input), { actor: user.email });
+  assert.equal(await authorize({ ...input, projectKey: 'BETA' }), null);
+  await auth.updateUserRoles({ userId: user.userId, projectRoles: { ALPHA: 'viewer' }, grantedBy: 'owner' });
+  assert.equal(await authorize(input), null);
+  await auth.updateUserRoles({ userId: user.userId, projectRoles: { ALPHA: 'operator' }, grantedBy: 'owner' });
+  await auth.disableUser(user.userId, 'owner');
+  assert.equal(await authorize(input), null);
+});
+
+test('uncertain stuck-work delivery reconciliation requires scoped admin, CSRF, fresh user session and verified actor', async (t) => {
+  const { registerStuckWorkApi } = await import('../dist/stuck-work-api.js');
+  const { defaultStuckWorkConfig } = await import('../dist/stuck-work.js');
+  let now = Date.now();
+  const authStore = createInMemoryAuthStore(() => new Date(now));
+  const admin = await authStore.createUser({ email: 'stuck-admin@example.test', displayName: 'Admin', projectRoles: { ALPHA: 'admin' } });
+  const operator = await authStore.createUser({ email: 'stuck-op@example.test', displayName: 'Operator', projectRoles: { ALPHA: 'operator' } });
+  const foreign = await authStore.createUser({ email: 'stuck-other@example.test', displayName: 'Other', projectRoles: { BETA: 'admin' } });
+  const session = async user => authStore.createSession({ userId: user.userId, provider: 'github' });
+  const [adminSession, operatorSession, foreignSession] = await Promise.all([session(admin), session(operator), session(foreign)]);
+  const notificationId = 'de2e81ac-c575-4a45-8f37-da6d4e9d724f';
+  const incidentId = 'c97564a0-8d9d-4b2c-bc2f-95fa3b11b44b';
+  const incident = { jiraKey: 'ALPHA-1', run: 1, incidentId };
+  const calls = [];
+  const store = {
+    async listByRun(key) { return key.jiraKey === 'ALPHA-1' && key.run === 1 ? [incident] : []; },
+    async findActiveIncident() { return incident; },
+    async withObservationLock(_key, work) { return work(store); },
+    notifications: {
+      async list(kind, scope) {
+        assert.equal(kind, 'stuck-work');
+        return scope === 'ALPHA-1/1' ? [{ notificationId, eventKey: 'stuck-work:' + incidentId + ':1', state: 'uncertain' }] : [];
+      },
+      async reconcile(input) { calls.push(input); return true; },
+    },
+  };
+  const app = Fastify({ ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } });
+  t.after(() => app.close());
+  await registerAuthGuard(app, { store: authStore, now: () => new Date(now) });
+  await app.register(registerStuckWorkApi, { store, config: defaultStuckWorkConfig });
+  const headers = (s, csrf = true) => ({
+    cookie: `erwin_session=${s.rawToken}`,
+    ...(csrf ? { origin: 'http://127.0.0.1:3000', 'x-csrf-token': s.session.csrfToken } : {}),
+  });
+  const reconcile = (h = {}, payload = { delivered: true, reason: 'Verified alert reference' }, query = '') => app.inject({
+    method: 'POST', url: '/runs/ALPHA-1/1/stuck-work/notifications/' + notificationId + '/reconcile' + query, headers: h, payload,
+  });
+  assert.equal((await reconcile()).statusCode, 401);
+  assert.equal((await reconcile(headers(operatorSession))).statusCode, 403);
+  assert.equal((await reconcile(headers(foreignSession))).statusCode, 403);
+  for (const query of ['?project=BETA', '?projectKey=BETA']) {
+    assert.equal((await reconcile(headers(foreignSession), undefined, query)).statusCode, 403);
+    assert.equal((await app.inject({ method: 'GET', url: '/runs/ALPHA-1/1/stuck-work' + query,
+      headers: headers(foreignSession) })).statusCode, 403);
+  }
+  assert.equal(calls.length, 0);
+  assert.equal((await reconcile(headers(adminSession, false))).statusCode, 403);
+  assert.equal((await reconcile(headers(adminSession), { delivered: true, reason: 'verified', actor: 'spoof' })).statusCode, 400);
+  const accepted = await reconcile(headers(adminSession));
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].actor, 'stuck-admin@example.test');
+  assert.equal(calls[0].scopeKey, 'ALPHA-1/1');
+  now += 20 * 60 * 1000;
+  const stale = await reconcile(headers(adminSession));
+  assert.equal(stale.statusCode, 403);
+  assert.equal(stale.json().code, 'FRESH_AUTH_REQUIRED');
+  assert.equal(calls.length, 1);
+});
+
+test('fallback settings require global human admin, fresh CSRF and exact current revision', async t=>{
+  const {registerProviderCapacityApi}=await import('../dist/provider-capacity-api.js');
+  const auth=createInMemoryAuthStore();let revision=0,mode='controlled',writes=0;
+  const global=await auth.createUser({email:'fallback-admin@example.test',displayName:'Global',globalRole:'admin',projectRoles:{}});
+  const scoped=await auth.createUser({email:'fallback-project@example.test',displayName:'Project',projectRoles:{ALPHA:'admin'}});
+  const [a,b]=await Promise.all([auth.createSession({userId:global.userId,provider:'github'}),auth.createSession({userId:scoped.userId,provider:'github'})]);
+  const db={async query(sql,values){if(sql.startsWith('SELECT revision'))return {rows:[{revision,mode,candidates:[],actor:'fixture'}]};if(sql.startsWith('INSERT INTO provider_fallback_settings')){revision=values[0];mode=values[1];writes++;}return {rows:[]};},async connect(){return {...this,release(){}};}};
+  const app=Fastify();t.after(()=>app.close());await registerAuthGuard(app,{store:auth,envServiceTokens:[]});await registerProviderCapacityApi(app,{pool:db});
+  const url='/api/dashboard/provider-fallback-settings';
+  const headers=(s,csrf=true)=>({cookie:`erwin_session=${s.rawToken}`,...(csrf?{origin:'http://127.0.0.1:3000','x-csrf-token':s.session.csrfToken}:{})});
+  assert.equal((await app.inject({method:'GET',url,headers:headers(b)})).statusCode,403);
+  assert.deepEqual((await app.inject({method:'GET',url,headers:headers(a)})).json(),{revision:0,mode:'controlled',candidates:[]});
+  const put=(s,csrf,expectedRevision)=>app.inject({method:'PUT',url,headers:headers(s,csrf),payload:{expectedRevision,mode:'automatic',candidates:[]}});
+  assert.equal((await put(b,true,0)).statusCode,403);assert.equal((await put(a,false,0)).statusCode,403);assert.equal(writes,0);
+  const changed=await put(a,true,0);assert.equal(changed.statusCode,200,changed.body);assert.equal(changed.json().revision,1);
+  assert.equal((await put(a,true,0)).statusCode,409);assert.equal(writes,1);
 });

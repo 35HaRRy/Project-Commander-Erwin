@@ -1,3 +1,8 @@
+import { prepareProviderFallback, applyProviderFallback } from './provider-fallback-store.js';
+import type {FallbackDenialProof} from './provider-fallback-policy.js';
+import { createRunToolPermissionPolicy, toolPermissionStore } from './tool-permission-store';
+import type { DecisionReply } from './human-decision';
+import { emitTelemetry } from './telemetry';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { AgentProvider } from './acp-validation';
 import type { Pool } from 'pg';
@@ -11,7 +16,7 @@ import { BudgetInputError, costForStep, reservationCostForStep } from './budget'
 import { pgBudgetStore } from './budget-store';
 import { TriageRoutingError } from './triage';
 import { defaultStage1Bundle, type Stage1Bundle } from './triage-rules';
-import { createTriageRunner, pgTriageStore } from './triage-store';
+import { createTriageRunner, NativePlanRiskScopeError, pgTriageStore } from './triage-store';
 import { assessTaskReadiness, resolvePlanningStandards, type ReadinessAssessment } from './readiness';
 import { assertPlanUsesStandards, assertTaskPlanUsesRequiredFiles, createClaudePlannerPrompt, createTaskPlan, taskPlanSha256, type ClarityResolution } from './planner';
 import { pgTaskPlanStore, type TaskPlanRecord } from './planner-store';
@@ -128,6 +133,18 @@ export function createActivities(
   deploymentConfig: DeploymentActivityConfig = {},
 ) {
   const triageRunner = createTriageRunner(pgTriageStore(pool), getCurrentBundle);
+  async function assertNativePlanRiskScope(run: RunIdentity, index: number, paths: readonly string[], role: 'planner' | 'implementer') {
+    try {
+      await triageRunner.assertNativePlanRiskScope(run, paths);
+    } catch (error) {
+      if (!(error instanceof NativePlanRiskScopeError)) throw error;
+      emitTelemetry('lead.role.rejected', { role, roleReason: error.reason, outcome: 'rejected' });
+      await recordOutcome(pool, run, index, 'failed', error.message, false);
+      // A changed initial risk classification needs operator intervention, not
+      // automatic retry, model fallback, or a synthetic human approval.
+      throw ApplicationFailure.nonRetryable(error.message, role === 'planner' ? 'PlannerOutputInvalid' : 'NativePlanRiskScopeBlocked');
+    }
+  }
   const budgetStore = pgBudgetStore(pool);
   const planStore = pgTaskPlanStore(pool);
   const cancellationStore = pgCancellationStore(pool);
@@ -144,6 +161,7 @@ export function createActivities(
   const mergeQueueActivities = createMergeQueueActivities(pool, scopedImplementationConfig);
   const memoryConsolidationActivities = createMemoryConsolidationActivities(pool);
   return {
+    recordToolPermissionDecision: (run: RunIdentity, reply: DecisionReply) => toolPermissionStore(pool).submit(run, reply),
     ...createWorkflowStepControlActivities(pool),
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
@@ -333,6 +351,7 @@ export function createActivities(
         : baseStandards;
       const stored = forceReplan ? null : await planStore.readPlan(run);
       if (stored) {
+        if (stored.plannerMode === 'acp') await assertNativePlanRiskScope(run, index, stored.plan.intendedFiles, 'planner');
         if (stored.plannerMode === 'acp' && plannerConfig.cwd) {
           await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, stored.plan, cancellationSignal);
         }
@@ -374,6 +393,7 @@ export function createActivities(
               roleContractVersion: pinnedPlanner.roleContractVersion,
               reservedCostMicros: pinnedPlanner.reservedCostMicros,
               authorize: pinnedPlanner.authorize,
+              toolPermissionPolicy: createRunToolPermissionPolicy(pool, run, index),
               cancellationSignal,
             })).output;
           } finally {
@@ -391,6 +411,7 @@ export function createActivities(
         if (error instanceof ApplicationFailure && error.type === 'ProviderCapacityHeld') throw error;
         throw ApplicationFailure.nonRetryable(`Claude Code planning failed: ${message}`, 'PlannerOutputInvalid');
       }
+      if (plannerMode === 'acp') await assertNativePlanRiskScope(run, index, plan.intendedFiles, 'planner');
       if (plannerMode === 'acp' && plannerConfig.cwd) {
         throwIfPlannerCancelled(cancellationSignal);
         await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, plan, cancellationSignal);
@@ -407,6 +428,7 @@ export function createActivities(
           answer: resolution.answer,
         },
       }, forceReplan ? { overwrite: true } : undefined);
+      if (record.plannerMode === 'acp' && record.planSha256 !== taskPlanSha256(plan)) await assertNativePlanRiskScope(run, index, record.plan.intendedFiles, 'planner');
       if (plannerMode === 'acp' && plannerConfig.cwd && record.planSha256 !== taskPlanSha256(plan)) {
         await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, record.plan, cancellationSignal);
       }
@@ -460,6 +482,7 @@ export function createActivities(
         throw ApplicationFailure.nonRetryable(detail, 'ImplementerAssignmentInvalid');
       }
       await recordStart(pool, run, index, 'implement', false);
+      await assertNativePlanRiskScope(run, index, produced.record.plan.intendedFiles, 'implementer');
       const stored = await implementationStore.read(run);
       const existing = !forceReimplement && stored && stored.planSha256 === produced.record.planSha256
         ? stored
@@ -501,6 +524,7 @@ export function createActivities(
             reservedCostMicros: pinnedImplementer.reservedCostMicros,
             modelProvider: pinnedImplementer.modelProvider,
             authorize: pinnedImplementer.authorize,
+            toolPermissionPolicy: createRunToolPermissionPolicy(pool, run, index),
           },
           repositoryPath,
           workspaceRoot,
@@ -620,6 +644,8 @@ export function createActivities(
       const detail = `Claude Code plan stored (${produced.record.planSha256.slice(0, 12)}); execution mode reassessed to ${produced.reassessment.mode}.${approvalText}`;
       await recordOutcome(pool, run, index, approval?.action === 'reject' ? 'rejected' : 'succeeded', detail);
     },
+    async prepareNativeProviderFallback(run:RunIdentity,proof:FallbackDenialProof,evidenceUrl:string){return prepareProviderFallback(pool,run,proof,evidenceUrl);},
+    async applyNativeProviderFallback(run:RunIdentity,proof:FallbackDenialProof){return applyProviderFallback(pool,run,proof);},
     async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget, attempt?: number) {
       const configuredStep = budget?.steps?.find((item) => item.step === step);
       // Native model work reserves using the verified price for its already-pinned assignment.
@@ -633,7 +659,7 @@ export function createActivities(
       if (roles.length && !budget?.price) {
         const prices = await pool.query<{input_rate: string | null; output_rate: string | null}>(
           `SELECT MAX(model.input_price_micro_usd_per_million) AS input_rate, MAX(model.output_price_micro_usd_per_million) AS output_rate
-             FROM run_agent_assignment_pins pin JOIN provider_routing_models model
+             FROM effective_run_agent_assignment_pins pin JOIN provider_routing_models model
                ON model.provider = pin.model_provider AND model.model = pin.model AND model.adapter = pin.agent
             WHERE pin.jira_key = $1 AND pin.run = $2 AND pin.role = ANY($3::text[]) AND model.pricing_verified
               AND model.pricing_verified_at IS NOT NULL`, [run.jiraKey, run.run, roles],
@@ -705,12 +731,19 @@ export function createActivities(
         || !Number.isInteger(decisionRound) || decisionRound < 1) {
         throw ApplicationFailure.nonRetryable('Human decision request evidence is invalid', 'HumanDecisionRequestInvalid');
       }
+      const evidence = URL.parse(request.evidenceUrl);
+      // A request is evidence for authorized operators, but avoid storing
+      // credential-bearing URLs or query tokens in the append-only metadata.
+      const safeEvidence = evidence && !evidence.username && !evidence.password
+        && !evidence.search && !evidence.hash && ['https:', 'http:'].includes(evidence.protocol)
+        && evidence.href.length <= 2000 ? evidence.href : null;
       await pool.query(
         `INSERT INTO human_decision_requests
-         (jira_key, run, execution_id, gate, revision, decision_round)
-         VALUES ($1, $2, $3, $4, $5, $6)
+         (jira_key, run, execution_id, gate, revision, decision_round, workflow_id, reason, evidence_url, actions)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT DO NOTHING`,
-        [run.jiraKey, run.run, run.executionId, request.gate, request.revision, decisionRound],
+        [run.jiraKey, run.run, run.executionId, request.gate, request.revision, decisionRound,
+          run.workflowId, request.reason.slice(0, 2000), safeEvidence, request.actions],
       );
     },
     async startSimulatedDecision(run: RunIdentity, index: number) {

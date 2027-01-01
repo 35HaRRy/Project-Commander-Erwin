@@ -1,3 +1,4 @@
+import { createRunToolPermissionPolicy } from './tool-permission-store';
 import { Context, sleep as activitySleep } from '@temporalio/activity';
 import { resolvePinnedAgentExecution } from './agent-execution';
 import type { Pool } from 'pg';
@@ -378,6 +379,7 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
             roleContractVersion: pinned.roleContractVersion,
             reservedCostMicros: pinned.reservedCostMicros,
             authorize: pinned.authorize,
+            toolPermissionPolicy: createRunToolPermissionPolicy(pool, run, index),
           },
           repositoryPath,
           workspaceRoot,

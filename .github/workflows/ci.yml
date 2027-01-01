@@ -16,6 +16,7 @@ jobs:
     env:
       # Synthetic ACP fixture accounts only; real provider admission fails closed without a policy.
       PC_ERWIN_TEST_UNCONFIGURED_CAPACITY: "true"
+      ERWIN_ALLOW_UNSIGNED_JIRA_EDITS: 'true' # isolated simulated recovery fixtures only
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6

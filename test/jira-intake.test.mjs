@@ -1,3 +1,4 @@
+import { fixtureWebhookDeliveryStore } from '../dist/webhook-delivery.js';
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
@@ -16,7 +17,7 @@ test('the private webhook verifies raw Jira bytes before routing a Run to Tempor
   t.after(() => app.close());
   const routes = [];
   const statuses = [];
-  await app.register(registerJiraWebhook, {
+  await app.register(registerJiraWebhook, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     runField: 'customfield_10001',
     async routeRun(run) { routes.push(run); },
@@ -50,7 +51,7 @@ test('the Jira webhook acknowledges only after the Run is durably routed and acc
   t.after(() => app.close());
   const routed = Promise.withResolvers();
   let attempts = 0;
-  await app.register(registerJiraWebhook, {
+  await app.register(registerJiraWebhook, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     runField: 'customfield_10001',
     async routeRun() {
@@ -89,7 +90,7 @@ test('the importable n8n workflow routes only the named POST webhook and forward
 const identity = { jiraKey: 'PILOT-1', run: 1, workflowId: 'jira-lead/PILOT-1/1', executionId: 'execution-1' };
 const jiraBase = 'https://pilot.atlassian.net';
 
-async function jiraFixture() {
+async function jiraFixture(publicOrigin) {
   const { createJiraActivities } = await import('../dist/jira-activities.js');
   const state = {
     record: { version: 1, readiness: { canAcceptWork: true }, project: { jira: { baseUrl: jiraBase, projectKey: 'PILOT' } } },
@@ -101,7 +102,7 @@ async function jiraFixture() {
   };
   const config = {
     runField: 'customfield_10001', stepField: 'customfield_10002',
-    temporalUi: 'http://127.0.0.1:8233', authorization: 'Basic synthetic',
+    temporalUi: 'http://127.0.0.1:8233', authorization: 'Basic synthetic', publicOrigin,
   };
   const store = {
     async claim(run) {
@@ -284,7 +285,7 @@ test('the Jira webhook distinguishes an actual Ready transition from a current-s
   const app = Fastify();
   t.after(() => app.close());
   const statuses = [];
-  await app.register(registerJiraWebhook, {
+  await app.register(registerJiraWebhook, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret,
     runField: 'customfield_10001',
     async routeRun() {},
@@ -328,7 +329,7 @@ test('signed Ready webhooks route allocation and never directly start a stale re
   const allocations = [];
   const routed = [];
   const edits = [];
-  await app.register(registerJiraWebhook, {
+  await app.register(registerJiraWebhook, { deliveryStore: fixtureWebhookDeliveryStore(),
     secret, runField: 'customfield_10001',
     routeRun: async (run) => { routed.push(run); },
     routeAllocation: async (key) => { allocations.push(key); },
@@ -358,4 +359,18 @@ test('Lead revalidates the configured trigger label before claiming a scheduled 
   assert.equal(await activities.admitJiraRun(identity), null);
   state.issue.fields.labels.push('agent');
   assert.ok(await activities.admitJiraRun(identity));
+});
+
+test('production Jira remote link and idempotent comment point to authenticated Task detail instead of Temporal UI', async () => {
+  const { activities, state } = await jiraFixture('https://erwin.example.test');
+  const pilot = await activities.admitJiraRun(identity);
+  await activities.projectJiraIntake(identity, pilot, 'default');
+  await activities.projectJiraIntake(identity, pilot, 'default');
+  assert.equal(state.links.size, 1);
+  assert.equal(state.links.get('pc-erwin:' + identity.workflowId).url, 'https://erwin.example.test/dashboard/tasks/PILOT-1/1');
+  assert.equal(state.comments.length, 1);
+  const content = JSON.stringify(state.comments[0].body);
+  assert.match(content, /Erwin Task detail/);
+  assert.match(content, /https:\/\/erwin\.example\.test\/dashboard\/tasks\/PILOT-1\/1/);
+  assert.equal(content.includes('127.0.0.1'), false);
 });

@@ -1,7 +1,7 @@
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,10 @@ const env = {
   SLACK_SUPERVISOR_ID: 'U123456', N8N_DECISION_TOKEN: 'synthetic-webhook',
   PC_ERWIN_PUBLIC_API_URL: 'http://127.0.0.1:3106',
   N8N_DECISION_URL: 'http://n8n:5678/webhook/slack-decision-delivery',
+  ERWIN_PREAUTHORIZED_USERS: JSON.stringify([{
+    email: 'slack-supervisor@example.test', displayName: 'Synthetic Slack supervisor', globalRole: 'owner',
+    slackTeamId: 'T123456', slackUserId: 'U123456',
+  }]),
 };
 const api = 'http://127.0.0.1:3106';
 const n8n = 'http://127.0.0.1:3108';
@@ -94,9 +98,10 @@ async function interact(payload) {
   });
 }
 
+let clickId = 0;
 function click(button, overrides) {
   return interact({
-    type: 'block_actions', actions: [button], trigger_id: 'synthetic-trigger',
+    type: 'block_actions', actions: [button], trigger_id: `synthetic-trigger-${++clickId}`,
     response_url: 'https://hooks.slack.com/actions/T123456/456/synthetic', ...overrides,
   });
 }
@@ -175,7 +180,7 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
     Date.parse(delayed.at(-1).occurredAt) - Date.parse(delayed.at(-2).occurredAt));
   const audit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT run, actor, action, coalesce(reason, ''), decided_at IS NOT NULL FROM human_decisions ORDER BY run");
-  assert.equal(audit.trim(), '1|U123456|approve||t\n2|U123456|reject|Please revise|t');
+  assert.equal(audit.trim(), '1|slack-supervisor@example.test|approve||t\n2|slack-supervisor@example.test|reject|Please revise|t');
   assert.ok(!(await events(2)).some(({ step }) => step === 'merge-and-deploy'));
 
   const budgetResponse = await fetch(`${api}/simulated-runs`, {
@@ -221,10 +226,10 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   assert.equal(budgetBalance.task.reservedMicros, 0);
   assert.equal(budgetBalance.decisions.length, 1);
   assert.equal(budgetBalance.decisions[0].action, 'approve-increase');
-  assert.equal(budgetBalance.decisions[0].actor, 'U123456');
+  assert.equal(budgetBalance.decisions[0].actor, 'slack-supervisor@example.test');
   const auditBudget = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT gate, actor, action FROM human_decisions WHERE jira_key = 'BUDGET-7' ORDER BY gate");
-  assert.equal(auditBudget.trim(), 'human-approval|U123456|approve\ntask-budget|U123456|approve');
+  assert.equal(auditBudget.trim(), 'human-approval|slack-supervisor@example.test|approve\ntask-budget|slack-supervisor@example.test|approve');
   assert.equal((await budgetEvents()).length, 22);
   assert.equal(budgetBalance.reservations.length, 11);
   assert.ok(budgetBalance.reservations.every(({ status }) => status === 'settled'));
@@ -257,7 +262,7 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   assert.match(startAsIsPlan.plan.specification, /start as is/i);
   const startAsIsAudit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT actor, action, coalesce(reason, '') FROM human_decisions WHERE jira_key = 'CLARIFY-1' AND gate = 'clarity-gate'");
-  assert.equal(startAsIsAudit.trim(), 'U123456|start-as-is|');
+  assert.equal(startAsIsAudit.trim(), 'slack-supervisor@example.test|start-as-is|');
   await until(clarityEvents, (rows) => rows.at(-1)?.step === 'close' && rows.at(-1)?.outcome === 'succeeded');
 
   const grilledRun = await startRun({ jiraKey: 'CLARIFY-2', run: 1, task: missingTask });
@@ -278,7 +283,7 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   assert.match(grilledPlan.plan.specification, /readiness only/);
   const grillAudit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT actor, action, reason FROM human_decisions WHERE jira_key = 'CLARIFY-2' AND gate = 'clarity-gate'");
-  assert.equal(grillAudit.trim(), 'U123456|grill|Scope: readiness only. Acceptance: a validated plan is stored.');
+  assert.equal(grillAudit.trim(), 'slack-supervisor@example.test|grill|Scope: readiness only. Acceptance: a validated plan is stored.');
   assert.ok(grilledRun.executionId);
 
   const riskyRun = await startRun({
@@ -340,7 +345,7 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   const implementIndex = riskRows.findIndex(({ step }) => step === 'implement');
   const planApprovalAudit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT actor, action FROM human_decisions WHERE jira_key = 'RISK-11' AND gate = 'plan-approval'");
-  assert.equal(planApprovalAudit.trim(), 'U123456|approve');
+  assert.equal(planApprovalAudit.trim(), 'slack-supervisor@example.test|approve');
   assert.ok(implementIndex >= 0);
   assert.ok(riskRows.slice(0, implementIndex).every(({ step }) => step !== 'implement'));
   const riskPlan = await json(`${api}/runs/RISK-11/1/plan`);
@@ -407,6 +412,156 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
   assert.equal(rejectedAcceptanceTests.status, 404);
   const rejectionAudit = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
     "SELECT actor, action, reason FROM human_decisions WHERE jira_key = 'RISK-12' AND gate = 'plan-approval'");
-  assert.equal(rejectionAudit.trim(), 'U123456|reject|Revise the risky plan');
+  assert.equal(rejectionAudit.trim(), 'slack-supervisor@example.test|reject|Revise the risky plan');
   assert.ok(riskyRun.executionId);
+
+  // The same n8n delivery gateway must distinguish an explicit rejection
+  // before a visible Slack message from an ambiguous response after delivery.
+  const gateway = (text) => fetch(`${n8n}/webhook/slack-decision-delivery`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic-webhook' },
+    body: JSON.stringify({ recipient: 'U123456', message: { text } }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const beforeGateway = (await json(fake)).deliveries.length;
+  const rejectedGateway = await gateway('fixture definite stuck-work rejection');
+  assert.equal(rejectedGateway.status, 422, await rejectedGateway.text());
+  assert.equal((await json(fake)).deliveries.length, beforeGateway);
+  const uncertainGateway = await gateway('fixture uncertain stuck-work response').catch(() => null);
+  if (uncertainGateway) assert.ok(!uncertainGateway.ok && uncertainGateway.status !== 422);
+  assert.equal((await json(fake)).deliveries.length, beforeGateway + 1);
+
+  // A real API/Temporal cross-channel race. Both channels identify the same
+  // current Project and revision; no client-supplied identity is trusted.
+  const userId = randomUUID();
+  const sessionId = randomUUID();
+  const sessionToken = randomBytes(32).toString('base64url');
+  const csrf = randomBytes(32).toString('base64url');
+  const tokenHash = createHash('sha256').update(sessionToken).digest('hex');
+  compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-v', 'ON_ERROR_STOP=1', '-c', `
+    INSERT INTO auth_users (user_id, email, display_name, global_role, status)
+    VALUES ('${userId}', 'dashboard-operator@example.test', 'Dashboard operator', 'owner', 'active');
+    INSERT INTO auth_sessions (session_id, user_id, token_hash, csrf_token, provider, expires_at)
+    VALUES ('${sessionId}', '${userId}', '${tokenHash}', '${csrf}', 'github', now() + interval '1 hour');
+  `);
+  const dashboardHeaders = {'content-type': 'application/json', origin: api, cookie: `erwin_session=${sessionToken}`, 'x-csrf-token': csrf};
+  async function dashboardAnswer(item, action, reason, overrides = {}, headers = dashboardHeaders) {
+    const response = await fetch(`${api}/api/dashboard/decisions`, {
+      method: 'POST', headers, signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({
+        jiraKey: item.jiraKey, run: item.run, executionId: item.executionId,
+        gate: item.gate, revision: item.revision, decisionRound: item.decisionRound,
+        action, ...(reason ? {reason} : {}), actor: 'forged-client@example.test', ...overrides,
+      }),
+    });
+    return {status: response.status, body: await response.json()};
+  }
+  const waitPending = async (key, gate) => {
+    const queue = await until(() => json(`${api}/api/dashboard/queue`),
+      row => row.items?.some(item => item.jiraKey === key && item.gate === gate));
+    return queue.items.find(item => item.jiraKey === key && item.gate === gate);
+  };
+  const syntheticDecision = (gate, revision, actions = ['approve', 'reject']) => ({
+    gate, revision, reason: `Synthetic cross-channel gate: ${gate}`,
+    evidenceUrl: 'https://example.test/decision-fixture', actions,
+  });
+  const raceIdentity = await startRun({jiraKey: 'DECISION-1', run: 1,
+    decision: syntheticDecision('dependency-approval', 'deps-r1')});
+  const pendingRace = await waitPending('DECISION-1', 'dependency-approval');
+  assert.equal(pendingRace.executionId, raceIdentity.executionId);
+  const staleDashboard = await dashboardAnswer(pendingRace, 'approve', null, {revision: 'deps-old'});
+  assert.equal(staleDashboard.body.status, 'stale');
+  const csrfMissing = await dashboardAnswer(pendingRace, 'approve', null, {}, {
+    'content-type': 'application/json', origin: api, cookie: dashboardHeaders.cookie,
+  });
+  assert.equal(csrfMissing.status, 403);
+  const originMissing = await dashboardAnswer(pendingRace, 'approve', null, {}, {
+    'content-type': 'application/json', cookie: dashboardHeaders.cookie, 'x-csrf-token': csrf,
+  });
+  assert.equal(originMissing.status, 403);
+  const button = {
+    action_id: 'decision:approve', action_ts: '1760000001.000001',
+    value: JSON.stringify({jiraKey: pendingRace.jiraKey, run: pendingRace.run, executionId: pendingRace.executionId,
+      gate: pendingRace.gate, revision: pendingRace.revision, decisionRound: pendingRace.decisionRound}),
+  };
+  const [slackRace, dashRace] = await Promise.all([
+    click(button), dashboardAnswer(pendingRace, 'reject', 'Conflicting authorized reply'),
+  ]);
+  assert.equal(slackRace.status, 200, await slackRace.text());
+  assert.equal(dashRace.status, 200);
+  assert.ok(['accepted', 'duplicate'].includes(dashRace.body.status));
+  const winner = await until(async () => compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT actor, action, channel FROM human_decisions WHERE jira_key = 'DECISION-1' AND gate = 'dependency-approval'").trim(),
+  row => row.length > 0);
+  assert.ok(['slack-supervisor@example.test|approve|slack', 'dashboard-operator@example.test|reject|dashboard'].includes(winner), winner);
+  assert.equal(winner.split('\n').length, 1);
+  const repeat = await dashboardAnswer(pendingRace, 'approve');
+  assert.equal(repeat.body.status, 'duplicate');
+  const [winnerActor, winnerAction, winnerChannel] = winner.split('|');
+  assert.equal(repeat.body.current.actor, winnerActor);
+  assert.equal(repeat.body.current.action, winnerAction);
+  assert.equal(repeat.body.current.channel, winnerChannel);
+
+  // Stop only the isolated fixture's n8n service. All four outstanding
+  // gates must still surface and be answerable through the authenticated API.
+  compose('stop', 'n8n');
+  const clarityKey = 'DECISION-2';
+  const dependsKey = 'DECISION-3';
+  const budgetKey = 'DECISION-4';
+  const rollbackKey = 'DECISION-5';
+  const holdKey = 'DECISION-6';
+  await startRun({jiraKey: clarityKey, run: 1, task: missingTask});
+  await waitPending(clarityKey, 'clarity-gate');
+  await startRun({jiraKey: dependsKey, run: 1, decision: syntheticDecision('dependency-approval', 'deps-r2')});
+  await startRun({jiraKey: budgetKey, run: 1, budget: {
+    taskCeilingMicros: 1000, approvalEvidenceUrl: 'https://example.test/budget',
+    approvalIncreaseMicros: 1_000_000,
+    steps: [{step: 'intake', estimatedInputTokens: 1000, estimatedOutputTokens: 100, actualInputTokens: 2000, actualOutputTokens: 100}],
+  }});
+  await startRun({jiraKey: holdKey, run: 1, recovery: {budgetBlockViaRecovery: true}, budget: {
+    taskCeilingMicros: 1000, approvalEvidenceUrl: 'https://example.test/budget',
+    approvalIncreaseMicros: 1_000_000,
+    steps: [{step: 'intake', estimatedInputTokens: 1000, estimatedOutputTokens: 100, actualInputTokens: 2000, actualOutputTokens: 100}],
+  }});
+  // Rollback comes last by age but must appear first in this project's queue.
+  await startRun({jiraKey: rollbackKey, run: 1, decision: syntheticDecision('rollback-approval', 'rollback-reviewed-r1')});
+  const waiting = await until(() => json(`${api}/api/dashboard/queue?project=DECISION`),
+    row => [clarityKey, dependsKey, budgetKey, holdKey, rollbackKey].every(key => row.items?.some(item => item.jiraKey === key)));
+  assert.equal(waiting.items[0].jiraKey, rollbackKey);
+  const item = key => waiting.items.find(candidate => candidate.jiraKey === key);
+  assert.deepEqual(item(clarityKey).actions, ['grill', 'start-as-is']);
+  assert.match(item(clarityKey).reason, /Definition of Ready is missing/);
+  assert.deepEqual(item(dependsKey).actions, ['approve', 'reject']);
+  assert.equal(item(holdKey).kind, 'budget-hold');
+  assert.equal(item(holdKey).actions.length, 0);
+  assert.equal((await dashboardAnswer(item(clarityKey), 'grill', ' ')).status, 400);
+  for (const [key, action, reason] of [
+    [rollbackKey, 'approve', null], [clarityKey, 'grill', 'Supply acceptance criteria for the synthetic readiness fixture.'],
+    [dependsKey, 'approve', null], [budgetKey, 'approve', null],
+  ]) {
+    const answer = await dashboardAnswer(item(key), action, reason);
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.equal(answer.body.status, 'accepted', JSON.stringify(answer.body));
+    assert.equal(answer.body.current.actor, 'dashboard-operator@example.test');
+    assert.equal(answer.body.current.channel, 'dashboard');
+  }
+  const hold = item(holdKey);
+  const recovery = await fetch(`${api}/runs/${hold.jiraKey}/${hold.run}/recovery`, {
+    method: 'POST', headers: dashboardHeaders,
+    body: JSON.stringify({command: 'continue', budgetAction: 'custom', extraBudgetMicros: 1_000_000,
+      actor: 'forged-client@example.test', channel: 'slack',
+      executionId: hold.executionId, checkpointId: hold.revision, commandId: 'dashboard-outage-budget'}),
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(recovery.status, 200, await recovery.clone().text());
+  assert.equal((await recovery.json()).status, 'accepted');
+  const recovered = await json(`${api}/runs/${holdKey}/1/recovery`);
+  const resolved = recovered.checkpoints.find(cp => cp.checkpointId === hold.revision);
+  assert.equal(resolved.resolvedBy, 'dashboard-operator@example.test');
+  assert.equal(resolved.resolvedChannel, 'api', 'HTTP callers cannot forge a Slack audit channel');
+  await until(() => json(`${api}/api/dashboard/queue?project=DECISION`),
+    row => !row.items.some(candidate => [rollbackKey, clarityKey, dependsKey, budgetKey, holdKey].includes(candidate.jiraKey)));
+  const decided = compose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin', '-Atc',
+    "SELECT count(*) FROM human_decisions WHERE jira_key IN ('DECISION-2','DECISION-3','DECISION-4','DECISION-5') AND channel = 'dashboard'");
+  assert.equal(decided.trim(), '4');
+
 });

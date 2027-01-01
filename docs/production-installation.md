@@ -19,9 +19,29 @@ Copy `.env.production.example` to a secret `.env.production` file outside versio
 
 In production mode (`ERWIN_DEPLOYMENT_MODE=production`), all runtime services (`migrate`, `api`, `worker`, `maintenance-worker`, `maintenance-api`) fail fast at startup if any required secret is missing, uses a legacy local default (`local-*`), or points GitHub API URLs at a local/non-HTTPS stub.
 
+## HTTP and webhook boundaries
+
+The production Compose stack now includes a Caddy HTTPS ingress. **Do not expose it until the
+operator has approved the hostname, DNS, firewall and OAuth callback configuration.** The
+configuration change does not provision DNS, open firewall rules, deploy the stack, or obtain
+a public certificate. See [secure dashboard and evidence links](secure-dashboard-origin.md)
+for the route allowlist, private services, certificate renewal, origin/CSRF checks, safe rollout,
+and isolated test evidence (#137). Actual public DNS/firewall, ACME issuance, automated
+renewal and authorized live connectivity are a separate operator-owned acceptance issue
+[#225](https://github.com/35HaRRy/Project-Commander-Erwin/issues/225), requiring explicit
+deployment authorization.
+
+Set `PC_ERWIN_PUBLIC_API_URL` to the exact HTTPS DNS origin (no path, credentials, query,
+fragment or nonstandard port). Only the Caddy port mappings are published. The default bind
+addresses are loopback; explicitly configure `ERWIN_HTTP_BIND` and `ERWIN_HTTPS_BIND` when
+approved to serve a reachable DNS name. The API trusts only Caddy's fixed private peer IP
+(`ERWIN_INGRESS_PROXY_IP`); the dedicated ingress network's dynamic API range excludes that
+address. Keep the existing [signed webhook receipt database](http-webhook-security.md).
+Production never enables unsigned Jira edits, even with no Jira signing secret configured.
+
 ## Starting a fresh production installation
 
-`compose.production.yaml` sets `name: pc-erwin-production` so its containers, networks, and volumes stay isolated from the default local checkout project (`project-commander-erwin`). Pass `-p <project>` only if you intentionally run multiple production stacks or upgrade an existing stack under its previous Compose project name.
+`compose.production.yaml` sets `name: pc-erwin-production` so its containers, networks, and volumes stay isolated from the default local checkout project (`project-commander-erwin`). Pass `-p <project>` only if you intentionally run multiple production stacks or upgrade an existing stack under its previous Compose project name. Separate stacks must have distinct ingress subnets, nonoverlapping API address ranges, proxy IPs and host bindings.
 
 ```bash
 docker compose -f compose.production.yaml --env-file .env.production up -d --wait

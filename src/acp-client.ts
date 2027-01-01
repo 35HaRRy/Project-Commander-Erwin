@@ -1,9 +1,9 @@
 import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createInterface } from 'node:readline';
 import { currentTelemetry, emitTelemetry, type EventFields } from './telemetry.js';
 import { RoleContractError, validateRoleLaunch, type RoleSessionGuard } from './role-contract.js';
 import { beginModelCall } from './model-call-accounting';
+import { authorizeMediatedTool, rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { createClaudeTelemetrySession } from './claude-telemetry.js';
 
 export interface AcpProcessExit {
@@ -41,6 +41,9 @@ export interface AcpClientOptions {
   telemetryProvider?: EventFields['provider'];
   onNotification?: (method: string, params: unknown) => void;
   onStderr?: (line: string) => void;
+  toolPermissionPolicy?: ToolPermissionPolicy;
+  toolWriteInScope?: (path: string) => boolean;
+  toolAuthorize?: () => Promise<void>;
   permissionHandler?: (params: unknown) => Promise<unknown> | unknown;
   requestHandlers?: Record<string, (params: unknown) => Promise<unknown> | unknown>;
 }
@@ -62,6 +65,7 @@ export class AcpClient {
   private closeNativeTelemetry: (() => void) | undefined;
   private adapterSessionId: string | undefined;
   private modelOutputBytes = 0;
+  private readonly livePolicyRequests = new Map<string | number, string>();
 
   private emit(name: Parameters<typeof emitTelemetry>[0], fields: EventFields): void {
     if (!this.traceScope?.exporter.enabled) return;
@@ -121,7 +125,20 @@ export class AcpClient {
     child.stdin.on('error', (error) => {
       this.rejectAll(error instanceof Error ? error : new Error(String(error)));
     });
-    createInterface({ input: child.stdout, terminal: false }).on('line', (line) => this.receive(line));
+    // JSON-RPC is delimited by LF, not Unicode paragraph/line separators.
+    // readline also splits U+2028/U+2029 inside valid JSON strings.
+    let buffered = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buffered += chunk;
+      let end: number;
+      while ((end = buffered.indexOf('\n')) !== -1) {
+        const line = buffered.slice(0, end);
+        buffered = buffered.slice(end + 1);
+        this.receive(line);
+      }
+    });
+    child.stdout.on('end', () => { if (buffered) this.receive(buffered); });
     let stderr = '';
     child.stderr.on('data', (chunk: Buffer | string) => {
       stderr += chunk.toString();
@@ -264,7 +281,7 @@ export class AcpClient {
 
   private send(message: Record<string, unknown>): void {
     if (!this.child.stdin.writable) throw new Error('ACP agent input is closed.');
-    this.child.stdin.write(JSON.stringify(message) + '\n');
+    this.child.stdin.write(JSON.stringify(message).replace(/[\u0085\u2028\u2029]/g, (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0')) + '\n');
   }
 
   private receive(line: string): void {
@@ -304,6 +321,13 @@ export class AcpClient {
     if (!pending) return;
     this.pending.delete(id);
     clearTimeout(pending.timer);
+    if (pending.promptId && [...this.livePolicyRequests.values()].includes(pending.promptId)) {
+      this.traceRequest(pending, true);
+      try { this.options.roleGuard?.rejectPolicyTool(); }
+      catch (error) { pending.reject(error instanceof Error ? error : new RoleContractError('tool-denied')); return; }
+      pending.reject(new RoleContractError('tool-denied'));
+      return;
+    }
     if (isObject(message.error)) {
       const code = typeof message.error.code === 'number' ? message.error.code : -32000;
       const text = typeof message.error.message === 'string' ? message.error.message : 'ACP request failed.';
@@ -321,12 +345,16 @@ export class AcpClient {
 
   private async answerRequest(message: Record<string, unknown>): Promise<void> {
     const id = message.id as string | number;
+    let policyTracked = false;
     try {
       if (this.options.roleGuard && !this.options.roleGuard.authorizeTool(String(message.method))) {
+        if (this.options.toolPermissionPolicy) this.options.roleGuard.rejectPolicyTool();
         throw new AcpRpcError(-32601, 'Client method is outside the role tool allowlist.');
       }
       if (message.method === 'session/request_permission' && this.options.permissionHandler) {
-        const outcome = await this.options.permissionHandler(message.params);
+        const outcome = this.options.roleGuard
+          ? this.rejectRolePermission(message.params)
+          : await this.options.permissionHandler(message.params);
         const params = isObject(message.params) ? message.params : {};
         const tool = isObject(params.toolCall) ? params.toolCall : {};
         const choices = Array.isArray(params.options) ? params.options.filter(isObject) : [];
@@ -337,12 +365,50 @@ export class AcpClient {
         this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: this.tracePrompt,
           toolId: typeof tool.toolCallId === 'string' ? tool.toolCallId : undefined, outcome: decision,
           rpcMethod: 'session/request_permission' });
+        // A native permission cannot prove a host-mediated target. In an
+        // explicitly configured policy session this denial terminates dispatch,
+        // rather than inviting the adapter to retry or seek a wider provider.
+        if (this.options.toolPermissionPolicy && decision !== 'allowed') this.options.roleGuard?.rejectPolicyTool();
         this.send({ jsonrpc: '2.0', id, result: { outcome } });
         return;
+      }
+      if (this.options.roleGuard && (!this.traceSession || !isObject(message.params) || message.params.sessionId !== this.traceSession)) {
+        throw new AcpRpcError(-32000, 'Client request is not bound to the active role session.');
       }
       const handler = this.options.requestHandlers?.[String(message.method)];
       if (!handler) {
         throw new AcpRpcError(-32601, `Unsupported client method ${String(message.method)}`);
+      }
+      if (this.options.toolPermissionPolicy && this.options.roleGuard
+        && (message.method === 'fs/read_text_file' || message.method === 'fs/write_text_file')) {
+        const prompt = this.tracePrompt;
+        if (!prompt || (typeof id !== 'string' && typeof id !== 'number') || this.livePolicyRequests.has(id)) {
+          this.options.roleGuard.rejectPolicyTool();
+        }
+        this.livePolicyRequests.set(id, prompt!);
+        policyTracked = true;
+        const started = Date.now();
+        try {
+          await authorizeMediatedTool({ policy: this.options.toolPermissionPolicy, role: this.options.roleGuard.contract,
+            method: message.method, cwd: this.options.cwd, sessionId: this.traceSession ?? '', requestId: id,
+            params: message.params, writeInScope: this.options.toolWriteInScope, authorize: this.options.toolAuthorize,
+            isActive: () => Boolean(prompt && this.tracePrompt === prompt && this.child.stdin.writable) });
+          this.options.roleGuard.assertActive();
+          this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: prompt, rpcMethod: message.method,
+            outcome: 'allowed', durationMs: Date.now() - started });
+        } catch (error) {
+          const failure = error instanceof Error ? error : new RoleContractError('tool-denied');
+          this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: prompt, rpcMethod: message.method,
+            outcome: failure instanceof RoleContractError ? 'denied' : 'failure', durationMs: Date.now() - started,
+            ...(failure instanceof RoleContractError ? { roleReason: 'tool-denied' as const } : {}) });
+          // A post-consent account/Project authorization check can throw a
+          // nonretryable ModelCallNotAuthorized, not a RoleContractError. Poison
+          // the live role and reject its prompt with the original failure before
+          // the adapter receives a generic RPC error; it cannot fake completion.
+          try { this.options.roleGuard.rejectPolicyTool(); } catch { /* role is now permanently stopped */ }
+          this.rejectAll(failure);
+          throw failure;
+        }
       }
       this.send({ jsonrpc: '2.0', id, result: await handler(message.params) ?? {} });
       this.emit('acp.tool.result', { sessionId: this.traceSession, promptId: this.tracePrompt,
@@ -350,7 +416,7 @@ export class AcpClient {
         outcome: 'success' });
     } catch (error) {
       if (error instanceof RoleContractError) this.rejectAll(error);
-      if (error instanceof AcpRpcError && error.code !== -32601 && message.method === 'fs/write_text_file') this.options.roleGuard?.recordDeniedTool();
+      if (error instanceof AcpRpcError && error.code !== -32601) this.options.roleGuard?.recordDeniedTool();
       const rpc = error instanceof AcpRpcError ? error : new AcpRpcError(-32603, 'Client method failed.');
       this.emit('acp.tool.result', { sessionId: this.traceSession, promptId: this.tracePrompt,
         rpcMethod: message.method === 'fs/read_text_file' || message.method === 'fs/write_text_file' ? message.method : 'other',
@@ -360,7 +426,18 @@ export class AcpClient {
       } catch {
         // The agent may already have exited; its exit rejects any pending client requests.
       }
+    } finally {
+      if (policyTracked) this.livePolicyRequests.delete(id);
     }
+  }
+
+  /** All current native roles deny provider-originated permission escalation.
+   * The peer controls choice IDs and session fields, so reject ambiguous or
+   * stale requests without selecting an option. #174 may add a separate
+   * host-authorized policy path; content or a provider callback cannot opt in. */
+  private rejectRolePermission(params: unknown): { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } {
+    if (!this.traceSession || !isObject(params) || params.sessionId !== this.traceSession) return { outcome: 'cancelled' };
+    return rejectNativePermission(params) as { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' };
   }
 
   private rejectAll(error: Error): void {

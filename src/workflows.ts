@@ -1,3 +1,4 @@
+import {fallbackDenialProof} from './provider-fallback-policy';
 import { providerCapacityRetryDelay } from './provider-capacity-retry';
 import {
   allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineQuery, defineSignal, defineUpdate, executeChild, isCancellation, log, patched, sleep,
@@ -71,6 +72,8 @@ const {
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 5 },
 });
+
+const {prepareNativeProviderFallback,applyNativeProviderFallback}=proxyActivities<ReturnType<typeof createActivities>>({startToCloseTimeout:'30 seconds',retry:{maximumAttempts:3}});
 
 const { checkWorkflowStep, abandonWorkflowStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 seconds',
@@ -210,7 +213,7 @@ const { closeMergedRun } = proxyActivities<ReturnType<typeof createActivities>>(
   // collide with that reservation while a timed-out Jira write may still be running.
   retry: { initialInterval: '2 seconds', maximumInterval: '5 minutes', maximumAttempts: 11 },
 });
-const { recordHumanDecisionRequest } = proxyActivities<ReturnType<typeof createActivities>>({
+const { recordHumanDecisionRequest, recordToolPermissionDecision } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumInterval: '30 seconds' },
 });
@@ -365,6 +368,10 @@ function installDecisionHandler(run: RunIdentity) {
   const decisions = new Map<string, { gate: DecisionGate; recording?: Promise<void> }>();
   const key = (request: { gate: string; revision: string; decisionRound?: number }) => `${request.gate}/${request.revision}/${request.decisionRound ?? 1}`;
   setHandler(submitHumanDecision, async (reply) => {
+    // A live host-mediated ask is registered by the running activity, so it
+    // uses a durable one-shot lease rather than an in-memory workflow gate.
+    // The existing #147 authenticated update remains the sole decision entry.
+    if (reply.gate === 'tool-permission') return recordToolPermissionDecision(run, reply);
     const registration = decisions.get(key(reply));
     if (!registration) return { status: 'stale' as const, current: null };
     const result = registration.gate.submit(reply);
@@ -411,6 +418,22 @@ async function resolveHumanDecision(
   return outcome;
 }
 
+
+/** Exact new patched workflow boundary, after the failed attempt settled. Never
+ * changes an active session or retries an explicitly rejected fallback proposal. */
+async function resolveCapacityFallback(error:unknown,step:Step,run:RunIdentity,supervisor:string|undefined,registry:ReturnType<typeof installDecisionHandler>,evidenceBaseUrl:string|undefined):Promise<'applied'|'hold'|'wait-reset'> {
+  const proof=fallbackDenialProof(error,step);
+  if(!proof||!patched('provider-fallback-policy-v1'))return 'wait-reset';
+  const prepared=await prepareNativeProviderFallback(run,proof,`${decisionEvidenceBase(evidenceBaseUrl)}/dashboard/tasks/${encodeURIComponent(run.jiraKey)}/${run.run}`);
+  if(!prepared.proposal)return 'wait-reset';
+  if(prepared.proposal.mode==='controlled'){
+    if(!supervisor)return 'hold';
+    const decision=await resolveHumanDecision(run,prepared.proposal.request,supervisor,registry,true);
+    registry.invalidate(prepared.proposal.request);
+    if(decision.action!=='approve')return 'hold';
+  }
+  return await applyNativeProviderFallback(run,proof)?'applied':'hold';
+}
 
 async function resolveNativePrApprovalDecision(
   run: RunIdentity,
@@ -2280,7 +2303,9 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             )
           : { status: await runUnbudgetedStep(effectiveInput, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       } catch (error) {
-        const providerDelay = runRecoveryEnabled ? providerCapacityRetryDelay(error,Date.now(),step) : null;
+        const fallback = runRecoveryEnabled ? await resolveCapacityFallback(error,step,identity,supervisor,registry,evidenceBaseUrl) : 'wait-reset';
+        if(fallback==='applied')continue;
+        const providerDelay = runRecoveryEnabled && fallback==='wait-reset' ? providerCapacityRetryDelay(error,Date.now(),step) : null;
         if (providerDelay !== null && patched('provider-capacity-first-prompt-retry-v1')) {
           await sleep(providerDelay);
           continue; // Re-enter scheduler Run's step admission and fresh monetary reservation.
@@ -2860,7 +2885,9 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
               emergencyControlsEnabled,
             );
           } catch (error) {
-            const providerDelay = workflowUpgradeV2 ? providerCapacityRetryDelay(error,Date.now(),step) : null;
+            const fallback = workflowUpgradeV2 ? await resolveCapacityFallback(error,step,identity,supervisor,registry,evidenceBaseUrl) : 'wait-reset';
+            if(fallback==='applied')continue;
+            const providerDelay = workflowUpgradeV2 && fallback==='wait-reset' ? providerCapacityRetryDelay(error,Date.now(),step) : null;
             if (providerDelay !== null && patched('provider-capacity-first-prompt-retry-v1')) {
               await sleep(providerDelay);
               continue; // Recheck quota, budget, active Run and step holds after the known reset.

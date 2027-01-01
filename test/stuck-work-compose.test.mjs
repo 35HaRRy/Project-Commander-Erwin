@@ -1,4 +1,5 @@
 import './fixtures/test-auth-preload.mjs';
+import { withMemoryNotifications } from './fixtures/memory-background-notifications.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomInt } from 'node:crypto';
@@ -80,7 +81,7 @@ test('Compose API and Postgres expose stuck-work config, persist incidents, enfo
   assert.equal(alertRes.body.incident.status, 'alerting');
   assert.equal(alertRes.body.incident.reason, 'delayed-heartbeat');
   assert.equal(alertRes.body.incident.alertCount, 1);
-  assert.match(alertRes.body.incident.diagnosticLinks.taskUrl, new RegExp(`/api/dashboard/tasks/${jiraKey}/1$`));
+  assert.match(alertRes.body.incident.diagnosticLinks.taskUrl, new RegExp(`/dashboard/tasks/${jiraKey}/1$`));
   assert.match(alertRes.body.incident.diagnosticLinks.eventsUrl, new RegExp(`/simulated-runs/${jiraKey}/1/events$`));
 
   // 2. Repeat evaluation inside suppression window is suppressed
@@ -259,11 +260,11 @@ test('stuck-work Slack notifier delivers actionable alerts over HTTP with Task, 
   const slackUrl = `http://127.0.0.1:${address.port}/webhook/slack-decision-delivery`;
 
   const incidents = [];
-  const store = {
+  const store = withMemoryNotifications({
     async findActiveIncident(key) {
       return incidents.find((i) =>
         i.status === 'alerting' && i.jiraKey === key.jiraKey && i.run === key.run
-        && i.workflowId === key.workflowId && i.step === key.step && i.activityId === key.activityId) ?? null;
+        && i.workflowId === key.workflowId && i.executionId === key.executionId && i.step === key.step && i.activityId === key.activityId) ?? null;
     },
     async openOrUpdateAlertingIncident(input) {
       const existing = await this.findActiveIncident(input);
@@ -315,7 +316,7 @@ test('stuck-work Slack notifier delivers actionable alerts over HTTP with Task, 
     async listRecent() {
       return incidents;
     },
-  };
+  });
 
   const app = Fastify();
   await app.register(registerStuckWorkApi, {

@@ -1,3 +1,4 @@
+import { createRunToolPermissionPolicy } from './tool-permission-store';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput, SimulatedVerificationInput } from './contracts';
@@ -258,6 +259,7 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
                 reservedCostMicros: pinnedImplementer.reservedCostMicros,
                 modelProvider: pinnedImplementer.modelProvider,
                 authorize: pinnedImplementer.authorize,
+                toolPermissionPolicy: createRunToolPermissionPolicy(pool, run, index),
               },
               repositoryPath,
               workspaceRoot,

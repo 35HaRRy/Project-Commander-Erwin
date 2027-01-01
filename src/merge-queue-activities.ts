@@ -1,3 +1,4 @@
+import { createRunToolPermissionPolicy } from './tool-permission-store';
 import { Context, sleep as activitySleep } from '@temporalio/activity';
 import type { Pool } from 'pg';
 import type { RunIdentity, SimulatedTaskInput } from './contracts';
@@ -701,6 +702,7 @@ export function createMergeQueueActivities(
             reservedCostMicros: pinnedImplementer.reservedCostMicros,
             modelProvider: pinnedImplementer.modelProvider,
             authorize: pinnedImplementer.authorize,
+            toolPermissionPolicy: createRunToolPermissionPolicy(pool, run, 9),
           },
           repositoryPath,
           workspaceRoot,

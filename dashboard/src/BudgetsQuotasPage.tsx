@@ -200,6 +200,8 @@ export function BudgetsQuotasPage({
   const session = useVerifiedSession();
   const project = projectFilterForSession(session, query.get('project') || '');
   const [reloadTick, setReloadTick] = useState(0);
+  const [configError, setConfigError] = useState(false);
+  const [configRetry, setConfigRetry] = useState(0);
   const [config, setConfig] = useState<{ supervisor: string | null; decisionToken: string | null }>({
     supervisor: null,
     decisionToken: null,
@@ -224,8 +226,16 @@ export function BudgetsQuotasPage({
 
   useEffect(() => {
     if (fixture || verifiedActor) return;
-    readConfig().then(setConfig).catch(() => {});
-  }, [fixture, verifiedActor]);
+    let cancelled = false;
+    setConfigError(false);
+    readConfig().then(config => { if (!cancelled) setConfig(config); }).catch(() => {
+      if (!cancelled) {
+        setConfig({ supervisor: null, decisionToken: null });
+        setConfigError(true);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [fixture, verifiedActor, configRetry]);
 
   const { state, refreshError, setState } = useRetainedSnapshot<DashboardBudgetsQuotas>(JSON.stringify([fixture, project]), reloadTick, () => {
     if (fixture === 'loading' || fixture === 'budgets-loading') return null;
@@ -663,6 +673,7 @@ export function BudgetsQuotasPage({
         </div>
       </header>
 
+      {configError && <p className="notice notice-error" role="alert">Configuration unavailable. <button type="button" className="secondary-button" onClick={() => setConfigRetry(value => value + 1)}>Retry configuration</button></p>}
       {refreshError && <p className="notice notice-error" role="alert">Refresh failed: {refreshError}. Showing last successful snapshot.</p>}
       {stale && (
         <div className="notice warning budgets-stale-banner" role="status" data-testid="budgets-stale-banner">

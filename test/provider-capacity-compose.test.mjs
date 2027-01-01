@@ -989,3 +989,80 @@ test('actual worker prompt admission and Task paid consent are atomic on Postgre
   const result=execFileSync('docker',['compose','exec','-T','worker','node','--input-type=module','-'],{encoding:'utf8',timeout:60_000,input:script});
   assert.match(result,/native paid admission fixture passed/);
 });
+
+test('real PostgreSQL fallback settings are revision-bound and controlled/automatic rebinding is limited to verified pristine denial',async()=>{
+  const suffix=randomInt(100000,999999), projectKey='FB'+suffix;
+  const budget=await createBudgetScope(suffix,projectKey);
+  for(let run=1;run<=6;run++)await budget.reserve(4,run);
+  const script=`
+    import assert from 'node:assert/strict';
+    import {createRequire} from 'node:module';
+    import {randomUUID} from 'node:crypto';
+    import {mkdir} from 'node:fs/promises';
+    const require=createRequire(import.meta.url);
+    const {Pool}=require('pg');
+    const {changeProviderFallbackSettings,readProviderFallbackSettings,prepareProviderFallback,applyProviderFallback}=require('./dist/provider-fallback-store.js');
+    const {providerCapacityKey}=require('./dist/provider-capacity-admission.js');
+    const {pgProviderCapacityStore}=require('./dist/provider-capacity-store.js');
+    const {withModelCallAccounting}=require('./dist/model-call-accounting.js');
+    const {fallbackDenialProof}=require('./dist/provider-fallback-policy.js');
+    const {pgBudgetStore}=require('./dist/budget-store.js');
+    const {AcpClient}=require('./dist/acp-client.js');
+    const {decisionStore}=require('./dist/decision-store.js');
+    const {resolvePinnedAgentExecution}=require('./dist/agent-execution.js');
+    const writer=new Pool({connectionString:'postgresql://event_writer:local-event-writer@postgres:5432/erwin'});
+    const control=new Pool({connectionString:'postgresql://control_writer:local-control-writer@postgres:5432/erwin'});
+    const jiraKey=${JSON.stringify(budget.jiraKey)}, projectKey=${JSON.stringify(projectKey)};
+    const actor={kind:'user',actor:'synthetic-fallback-admin-${suffix}@example.test',userId:'fallback-admin-${suffix}',globalRole:'admin',projectRoles:{},authenticatedAt:new Date().toISOString()};
+    let client, targetClient,previousHealth;const aliases=[];
+    try{
+      await control.query("INSERT INTO auth_users(user_id,email,display_name,global_role) VALUES($1,$2,'Synthetic fallback admin','admin')",[actor.userId,actor.actor]);
+      const seed=(await control.query("SELECT * FROM subscription_accounts WHERE provider='codex' AND validation_status='available' AND account_alias LIKE 'test-bootstrap-%' LIMIT 1")).rows[0];assert.ok(seed);
+      async function account(label,full,adapter='codex'){
+        const source=adapter==='codex'?seed:(await control.query("SELECT * FROM subscription_accounts WHERE provider='claude-code' AND validation_status='available' AND account_alias LIKE 'test-bootstrap-%' LIMIT 1")).rows[0];assert.ok(source);
+        const accountId=randomUUID(),connectionRevision=randomUUID(),validationId=randomUUID(),accountAlias='fallback-'+label+'-${suffix}@example.test';aliases.push(accountId);const configHome='/tmp/fallback-'+label+'-${suffix}';await mkdir(configHome,{recursive:true,mode:0o700});
+        await control.query(\`INSERT INTO subscription_accounts(account_id,provider,account_alias,connection_state,connection_revision,validation_status,billing,connection_config,capabilities,validation_sample,unavailable_reasons,validation_id,validated_at)
+          VALUES($1,$9,$2,'available',$3,'available',$4,$5,$6,$7,'[]'::jsonb,$8,clock_timestamp())\`,[accountId,accountAlias,connectionRevision,JSON.stringify({choice:'subscription'}),JSON.stringify({...source.connection_config,configHome}),source.capabilities,source.validation_sample,validationId,adapter]);
+        await control.query("INSERT INTO subscription_account_validations(validation_id,account_id,status,report,validated_at) VALUES($1,$2,'available','{}',clock_timestamp())",[validationId,accountId]);
+        const now=Date.now();await pgProviderCapacityStore(control).configureProvider({provider:providerCapacityKey(adapter==='codex'?'openai':'anthropic',accountId),billingChoice:'subscription',quotaSource:'token-estimate',fiveHourLimitTokens:100000000,fiveHourUsedTokens:full?100000000:0,weeklyLimitTokens:1000000000,fiveHourWindowStartedAt:new Date(now-3600000).toISOString(),fiveHourResetAt:new Date(now+14400000).toISOString(),weekStartedAt:new Date(now-3*86400000).toISOString(),weeklyResetAt:new Date(now+4*86400000).toISOString()});
+        return {accountAlias,accountId,connectionRevision,validationId};
+      }
+      const primary=await account('primary',true),target=await account('target',false),outageTarget=await account('outage-target',false,'claude-code');
+      const fake=\"let prompts=0;require('readline').createInterface({input:process.stdin}).on('line',l=>{const r=JSON.parse(l);if(r.method==='session/prompt')prompts++;process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:r.id,result:r.method==='session/prompt'?{stopReason:'end_turn',usage:{inputTokens:2,outputTokens:3}}:{prompts}})+'\\\\n')})\";
+      client=AcpClient.start({command:process.execPath,args:['-e',fake],cwd:process.cwd(),env:{PATH:process.env.PATH},telemetryRole:'planner',telemetryProvider:'codex',model:'gpt-5.1-codex',costBillingMode:'subscription',capacityAccount:primary});
+      targetClient=AcpClient.start({command:process.execPath,args:['-e',fake],cwd:process.cwd(),env:{PATH:process.env.PATH},telemetryRole:'planner',telemetryProvider:'codex',model:'gpt-5.1-codex',costBillingMode:'subscription',capacityAccount:target});
+      const worker=withModelCallAccounting({async produceTaskPlan(){return client.request('session/prompt',{sessionId:'fixture',prompt:[]});}},writer,()=>({activityId:'fallback-fixture'}),{ERWIN_DEPLOYMENT_MODE:'production'});
+      const targetWorker=withModelCallAccounting({async produceTaskPlan(){return targetClient.request('session/prompt',{sessionId:'fixture',prompt:[]});}},writer,()=>({activityId:'fallback-target-fixture'}),{ERWIN_DEPLOYMENT_MODE:'production'});
+      const alternative={role:'planner',adapter:'codex',model:'gpt-5.1-codex',accountAlias:target.accountAlias};
+      async function setMode(mode,choice=alternative){const previous=await readProviderFallbackSettings(control);const result=await changeProviderFallbackSettings(control,{mode,candidates:[choice]},previous.revision,actor);assert.ok(result);assert.equal(await changeProviderFallbackSettings(control,{mode,candidates:[choice]},previous.revision,actor),null);return result;}
+      async function denied(n){
+        const run={jiraKey,run:n,executionId:randomUUID(),workflowId:'fallback-test'};
+        await writer.query(\`INSERT INTO run_policy_pins(jira_key,run,project_key,policy_missing,confidential,permitted_providers) VALUES($1,$2,$3,false,false,ARRAY['openai','anthropic'])\`,[jiraKey,n,projectKey]);
+        await writer.query(\`INSERT INTO run_agent_assignment_pins(jira_key,run,role,agent,model,account_alias,model_provider,source,assignment,validation) VALUES($1,$2,'planner','codex','gpt-5.1-codex',$3,'openai','default','{"roleContractVersion":"1.0.0"}','{}'),($1,$2,'reviewer','claude-code','Sonnet',NULL,'anthropic','default','{}','{}')\`,[jiraKey,n,primary.accountAlias]);
+        let proof;try{await worker.produceTaskPlan(run,4);}catch(e){proof=fallbackDenialProof(e,'plan');}assert.ok(proof,'host verified capacity denial proof');
+        await pgBudgetStore(writer).settleStep({run,stepNumber:4,step:'implement',terminalOutcome:'failed',actualCostMicros:10000,useModelCalls:true});
+        return {run,proof};
+      }
+      await setMode('new-run');const a=await denied(1);assert.equal((await prepareProviderFallback(writer,a.run,a.proof,'http://127.0.0.1:3000/fixture')).proposal,null);assert.equal(await applyProviderFallback(writer,a.run,a.proof),false);
+      await setMode('controlled');const b=await denied(2);const pending=(await prepareProviderFallback(writer,b.run,b.proof,'http://127.0.0.1:3000/fixture')).proposal;assert.equal(pending.mode,'controlled');assert.equal(await applyProviderFallback(writer,b.run,b.proof),false);
+      await decisionStore(writer).recordHumanDecision(b.run,{gate:'provider-fallback',revision:b.proof.callId,decisionRound:1,actor:actor.actor,action:'approve',channel:'dashboard',decidedAt:new Date().toISOString()});
+      assert.deepEqual(await Promise.all([applyProviderFallback(writer,b.run,b.proof),applyProviderFallback(writer,b.run,b.proof)]),[true,true]);
+      assert.equal((await writer.query("SELECT account_alias FROM run_agent_assignment_pins WHERE jira_key=$1 AND run=2 AND role='planner'",[jiraKey])).rows[0].account_alias,primary.accountAlias,'initial immutable pin retained');
+      assert.equal((await writer.query("SELECT account_alias FROM effective_run_agent_assignment_pins WHERE jira_key=$1 AND run=2 AND role='planner'",[jiraKey])).rows[0].account_alias,target.accountAlias);
+      const fresh=await pgBudgetStore(writer).reserveStep({run:b.run,stepNumber:4,attempt:2,step:'implement',estimatedCostMicros:10000,reservedCostMicros:10000,billingMode:'subscription',budget:{globalAccountId:'global:pcap-${suffix}',projectAccountId:'project:pcap-${suffix}',taskCeilingMicros:10000000}});assert.equal(fresh.status,'reserved');
+      const resolved=await resolvePinnedAgentExecution(writer,b.run,'planner',process.env,undefined,4);assert.equal(resolved.capacityAccount.accountId,target.accountId);
+      await targetWorker.produceTaskPlan(b.run,4);assert.equal((await targetClient.request('fixture/count',{})).prompts,1);
+      await pgBudgetStore(writer).settleStep({run:b.run,stepNumber:4,attempt:2,step:'implement',terminalOutcome:'succeeded',actualCostMicros:10000,useModelCalls:true});
+      await setMode('automatic');const c=await denied(3);assert.equal((await prepareProviderFallback(writer,c.run,c.proof,'http://127.0.0.1:3000/fixture')).proposal.mode,'automatic');assert.equal(await applyProviderFallback(writer,c.run,c.proof),true);
+      const stale=await denied(4);assert.ok((await prepareProviderFallback(writer,stale.run,stale.proof,'http://127.0.0.1:3000/fixture')).proposal);await setMode('controlled');assert.equal(await applyProviderFallback(writer,stale.run,stale.proof),false,'changed settings invalidate pending fallback');
+      const changed=await denied(5);assert.ok((await prepareProviderFallback(writer,changed.run,changed.proof,'http://127.0.0.1:3000/fixture')).proposal);await control.query('UPDATE subscription_accounts SET connection_revision=$2 WHERE account_id=$1',[target.accountId,randomUUID()]);
+      await decisionStore(writer).recordHumanDecision(changed.run,{gate:'provider-fallback',revision:changed.proof.callId,actor:actor.actor,action:'approve',channel:'dashboard',decidedAt:new Date().toISOString()});assert.equal(await applyProviderFallback(writer,changed.run,changed.proof),false,'account reconnect invalidates approval');
+      previousHealth=(await control.query("SELECT * FROM provider_routing_health WHERE provider='openai'")).rows[0]??null;
+      await control.query(\`INSERT INTO provider_routing_health(provider,state,updated_by) VALUES('openai','outage',$1) ON CONFLICT(provider) DO UPDATE SET state='outage',updated_by=EXCLUDED.updated_by,updated_at=clock_timestamp()\`,[actor.actor]);
+      await setMode('automatic',{role:'planner',adapter:'claude-code',model:'Sonnet',accountAlias:outageTarget.accountAlias});
+      const outage=await denied(6);assert.equal(outage.proof.reason,'verified-provider-outage');assert.equal((await prepareProviderFallback(writer,outage.run,outage.proof,'http://127.0.0.1:3000/fixture')).proposal.mode,'automatic');assert.equal(await applyProviderFallback(writer,outage.run,outage.proof),true);
+      assert.equal((await client.request('fixture/count',{})).prompts,0);
+    }finally{if(previousHealth!==undefined)await control.query("UPDATE provider_routing_health SET state=$1,reason=$2,updated_by=$3,updated_at=COALESCE($4,clock_timestamp()) WHERE provider='openai'",[previousHealth?.state??'healthy',previousHealth?.reason??null,previousHealth?.updated_by??'system',previousHealth?.updated_at??null]);const previous=await readProviderFallbackSettings(control);await changeProviderFallbackSettings(control,{mode:'controlled',candidates:[]},previous.revision,actor);client?.close();targetClient?.close();await writer.end();await control.end();}
+  `;
+  await execFileAsync('docker',['compose','exec','-T','api','node','--input-type=module','-e',script],{timeout:120000,maxBuffer:1024*1024});
+});

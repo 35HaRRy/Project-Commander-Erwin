@@ -268,8 +268,37 @@ test('invalidation endpoint requires verified source backed by durable Run evide
       (${sqlLiteral(jiraKey)}, 1, ${sqlLiteral(workflowId)}, ${sqlLiteral(executionId)}, 'native', 'verified', 1, 'medium', '{}'::jsonb, '[]'::jsonb);
   `);
 
-  const accepted = await api('/memory/proposals/invalidation', {
+  // An authorized source Run with durable evidence does not authorize a
+  // foreign or global destination. Denials must not append actual rows.
+  const minted = await api('/api/auth/service-tokens', {
     method: 'POST',
+    body: JSON.stringify({ name: 'memory-invalidation-scope-' + id, role: 'operator',
+      scopes: ['api:read', 'api:write'], projectKeys: [projectKey] }),
+  });
+  assert.equal(minted.status, 201);
+  const headers = { authorization: 'Bearer ' + minted.body.token };
+  const verified = {
+    jiraKey, run: 1, scope: 'project', projectKey,
+    invalidatesEntryId: 'memory/security.md#fixture',
+    targetPath: 'memory/security.md', title: 'Scoped verified fixture',
+    lesson: 'Verified fixture', sourceKind: 'test-result',
+    evidence: [{ source: 'test-result', ref: 'ci:fixture', summary: 'Stored verification Run' }],
+  };
+  for (const [payload, search] of [
+    [{ ...verified, projectKey: 'FOREIGN' }, ''],
+    [{ ...verified, projectKey: 'FOREIGN' }, '?project=' + projectKey],
+    [verified, '?projectKey=FOREIGN'],
+    [{ ...verified, scope: 'global', projectKey: null }, ''],
+  ]) {
+    const denied = await api('/memory/proposals/invalidation' + search, {
+      method: 'POST', headers, body: JSON.stringify(payload),
+    });
+    assert.equal(denied.status, 403);
+  }
+  assert.equal(await psql(`SELECT count(*) FROM memory_proposal_events WHERE jira_key = ${sqlLiteral(jiraKey)}`), '0');
+
+  const accepted = await api('/memory/proposals/invalidation', {
+    method: 'POST', headers,
     body: JSON.stringify({
       jiraKey,
       run: 1,
@@ -290,6 +319,8 @@ test('invalidation endpoint requires verified source backed by durable Run evide
     }),
   });
   assert.equal(accepted.status, 201);
+  assert.equal(accepted.body.event.projectKey, projectKey);
+  assert.equal((await api('/api/auth/service-tokens/' + minted.body.tokenId, { method: 'DELETE' })).status, 200);
   assert.equal(accepted.body.event.proposalKind, 'invalidation');
   assert.equal(accepted.body.event.sourceKind, 'test-result');
   assert.equal(accepted.body.event.invalidatesEntryId, 'memory/security.md#sandbox-egress');

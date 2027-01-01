@@ -1,3 +1,4 @@
+import { deliverBackgroundNotification, NotificationRejected, type BackgroundNotificationStore } from './background-notifications';
 import {
   buildDiagnosticLinks,
   buildStuckWorkSlackPayload,
@@ -16,7 +17,14 @@ import {
   type WorkObservation,
 } from './stuck-work';
 
+export const STUCK_WORK_NOTIFICATION_KIND = 'stuck-work';
+export function stuckWorkNotificationScope(key: { jiraKey: string; run: number }): string {
+  return `${key.jiraKey}/${key.run}`;
+}
+
 export interface StuckWorkStore {
+  notifications: BackgroundNotificationStore;
+  withObservationLock<T>(key: StuckWorkIncidentKey, work: (store: StuckWorkStore) => Promise<T>): Promise<T>;
   findActiveIncident(key: StuckWorkIncidentKey): Promise<StuckWorkIncident | null>;
   openOrUpdateAlertingIncident(input: {
     jiraKey: string;
@@ -49,7 +57,7 @@ export interface StuckWorkStore {
 }
 
 export interface StuckWorkNotifier {
-  notifyStuckWork(input: { incident: StuckWorkAlertSummary; supervisor: string }): Promise<void>;
+  notifyStuckWork(input: { incident: StuckWorkAlertSummary; supervisor: string; notificationId?: string }): Promise<void>;
 }
 
 export interface StuckWorkEvaluationResult {
@@ -64,8 +72,14 @@ export function createStuckWorkSlackNotifier(
   send: typeof fetch = fetch,
 ): StuckWorkNotifier {
   return {
-    async notifyStuckWork({ incident, supervisor }) {
+    async notifyStuckWork({ incident, supervisor, notificationId }) {
       const payload = buildStuckWorkSlackPayload(incident, supervisor);
+      if (notificationId) {
+        // Stable visible reference also allows reconciliation after an ambiguous
+        // Slack/n8n response, without introducing more Slack token scopes.
+        payload.message.text += ` | Alert reference: ${notificationId}`;
+        payload.message.blocks.push({ type: 'context', elements: [{ type: 'plain_text', text: `Alert reference: ${notificationId}` }] });
+      }
       const response = await send(config.url, {
         method: 'POST',
         redirect: 'error',
@@ -77,7 +91,12 @@ export function createStuckWorkSlackNotifier(
         body: JSON.stringify(payload),
       });
       if (!response.ok) {
-        throw new Error(`n8n Slack stuck-work alert failed (HTTP ${response.status})`);
+        // The managed n8n webhook returns 422 only for a definite Slack
+        // rejection. A 5xx/timeout can mean the message was actually sent.
+        if ([401, 403, 404, 422, 429].includes(response.status)) {
+          throw new NotificationRejected('Slack delivery was rejected');
+        }
+        throw new Error('Slack delivery outcome is uncertain');
       }
     },
   };
@@ -93,6 +112,7 @@ export function createStuckWorkMonitor(options: {
   supervisor?: string;
   notifier?: StuckWorkNotifier;
   now?: () => number;
+  onDeliveryError?: () => void;
 }) {
   const now = options.now ?? Date.now;
 
@@ -101,92 +121,98 @@ export function createStuckWorkMonitor(options: {
       const nowMs = now();
       const evaluatedAt = new Date(nowMs).toISOString();
       const evaluation = evaluateWorkHealth(observation, options.config, nowMs);
-      const activeIncident = await options.store.findActiveIncident({
-        jiraKey: observation.jiraKey,
-        run: observation.run,
-        workflowId: observation.workflowId,
-        step: observation.step,
-        activityId: observation.activityId,
-      });
+      const result = await options.store.withObservationLock(observation, async (store): Promise<StuckWorkEvaluationResult & { notificationId?: string }> => {
+        const activeIncident = await store.findActiveIncident(observation);
+        // A slow scan must not roll a more recent evaluation backwards.
+        if (activeIncident && Date.parse(activeIncident.lastEvaluatedAt) > nowMs) {
+          return { action: 'noop', evaluation, incident: activeIncident, alertSent: false };
+        }
+        const action = decideAlertAction(evaluation, activeIncident, options.config, nowMs);
+        if (action === 'noop') return { action, evaluation, incident: null, alertSent: false };
 
-      const action = decideAlertAction(evaluation, activeIncident, options.config, nowMs);
+        if (action === 'recover' && activeIncident) {
+          const recoveryDetail = evaluation.state === 'deliberate-wait'
+            ? `Transitioned to deliberate wait (${evaluation.waitKind}): ${evaluation.reason}`
+            : evaluation.state === 'terminal'
+              ? 'Workflow or step reached a terminal state.'
+              : `Fresh heartbeat received (heartbeat age ${evaluation.heartbeatAgeMs}ms).`;
+          const recovered = await store.markRecovered(activeIncident.incidentId, evaluatedAt, recoveryDetail);
+          await store.notifications.cancelPending(STUCK_WORK_NOTIFICATION_KIND, `stuck-work:${activeIncident.incidentId}:`);
+          return { action, evaluation, incident: recovered, alertSent: false };
+        }
 
-      if (action === 'noop') {
-        return { action, evaluation, incident: null, alertSent: false };
-      }
+        if (evaluation.state !== 'stuck') return { action: 'noop', evaluation, incident: null, alertSent: false };
 
-      if (action === 'recover' && activeIncident) {
-        const recoveryDetail = evaluation.state === 'deliberate-wait'
-          ? `Transitioned to deliberate wait (${evaluation.waitKind}): ${evaluation.reason}`
-          : evaluation.state === 'terminal'
-            ? 'Workflow or step reached a terminal state.'
-            : `Fresh heartbeat received (heartbeat age ${evaluation.heartbeatAgeMs}ms).`;
-        const recovered = await options.store.markRecovered(activeIncident.incidentId, evaluatedAt, recoveryDetail);
-        return { action, evaluation, incident: recovered, alertSent: false };
-      }
+        if (action === 'suppress' && activeIncident) {
+          const updated = await store.incrementSuppressed(
+            activeIncident.incidentId, evaluatedAt, evaluation.heartbeatAgeMs, evaluation.elapsedMs,
+          );
+          return { action, evaluation, incident: updated, alertSent: false };
+        }
 
-      if (evaluation.state !== 'stuck') {
-        return { action: 'noop', evaluation, incident: null, alertSent: false };
-      }
-
-      if (action === 'suppress' && activeIncident) {
-        const updated = await options.store.incrementSuppressed(
-          activeIncident.incidentId,
-          evaluatedAt,
-          evaluation.heartbeatAgeMs,
-          evaluation.elapsedMs,
-        );
-        return { action, evaluation, incident: updated, alertSent: false };
-      }
-
-      const diagnosticLinks = buildDiagnosticLinks(observation, options.config);
-      const nextAlertCount = (activeIncident?.alertCount ?? 0) + 1;
-      let alertSent = false;
-
-      if (options.notifier && options.supervisor) {
-        await options.notifier.notifyStuckWork({
-          supervisor: options.supervisor,
-          incident: {
-            jiraKey: observation.jiraKey,
-            run: observation.run,
-            workflowId: observation.workflowId,
-            executionId: observation.executionId,
-            step: observation.step,
-            activityId: observation.activityId,
-            activityType: observation.activityType,
-            reason: evaluation.reason,
-            heartbeatAgeMs: evaluation.heartbeatAgeMs,
-            elapsedMs: evaluation.elapsedMs,
-            alertCount: nextAlertCount,
-            diagnosticLinks,
-            detail: evaluation.detail,
-          },
+        const diagnosticLinks = buildDiagnosticLinks(observation, options.config);
+        const persisted = await store.openOrUpdateAlertingIncident({
+          jiraKey: observation.jiraKey, run: observation.run, workflowId: observation.workflowId,
+          executionId: observation.executionId, step: observation.step, activityId: observation.activityId,
+          activityType: observation.activityType, reason: evaluation.reason,
+          lastHeartbeatAt: observation.lastHeartbeatAt != null ? isoString(observation.lastHeartbeatAt) : null,
+          activityStartedAt: isoString(observation.activityStartedAt),
+          heartbeatAgeMs: evaluation.heartbeatAgeMs, elapsedMs: evaluation.elapsedMs,
+          evaluatedAt, alertedAt: evaluatedAt, diagnosticLinks, detail: evaluation.detail,
         });
-        alertSent = true;
-      }
 
-      const persisted = await options.store.openOrUpdateAlertingIncident({
-        jiraKey: observation.jiraKey,
-        run: observation.run,
-        workflowId: observation.workflowId,
-        executionId: observation.executionId,
-        step: observation.step,
-        activityId: observation.activityId,
-        activityType: observation.activityType,
-        reason: evaluation.reason,
-        lastHeartbeatAt: observation.lastHeartbeatAt != null ? isoString(observation.lastHeartbeatAt) : null,
-        activityStartedAt: isoString(observation.activityStartedAt),
-        heartbeatAgeMs: evaluation.heartbeatAgeMs,
-        elapsedMs: evaluation.elapsedMs,
-        evaluatedAt,
-        alertedAt: evaluatedAt,
-        diagnosticLinks,
-        detail: evaluation.detail,
+        let notificationId: string | undefined;
+        if (options.notifier && options.supervisor) {
+          // The incident generation + ordinal identifies each actual alert,
+          // including legitimate escalations and repeats after the suppression window.
+          const incident: StuckWorkAlertSummary = {
+            jiraKey: persisted.jiraKey, run: persisted.run, workflowId: persisted.workflowId,
+            executionId: persisted.executionId, step: persisted.step, activityId: persisted.activityId,
+            activityType: persisted.activityType, reason: persisted.reason, heartbeatAgeMs: persisted.heartbeatAgeMs,
+            elapsedMs: persisted.elapsedMs, alertCount: persisted.alertCount,
+            diagnosticLinks: persisted.diagnosticLinks, detail: persisted.detail,
+          };
+          notificationId = await store.notifications.reserve({
+            eventKey: `stuck-work:${persisted.incidentId}:${persisted.alertCount}`,
+            kind: STUCK_WORK_NOTIFICATION_KIND, scopeKey: stuckWorkNotificationScope(persisted),
+            payload: { supervisor: options.supervisor, incident },
+          });
+        }
+        return { action: 'alert', evaluation, incident: persisted, alertSent: false, notificationId };
       });
 
-      return { action: 'alert', evaluation, incident: persisted, alertSent };
+      const { notificationId, ...response } = result;
+      if (notificationId && options.notifier) {
+        const outcome = await deliverStuckWorkAlert(options.store, options.notifier, notificationId);
+        response.alertSent = outcome === 'delivered';
+        if (outcome !== 'delivered' && outcome !== 'none') options.onDeliveryError?.();
+      }
+      return response;
     },
   };
+}
+
+export async function deliverStuckWorkAlert(store: StuckWorkStore, notifier: StuckWorkNotifier, notificationId?: string) {
+  return deliverBackgroundNotification({
+    store: store.notifications, kind: STUCK_WORK_NOTIFICATION_KIND, notificationId,
+    send: async (claim) => {
+      const { supervisor, incident } = claim.payload as unknown as { supervisor: string; incident: StuckWorkAlertSummary };
+      await notifier.notifyStuckWork({ supervisor, incident, notificationId: claim.notificationId });
+    },
+  });
+}
+
+export async function recoverStuckWorkNotifications(store: StuckWorkStore, notifier?: StuckWorkNotifier, onUnresolved?: () => void): Promise<number> {
+  await store.notifications.expireClaims(STUCK_WORK_NOTIFICATION_KIND, new Date());
+  if (!notifier) return 0;
+  let delivered = 0;
+  for (let i = 0; i < 20; i += 1) {
+    const result = await deliverStuckWorkAlert(store, notifier);
+    if (result === 'none') break;
+    if (result === 'delivered') delivered += 1;
+    else onUnresolved?.();
+  }
+  return delivered;
 }
 
 export interface TemporalTimestampLike {
@@ -309,6 +335,7 @@ export async function pollTemporalStuckWork(options: {
   notifier?: StuckWorkNotifier;
   now?: () => number;
   onError?: (error: unknown) => void;
+  evaluate?: (observation: WorkObservation, work: () => Promise<StuckWorkEvaluationResult>) => Promise<StuckWorkEvaluationResult>;
 }): Promise<StuckWorkPollSummary> {
   const now = options.now ?? Date.now;
   const monitor = createStuckWorkMonitor({
@@ -316,15 +343,19 @@ export async function pollTemporalStuckWork(options: {
     config: options.config,
     supervisor: options.supervisor,
     notifier: options.notifier,
+    onDeliveryError: () => options.onError?.(new Error('Stuck-work notification remains unresolved')),
     now,
   });
 
+  const executionKey = (workflowId: string, executionId: string) => JSON.stringify([workflowId, executionId]);
+  const activityKey = (work: Pick<WorkObservation, 'workflowId' | 'executionId' | 'activityId'>) => JSON.stringify([work.workflowId, work.executionId, work.activityId]);
   const inspectedRunningWorkflows = new Set<string>();
   const failedWorkflows = new Set<string>();
   const seenActivities = new Set<string>();
   let workflowsChecked = 0;
   let activitiesEvaluated = 0;
   let alertsSent = 0;
+  const scanStartedAt = now();
   let recovered = 0;
 
   for await (const execution of options.temporal.workflow.list({ query: 'ExecutionStatus = "Running"' })) {
@@ -336,7 +367,7 @@ export async function pollTemporalStuckWork(options: {
       const description = await options.temporal.workflow.getHandle(execution.workflowId, execution.runId).describe();
       const pendingActivities = description.raw?.pendingActivities ?? [];
       if (pendingActivities.length === 0) {
-        inspectedRunningWorkflows.add(execution.workflowId);
+        inspectedRunningWorkflows.add(executionKey(execution.workflowId, execution.runId));
         continue;
       }
 
@@ -345,7 +376,7 @@ export async function pollTemporalStuckWork(options: {
         run: parsed.run,
         executionId: execution.runId,
       });
-      inspectedRunningWorkflows.add(execution.workflowId);
+      inspectedRunningWorkflows.add(executionKey(execution.workflowId, execution.runId));
 
       for (const pendingActivity of pendingActivities) {
         const activityType = typeof pendingActivity.activityType === 'string'
@@ -361,9 +392,10 @@ export async function pollTemporalStuckWork(options: {
           waitReason,
           pendingActivity,
         });
-        seenActivities.add(`${observation.workflowId}::${observation.activityId}`);
+        seenActivities.add(activityKey(observation));
         try {
-          const result = await monitor.evaluateObservation(observation);
+          const work = () => monitor.evaluateObservation(observation);
+          const result = options.evaluate ? await options.evaluate(observation, work) : await work();
           activitiesEvaluated += 1;
           if (result.alertSent) alertsSent += 1;
           if (result.action === 'recover') recovered += 1;
@@ -372,25 +404,30 @@ export async function pollTemporalStuckWork(options: {
         }
       }
     } catch (error) {
-      failedWorkflows.add(execution.workflowId);
+      failedWorkflows.add(executionKey(execution.workflowId, execution.runId));
       options.onError?.(error);
     }
   }
 
   const activeIncidents = await options.store.listActive(200, 0);
   const nowIso = new Date(now()).toISOString();
+  async function recoverIfCurrent(incident: StuckWorkIncident, detail: string): Promise<boolean> {
+    return options.store.withObservationLock(incident, async (locked) => {
+      const current = await locked.findActiveIncident(incident);
+      if (!current || current.incidentId !== incident.incidentId || current.executionId !== incident.executionId
+        || Date.parse(current.lastEvaluatedAt) > scanStartedAt) return false;
+      await locked.markRecovered(current.incidentId, nowIso, detail);
+      await locked.notifications.cancelPending(STUCK_WORK_NOTIFICATION_KIND, `stuck-work:${current.incidentId}:`);
+      return true;
+    });
+  }
   for (const incident of activeIncidents) {
     if (!parseLeadWorkflowId(incident.workflowId)) continue;
-    if (failedWorkflows.has(incident.workflowId)) continue;
-    if (seenActivities.has(`${incident.workflowId}::${incident.activityId}`)) continue;
+    if (failedWorkflows.has(executionKey(incident.workflowId, incident.executionId))) continue;
+    if (seenActivities.has(activityKey(incident))) continue;
 
-    if (inspectedRunningWorkflows.has(incident.workflowId)) {
-      await options.store.markRecovered(
-        incident.incidentId,
-        nowIso,
-        `Activity ${incident.activityType} (${incident.activityId}) is no longer pending in running workflow.`,
-      );
-      recovered += 1;
+    if (inspectedRunningWorkflows.has(executionKey(incident.workflowId, incident.executionId))) {
+      if (await recoverIfCurrent(incident, `Activity ${incident.activityType} (${incident.activityId}) is no longer pending in running workflow.`)) recovered += 1;
       continue;
     }
 
@@ -398,17 +435,13 @@ export async function pollTemporalStuckWork(options: {
       const description = await options.temporal.workflow.getHandle(incident.workflowId, incident.executionId).describe();
       const statusName = description.status?.name ?? '';
       if (statusName && statusName !== 'RUNNING') {
-        await options.store.markRecovered(
-          incident.incidentId,
-          nowIso,
-          `Workflow reached terminal status (${statusName}).`,
-        );
-        recovered += 1;
+        if (await recoverIfCurrent(incident, `Workflow reached terminal status (${statusName}).`)) recovered += 1;
       }
     } catch {
       // Workflow does not exist in Temporal (e.g. externally evaluated observation); leave incident untouched.
     }
   }
 
+  alertsSent += await recoverStuckWorkNotifications(options.store, options.notifier, () => options.onError?.(new Error('Stuck-work notification remains unresolved')));
   return { workflowsChecked, activitiesEvaluated, alertsSent, recovered };
 }

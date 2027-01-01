@@ -38,7 +38,9 @@ function recoveryPath(jiraKey: string, run: number) {
 
 export async function readBudgetHold(jiraKey: string, run: number): Promise<RunCheckpoint | null> {
   const snapshot = await fetchJson<{checkpoints: RunCheckpoint[]}>(recoveryPath(jiraKey, run));
-  return snapshot.checkpoints.findLast(checkpoint => checkpoint.status === 'waiting' && checkpoint.kind === 'budget-block' && checkpoint.budgetHold) ?? null;
+  const latest = snapshot.checkpoints.at(-1);
+  return latest?.status === 'waiting' && latest.kind === 'budget-block'
+    && (latest.budgetHold || latest.requiredBudgetIncreaseMicros !== null) ? latest : null;
 }
 
 export async function submitBudgetHold(checkpoint: RunCheckpoint, command: Pick<RecoveryCommandInput, 'command' | 'budgetAction' | 'extraBudgetMicros' | 'actor'>): Promise<RecoveryCommandResult> {

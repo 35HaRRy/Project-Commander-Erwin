@@ -11,9 +11,9 @@ All thresholds are configurable via environment variables on the API service (`c
 | Heartbeat stall threshold | `STUCK_WORK_HEARTBEAT_THRESHOLD_MS` | `300000` (5 minutes) | Initial alert threshold when an active step has not reported a heartbeat |
 | Step elapsed threshold | `STUCK_WORK_ELAPSED_THRESHOLD_MS` | `1800000` (30 minutes) | Alerts if a single active step exceeds its maximum elapsed time even while heartbeats continue |
 | Repeat suppression window | `STUCK_WORK_REPEAT_SUPPRESSION_MS` | `1800000` (30 minutes) | Suppresses duplicate alerts for the same active incident until the window expires |
-| Check interval | `STUCK_WORK_CHECK_INTERVAL_MS` | `60000` (1 minute) | Recommended interval for periodic stuck-work sweeps |
+| Check interval | `STUCK_WORK_CHECK_INTERVAL_MS` | `60000` (1 minute) | Durable Temporal Schedule interval at creation |
 
-Diagnostic link base URLs are configured with `PC_ERWIN_PUBLIC_API_URL`, `TEMPORAL_UI_URL`, `STUCK_WORK_DASHBOARD_URL` (optional), and `JIRA_BASE_URL` (optional). Every link is validated as HTTPS (or loopback HTTP for local fixtures) without embedded credentials.
+Diagnostic link base URLs are configured with `PC_ERWIN_PUBLIC_API_URL`, `TEMPORAL_UI_URL`, `STUCK_WORK_DASHBOARD_URL` (optional), and `JIRA_BASE_URL` (optional). Every link is validated as HTTPS (or loopback HTTP for local fixtures) without embedded credentials. In production, the canonical `PC_ERWIN_PUBLIC_API_URL` overrides separate dashboard/Temporal link settings: no private Temporal UI link is published. The authenticated Task detail and scoped evidence routes use the same HTTPS origin.
 
 ## Distinguishing stalled work from deliberate waits
 
@@ -24,8 +24,8 @@ Diagnostic link base URLs are configured with `PC_ERWIN_PUBLIC_API_URL`, `TEMPOR
 
 ## Alert lifecycle, repeat suppression, and recovery
 
-1. **Delayed heartbeat:** When heartbeat age reaches `STUCK_WORK_HEARTBEAT_THRESHOLD_MS`, PC Erwin opens an `alerting` incident in `stuck_work_incidents` and sends a Slack DM through n8n (`N8N_DECISION_URL` + `N8N_DECISION_TOKEN` to `STUCK_WORK_SUPERVISOR_ID` or `SLACK_SUPERVISOR_ID`). Use `STUCK_WORK_SUPERVISOR_ID` for alert-only Compose setups without interactive Slack decision callbacks.
-2. **Repeat suppression:** Repeated checks for the same incident and severity within `STUCK_WORK_REPEAT_SUPPRESSION_MS` increment `suppressed_count` without sending duplicate Slack messages. Once the suppression window elapses, a single repeat alert is sent.
+1. **Delayed heartbeat:** When heartbeat age reaches `STUCK_WORK_HEARTBEAT_THRESHOLD_MS`, PC Erwin atomically opens an `alerting` incident in `stuck_work_incidents` and reserves a notification before attempting a Slack DM through n8n (`N8N_DECISION_URL` + `N8N_DECISION_TOKEN` to `STUCK_WORK_SUPERVISOR_ID` or `SLACK_SUPERVISOR_ID`). Use `STUCK_WORK_SUPERVISOR_ID` for alert-only Compose setups without interactive Slack decision callbacks.
+2. **Repeat suppression:** Repeated checks for the same incident and severity within `STUCK_WORK_REPEAT_SUPPRESSION_MS` increment `suppressed_count` without sending duplicate Slack messages. Once the suppression window elapses, a distinct repeat alert is reserved. Failed or uncertain delivery stays visible in the Run history; see [background work](background-work.md).
 3. **Timeout escalation:** If a `delayed-heartbeat` incident escalates to `heartbeat-timeout` or `elapsed-timeout`, PC Erwin alerts immediately even inside the suppression window, then suppresses duplicate timeout alerts for the next suppression window.
 4. **Delivery safety:** If Slack/n8n delivery fails, the incident is not marked as alerted, so the next check retries notification.
 5. **Recovery:** When a fresh heartbeat arrives or the step transitions into a deliberate wait or terminal state, the active incident transitions to `status = 'recovered'` with `recovered_at` and `recovery_detail`. A later stall opens a new incident and alerts immediately.
@@ -37,7 +37,7 @@ Each alert includes:
 - **Task:** Jira key and Run number (e.g., `ERW-44 Run 1`)
 - **Workflow:** Temporal `workflowId`, `executionId`, current `step`, and `activityType`
 - **Diagnosis:** alert reason (`delayed-heartbeat`, `heartbeat-timeout`, or `elapsed-timeout`), heartbeat age, elapsed time, and actionable supervisor guidance
-- **Diagnostic links:** Task diagnostics (`/api/dashboard/tasks/:jiraKey/:run`), Temporal workflow UI, Run event timeline (`/simulated-runs/:jiraKey/:run/events`), stuck-work history (`/runs/:jiraKey/:run/stuck-work`), and Jira Task URL when configured
+- **Diagnostic links:** Task diagnostics (`/dashboard/tasks/:jiraKey/:run`), Temporal workflow UI (local fixtures only), Run event timeline (`/simulated-runs/:jiraKey/:run/events`), stuck-work history (`/runs/:jiraKey/:run/stuck-work`), and Jira Task URL when configured
 
 ## API endpoints and operational checks
 
@@ -48,4 +48,4 @@ Each alert includes:
 
 ## Database migration
 
-The `migrate` Compose service applies `db/034-stuck-work.sql` automatically on startup, to fresh and existing PostgreSQL volumes alike. See [schema migrations](local-simulation.md#schema-migrations).
+The `migrate` Compose service applies `db/034-stuck-work.sql` and `db/057-background-notifications.sql` automatically on startup, to fresh and existing PostgreSQL volumes alike. See [schema migrations](local-simulation.md#schema-migrations).

@@ -36,6 +36,8 @@ import {
   type OAuthConfig,
 } from './auth-oauth';
 import type { AuthStore } from './auth-store';
+import { canonicalBrowserTransport, configuredPublicOrigin } from './public-origin';
+import { auditIngress, type IngressAudit } from './webhook-delivery';
 
 export interface AuthApiOptions {
   store: AuthStore;
@@ -45,14 +47,15 @@ export interface AuthApiOptions {
   now?: () => Date;
   freshWindowMs?: number;
   secureCookies?: boolean;
+  requireCanonicalTransport?: boolean;
+  audit?: IngressAudit;
 }
 
 function isSecureRequest(request: FastifyRequest, oauth: OAuthConfig, explicitSecure?: boolean): boolean {
   if (explicitSecure !== undefined) return explicitSecure;
   if (oauth.publicOrigin.startsWith('https://')) return true;
-  const forwarded = request.headers['x-forwarded-proto'];
-  if (typeof forwarded === 'string' && forwarded.split(',')[0].trim().toLowerCase() === 'https') return true;
-  return false;
+  // Fastify derives the protocol from TLS or an explicitly trusted proxy, never an arbitrary header.
+  return request.protocol === 'https';
 }
 
 const OAUTH_STATE_COOKIE_NAME = 'erwin_oauth_state';
@@ -122,27 +125,60 @@ export async function authenticateRequest(
   };
 }
 
-export function verifyCsrfForPrincipal(request: FastifyRequest, principal: AuthPrincipal): boolean {
+export function verifyCsrfForPrincipal(
+  request: FastifyRequest, principal: AuthPrincipal, publicOrigin: string, requireCanonicalTransport = false,
+): boolean {
+  // Explicit service bearer tokens (and separately signature-verified webhooks) do not
+  // use ambient browser credentials and must remain usable by internal clients.
   if (principal.kind !== 'user') return true;
+  if (requireCanonicalTransport && !canonicalBrowserTransport(request, publicOrigin)) return false;
   if (['GET', 'HEAD', 'OPTIONS'].includes(request.method.toUpperCase())) return true;
   const headerToken = request.headers['x-csrf-token'];
-  return typeof headerToken === 'string' && constantTimeEqual(headerToken, principal.csrfToken);
+  return request.headers.origin === publicOrigin
+    && typeof headerToken === 'string' && constantTimeEqual(headerToken, principal.csrfToken);
+}
+
+/** A nonempty mismatched session token is retryable only on verified browser transport.
+ * Missing token, missing/foreign origin and invalid transport are never retryable. */
+export function isStaleCsrfForPrincipal(
+  request: FastifyRequest, principal: AuthPrincipal, publicOrigin: string, requireCanonicalTransport = false,
+): boolean {
+  const token = request.headers['x-csrf-token'];
+  return principal.kind === 'user'
+    && !['GET', 'HEAD', 'OPTIONS'].includes(request.method.toUpperCase())
+    && (!requireCanonicalTransport || canonicalBrowserTransport(request, publicOrigin))
+    && request.headers.origin === publicOrigin
+    && typeof token === 'string' && token.length > 0
+    && !constantTimeEqual(token, principal.csrfToken);
 }
 
 export async function registerAuthApi(app: FastifyInstance, options: AuthApiOptions): Promise<void> {
   const now = options.now ?? (() => new Date());
   const exchange = options.exchangeOAuthCode ?? defaultExchangeOAuthCode;
   const freshWindowMs = options.freshWindowMs ?? DEFAULT_FRESH_AUTH_WINDOW_MS;
+  const publicOrigin = configuredPublicOrigin(options.oauth.publicOrigin);
+  const auditDenied = (reply: FastifyReply) => auditIngress(options.audit, { endpoint: 'auth', outcome: 'unauthorized', durationMs: reply.elapsedTime });
+
+  function browserTransport(request: FastifyRequest, reply: FastifyReply): boolean {
+    reply.header('cache-control', 'no-store');
+    if (!options.requireCanonicalTransport || canonicalBrowserTransport(request, publicOrigin)) return true;
+    auditDenied(reply);
+    void reply.code(403).send({ message: 'Invalid browser origin or transport' });
+    return false;
+  }
 
   async function requireAuth(request: FastifyRequest, reply: FastifyReply): Promise<AuthPrincipal | null> {
+    reply.header('cache-control', 'no-store');
     const existing = (request as FastifyRequest & { auth?: AuthPrincipal }).auth;
     const principal = existing ?? await authenticateRequest(request, options);
     if (!principal) {
+      auditDenied(reply);
       await reply.code(401).send({ message: 'Authentication required' });
       return null;
     }
-    if (!verifyCsrfForPrincipal(request, principal)) {
-      await reply.code(403).send({ message: 'Session CSRF token is missing or invalid' });
+    if (!verifyCsrfForPrincipal(request, principal, publicOrigin, options.requireCanonicalTransport)) {
+      auditDenied(reply);
+      await reply.code(403).send({ message: 'Browser origin, transport or session CSRF token is missing or invalid' });
       return null;
     }
     return principal;
@@ -174,6 +210,7 @@ export async function registerAuthApi(app: FastifyInstance, options: AuthApiOpti
   app.get<{ Params: { provider: string }; Querystring: { redirect?: string; reauth?: string } }>(
     '/api/auth/login/:provider',
     async (request, reply) => {
+      if (!browserTransport(request, reply)) return;
       const provider = request.params.provider as AuthProvider;
       if (!authProviders.includes(provider)) {
         return reply.code(404).send({ message: 'Unknown sign-in provider' });
@@ -212,6 +249,7 @@ export async function registerAuthApi(app: FastifyInstance, options: AuthApiOpti
   app.get<{ Params: { provider: string }; Querystring: { code?: string; state?: string; error?: string } }>(
     '/api/auth/callback/:provider',
     async (request, reply) => {
+      if (!browserTransport(request, reply)) return;
       const provider = request.params.provider as AuthProvider;
       if (!authProviders.includes(provider)) {
         return reply.code(404).send({ message: 'Unknown sign-in provider' });

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { request as httpsRequest } from 'node:https';
+import { request as httpRequest } from 'node:http';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -106,6 +109,7 @@ function validProductionEnv() {
     AGENT_ASSIGNMENT_GITHUB_TOKEN: 'ghp_prod_real_token_09',
     AGENT_ASSIGNMENT_GITHUB_REPOSITORY: '35HaRRy/Project-Commander-Erwin',
     PC_ERWIN_PUBLIC_API_URL: 'https://erwin.example.com',
+    ERWIN_TRUSTED_HTTP_PROXIES: '172.30.137.2',
   };
 }
 
@@ -193,7 +197,19 @@ test('assertProductionRuntimeConfig rejects missing secrets, legacy defaults, an
     ERWIN_SERVICE_TOKENS: JSON.stringify([{ id: 'x', name: 'x', token: 'prod-token', role: 'owner', scopes: ['api:read'], projectKeys: null }]),
     AGENT_ASSIGNMENT_GITHUB_API_URL: 'https://api.github.com',
     AGENT_ASSIGNMENT_GITHUB_TOKEN: 'ghp_prod_token',
+    PC_ERWIN_PUBLIC_API_URL: 'https://erwin.example.com',
+    ERWIN_TRUSTED_HTTP_PROXIES: '172.30.137.2',
   }));
+  for (const badOrigin of ['http://127.0.0.1:3000', 'https://erwin.example.com/path', 'https://erwin.example.com?secret=x', 'https://erwin.example.com:444', 'https://user@erwin.example.com', 'https://erwin.example.com\nsecond']) {
+    assert.throws(() => assertProductionRuntimeConfig('api', {
+      ...validProductionEnv(), DATABASE_URL: 'postgresql://control_writer@postgres:5432/erwin',
+      DATABASE_PASSWORD: 'prod-synthetic', PC_ERWIN_PUBLIC_API_URL: badOrigin,
+    }), /PC_ERWIN_PUBLIC_API_URL/);
+  }
+  assert.throws(() => assertProductionRuntimeConfig('api', {
+    ...validProductionEnv(), DATABASE_URL: 'postgresql://control_writer@postgres:5432/erwin',
+    DATABASE_PASSWORD: 'prod-synthetic', ERWIN_TRUSTED_HTTP_PROXIES: '172.30.137.0/29',
+  }), /ERWIN_TRUSTED_HTTP_PROXIES/);
   const resolved = resolveDatabaseConnectionString('postgresql://erwin@postgres:5432/erwin', 'prod#owner@1:2/3?4%5!');
   assert.equal(decodeURIComponent(new URL(resolved).password), 'prod#owner@1:2/3?4%5!');
 });
@@ -341,8 +357,19 @@ test('compose.production.yaml rejects missing secrets and isolates production se
   );
   assert.equal(config.services['maintenance-worker'].environment.MAINTENANCE_MIGRATION_DATABASE_URL, undefined);
   assert.equal(config.services['maintenance-worker'].environment.MAINTENANCE_MIGRATION_PATH, undefined);
+  assert.deepEqual(Object.entries(config.services).filter(([, service]) => service.ports?.length).map(([name]) => name), ['ingress']);
+  assert.equal(config.services.ingress.environment.PC_ERWIN_PUBLIC_API_URL, 'https://erwin.example.com');
+  assert.equal(config.services.api.environment.ERWIN_TRUSTED_HTTP_PROXIES, config.services.ingress.networks.ingress.ipv4_address);
+  assert.deepEqual(Object.keys(config.services.ingress.networks), ['ingress']);
+  assert.ok(config.services.ingress.volumes.some(v => v.target === '/data' && v.type === 'volume'));
+  assert.ok(config.services.ingress.volumes.some(v => v.target === '/etc/caddy' && v.read_only));
+  assert.equal(config.services.postgres.networks.ingress, undefined);
+  assert.equal(config.services.temporal.networks.ingress, undefined);
+  assert.equal(config.services.n8n.networks.ingress, undefined);
+  assert.equal(config.services['maintenance-api'].networks.ingress, undefined);
 
-  for (const name of ['postgres', 'temporal', 'worker', 'api', 'maintenance-worker', 'maintenance-api', 'n8n']) {
+
+  for (const name of ['ingress', 'postgres', 'temporal', 'worker', 'api', 'maintenance-worker', 'maintenance-api', 'n8n']) {
     assert.equal(config.services[name].restart, 'unless-stopped', `${name} must have restart: unless-stopped`);
   }
   for (const name of ['migrate', 'temporal-schema-setup', 'temporal-namespace-setup']) {
@@ -370,13 +397,12 @@ test('compose.production.yaml boots fresh, rejects legacy tokens, and restarts w
     PATH: process.env.PATH,
     HOME: process.env.HOME,
     ...validProductionEnv(),
-    ERWIN_API_BIND: '127.0.0.1:13000',
-    ERWIN_MAINTENANCE_API_BIND: '127.0.0.1:13001',
-    ERWIN_N8N_BIND: '127.0.0.1:15678',
+    ERWIN_HTTP_BIND: '127.0.0.1:13080',
+    ERWIN_HTTPS_BIND: '127.0.0.1:13443',
   };
   const prodCompose = (...args) => execFileSync(
     'docker',
-    ['compose', '-p', project, '-f', 'compose.production.yaml', ...args],
+    ['compose', '-p', project, '-f', 'compose.production.yaml', '-f', 'test/fixtures/compose.production-ingress-test.yaml', ...args],
     { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 240_000 },
   ).trim();
 
@@ -388,19 +414,165 @@ test('compose.production.yaml boots fresh, rejects legacy tokens, and restarts w
     }
   });
 
+  // Only adapt/validate the production ACME config, never run it in CI:
+  // fixture overlay uses the exact same route and proxy snippets but private TLS.
+  const productionConfig = execFileSync('docker', [
+    'compose', '-p', project, '-f', 'compose.production.yaml', 'run', '--rm', '--no-deps',
+    'ingress', 'caddy', 'adapt', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile', '--validate',
+  ], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 });
+  const adapted = JSON.parse(productionConfig);
+  assert.ok(adapted.apps.http.servers);
+  assert.ok(JSON.stringify(adapted).includes('erwin.example.com'));
+  assert.equal(JSON.stringify(adapted).includes('"module":"internal"'), false);
+  assert.ok(Object.values(adapted.apps.http.servers).every(server => server.automatic_https?.disable !== true));
+
   prodCompose('up', '--build', '--wait');
 
-  const apiHealth = await fetch('http://127.0.0.1:13000/health', { signal: AbortSignal.timeout(5_000) });
+  function privateFetch(service, path, init = {}) {
+    const port = service === 'api' ? 3000 : 3001;
+    return JSON.parse(prodCompose('exec', '-T', service, 'node', '-e',
+      'fetch(process.argv[1], {...JSON.parse(process.argv[2]), signal: AbortSignal.timeout(5000)}).then(async r => console.log(JSON.stringify({ status: r.status, headers: Object.fromEntries(r.headers), body: await r.text() }))).catch(e=>{console.error(e.message); process.exit(1)})',
+      `http://127.0.0.1:${port}${path}`, JSON.stringify(init)));
+  }
+  let ca;
+  const domain = new URL(env.PC_ERWIN_PUBLIC_API_URL).hostname;
+  function send(path, { method = 'GET', headers = {}, body, secure = true } = {}) {
+    return new Promise((resolve, reject) => {
+      const request = (secure ? httpsRequest : httpRequest)({
+        hostname: '127.0.0.1', port: secure ? 13443 : 13080, path, method,
+        ...(secure ? { ca, servername: domain, rejectUnauthorized: true } : {}),
+        headers: { host: domain, ...headers, ...(body ? { 'content-length': Buffer.byteLength(body) } : {}) },
+        timeout: 5_000,
+      }, response => {
+        const chunks = [];
+        response.on('data', chunk => chunks.push(chunk));
+        response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks).toString() }));
+        response.on('error', reject);
+      });
+      request.on('error', reject);
+      request.on('timeout', () => request.destroy(new Error('Ingress request timed out')));
+      request.end(body);
+    });
+  }
+  async function waitForIngress() {
+    const deadline = Date.now() + 45_000;
+    for (;;) {
+      try {
+        ca = prodCompose('exec', '-T', 'ingress', 'cat', '/data/caddy/pki/authorities/local/root.crt');
+        const health = await send('/health/live');
+        if (health.status !== 200) throw new Error('Ingress health returned ' + health.status);
+        return;
+      } catch (error) {
+        if (Date.now() > deadline) throw error;
+        await delay(250);
+      }
+    }
+  }
+  await waitForIngress();
+  const firstCa = ca;
+  const apiHealth = privateFetch('api', '/health');
   assert.equal(apiHealth.status, 200);
+  assert.equal(apiHealth.headers['x-content-type-options'], 'nosniff');
 
-  const legacyMaint = await fetch('http://127.0.0.1:13001/maintenance/health', {
-    signal: AbortSignal.timeout(5_000),
+  const redirect = await send('/dashboard/tasks/HTTPS-1/1', { secure: false });
+  assert.equal(redirect.status, 308);
+  assert.equal(redirect.headers.location, env.PC_ERWIN_PUBLIC_API_URL + '/dashboard/tasks/HTTPS-1/1');
+  const dashboard = await send('/dashboard/tasks/HTTPS-1/1', {
+    headers: { 'x-forwarded-host': 'evil.example.test', 'x-forwarded-proto': 'http', 'x-forwarded-for': '192.0.2.7' },
+  });
+  assert.equal(dashboard.status, 200);
+  assert.match(dashboard.body, /<html/i);
+  assert.equal(dashboard.headers['strict-transport-security'], 'max-age=31536000');
+  assert.equal(dashboard.headers['x-frame-options'], 'DENY');
+  assert.match(dashboard.headers['content-security-policy'], /frame-ancestors 'none'/);
+  assert.ok([404, 421].includes((await send('/dashboard/', { headers: { host: 'evil.example.test' } })).status));
+  for (const path of ['/maintenance/health', '/webhook/jira-intake', '/webhook-test/slack-decision-delivery', '/rest/workflows', '/health/ready', '/incidents/triage', '/memory/consolidation/runs', '/deployments/interventions', '/scheduler/config']) {
+    assert.equal((await send(path)).status, 404, path);
+  }
+  assert.equal((await send('/simulated-runs', { method: 'POST', body: '{}' })).status, 404);
+  assert.equal((await send('/webhooks/jira')).status, 404);
+
+  const syntheticEdit = JSON.stringify({
+    webhookEvent: 'jira:issue_updated', issue: { key: 'TEST-123', fields: { customfield_10001: 1, description: 'new' } },
+    changelog: { id: 'forged-edit', items: [{ field: 'description', fromString: 'old', toString: 'new' }] },
+  });
+  const emptySecretSignature = 'sha256=' + createHmac('sha256', '').update(syntheticEdit).digest('hex');
+  for (const signature of [undefined, emptySecretSignature]) {
+    const forged = await send('/webhooks/jira', {
+      method: 'POST', body: syntheticEdit,
+      headers: { 'content-type': 'application/json', ...(signature ? { 'x-hub-signature': signature } : {}) },
+    });
+    assert.equal(forged.status, 401, 'missing production Jira secret cannot enable unsigned or empty-key webhooks');
+  }
+  const fakeEditRequest = {
+    method: 'POST', body: syntheticEdit,
+    headers: { 'content-type': 'application/json', authorization: 'Bearer prod-service-token-08' },
+  };
+  assert.equal((await send('/tasks/TEST-123/jira-edits', fakeEditRequest)).status, 404, 'fixture-only edit route is not public');
+  assert.equal(privateFetch('api', '/tasks/TEST-123/jira-edits', fakeEditRequest).status, 401,
+    'even private authenticated production API callers cannot submit unsigned Jira edits');
+  const spoofedTransport = privateFetch('api', '/dashboard/', {
+    headers: { 'x-forwarded-proto': 'https' },
+  });
+  assert.equal(spoofedTransport.status, 200);
+  assert.equal(spoofedTransport.headers['strict-transport-security'], undefined);
+
+  // Real DB-backed preauthorized test identity. No OAuth provider is contacted.
+  const session = JSON.parse(prodCompose('exec', '-T', 'api', 'node', '-e', `
+    const { Pool } = require('pg');
+    const { pgAuthStore } = require('./dist/auth-store.js');
+    const { resolveDatabaseConnectionString } = require('./dist/deployment-security.js');
+    (async () => {
+      const pool = new Pool({ connectionString: resolveDatabaseConnectionString(process.env.DATABASE_URL, process.env.DATABASE_PASSWORD) });
+      try {
+        const store = pgAuthStore(pool);
+        const user = await store.createUser({ email: 'https-pilot@example.test', displayName: 'Synthetic HTTPS pilot', projectRoles: { HTTPS: 'admin' } });
+        console.log(JSON.stringify(await store.createSession({ userId: user.userId, provider: 'github' })));
+      } finally { await pool.end(); }
+    })().catch(error => { console.error(error.message); process.exit(1); });
+  `));
+  prodCompose('exec', '-T', 'postgres', 'psql', '-U', 'erwin', '-d', 'erwin',
+    '-v', 'ON_ERROR_STOP=1', '-c', `INSERT INTO lead_events VALUES
+    ('HTTPS-1', 1, 'lead/HTTPS-1/1', gen_random_uuid(), 1, 'intake', 'started', now(), NULL, true, 'synthetic HTTPS test'),
+    ('BETA-1', 1, 'lead/BETA-1/1', gen_random_uuid(), 1, 'intake', 'started', now(), NULL, true, 'unrelated evidence')`);
+  const browser = { cookie: 'erwin_session=' + session.rawToken, 'x-csrf-token': session.session.csrfToken };
+  const detail = '/api/dashboard/tasks/HTTPS-1/1';
+  assert.equal((await send(detail + '?traceId=0123456789abcdef')).status, 401);
+  const own = await send(detail, { headers: browser });
+  assert.equal(own.status, 200, own.body);
+  assert.equal(own.headers['cache-control'], 'no-store');
+  assert.equal(JSON.parse(own.body).jiraKey, 'HTTPS-1');
+  const ownTimeline = await send('/simulated-runs/HTTPS-1/1/events', { headers: browser });
+  assert.equal(ownTimeline.status, 200, ownTimeline.body);
+  assert.equal(JSON.parse(ownTimeline.body)[0].jiraKey, 'HTTPS-1');
+  for (const path of ['/api/dashboard/tasks/BETA-1/1', '/simulated-runs/BETA-1/1/events', '/runs/BETA-1/1/plan']) {
+    assert.equal((await send(path + '?project=HTTPS', { headers: browser })).status, 403, path);
+  }
+  const cancelResponse = await send('/runs/BETA-1/1/cancel?project=HTTPS', {
+    method: 'POST',
+    headers: { ...browser, origin: env.PC_ERWIN_PUBLIC_API_URL, 'content-type': 'application/json' },
+    body: JSON.stringify({ actor: 'synthetic' }),
+  });
+  assert.equal(cancelResponse.status, 403, 'forward the exact scoped action to the authorization guard');
+  // A valid same-Project recovery read also traverses the ingress instead of being dropped by a middle glob.
+  const recovery = await send('/runs/HTTPS-1/1/recovery', { headers: browser });
+  assert.equal(recovery.headers['strict-transport-security'], 'max-age=31536000');
+  assert.equal(privateFetch('api', '/api/auth/session', { headers: { ...browser, host: domain, 'x-forwarded-host': domain, 'x-forwarded-proto': 'https' } }).status, 403);
+  for (const origin of [undefined, 'https://foreign.example.test', 'null']) {
+    assert.equal((await send('/api/auth/logout', { method: 'POST', headers: { ...browser, ...(origin ? { origin } : {}) } })).status, 403);
+  }
+  assert.equal((await send('/api/auth/logout', { method: 'POST', headers: { ...browser, origin: env.PC_ERWIN_PUBLIC_API_URL, 'x-csrf-token': 'other-session' } })).status, 403);
+  const service = await send('/api/auth/service-tokens', {
+    method: 'POST', headers: { authorization: 'Bearer prod-service-token-08', 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'synthetic-ingress-client', role: 'viewer', scopes: ['api:read'], projectKeys: ['HTTPS'] }),
+  });
+  assert.equal(service.status, 201);
+
+  const legacyMaint = privateFetch('maintenance-api', '/maintenance/health', {
     headers: { authorization: 'Bearer local-maintenance-token' },
   });
   assert.equal(legacyMaint.status, 401);
-
-  const prodMaint = await fetch('http://127.0.0.1:13001/maintenance/health', {
-    signal: AbortSignal.timeout(5_000),
+  const prodMaint = privateFetch('maintenance-api', '/maintenance/health', {
     headers: { authorization: `Bearer ${env.MAINTENANCE_API_TOKEN}` },
   });
   assert.equal(prodMaint.status, 200);
@@ -412,8 +584,40 @@ test('compose.production.yaml boots fresh, rejects legacy tokens, and restarts w
   );
   assert.equal(firstTimestamps.split('\n').filter(Boolean).length, migrationFiles.length);
 
+  // A failed upstream must not put raw OAuth callback query or session/CSRF headers in Caddy logs.
+  prodCompose('stop', 'api');
+  const outage = await send('/api/auth/callback/github?code=synthetic-oauth-code-not-secret', {
+    headers: { cookie: 'erwin_session=synthetic-cookie-not-secret', 'x-csrf-token': 'synthetic-csrf-not-secret' },
+  });
+  assert.equal(outage.status, 502);
+  const edgeLogs = prodCompose('logs', '--no-color', '--no-log-prefix', 'ingress');
+  assert.match(edgeLogs, /502|connection refused|dial tcp/);
+  for (const marker of ['synthetic-oauth-code-not-secret', 'synthetic-cookie-not-secret', 'synthetic-csrf-not-secret']) {
+    assert.equal(edgeLogs.includes(marker), false, 'proxy error log retained an OAuth/header marker');
+  }
+
+  // Recreate the API with a synthetic Jira secret, verifying real signature bytes through the same TLS edge.
+  // Waiting is deliberately not a Ready transition, so no workflow/provider or tracker call occurs.
   prodCompose('down');
+  env.JIRA_WEBHOOK_SECRET = 'synthetic-ingress-fixture-signature';
+  env.JIRA_RUN_FIELD = 'customfield_10001';
   prodCompose('up', '--wait');
+  await waitForIngress();
+  const waitingEvent = JSON.stringify({
+    webhookEvent: 'jira:issue_updated', timestamp: Date.now(),
+    issue: { key: 'HTTPS-7', fields: { customfield_10001: 1, status: { name: 'Waiting' } } },
+  });
+  const signature = 'sha256=' + createHmac('sha256', env.JIRA_WEBHOOK_SECRET).update(waitingEvent).digest('hex');
+  const signedHeaders = { 'content-type': 'application/json', 'x-hub-signature': signature };
+  assert.equal((await send('/webhooks/jira', { method: 'POST', headers: signedHeaders, body: waitingEvent + ' ' })).status, 401);
+  assert.equal((await send('/webhooks/jira', { method: 'POST', headers: signedHeaders, body: waitingEvent })).status, 204);
+  const replay = await send('/webhooks/jira', { method: 'POST', headers: signedHeaders, body: waitingEvent });
+  assert.equal(replay.status, 202);
+  assert.equal(replay.headers['x-erwin-webhook-replay'], 'true');
+  assert.equal(ca, firstCa, 'certificate storage persists across container recreation');
+  assert.equal((await send(detail, { headers: browser })).status, 200, 'same DB-backed session after API recreation');
+  assert.equal((await send('/api/auth/logout', { method: 'POST', headers: { ...browser, origin: env.PC_ERWIN_PUBLIC_API_URL } })).status, 200);
+  assert.equal((await send(detail, { headers: browser })).status, 401, 'revocation persists after proxy/replica switch');
 
   const migrateLogs = prodCompose('logs', '--no-color', '--no-log-prefix', 'migrate');
   assert.match(migrateLogs, summary(0, migrationFiles.length));

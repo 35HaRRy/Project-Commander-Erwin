@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { pinStage1Bundle } from '../dist/triage-rules.js';
+import { triageTask } from '../dist/triage.js';
 
 const jiraKey = 'PILOT-11';
 const completeTask = {
@@ -9,7 +11,16 @@ const completeTask = {
   affectedPaths: ['src/planner.ts'],
 };
 
-function pinnedPlannerPool(queries, connectionConfig = {}) {
+function pinnedPlannerPool(queries, connectionConfig = {}, triageInput = { jiraKey, ...completeTask }) {
+  const pinned = pinStage1Bundle();
+  const triage = triageTask(triageInput, pinned);
+  const pin = {
+    workflowId: 'fixture-workflow', executionId: 'fixture-exec', pinnedAt: new Date().toISOString(),
+    rulesVersion: pinned.versions.rules, skillsVersion: pinned.versions.skills,
+    promptsVersion: pinned.versions.prompts, routingVersion: pinned.versions.routing,
+    pinnedBundle: pinned.bundle, bundleSha256: pinned.bundleSha256,
+  };
+  let savedPlan;
   const pinRow = {
     role: 'planner',
     agent: 'claude-code',
@@ -38,7 +49,20 @@ function pinnedPlannerPool(queries, connectionConfig = {}) {
   return {
     query: async (text, params) => {
       queries.push({ text, params });
-      return { rows: /FROM run_agent_assignment_pins/i.test(text) ? [pinRow] : [] };
+      if (/FROM effective_run_agent_assignment_pins/i.test(text)) return { rows: [pinRow] };
+      if (/FROM run_pinned_versions/i.test(text)) return { rows: [pin] };
+      if (/FROM triage_decisions/i.test(text)) return { rows: [{
+        ...pin, jiraKey, run: 1, decisionPoint: 'triage', inputs: triage.inputs, outcome: triage.outcome, decidedAt: new Date().toISOString(),
+      }] };
+      if (/INSERT INTO task_plans/i.test(text)) {
+        savedPlan = {
+          workflowId: params[2], executionId: params[3], plannerAgent: params[4], plannerMode: params[5],
+          planSha256: params[6], plan: JSON.parse(params[7]), appliedStandards: JSON.parse(params[8]),
+          clarity: JSON.parse(params[9]), writeScope: JSON.parse(params[10]), createdAt: new Date().toISOString(),
+        };
+      }
+      if (/FROM task_plans/i.test(text)) return { rows: savedPlan ? [savedPlan] : [] };
+      return { rows: [] };
     },
   };
 }
@@ -377,4 +401,57 @@ test('large scheduler reservations are split into sequenced valid simulated subt
   const pinned = pinStage1Bundle(table);
   const triageOutcome = triageTask({ jiraKey, title: 'Large reporting update', workType: 'standard-feature' }, pinned).outcome;
   assert.equal(reassessExecutionMode(triageOutcome, { subtasks: plan.subtasks }, pinned).outcome.mode, 'native');
+});
+
+
+test('a native Planner cannot bypass the initial human risk gate by adding a sensitive intended path omitted from subtasks', async (t) => {
+  const { createActivities } = await import('../dist/activities.js');
+  const { createTaskPlan } = await import('../dist/planner.js');
+  const { resolvePlanningStandards } = await import('../dist/readiness.js');
+  const { fileURLToPath } = await import('node:url');
+  const { mkdtemp, mkdir, writeFile, chmod, stat, rm } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const standards = resolvePlanningStandards();
+  const originalTask = { ...completeTask, description: 'An ordinary display change.', project: { confidential: true, permittedProviders: ['anthropic'] } };
+  const benignPlan = createTaskPlan({ jiraKey, task: originalTask, standards });
+  const widened = { ...benignPlan, intendedFiles: [...benignPlan.intendedFiles, '.env.fixture-secret-path'] };
+  const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-planner-risk-scope-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const adapterBin = join(cwd, 'claude-agent-acp');
+  await writeFile(adapterBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fixture)} planner /dev/null unused-file fake-planner "$FAKE_ACP_PLAN_JSON"\n`);
+  await chmod(adapterBin, 0o755);
+  await writeFile(join(cwd, 'package.json'), '{"name":"planner-workspace"}\n');
+  await mkdir(join(cwd, 'src'));
+  const run = { jiraKey, run: 5, workflowId: 'lead/risk-scope', executionId: 'exec-risk-scope' };
+  const queries = [];
+  const pool = pinnedPlannerPool(queries, { command: adapterBin, args: [], configHome: '/tmp/erwin-planner-risk-scope-config' }, { jiraKey, ...originalTask });
+  const activities = createActivities(pool, undefined, {
+    command: adapterBin, cwd, env: { ...process.env, PC_ERWIN_ALLOWED_ADAPTER_DIRS: cwd, PC_ERWIN_ALLOWED_CONFIG_HOMES: '/tmp', FAKE_ACP_PLAN_JSON: JSON.stringify(widened) },
+  });
+  const clarity = { assessment: { status: 'complete', missing: [], standards, summary: 'complete' } };
+  assert.equal(triageTask({ jiraKey, ...originalTask }, pinStage1Bundle()).outcome.risk.isRisky, false);
+  await assert.rejects(
+    () => activities.produceTaskPlan(run, 3, originalTask, undefined, clarity),
+    error => error.type === 'PlannerOutputInvalid' && /risk scope/i.test(error.message) && !error.message.includes('.env.fixture-secret-path'),
+  );
+  assert.ok(!queries.some(({ text }) => /INSERT INTO task_plans/i.test(text)), 'unsafe scope must not be stored or reused');
+  await assert.rejects(stat(join(cwd, 'specs', jiraKey, 'specification.md')), { code: 'ENOENT' });
+
+  // Simulate a previously persisted native plan produced by the older worker.
+  // Even a retry must reject it before publishing/returning the old scope.
+  const legacyPool = { query: async (sql, params) => /FROM task_plans/i.test(sql)
+    ? { rows: [{
+      ...run, plannerAgent: 'claude-code', plannerMode: 'acp', planSha256: 'a'.repeat(64),
+      plan: widened, appliedStandards: standards, clarity: { status: 'complete', action: null, answer: null },
+      writeScope: [], createdAt: new Date().toISOString(),
+    }] }
+    : pool.query(sql, params) };
+  const legacy = createActivities(legacyPool, undefined, { cwd });
+  await assert.rejects(
+    () => legacy.produceTaskPlan(run, 3, originalTask, undefined, clarity),
+    error => error.type === 'PlannerOutputInvalid' && /risk scope/i.test(error.message) && !error.message.includes('.env.fixture-secret-path'),
+  );
+  await assert.rejects(stat(join(cwd, 'specs', jiraKey, 'specification.md')), { code: 'ENOENT' });
 });

@@ -1,4 +1,5 @@
 import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
+import { rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
 import { emitTelemetry } from './telemetry.js';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -57,6 +58,7 @@ export interface ClaudeCodeImplementerOptions {
   /** Rechecks Project policy, account and billing immediately before each prompt. */
   authorize?: () => Promise<void>;
   roleContractVersion?: RoleContractVersion;
+  toolPermissionPolicy?: ToolPermissionPolicy;
   reservedCostMicros?: number;
 }
 
@@ -217,15 +219,10 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
         if (usage) current.usageUpdates.push(usage);
       }
     },
-    permissionHandler: (params) => {
-      const permission = isObject(params) ? params : {};
-      const choices = Array.isArray(permission.options) ? permission.options.filter(isObject) : [];
-      const reject = choices.find((option) => option.kind === 'reject_once')
-        ?? choices.find((option) => option.kind === 'reject_always');
-      return reject && typeof reject.optionId === 'string'
-        ? { outcome: 'selected', optionId: reject.optionId }
-        : { outcome: 'cancelled' };
-    },
+    permissionHandler: rejectNativePermission,
+    toolPermissionPolicy: options.toolPermissionPolicy,
+    toolWriteInScope: (path) => scopedWritePaths(options.writeScope).has(path),
+    toolAuthorize: options.authorize,
     requestHandlers: implementerFileSystemHandlers(options.cwd, options.writeScope, () => sessionId),
   });
   const cancellation = new ImplementerCancelledError();

@@ -1,3 +1,5 @@
+import {readFallbackSettings,saveFallbackSettings,type FallbackSettings,type FallbackCandidateSetting,type FallbackMode} from './agents-api';
+import type {DashboardExecutableDecision} from '../../src/dashboard-agents-contract';
 import { useVerifiedActor, useVerifiedSession, projectChoices } from './operator-session';
 import { readProjectHealth } from './health-api';
 import { type Navigate, queryValue, useQueryUpdater, TabPanel, tabProps, onTabKeyDown } from './navigation';
@@ -610,6 +612,36 @@ function DisconnectAccountDialog({
   );
 }
 
+function ProviderFallbackSettings({choices,disabled}:{choices:DashboardExecutableDecision[];disabled:boolean}){
+  const [settings,setSettings]=useState<FallbackSettings|null>(null);
+  const [error,setError]=useState<string|null>(null);
+  const [busy,setBusy]=useState(false);
+  const [notice,setNotice]=useState<string|null>(null);
+  const load=useCallback(()=>{setError(null);void readFallbackSettings().then(setSettings).catch(e=>setError(e instanceof Error?e.message:'Unable to load fallback settings'));},[]);
+  useEffect(load,[load]);
+  const candidateKey=(candidate:FallbackCandidateSetting)=>JSON.stringify([candidate.role,candidate.adapter,candidate.model,candidate.accountAlias]);
+  const candidateChoices=choices.filter((c):c is DashboardExecutableDecision & {role:'planner'|'implementer'}=>c.role==='planner'||c.role==='implementer').map(c=>({role:c.role,adapter:c.agent,model:c.model,accountAlias:c.accountAlias}));
+  return <section className="agents-subview" aria-label="Provider fallback settings">
+    <h2>Provider fallback</h2>
+    <p>Applies only before the affected step's first prompt or side effect, on verified account quota holds. Existing decisions, budgets, manual holds and reviewer independence remain binding. Paid API/model refusals never trigger a fallback.</p>
+    {error&&<p role="alert" className="form-error">{error} <button type="button" onClick={load}>Reload settings</button></p>}
+    {settings&&<>
+      <label>Fallback mode <select aria-label="Fallback mode" disabled={disabled||busy} value={settings.mode} onChange={e=>setSettings({...settings,mode:e.target.value as FallbackMode})}>
+        <option value="new-run">A — New approved Run (retain immutable assignment)</option>
+        <option value="controlled">B — Controlled same-Run fallback (default)</option>
+        <option value="automatic">C — Automatic, explicitly approved subscription alternatives</option>
+      </select></label>
+      <p>Approved alternatives (top listed eligible choice first; no selection means wait for the original account). Only verified subscription assignments can be saved.</p>
+      {settings.candidates.map((candidate,index)=><div key={candidateKey(candidate)} className="inline-actions"><span>{index+1}. {candidate.role}: {candidate.adapter}/{candidate.model} ({candidate.accountAlias})</span><button type="button" disabled={disabled||busy} onClick={()=>setSettings({...settings,candidates:settings.candidates.filter((_,i)=>i!==index)})}>Remove</button></div>)}
+      <label>Add alternative <select aria-label="Add fallback alternative" value="" disabled={disabled||busy||settings.candidates.length>=12} onChange={e=>{const candidate=candidateChoices.find(c=>candidateKey(c)===e.target.value);if(candidate)setSettings({...settings,candidates:[...settings.candidates,candidate]});}}>
+        <option value="">Select connected eligible account/model</option>{candidateChoices.filter(c=>!settings.candidates.some(item=>candidateKey(item)===candidateKey(c))).map(c=><option key={candidateKey(c)} value={candidateKey(c)}>{c.role}: {c.adapter}/{c.model} ({c.accountAlias})</option>)}
+      </select></label>
+      <div className="inline-actions"><button className="primary-button" type="button" disabled={disabled||busy} onClick={()=>{setBusy(true);setError(null);setNotice(null);void saveFallbackSettings(settings).then(saved=>{setSettings(saved);setNotice(`Saved version ${saved.revision}. Pending fallback approvals under earlier settings are invalidated.`);}).catch(e=>setError(e instanceof Error?e.message:'Could not save settings')).finally(()=>setBusy(false));}}>Save fallback settings</button><button type="button" disabled={busy} onClick={load}>Reload</button></div>
+      {notice&&<p role="status">{notice}</p>}
+    </>}
+  </section>;
+}
+
 export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { query: URLSearchParams; navigate: Navigate; defaultProjectKey?: string }) {
   const session = useVerifiedSession();
   const verifiedActor = useVerifiedActor();
@@ -638,6 +670,8 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
     error: null,
   });
 
+  const [configError, setConfigError] = useState(false);
+  const [configRetry, setConfigRetry] = useState(0);
   const [enteredActor, setActor] = useState(() => (fixture ? FIXTURE_PREVIEW_ACTOR : ''));
   const actor = verifiedActor ?? enteredActor;
   const [staleNotice, setStaleNotice] = useState<DashboardStaleNotice | null>(null);
@@ -706,13 +740,14 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
   useEffect(() => {
     if (fixture || verifiedActor) return;
     let cancelled = false;
+    setConfigError(false);
     readConfig()
       .then((config) => {
         if (!cancelled && config.supervisor) setActor((current) => current || config.supervisor || '');
       })
-      .catch(() => undefined);
+      .catch(() => { if (!cancelled) setConfigError(true); });
     return () => { cancelled = true; };
-  }, [fixture, verifiedActor]);
+  }, [fixture, verifiedActor, configRetry]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1498,6 +1533,7 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
         </div>
       </header>
 
+      {configError && <p className="notice notice-error" role="alert">Configuration unavailable. <button type="button" className="secondary-button" onClick={() => setConfigRetry(value => value + 1)}>Retry configuration</button></p>}
       {projectKeyError && (
         <p className="form-error" role="alert">
           <Icon name="alert" />
@@ -1595,6 +1631,7 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
         </div>
       </section>
 
+      {!fixture && (session?.user.globalRole==='admin'||session?.user.globalRole==='owner') && <ProviderFallbackSettings choices={snapshot.decisionTable.assignments} disabled={controlsLocked} />}
       <TabPanel group="agents-view" tab={activeTab}>
       {activeTab === 'subscriptions' && (
         <section className="agents-subview" aria-label="Subscription accounts">

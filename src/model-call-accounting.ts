@@ -98,21 +98,21 @@ export async function beginModelCall(role: string | undefined, adapter: string |
     if (error instanceof ApplicationFailure && error.type === 'ProviderCapacityHeld') {
       const detail=object(error.details?.[0]);
       const reason=typeof detail?.reason === 'string' && /^[a-z-]{1,64}$/.test(detail.reason) ? detail.reason : 'capacity-admission-denied';
-      await pool.query(`INSERT INTO model_call_admission_denials (call_id,reservation_id,execution_id,activity_id,role,reason)
-        VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (call_id) DO NOTHING`, [callId,reservationId,run.executionId,activityId,role,reason]);
+      await pool.query(`INSERT INTO model_call_admission_denials (call_id,reservation_id,execution_id,activity_id,role,reason,adapter,model,account_id,connection_revision,validation_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (call_id) DO NOTHING`, [callId,reservationId,run.executionId,activityId,role,reason,adapter??null,model??null,account?.accountId??null,account?.connectionRevision??null,account?.validationId??null]);
       // Prove this reservation has no dispatched model calls; never auto-retry a partially
       // completed step. The new workflow attempt will obtain a fresh monetary reservation.
-      const prior = await pool.query('SELECT 1 FROM model_call_costs WHERE reservation_id=$1 LIMIT 1',[reservationId]);
+      const prior = await pool.query('SELECT 1 FROM model_call_costs c JOIN step_budget_reservations r USING(reservation_id) WHERE r.jira_key=$1 AND r.run=$2 AND r.step_number=$3 LIMIT 1',[run.jiraKey,run.run,stepNumber]);
       throw ApplicationFailure.nonRetryable(error.message, 'ProviderCapacityHeld', {reason,
         retryAfter:typeof detail?.retryAfter === 'string' ? detail.retryAfter : null,
-        firstPrompt: prior.rows.length === 0 && [4,5].includes(activityStepNumber)});
+        denialCallId:callId, firstPrompt: prior.rows.length === 0 && [4,5].includes(activityStepNumber)});
     }
     throw error;
   }
   const { rows } = await pool.query<{ reservation_id: string }>(
     `INSERT INTO model_call_costs (call_id, reservation_id, execution_id, activity_id, role, billing_mode, adapter, model, input_rate, output_rate, activity_step_number)
-       SELECT $1, reservation_id, $2, $3, $4, COALESCE($6, billing_mode), $7, $8, $9, $10, $11 FROM step_budget_reservations
-       WHERE reservation_id = $5 AND status = 'reserved'
+       SELECT $1, reservation_id, $2, $3, $4, COALESCE($6, billing_mode), $7, $8, $9, $10, $11 FROM (SELECT reservation_id,billing_mode FROM step_budget_reservations
+       WHERE reservation_id = $5 AND status = 'reserved' FOR UPDATE) AS active_reservation
        RETURNING reservation_id`,
     [callId, run.executionId, activityId, role, reservationId, billingMode ?? null, adapter ?? null, model ?? null, price?.inputMicrosPerMillionTokens ?? null, price?.outputMicrosPerMillionTokens ?? null, activityStepNumber],
   );

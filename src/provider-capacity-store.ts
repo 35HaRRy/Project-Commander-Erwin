@@ -553,13 +553,13 @@ function projectQuotaWindows(row:PolicyRow,now:Date):PolicyRow {
 }
 
 /** Non-reserving scheduler/reviewer preflight; native admission still locks the budget and capacity rows. */
-export async function readCapacityForAdmission(db: Pick<PoolClient,'query'>, provider: string, now: Date, priority: WorkPriority = 'normal') {
+export async function readCapacityForAdmission(db: Pick<PoolClient,'query'>, provider: string, now: Date, priority: WorkPriority = 'normal', estimatedTokens=1) {
   const found = await db.query<PolicyRow>('SELECT * FROM provider_capacity_policies WHERE provider = $1', [provider]);
   const persisted = found.rows[0];
   if (!persisted) return null;
   const row=projectQuotaWindows(persisted,now);
   const reserved = await runningReservedTokensFor(db, new Map([[provider,row]]));
-  return evaluateProviderCapacity({policy: toPolicyWithReserved(row,reserved.get(provider)), estimatedTokens:1, now, priority});
+  return evaluateProviderCapacity({policy: toPolicyWithReserved(row,reserved.get(provider)), estimatedTokens, now, priority});
 }
 
 /** Persist the shared weekly pace transition once, under the caller's provider row

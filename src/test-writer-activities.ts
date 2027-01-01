@@ -1,3 +1,4 @@
+import { createRunToolPermissionPolicy } from './tool-permission-store';
 import { spawn } from 'node:child_process';
 import { mkdir, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -291,6 +292,7 @@ export function createTestWriterActivities(
               await resolveConfiguredRoleContext(pool, run, 'test-writer', index);
             },
             ...roleContext,
+            toolPermissionPolicy: createRunToolPermissionPolicy(pool, run, index),
             cancellationSignal,
           });
           throwIfTestWriterCancelled(cancellationSignal);

@@ -1,3 +1,5 @@
+import {hasGlobalPermission} from './auth.js';
+import {readProviderFallbackSettings,changeProviderFallbackSettings} from './provider-fallback-store.js';
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import {
@@ -41,6 +43,21 @@ export async function registerProviderCapacityApi(
   options: ProviderCapacityApiOptions,
 ): Promise<void> {
   const store = pgProviderCapacityStore(options.pool);
+
+  app.get('/api/dashboard/provider-fallback-settings', async (request,reply)=>{
+    if(request.auth?.kind!=='user'||!hasGlobalPermission(request.auth,'admin'))return reply.code(403).send({message:'Global human administrator required'});
+    return readProviderFallbackSettings(options.pool);
+  });
+  app.put<{Body:{expectedRevision:number;mode:string;candidates:unknown[]}}>('/api/dashboard/provider-fallback-settings',{
+    schema:{body:{type:'object',additionalProperties:false,required:['expectedRevision','mode','candidates'],properties:{
+      expectedRevision:{type:'integer',minimum:0},mode:{type:'string',enum:['new-run','controlled','automatic']},candidates:{type:'array',maxItems:12,items:{type:'object',additionalProperties:false,required:['role','adapter','model','accountAlias'],properties:{role:{type:'string',enum:['planner','implementer']},adapter:{type:'string',enum:['claude-code','codex']},model:{type:'string',minLength:1,maxLength:120},accountAlias:{type:'string',minLength:1,maxLength:120}}}}
+    }}}
+  },async (request,reply)=>{
+    if(request.auth?.kind!=='user'||!hasGlobalPermission(request.auth,'admin'))return reply.code(403).send({message:'Global human administrator required'});
+    const {expectedRevision,mode,candidates}=request.body;
+    try{const result=await changeProviderFallbackSettings(options.pool,{mode,candidates},expectedRevision,request.auth);return result??reply.code(409).send({message:'Settings changed or candidate is not a verified subscription assignment; reload and review.'});}
+    catch(error){if(error instanceof Error && ['Invalid fallback settings','Invalid fallback candidate','Duplicate fallback candidate'].includes(error.message))return reply.code(400).send({message:error.message});throw error;}
+  });
 
   app.get<{ Querystring: Omit<PaidConsentInput,'approvedAdditionalCostMicros'> }>('/provider-capacity/task-paid-estimate', {
     schema: {querystring:{type:'object',additionalProperties:false,required:['jiraKey','run','adapter','model','accountAlias'],properties:{

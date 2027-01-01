@@ -31,6 +31,8 @@ test('native compose override runs unprivileged worker alongside its dedicated r
   assert.match(config, /source: \/run\/user\/1000\/docker\.sock/);
   assert.match(config, /target: \/run\/erwin-rootless\/docker\.sock/);
   assert.doesNotMatch(config, /privileged:\s*true/);
+  assert.doesNotMatch(config, /NODE_OPTIONS:\s*--import/);
+  assert.doesNotMatch(config, /ERWIN_NATIVE_FIXTURE_HARNESS:\s*isolated-ci/);
   assert.match(config, /user:\s*"?1000:1000"?/);
   assert.match(config, /DOCKER_HOST:\s*unix:\/\/\/run\/erwin-rootless\/docker\.sock/);
   assert.match(config, /PC_ERWIN_SANDBOX_REQUIRE_ROOTLESS:\s*"?true"?/);

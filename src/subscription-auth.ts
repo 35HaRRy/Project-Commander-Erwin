@@ -46,7 +46,7 @@ async function withInitializedClient<T>(
 ): Promise<T> {
   const policy = launchPolicy ?? adapterLaunchPolicyFromEnv(env);
   const resolved = await resolveAdapterLaunch(input, policy);
-  const client = AcpClient.start({
+  const client = await AcpClient.start({
     telemetryRole: 'subscription-auth',
     command: resolved.command,
     args: resolved.args,

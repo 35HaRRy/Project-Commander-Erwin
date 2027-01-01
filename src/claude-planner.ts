@@ -172,7 +172,7 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
   let responseText = '';
   let sessionId = '';
   let closeSupported = false;
-  const client = AcpClient.start({
+  const client = await AcpClient.start({
     roleGuard,
     model: options.costModel ?? options.model,
     costBillingMode: options.costBillingMode,

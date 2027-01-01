@@ -1,3 +1,4 @@
+import './fixtures/native-transport-preload.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -425,9 +426,9 @@ test('CLI validates a configuration, atomically records dated results and exits 
   writeFileSync(configPath, JSON.stringify({
     connections: [connection('claude-code', directory), connection('codex', directory)],
   }));
-  const run = spawnSync(process.execPath, [cli, configPath, recordPath], {
+  const run = spawnSync(process.execPath, ['--import', fileURLToPath(new URL('./fixtures/native-transport-preload.mjs', import.meta.url)), cli, configPath, recordPath], {
     encoding: 'utf8',
-    env: validationEnv({ ACP_HEARTBEAT_INTERVAL_MS: '5' }),
+    env: validationEnv({ ACP_HEARTBEAT_INTERVAL_MS: '5', ERWIN_NATIVE_FIXTURE_HARNESS: 'isolated-ci' }),
   });
   assert.equal(run.stderr, '');
   assert.equal(run.status, 0, run.stdout);
@@ -439,9 +440,9 @@ test('CLI validates a configuration, atomically records dated results and exits 
   writeFileSync(configPath, JSON.stringify({
     connections: [connection('claude-code', directory, { billing: { choice: 'subscription' } })],
   }));
-  const blocked = spawnSync(process.execPath, [cli, configPath, recordPath], {
+  const blocked = spawnSync(process.execPath, ['--import', fileURLToPath(new URL('./fixtures/native-transport-preload.mjs', import.meta.url)), cli, configPath, recordPath], {
     encoding: 'utf8',
-    env: validationEnv(),
+    env: validationEnv({ ERWIN_NATIVE_FIXTURE_HARNESS: 'isolated-ci' }),
   });
   assert.equal(blocked.status, 1);
   assert.equal(JSON.parse(blocked.stdout).record.connections[0].status, 'unavailable');
@@ -454,9 +455,9 @@ test('CLI refuses a settings path that aliases the validation record', async (t)
   const original = JSON.stringify({ connections: [connection('codex', directory)] });
   writeFileSync(recordPath, original);
   symlinkSync(recordPath, configPath);
-  const run = spawnSync(process.execPath, [cli, configPath, recordPath], {
+  const run = spawnSync(process.execPath, ['--import', fileURLToPath(new URL('./fixtures/native-transport-preload.mjs', import.meta.url)), cli, configPath, recordPath], {
     encoding: 'utf8',
-    env: validationEnv(),
+    env: validationEnv({ ERWIN_NATIVE_FIXTURE_HARNESS: 'isolated-ci' }),
   });
   assert.equal(run.status, 2);
   assert.match(run.stderr, /different files/);

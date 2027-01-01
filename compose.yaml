@@ -64,7 +64,11 @@ services:
     image: erwin-simulation:local
     restart: unless-stopped
     command: ["node", "dist/worker.js"]
+    volumes:
+      - ./test/fixtures/native-transport-preload.mjs:/fixtures/native-transport-preload.mjs:ro
     environment:
+      NODE_OPTIONS: ${ERWIN_NATIVE_FIXTURE_NODE_OPTIONS:-}
+      ERWIN_NATIVE_FIXTURE_HARNESS: ${ERWIN_NATIVE_FIXTURE_HARNESS:-}
       TEMPORAL_ADDRESS: temporal:7233
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
@@ -164,7 +168,11 @@ services:
     command: ["node", "dist/api.js"]
     ports:
       - "127.0.0.1:3000:3000"
+    volumes:
+      - ./test/fixtures/native-transport-preload.mjs:/fixtures/native-transport-preload.mjs:ro
     environment:
+      NODE_OPTIONS: ${ERWIN_NATIVE_FIXTURE_NODE_OPTIONS:-}
+      ERWIN_NATIVE_FIXTURE_HARNESS: ${ERWIN_NATIVE_FIXTURE_HARNESS:-}
       ERWIN_DEPLOYMENT_MODE: development
       ERWIN_ALLOW_UNSIGNED_JIRA_EDITS: ${ERWIN_ALLOW_UNSIGNED_JIRA_EDITS:-false}
       ERWIN_TRUSTED_HTTP_PROXIES: ${ERWIN_TRUSTED_HTTP_PROXIES:-}

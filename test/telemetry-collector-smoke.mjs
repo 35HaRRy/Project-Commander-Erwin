@@ -1,3 +1,5 @@
+process.env.ERWIN_NATIVE_FIXTURE_HARNESS = 'isolated-ci';
+await import('./fixtures/native-transport-preload.mjs');
 // Explicit offline fixture smoke test. Pass a trusted local otelcol executable.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -53,7 +55,7 @@ try {
   const injected = 'SYNTHETIC_PROMPT_SECRET_203';
   await withActivityTelemetry(exporter, { ...run, activity: 'produceTaskPlan', stepNumber: 4, attempt: 1 }, async () => {
     emitLeadTransition(run, 4, 'plan', 'started', false);
-    const client = AcpClient.start({ command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-acp-native-telemetry.mjs', import.meta.url))], cwd: temp, env, telemetryRole: 'planner', telemetryProvider: 'claude-code' });
+    const client = await AcpClient.start({ command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-acp-native-telemetry.mjs', import.meta.url))], cwd: temp, env, telemetryRole: 'planner', telemetryProvider: 'claude-code' });
     try {
       await client.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
       const session = await client.request('session/new', { cwd: temp, mcpServers: [] });

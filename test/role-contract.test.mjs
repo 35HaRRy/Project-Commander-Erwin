@@ -1,3 +1,4 @@
+import './fixtures/native-transport-preload.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -212,7 +213,7 @@ test('exhausted role preflight creates no cost row and sends no ACP prompt', asy
   } };
   const activities = withModelCallAccounting({
     async produceTaskPlan() {
-      const client = AcpClient.start({ command: process.execPath, args: [fixture, 'full'], cwd, env: process.env,
+      const client = await AcpClient.start({ command: process.execPath, args: [fixture, 'full'], cwd, env: process.env,
         roleGuard: guard, telemetryRole: 'planner', telemetryProvider: 'claude-code', model: 'Sonnet' });
       try {
         await assert.rejects(client.request('session/prompt', { sessionId: 'unused', prompt: [{ type: 'text', text: 'must not dispatch' }] }), /prompt-limit/);

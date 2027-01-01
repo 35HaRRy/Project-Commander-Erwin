@@ -1,4 +1,5 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { startNativeRuntime } from './native-runtime.js';
 import { currentTelemetry, emitTelemetry, type EventFields } from './telemetry.js';
 import { RoleContractError, validateRoleLaunch, type RoleSessionGuard } from './role-contract.js';
 import { beginModelCall } from './model-call-accounting';
@@ -61,6 +62,7 @@ export class AcpClient {
   private tracePrompt: string | undefined;
   private traceEnded = false;
   private closeNativeTelemetry: (() => void) | undefined;
+  private closeRuntime: (() => Promise<void>) | undefined;
   private adapterSessionId: string | undefined;
   private modelOutputBytes = 0;
   private readonly livePolicyRequests = new Map<string | number, string>();
@@ -146,7 +148,7 @@ export class AcpClient {
     });
   }
 
-  static start(options: AcpClientOptions): AcpClient {
+  static async start(options: AcpClientOptions): Promise<AcpClient> {
     if (options.roleGuard) {
       validateRoleLaunch(options.roleGuard.contract, {
         provider: options.telemetryProvider ?? 'claude-code', promptCount: 1,
@@ -158,12 +160,9 @@ export class AcpClient {
       ? createClaudeTelemetrySession(currentTelemetry(), options.env, options.telemetryRole, options.roleGuard?.contract.version)
       : undefined;
     try {
-      const child = spawn(options.command, options.args ?? [], {
-        cwd: options.cwd,
-        env: native?.env ?? options.env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      const client = new AcpClient(child, options);
+      const runtime = await startNativeRuntime({ ...options, env: native?.env ?? options.env });
+      const client = new AcpClient(runtime.child, options);
+      client.closeRuntime = runtime.close;
       client.closeNativeTelemetry = native?.close;
       client.adapterSessionId = native?.correlationId;
       return client;
@@ -272,6 +271,7 @@ export class AcpClient {
       this.emit('acp.session.end', { sessionId: this.traceSession, outcome: forced || !exit || exit.code !== 0 ? 'failure' : 'success' });
     }
     this.closeNativeTelemetry?.();
+    await this.closeRuntime?.();
     return { exit: exit ?? { code: null, signal: null }, forced };
   }
 

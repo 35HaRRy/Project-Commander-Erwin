@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { basename, posix, resolve } from 'node:path';
+import { NativeRuntimeError } from './native-runtime.js';
 import { AcpClient, AcpRpcError } from './acp-client.js';
 import {
   AdapterLaunchPolicyError,
@@ -590,7 +591,7 @@ async function validateOne(
   if (reasons.length === 0) {
     let stage = 'spawn';
     try {
-      client = AcpClient.start({
+      client = await AcpClient.start({
         telemetryRole: 'validation',
         telemetryProvider: connection.provider,
         command: launchCommand,
@@ -812,7 +813,9 @@ async function validateOne(
       const method = stage;
       const rawMessage = error instanceof Error ? error.message : String(error);
       const details = recordError(method, error);
-      if (method === 'spawn' || (method === 'initialize' && /spawn|ENOENT|input is closed|exited before answering|EPIPE/i.test(details.message))) {
+      if (error instanceof NativeRuntimeError) {
+        reason('native-runtime-isolation-unavailable', 'The dedicated offline adapter runtime cannot be verified or the configured account needs unsupported live credential/network access. No host adapter was started.');
+      } else if (method === 'spawn' || (method === 'initialize' && /spawn|ENOENT|input is closed|exited before answering|EPIPE/i.test(details.message))) {
         reason('agent-command-unavailable', 'The configured ACP adapter command could not be started.');
       } else if (method === 'auth/status' || method === 'billing-source') {
         // The nested authentication and billing-source checks already recorded the precise failure.

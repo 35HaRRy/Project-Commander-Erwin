@@ -1,3 +1,4 @@
+import './fixtures/native-transport-preload.mjs';
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';

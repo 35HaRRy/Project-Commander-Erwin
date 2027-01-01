@@ -198,7 +198,7 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
   let sessionId = '';
   let closeSupported = false;
   const phaseResults: ImplementerPhaseResult[] = [];
-  const client = AcpClient.start({
+  const client = await AcpClient.start({
     roleGuard,
     model: options.costModel ?? options.model,
     costBillingMode: options.costBillingMode,

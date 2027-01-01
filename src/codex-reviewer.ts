@@ -215,7 +215,7 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
   throwIfReviewerCancelled(options.cancellationSignal);
   const roleGuard = new RoleSessionGuard(definition, options.reservedCostMicros);
   emitTelemetry('lead.role.validated', { role: definition.role, roleVersion: definition.version, outcome: 'success' });
-  const client = AcpClient.start({
+  const client = await AcpClient.start({
     roleGuard,
     model: options.costModel ?? options.model,
     costBillingMode: options.costBillingMode,

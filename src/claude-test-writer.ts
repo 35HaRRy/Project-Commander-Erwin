@@ -146,7 +146,7 @@ export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptio
   let sessionId = '';
   let closeSupported = false;
   const filesystem = testWriterFileSystemHandlers(options.cwd, options.jiraKey, () => sessionId);
-  const client = AcpClient.start({
+  const client = await AcpClient.start({
     roleGuard,
     model: configuredModel,
     telemetryRole: 'test-writer',

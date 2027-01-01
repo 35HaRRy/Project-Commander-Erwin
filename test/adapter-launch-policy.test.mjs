@@ -1,3 +1,4 @@
+import './fixtures/native-transport-preload.mjs';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -297,4 +298,15 @@ test('rejected inputs never spawn a process while approved adapter validation su
     connections: [{ ...baseConnection, command: approvedSentinel }],
   }, { launchPolicy: policy });
   assert.equal(okReport.connections[0].status, 'available', JSON.stringify(okReport.connections[0].unavailableReasons));
+});
+
+
+test('isolated profile resolves an approved in-image command without installing a host executable', async t => {
+  const { adapterLaunchPolicyFromEnv, resolveAdapterLaunch } = await import('../dist/adapter-launch-policy.js');
+  const box = createSandbox(t);
+  const cmd = join(box.binDir, 'claude-agent-acp');
+  const runtimeProfiles = JSON.stringify({'claude-code': {command:cmd,args:[],image:'sha256:'+'b'.repeat(64),entrypoint:'/opt/adapter',workspaceRoots:[box.workspaceRoot]}});
+  const policy = adapterLaunchPolicyFromEnv({PC_ERWIN_CLAUDE_ACP_COMMAND:cmd,PC_ERWIN_ALLOWED_WORKSPACES:box.workspaceRoot,PC_ERWIN_NATIVE_RUNTIME_PROFILES:runtimeProfiles});
+  assert.equal((await resolveAdapterLaunch({provider:'claude-code'},policy)).command,cmd);
+  assert.equal(existsSync(cmd),false);
 });

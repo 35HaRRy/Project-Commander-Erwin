@@ -576,3 +576,49 @@ test('legacy canonical targets remain quarantined through denial, retarget and r
   assert.equal((await attempt('legacy-first-retired',first)).status,409);assert.equal((await attempt('legacy-second-retired',second)).status,409);
   const reconnect=await request('/subscription-accounts',connectionPayload(freshAlias,{configHome:fresh}));assert.equal(reconnect.status,201);assert.equal(reconnect.body.projectAccess.mode,'no-project-access');assert.equal(psql(`SELECT subscription_project_authorized('${id}','ALPHA')`),'f');
 });
+
+test('active owner can manage existing personal subscription after last membership is removed, without new account or Project authority',async(t)=>{
+  copyFixture();
+  const ownerId=`subscription-test-fixture-roleless-${suffix}`,otherId=`subscription-test-fixture-cross-roleless-${suffix}`;
+  const ownerHeaders=subscriptionOwnerHeaders({'content-type':'application/json'},ownerId);
+  const otherHeaders=subscriptionOwnerHeaders({'content-type':'application/json'},otherId);
+  const alias=`roleless-owner-${suffix}@example.test`,payload=connectionPayload(alias),newAlias=`roleless-new-${suffix}@example.test`;
+  const invoke=async(path,method='GET',body,headers=ownerHeaders)=>{
+    const response=await fetch(baseUrl+path,{method,headers,signal:AbortSignal.timeout(10000),...(body!==undefined?{body:JSON.stringify(body)}:{})});
+    return {status:response.status,body:await response.json()};
+  };
+  const created=await invoke('/subscription-accounts','POST',payload);assert.equal(created.status,201,JSON.stringify(created.body));
+  const id=created.body.accountId,path=`/subscription-accounts/${id}`;
+  t.after(()=>psql(`DELETE FROM subscription_accounts WHERE account_id='${id}' OR account_alias='${newAlias}'; DELETE FROM subscription_credential_allocations WHERE owner_user_id='${ownerId}'; DELETE FROM auth_users WHERE user_id IN ('${ownerId}','${otherId}')`));
+  const granted=await invoke(path+'/grant','POST',{mode:'selected-projects',projectKeys:['ALPHA'],expectedRevision:created.body.projectAccess.revision});assert.equal(granted.status,200);
+  assert.equal(psql(`SELECT subscription_project_authorized('${id}','ALPHA')`),'t');
+  // Verified fixture user remains active, but the last role has been removed.
+  psql(`UPDATE auth_users SET global_role=NULL WHERE user_id='${ownerId}'; DELETE FROM auth_project_roles WHERE user_id='${ownerId}'`);
+  assert.equal(psql(`SELECT subscription_project_authorized('${id}','ALPHA')`),'f');
+  const own=await invoke('/subscription-accounts');assert.equal(own.status,200);assert.deepEqual(own.body.accounts.map(a=>a.accountId),[id]);
+  assert.equal((await invoke(path+'/consumption')).status,200);
+  assert.equal((await invoke(path+'/test','POST',{})).status,200);
+  const revoked=await invoke(path+'/grant','POST',{mode:'no-project-access',projectKeys:[],expectedRevision:granted.body.projectAccess.revision});assert.equal(revoked.status,200);assert.equal(revoked.body.projectAccess.mode,'no-project-access');
+  assert.equal((await invoke('/subscription-accounts/projects/ALPHA/status')).status,403);
+  assert.equal((await invoke('/subscription-accounts/projects/ALPHA/priority','POST',{accountIds:[],expectedRevision:null})).status,403);
+  assert.equal((await invoke('/agent-assignment-decision-table')).status,403);
+  const denied=await invoke('/subscription-accounts','POST',connectionPayload(newAlias));assert.equal(denied.status,403);assert.equal(denied.body.code,'account-membership-required');
+  const foreignAlias=await invoke('/subscription-accounts','POST',connectionPayload('test-bootstrap-claude-code@example.test'));assert.equal(foreignAlias.status,403);assert.deepEqual(foreignAlias.body,denied.body);
+  assert.equal(psql(`SELECT count(*) FROM subscription_accounts WHERE account_alias='${newAlias}'`),'0');
+  assert.equal(psql(`SELECT count(*) FROM subscription_credential_allocations WHERE account_alias='${newAlias}'`),'0');
+  assert.equal((await invoke(path+'/consumption','GET',undefined,otherHeaders)).status,404);
+  assert.equal((await invoke(path+'/disconnect','POST',{actor:'forged'},otherHeaders)).status,404);
+  assert.equal((await invoke(path+'/disconnect','POST',{actor:'forged'},{...ownerHeaders,'x-csrf-token':'wrong'})).status,403);
+  psql(`UPDATE auth_sessions SET authenticated_at=clock_timestamp()-interval '20 minutes' WHERE user_id='${ownerId}'`);
+  const stale=await invoke(path+'/disconnect','POST',{actor:'forged'});assert.equal(stale.status,403);assert.equal(stale.body.code,'FRESH_AUTH_REQUIRED');
+  psql(`UPDATE auth_sessions SET authenticated_at=clock_timestamp() WHERE user_id='${ownerId}'`);
+  const disconnected=await invoke(path+'/disconnect','POST',{actor:'forged'});assert.equal(disconnected.status,200);assert.equal(disconnected.body.connectionState,'disconnected');
+  const listed=await invoke('/subscription-accounts?includeDisconnected=true');assert.equal(listed.status,200);assert.equal(listed.body.accounts[0].accountId,id);
+  const reconnected=await invoke('/subscription-accounts','POST',payload);assert.equal(reconnected.status,201,JSON.stringify(reconnected.body));assert.equal(reconnected.body.accountId,id);assert.equal(reconnected.body.projectAccess.mode,'no-project-access');
+  const signedOut=await invoke(path+'/sign-out','POST',{actor:'forged'});assert.equal(signedOut.status,200,JSON.stringify(signedOut.body));assert.equal(signedOut.body.account.connectionState,'disconnected');
+  psql(`UPDATE auth_users SET status='disabled' WHERE user_id='${ownerId}'`);
+  assert.equal((await invoke('/subscription-accounts?includeDisconnected=true')).status,401);
+  assert.equal((await invoke(path+'/disconnect','POST',{actor:'forged'})).status,401);
+  psql(`UPDATE auth_users SET status='active' WHERE user_id='${ownerId}'`); // Synthetic cleanup only.
+  assert.equal((await invoke(path+'?actor=synthetic-cleanup','DELETE')).status,200);
+});

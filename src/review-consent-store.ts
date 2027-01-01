@@ -111,7 +111,7 @@ export async function readReviewerCandidates(db: Queryable,projectKey:string): P
        LEFT JOIN LATERAL (SELECT provider FROM provider_capacity_policies
          WHERE provider IN (decision.model_provider, decision.model_provider || ':' || account.account_id::text)
          ORDER BY (provider = decision.model_provider || ':' || account.account_id::text) DESC LIMIT 1) capacity ON true
-      WHERE decision.role = 'reviewer' AND subscription_project_authorized(account.account_id,$1)`,[projectKey]
+      WHERE decision.role = 'reviewer' AND subscription_project_granted(account.account_id,$1)`,[projectKey]
   );
   const now = new Date();
   const capacityChecks = new Map<string, Awaited<ReturnType<typeof readCapacityForAdmission>>>();
@@ -144,7 +144,9 @@ export async function readReviewerCandidates(db: Queryable,projectKey:string): P
       accountAlias: row.account_alias,
       billingPermitted: row.billing?.choice === 'subscription' || (paidApi && row.billing?.paidApiOptIn === true),
       paidApi,
-      executable: healthy && accountHasExecutableEvidence(account) && accountSupportsModel(account, row.model),
+      // Discovery retains interrupted granted accounts only as outage evidence. Availability
+      // and the independent execution/capacity guards continue to deny dispatch.
+      executable: available && healthy && accountHasExecutableEvidence(account) && accountSupportsModel(account, row.model),
       interrupted: (row.health !== null && row.health !== 'healthy') || !available || capacityInterrupted,
     };
   }));

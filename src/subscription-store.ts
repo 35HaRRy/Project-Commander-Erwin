@@ -255,10 +255,15 @@ function isUniqueViolation(error: unknown): boolean {
 export function pgSubscriptionStore(pool: Pool) {
   return {
     async accountIdFor(provider: AgentProvider, accountAlias: string, ownerUserId:string,db:Queryable=pool): Promise<string> {
+      const {rows:owners}=await db.query<{has_membership:boolean}>(`SELECT (u.global_role IS NOT NULL OR EXISTS (SELECT 1 FROM auth_project_roles r WHERE r.user_id=u.user_id)) AS has_membership FROM auth_users u WHERE u.user_id=$1 AND u.status='active'`,[ownerUserId]);
+      if(!owners[0])throw new SubscriptionAccountError('Active verified owner required',403,'account-owner-required');
       const { rows } = await db.query<{ account_id: string; owner_user_id:string|null }>(
         'SELECT account_id,owner_user_id FROM subscription_accounts WHERE provider = $1 AND account_alias = $2',
         [provider, accountAlias],
       );
+      // A role-less owner may reconnect their own alias, but receives the identical denial for
+      // unknown or other people's aliases. Do not turn self-service into alias discovery.
+      if(!owners[0].has_membership&&rows[0]?.owner_user_id!==ownerUserId)throw new SubscriptionAccountError('New account connections require current Project or global membership',403,'account-membership-required');
       if(rows[0] && rows[0].owner_user_id!==ownerUserId) throw new SubscriptionAccountError('Account alias unavailable',409,'account-alias-unavailable');
       return rows[0]?.account_id ?? randomUUID();
     },

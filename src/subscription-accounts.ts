@@ -245,11 +245,6 @@ export async function registerSubscriptionAccounts(
       input = parseConnectInput(request.body, policy);
       if(!input.configHome)throw new SubscriptionAccountError('Personal account requires an explicit isolated credential directory',400,'adapter-config-home-rejected');
       actor = requiredActor(request.body);
-      if (!options.validateConnection) {
-        const isBareCanonical = input.command === undefined
-          || input.command === providerProfiles[input.provider].defaultCommand;
-        await resolveAdapterLaunch(input, policy, { verifyBinaryOnDisk: !isBareCanonical });
-      }
     } catch (error) {
       return errorReply(error, reply);
     }
@@ -266,6 +261,10 @@ export async function registerSubscriptionAccounts(
         return complete;
       },async client=>{
         const accountId=await store.accountIdFor(input.provider,input.accountAlias,ownerUserId,client);
+        if(!options.validateConnection){
+          const isBareCanonical=input.command===undefined||input.command===providerProfiles[input.provider].defaultCommand;
+          await resolveAdapterLaunch(input,policy,{verifyBinaryOnDisk:!isBareCanonical});
+        }
         const configHome=input.configHome!;
         if(await store.configHomeInUse(input.provider,input.accountAlias,configHome,ownerUserId,client))throw new SubscriptionAccountError('Credential directory is already reserved; choose a new isolated canonical directory.',409,'credential-store-not-isolated');
         await store.reserveConfigHome(configHome,ownerUserId,input.provider,input.accountAlias,client);

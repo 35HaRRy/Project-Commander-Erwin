@@ -185,3 +185,42 @@ test('account interruption and paid default eligibility preserve consent and pro
 test('each retained review session keeps immutable Project-specific authorization', () => {
   assert.match(psql(readFileSync(new URL('./fixtures/review-round-authorization.sql', import.meta.url), 'utf8')), /REVIEW_ROUND_AUTHORIZATION_OK/);
 });
+
+test('granted unavailable accounts preserve outage consent; revoked and disconnected accounts never become executable or interruption evidence',()=>{
+  const project=`OUTAGE${suffix}`;
+  const script=`
+    import assert from 'node:assert/strict';
+    import {createRequire} from 'node:module';
+    const require=createRequire(import.meta.url);
+    const {Pool}=require('pg');
+    const {readReviewerCandidates,evaluateRunReviewer,grantReviewConsent,readActiveReviewConsent,listReviewConsents}=require('./dist/review-consent-store.js');
+    const pool=new Pool({connectionString:process.env.DATABASE_URL});
+    const project=${JSON.stringify(project)};
+    const run={jiraKey:project+'-1',run:1};
+    const input={implementer:{agent:'claude-code',model:'Sonnet',modelProvider:'anthropic',accountAlias:'test-bootstrap-claude-code@example.test'},preferred:null,policy:{missing:false,confidential:false,permittedProviders:['anthropic','openai']},minimumTier:'mid'};
+    const {rows:original}=await pool.query("SELECT account_id,connection_state,disconnected_at,project_access_mode,project_access_keys FROM subscription_accounts WHERE provider='codex' AND connection_state<>'disconnected' AND subscription_project_granted(account_id,$1)",[project]);
+    assert.ok(original.length,'verified synthetic second provider fixture required');const ids=original.map(row=>row.account_id);
+    try{
+      await pool.query("UPDATE subscription_accounts SET connection_state='unavailable' WHERE account_id=ANY($1::uuid[])",[ids]);
+      const candidates=await readReviewerCandidates(pool,project);
+      const interrupted=candidates.filter(candidate=>candidate.modelProvider==='openai');assert.ok(interrupted.length);assert.ok(interrupted.every(candidate=>candidate.interrupted&&!candidate.executable));
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM subscription_accounts WHERE account_id=ANY($1::uuid[]) AND subscription_project_authorized(account_id,$2)",[ids,project])).rows[0].n,0);
+      const held=await evaluateRunReviewer(pool,{...input,run});assert.equal(held.status,'held');assert.equal(held.reason,'provider-outage');assert.equal(held.continueAvailable,true);
+      const consent=await grantReviewConsent(pool,project,'synthetic-outage-reviewer',input);assert.equal(consent.status,'granted');assert.equal(consent.consent.kind,'outage');
+      const continued=await evaluateRunReviewer(pool,{...input,run});assert.equal(continued.status,'selected');assert.equal(continued.candidate.modelProvider,'anthropic');assert.equal((await readActiveReviewConsent(pool,project)).consentId,consent.consent.consentId);
+      await pool.query("UPDATE subscription_accounts SET project_access_mode='no-project-access',project_access_keys='{}',connection_state='available' WHERE account_id=ANY($1::uuid[])",[ids]);
+      assert.ok(!(await readReviewerCandidates(pool,project)).some(candidate=>candidate.modelProvider==='openai'));
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM subscription_accounts WHERE account_id=ANY($1::uuid[]) AND subscription_project_authorized(account_id,$2)",[ids,project])).rows[0].n,0,'revocation denies even available accounts');
+      const afterRevocation=await evaluateRunReviewer(pool,{...input,run});assert.equal(afterRevocation.status,'held');assert.equal(afterRevocation.reason,'no-second-provider');assert.equal(await readActiveReviewConsent(pool,project),null);assert.equal((await listReviewConsents(pool,project))[0].endReason,'interruption-ended');
+      for(const row of original)await pool.query("UPDATE subscription_accounts SET project_access_mode=$2,project_access_keys=$3,connection_state='disconnected',disconnected_at=clock_timestamp() WHERE account_id=$1",[row.account_id,row.project_access_mode,row.project_access_keys]);
+      assert.ok(!(await readReviewerCandidates(pool,project)).some(candidate=>candidate.modelProvider==='openai'));
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM subscription_accounts WHERE account_id=ANY($1::uuid[]) AND subscription_project_authorized(account_id,$2)",[ids,project])).rows[0].n,0);
+      console.log('synthetic granted interruption, revocation, and execution denial verified');
+    }finally{
+      for(const row of original)await pool.query('UPDATE subscription_accounts SET connection_state=$2,disconnected_at=$3,project_access_mode=$4,project_access_keys=$5 WHERE account_id=$1',[row.account_id,row.connection_state,row.disconnected_at,row.project_access_mode,row.project_access_keys]);
+      await pool.end();
+    }
+  `;
+  const result=execFileSync('docker',['compose','exec','-T','api','node','--input-type=module','-'],{input:script,encoding:'utf8',timeout:60000});
+  assert.match(result,/synthetic granted interruption, revocation, and execution denial verified/);
+});

@@ -968,3 +968,34 @@ test('Apps defaults writes require path-scoped fresh human admin, CSRF and exact
   assert.equal((await put(global,url,candidate)).statusCode,403);
   assert.equal(calls.length,2);
 });
+
+test('role-less active personal account owner retains only authenticated personal lifecycle authorization', async()=>{
+  let nowMs=Date.parse('2026-04-01T10:00:00.000Z');
+  const store=createInMemoryAuthStore(()=>new Date(nowMs));
+  const user=await store.createUser({email:'personal-owner@example.test',displayName:'Personal owner fixture',projectRoles:{ALPHA:'viewer'}});
+  const {rawToken,session}=await store.createSession({userId:user.userId,provider:'github'});
+  await store.updateUserRoles({userId:user.userId,projectRoles:{ALPHA:null},grantedBy:'synthetic-admin'});
+  const app=Fastify();
+  const envTokens=parseEnvServiceTokenEntries(JSON.stringify([{id:'synthetic-personal',name:'service-fixture',token:'synthetic-personal-service',role:'owner',scopes:['api:read','api:write'],projectKeys:null}]));
+  await registerAuthGuard(app,{store,envServiceTokens:envTokens,now:()=>new Date(nowMs)});
+  app.get('/subscription-accounts',async request=>({actor:verifiedActor(request)}));
+  app.post('/subscription-accounts/:accountId/disconnect',async request=>({actor:verifiedActor(request)}));
+  app.get('/subscription-accounts/projects/:projectKey/status',async()=>({}));
+  app.post('/subscription-accounts/projects/:projectKey/priority',async()=>({}));
+  app.put('/scheduler/config',async()=>({}));
+  const accountId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const headers={cookie:`erwin_session=${rawToken}`,origin:'http://127.0.0.1:3000','x-csrf-token':session.csrfToken};
+  const post=(url,override={})=>app.inject({method:'POST',url,headers:{...headers,...override},payload:{actor:'forged'}});
+  assert.equal((await app.inject({method:'GET',url:'/subscription-accounts',headers})).statusCode,200);
+  const own=await post(`/subscription-accounts/${accountId}/disconnect`);assert.equal(own.statusCode,200);assert.equal(own.json().actor,'personal-owner@example.test');
+  assert.equal((await post(`/subscription-accounts/${accountId}/disconnect`,{'x-csrf-token':'wrong'})).statusCode,403);
+  assert.equal((await app.inject({method:'GET',url:'/subscription-accounts/projects/ALPHA/status',headers})).statusCode,403);
+  assert.equal((await post('/subscription-accounts/projects/ALPHA/priority')).statusCode,403);
+  assert.equal((await app.inject({method:'PUT',url:'/scheduler/config',headers,payload:{actor:'forged'}})).statusCode,403);
+  assert.equal((await app.inject({method:'GET',url:'/subscription-accounts',headers:{authorization:'Bearer synthetic-personal-service'}})).statusCode,403);
+  nowMs+=DEFAULT_FRESH_AUTH_WINDOW_MS+1000;
+  assert.equal((await post(`/subscription-accounts/${accountId}/disconnect`)).statusCode,403);
+  await store.disableUser(user.userId,'synthetic-admin');
+  assert.equal((await app.inject({method:'GET',url:'/subscription-accounts',headers})).statusCode,401);
+  await app.close();
+});

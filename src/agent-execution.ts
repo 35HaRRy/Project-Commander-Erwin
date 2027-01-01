@@ -14,7 +14,7 @@ import {
 import {
   accountHasExecutableEvidence,
   accountModelSelectionValue,
-  accountSupportsModel,
+  type AssignmentAccountEvidence,
   type AssignmentRole,
   type RoleAssignment,
 } from './agent-assignments.js';
@@ -74,6 +74,7 @@ interface ExecutionRow {
   account_id: string | null;
   connection_revision: string | null;
   validation_id: string | null;
+  validation_receipt_available?: boolean;
   provider: AgentProvider | null;
   connection_state: 'available' | 'unavailable' | 'disconnected' | null;
   validation_status: 'available' | 'unavailable' | null;
@@ -103,6 +104,9 @@ function fail(code: string, message: string): never {
 const executionColumns = `account.account_id,
        account.connection_revision,
        account.validation_id,
+       EXISTS (SELECT 1 FROM subscription_account_validations validation
+         WHERE validation.account_id = account.account_id AND validation.validation_id = account.validation_id
+           AND validation.status = 'available') AS validation_receipt_available,
        account.provider,
        account.connection_state,
        account.validation_status,
@@ -113,6 +117,26 @@ const executionColumns = `account.account_id,
        decision.decision_key,
        decision.tier,
        decision.execution`;
+
+/** A failed pre-dispatch check can report only what the current persisted account
+ * validation actually established. Absence from a bounded advertised list is
+ * not a provider capability/refusal receipt and never authorizes a new session. */
+function requireExecutableModel(row: ExecutionRow, evidence: AssignmentAccountEvidence, model: string): string {
+  const verified = accountHasExecutableEvidence(evidence);
+  const selection = verified ? accountModelSelectionValue(evidence, model) : null;
+  if (selection) return selection;
+  const availableModels = (evidence.capabilities as { acp?: { availableModels?: unknown } } | null)?.acp?.availableModels;
+  // Validation collects at most 100 models, so a capped, empty or malformed list
+  // cannot support even a negative advertisement diagnostic.
+  const boundedList = Array.isArray(availableModels) && availableModels.length > 0 && availableModels.length < 100
+    && availableModels.every(entry => entry !== null && typeof entry === 'object' && !Array.isArray(entry)
+      && typeof (entry as { value?: unknown }).value === 'string' && (entry as { value: string }).value.trim().length > 0);
+  if (verified && row.connection_revision && row.validation_id && row.validation_receipt_available === true
+      && boundedList && model.trim()) {
+    fail('assignment-model-not-advertised', 'Pinned model not advertised in current verified account metadata. Operator review required; no automatic fallback.');
+  }
+  fail('assignment-capability-evidence-unverified', 'Pinned model capability evidence is incomplete or unverified. Operator review required; no automatic fallback.');
+}
 
 /** Deterministic role contract failures are never a reason to launch another
  * model session automatically; the Lead's recovery/human path owns escalation. */
@@ -210,7 +234,7 @@ export async function resolveConfiguredTestWriterExecution(
   const read = async (): Promise<ExecutionRow> => {
     const {rows} = await pool.query<ExecutionRow>(
       `SELECT account_id, connection_revision, validation_id, provider, connection_state, validation_status, billing,
-              connection_config, capabilities, validation_sample, account_alias
+              connection_config, capabilities, validation_sample, account_alias, true AS validation_receipt_available
          FROM subscription_accounts a
         WHERE provider='claude-code' AND account_alias=$1 AND connection_state='available' AND validation_status='available'
           AND subscription_project_authorized(a.account_id,split_part($2,'-',1))
@@ -220,13 +244,11 @@ export async function resolveConfiguredTestWriterExecution(
     const row=rows[0];
     if (!row?.account_id || !row.connection_revision || !row.validation_id || !row.connection_config || !row.billing ||
         row.provider !== 'claude-code' || row.account_alias !== accountAlias || row.connection_state !== 'available' || row.validation_status !== 'available' ||
-        (row.billing.choice === 'paid-api' && row.billing.paidApiOptIn !== true) ||
-        !accountHasExecutableEvidence({accountId:row.account_id,provider:row.provider,accountAlias:row.account_alias,
-          connectionState:row.connection_state,validationStatus:row.validation_status,capabilities:row.capabilities,validationSample:row.validation_sample}) ||
-        !accountSupportsModel({accountId:row.account_id,provider:row.provider,accountAlias:row.account_alias,
-          connectionState:row.connection_state,validationStatus:row.validation_status,capabilities:row.capabilities,validationSample:row.validation_sample},model)) {
-      fail('test-writer-account-unavailable','The configured Test writer account lacks verified executable Sonnet evidence or paid opt-in.');
+        (row.billing.choice === 'paid-api' && row.billing.paidApiOptIn !== true)) {
+      fail('test-writer-account-unavailable','The configured Test writer account lacks verified account binding or paid opt-in.');
     }
+    requireExecutableModel(row, {accountId:row.account_id,provider:row.provider,accountAlias:row.account_alias,
+      connectionState:row.connection_state,validationStatus:row.validation_status,capabilities:row.capabilities,validationSample:row.validation_sample},model);
     return row;
   };
   await configuredClaudeAuthorization(pool,run,task)();
@@ -398,13 +420,7 @@ async function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv, roleC
     capabilities: row.capabilities,
     validationSample: row.validation_sample,
   };
-  if (!accountHasExecutableEvidence(accountEvidence) || !accountSupportsModel(accountEvidence, row.model)) {
-    fail('assignment-account-capability-unsupported', `The pinned ${role} account alias '${row.account_alias}' lacks verified ACP execution evidence.`);
-  }
-  const executableModel = accountModelSelectionValue(accountEvidence, row.model);
-  if (!executableModel) {
-    fail('assignment-account-capability-unsupported', `The pinned ${role} account alias '${row.account_alias}' cannot select model '${row.model}'.`);
-  }
+  const executableModel = requireExecutableModel(row, accountEvidence, row.model);
   const modelConfigId = row.execution?.modelConfigId;
   if (!row.decision_key || !row.tier || row.execution?.protocol !== 'acp' || typeof modelConfigId !== 'string' || !modelConfigId.trim()) {
     fail('assignment-not-in-decision-table', `The pinned ${role} assignment is not executable from the assignment decision table.`);

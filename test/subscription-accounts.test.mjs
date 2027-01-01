@@ -270,7 +270,7 @@ test('a validation already in flight cannot reconnect a disconnected account', a
 
   const pendingValidation = fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/test`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: subscriptionOwnerHeaders({'content-type':'application/json'}),
     body: '{}',
     signal: AbortSignal.timeout(10_000),
   });
@@ -298,7 +298,7 @@ test('disconnect during a pending reconnect remains effective', async () => {
 
   const pendingConnect = fetch(`${baseUrl}/subscription-accounts`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: subscriptionOwnerHeaders({'content-type':'application/json'}),
     body: JSON.stringify(connectionPayload(alias, {
       args: ['slow-validation', '/dev/null', progressPath],
     })),
@@ -329,7 +329,7 @@ test('a pending test does not block reconnect after disconnect', async () => {
 
   const pendingTest = fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/test`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: subscriptionOwnerHeaders({'content-type':'application/json'}),
     body: '{}',
     signal: AbortSignal.timeout(10_000),
   });
@@ -342,7 +342,7 @@ test('a pending test does not block reconnect after disconnect', async () => {
 
   const pendingConnect = fetch(`${baseUrl}/subscription-accounts`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: subscriptionOwnerHeaders({'content-type':'application/json'}),
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(10_000),
   });
@@ -368,7 +368,7 @@ test('stale validation evidence does not overwrite replacement settings', async 
 
   const pendingTest = fetch(`${baseUrl}/subscription-accounts/${created.body.accountId}/test`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: subscriptionOwnerHeaders({'content-type':'application/json'}),
     body: '{}',
     signal: AbortSignal.timeout(10_000),
   });

@@ -172,7 +172,8 @@ function storedConfig(input: SubscriptionConnectionInput | AgentConnectionInput)
 async function referencesFor(db: Queryable, accountId: string): Promise<SubscriptionRunReference[]> {
   const { rows } = await db.query<ReferenceRow>(
     `SELECT jira_key, run, role, pinned_at
-     FROM run_subscription_account_references
+     FROM (SELECT jira_key,run,role,pinned_at,account_id FROM run_subscription_account_references
+      UNION ALL SELECT jira_key,run,role,bound_at AS pinned_at,account_id FROM run_provider_fallback_bindings) refs
      WHERE account_id = $1
      ORDER BY jira_key, run, role`,
     [accountId],

@@ -1,3 +1,4 @@
+import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
 import { rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
 import { emitTelemetry } from './telemetry.js';
@@ -48,8 +49,10 @@ export interface ClaudeCodeImplementerOptions {
   model?: string;
   costModel?: string;
   costBillingMode?: 'subscription' | 'api';
+  capacityAccount?: CapacityAccountBinding;
   modelConfigId?: string;
   modelSelectionMode?: 'exact' | 'family';
+  beforePrompt?: (phase: ImplementerPrompt['phase']) => Promise<void>;
   afterPrompt?: (phase: ImplementerPhaseResult) => Promise<void> | void;
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
@@ -199,6 +202,7 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
     roleGuard,
     model: options.costModel ?? options.model,
     costBillingMode: options.costBillingMode,
+    capacityAccount: options.capacityAccount,
     telemetryRole: 'implementer',
     telemetryProvider: options.modelSelectionMode === 'exact' ? 'codex' : 'claude-code',
     command: options.command,
@@ -265,7 +269,9 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
       };
       phaseResults.push(phase);
       phase.sessionId = sessionId;
+      await options.beforePrompt?.(prompt.phase);
       await options.authorize?.();
+      throwIfImplementerCancelled(options.cancellationSignal);
       const result = await client.request('session/prompt', {
         sessionId,
         prompt: [{ type: 'text', text: prompt.text }],

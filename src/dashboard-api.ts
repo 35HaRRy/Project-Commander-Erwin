@@ -252,7 +252,7 @@ function latestTimelineStatus(
   return { status: 'In Progress', currentStep: terminal.step };
 }
 
-const QUEUE_TRACKED_GATES = new Set(['plan-approval', 'pr-approval', 'clarity-gate', 'dependency-approval', 'task-budget', 'rollback-approval', 'tool-permission']);
+const QUEUE_TRACKED_GATES = new Set(['plan-approval', 'pr-approval', 'clarity-gate', 'dependency-approval', 'task-budget', 'rollback-approval', 'tool-permission', 'provider-fallback', 'review-discussion']);
 
 function unansweredHumanDecision(evidence: RunEvidenceInput): { gate: string } | null {
   if (!evidence.humanDecisionRequests.length) return null;

@@ -10,38 +10,128 @@ permissions:
   contents: read
 
 jobs:
-  simulated-task:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    env:
-      ERWIN_ALLOW_UNSIGNED_JIRA_EDITS: 'true' # isolated simulated recovery fixtures only
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
+      - name: Verify secret scan guard and scan commit
+        env:
+          SCAN_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          scanner_dir="$RUNNER_TEMP/erwin-gitleaks"
+          mkdir "$scanner_dir"
+          curl --fail --silent --show-error --location https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz --output "$scanner_dir/release.tar.gz"
+          printf '%s  %s\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb "$scanner_dir/release.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$scanner_dir/release.tar.gz" -C "$scanner_dir" gitleaks
+          bash scripts/ci-secret-scan.sh "$scanner_dir/gitleaks" "$SCAN_BASE"
+      - run: npm ci --no-audit
+      - run: node --test test/ci-artifacts.test.mjs
+      - name: Enforce dependency severity gate
+        run: |
+          set -euo pipefail
+          audit_status=0
+          npm audit --audit-level=high --json > "$RUNNER_TEMP/erwin-audit.json" || audit_status=$?
+          node scripts/ci-artifacts.mjs audit "$RUNNER_TEMP/erwin-audit.json" "$audit_status"
       - run: npm run typecheck
       - run: npm run lint
-      - run: npm run test:slack-compose
-      - run: docker compose up --build --wait
-      - run: npm test
-      - run: npm run test:replay
-      - if: failure()
-        run: docker compose logs --tail=100
-      - if: always()
-        run: docker compose down --volumes
+      - name: Build the actual runtime image exactly once
+        run: |
+          set -euo pipefail
+          docker build --tag erwin-simulation:local .
+          container=$(docker create erwin-simulation:local)
+          trap 'docker rm "$container" >/dev/null' EXIT
+          # Typecheck can leave incremental metadata in dist. Copy exactly the
+          # runtime image directory contents into empty local output roots.
+          rm -rf -- dist dashboard/dist
+          mkdir -p dist dashboard/dist
+          docker cp "$container:/app/dist/." ./dist/
+          docker cp "$container:/app/dashboard/dist/." ./dashboard/dist/
+          mkdir "$RUNNER_TEMP/erwin-ci-build"
+          tar -cf "$RUNNER_TEMP/erwin-ci-build/compiled.tar" dist dashboard/dist
+          docker save -o "$RUNNER_TEMP/erwin-ci-build/image.tar" erwin-simulation:local
+          node scripts/ci-artifacts.mjs seal "$RUNNER_TEMP/erwin-ci-build" "$(docker image inspect --format '{{.Id}}' erwin-simulation:local)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: erwin-ci-build-${{ github.sha }}
+          path: ${{ runner.temp }}/erwin-ci-build/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
 
-  isolated-temporal-recovery:
+  verify:
+    needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [slack-compose, main-contracts, isolated-temporal-recovery]
+    env:
+      # Synthetic ACP fixture accounts only; production admission ignores this exception.
+      PC_ERWIN_TEST_UNCONFIGURED_CAPACITY: 'true'
+      ERWIN_ALLOW_UNSIGNED_JIRA_EDITS: 'true' # isolated synthetic recovery fixtures only
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
-      - run: npm run build
-      - run: node --test test/temporal-persistence-recovery.test.mjs
+      - run: npm ci --no-audit
+      - uses: actions/download-artifact@v4
+        with:
+          name: erwin-ci-build-${{ github.sha }}
+          path: ${{ runner.temp }}/erwin-ci-build
+      - name: Select verified artifact directory
+        run: echo "ERWIN_CI_BUILD_ARTIFACT=$RUNNER_TEMP/erwin-ci-build" >> "$GITHUB_ENV"
+      - name: Verify exact checkout, archives, outputs and image
+        run: |
+          set -euo pipefail
+          node scripts/ci-artifacts.mjs verify-archives "$ERWIN_CI_BUILD_ARTIFACT"
+          tar -xf "$ERWIN_CI_BUILD_ARTIFACT/compiled.tar"
+          node scripts/ci-artifacts.mjs verify-output "$ERWIN_CI_BUILD_ARTIFACT"
+          docker load -i "$ERWIN_CI_BUILD_ARTIFACT/image.tar"
+          node scripts/ci-artifacts.mjs verify-image "$ERWIN_CI_BUILD_ARTIFACT" "$(docker image inspect --format '{{.Id}}' erwin-simulation:local)"
+      - if: matrix.suite == 'slack-compose'
+        run: npm run test:slack-compose
+      - if: matrix.suite == 'main-contracts'
+        run: docker compose up --no-build --wait
+      - if: matrix.suite == 'main-contracts'
+        run: npm test
+      - if: matrix.suite == 'main-contracts'
+        run: npm run test:replay
+      - if: matrix.suite == 'isolated-temporal-recovery'
+        run: node --test test/temporal-persistence-recovery.test.mjs
+      - if: always()
+        run: |
+          node scripts/ci-artifacts.mjs verify-output "$ERWIN_CI_BUILD_ARTIFACT"
+          node scripts/ci-artifacts.mjs verify-image "$ERWIN_CI_BUILD_ARTIFACT" "$(docker image inspect --format '{{.Id}}' erwin-simulation:local)"
+      - if: failure() && matrix.suite == 'main-contracts'
+        run: docker compose logs --tail=100
+      - if: always() && matrix.suite == 'main-contracts'
+        run: docker compose down --volumes
+
+  # Keep the existing required status name and propagate every dependency failure,
+  # including skipped/cancelled jobs. A successful build alone never passes CI.
+  simulated-task:
+    needs: [build, verify]
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      BUILD_RESULT: ${{ needs.build.result }}
+      VERIFY_RESULT: ${{ needs.verify.result }}
+    steps:
+      - run: |
+          set -euo pipefail
+          test "$BUILD_RESULT" = success
+          test "$VERIFY_RESULT" = success

@@ -2,11 +2,11 @@ import type { DecisionAction } from './human-decision';
 
 export const fixtureNow = '2026-12-16T12:00:00.000Z';
 
-export type DashboardGate = 'plan-approval' | 'pr-approval' | 'task-budget' | 'clarity-gate' | 'dependency-approval' | 'rollback-approval' | 'tool-permission';
+export type DashboardGate = 'plan-approval' | 'pr-approval' | 'task-budget' | 'clarity-gate' | 'dependency-approval' | 'rollback-approval' | 'tool-permission' | 'provider-fallback' | 'review-discussion';
 export type DashboardAction = DecisionAction;
 
 export interface DashboardQueueItem {
-  kind: 'plan' | 'pr' | 'budget' | 'clarity' | 'dependency' | 'rollback' | 'budget-hold' | 'tool-permission';
+  kind: 'plan' | 'pr' | 'budget' | 'clarity' | 'dependency' | 'rollback' | 'budget-hold' | 'tool-permission' | 'provider-fallback' | 'review-discussion';
   jiraKey: string;
   run: number;
   projectKey: string;
@@ -95,7 +95,10 @@ export interface DashboardTaskDetail {
   triage?: unknown;
   implementation?: unknown;
   verification?: unknown;
-  independentReview?: unknown;
+  independentReview?: { status: string; context?: { changeEvidence?: { headSha?: string } }; rounds?: {
+    round: number; review: { status: string; summary: string; evidence?: { changeEvidence?: { headSha?: string } }; findings: { severity: string; location: { path: string; line?: number }; detail: string }[] };
+    discussionDecision?: { action: string };
+  }[] } | null;
   prApproval: DashboardPrApproval | null;
 }
 

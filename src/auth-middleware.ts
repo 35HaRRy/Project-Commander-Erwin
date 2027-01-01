@@ -176,6 +176,24 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
     return { role: 'admin', scope: read ? 'maintenance:read' : 'maintenance:write',
       globalOnly: true, requireFreshAuth: !read };
   }
+  if (pathname === '/api/dashboard/apps-defaults' || pathname === '/api/dashboard/apps-defaults/preview'
+    || pathname.startsWith('/api/dashboard/apps-defaults/projects/')) {
+    // Path identity only; query/body selectors cannot grant global access.
+    const project = pathProject(request) ?? null;
+    return { role: read ? 'viewer' : 'admin', scope: read ? 'api:read' : 'api:write',
+      globalOnly: project === null, projectKey: project, requireFreshAuth: !read };
+  }
+  if(pathname==='/api/dashboard/provider-fallback-settings')return {role:'admin',scope:read?'api:read':'api:write',globalOnly:true,requireFreshAuth:!read};
+  // These Task-scoped paid routes are not global provider administration.
+  // Scope comes exclusively from the exact Jira key, never an unrelated
+  // project field supplied alongside it; handler additionally requires a human.
+  if (pathname === '/provider-capacity/task-paid-estimate' || pathname === '/provider-capacity/task-paid-consents') {
+    const input=asRecord(pathname.endsWith('/task-paid-estimate') ? request.query : request.body);
+    const jiraKey=typeof input?.jiraKey==='string' && /^[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,9}$/.test(input.jiraKey) ? input.jiraKey : null;
+    const taskProject=jiraKey ? projectKeyFromJiraKey(jiraKey) : null;
+    const write=pathname.endsWith('/task-paid-consents');
+    return {role:'admin',scope:write?'api:write':'api:read',projectKey:taskProject,globalOnly:taskProject===null,...(write?{requireFreshAuth:true}:{})};
+  }
 
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     if (pathname.startsWith('/subscription-accounts')) {

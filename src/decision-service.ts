@@ -17,7 +17,7 @@ export function createDecisionSubmitter({pool, connection, temporal}: {
 }) {
   const {readHumanDecision} = decisionStore(pool);
   return async (input: DecisionReply): Promise<DecisionResult> => {
-    if (input.verifiedByServer !== true || !input.actor?.trim()
+    if ((input.gate==='provider-fallback' && input.channel==='api') || input.verifiedByServer !== true || !input.actor?.trim()
       || !input.channel || !['slack', 'dashboard', 'api'].includes(input.channel)) return {status: 'unauthorized'};
     const recorded = await pool.query<{workflow_id: string}>(`
       SELECT workflow_id FROM (

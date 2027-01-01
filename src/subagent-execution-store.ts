@@ -1,7 +1,9 @@
 import type { Pool } from 'pg';
+import { projectKeyFromJiraKey } from './auth';
+import { readAppsPolicies } from './apps-defaults-store';
 import type { RunIdentity, RunKey } from './contracts';
 import type { SubagentExecutionSchedule, SubagentScheduleItem } from './subagent-execution';
-import { validateSubagentSchedule } from './subagent-execution';
+import { validateSubagentSchedule, applySubagentScheduleCaps } from './subagent-execution';
 
 export type SubagentExecutionStatus = 'running' | 'succeeded' | 'failed';
 export type SubagentChildStatus = 'pending' | 'running' | 'implemented' | 'succeeded' | 'failed';
@@ -335,10 +337,11 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
       if (explicitGeneration !== undefined && (!Number.isInteger(explicitGeneration) || explicitGeneration < 0)) {
         throw new Error('Subagent execution generation must be a non-negative integer.');
       }
-      const record = parentRecord(run, input, new Date().toISOString());
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        const projectKey = projectKeyFromJiraKey(run.jiraKey);
+        const policy = (await readAppsPolicies(client, [projectKey])).get(projectKey)!;
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1), $2)', [run.jiraKey, run.run]);
         const { rows: maxRows } = await client.query<{ max_gen: number | null }>(
           'SELECT MAX(generation) AS max_gen FROM subagent_execution_runs WHERE jira_key = $1 AND run = $2',
@@ -348,6 +351,21 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
         const generation = explicitGeneration !== undefined
           ? explicitGeneration
           : (existingMax === null ? 0 : (overwrite ? existingMax + 1 : existingMax));
+        // A retry must not add children or alter a previously admitted generation.
+        const admitted = await client.query(
+          'SELECT 1 FROM subagent_execution_runs WHERE jira_key=$1 AND run=$2 AND generation=$3',
+          [run.jiraKey, run.run, generation],
+        );
+        if (admitted.rowCount) {
+          await client.query('COMMIT');
+          return requireRecord(run);
+        }
+        // On a fresh generation constrain the schedule atomically while the
+        // current Apps policy read lock is held. Existing evidence is immutable.
+        const cappedInput = { ...input, schedule: applySubagentScheduleCaps(input.schedule, {
+          maxChildren: policy.maxChildren.value ?? 100, childConcurrency: policy.childConcurrency.value ?? 100,
+        }) };
+        const record = parentRecord(run, cappedInput, new Date().toISOString());
         const { rows: cancellations } = await client.query<{ actor: string }>(
           'SELECT actor FROM run_cancellations WHERE jira_key = $1 AND run = $2',
           [run.jiraKey, run.run],
@@ -363,7 +381,7 @@ export function pgSubagentExecutionStore(pool: Pool): SubagentExecutionStore {
              CASE WHEN $11 = 'failed' THEN clock_timestamp() ELSE NULL END)
            ON CONFLICT (jira_key, run, generation) DO NOTHING`,
           [run.jiraKey, run.run, generation, run.workflowId, run.executionId, input.mode, JSON.stringify(input.reasons),
-            input.schedule.parentBudgetMicros, input.schedule.totalEstimatedCostMicros, JSON.stringify(input.schedule),
+            cappedInput.schedule.parentBudgetMicros, cappedInput.schedule.totalEstimatedCostMicros, JSON.stringify(cappedInput.schedule),
             initialStatus, cancellationDetail],
         );
         for (const child of record.children) {

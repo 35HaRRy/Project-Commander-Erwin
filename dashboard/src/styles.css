@@ -751,3 +751,9 @@ legend { margin-bottom: .25rem; padding: 0; color: var(--muted); font-size: var(
 }
 .dashboard-tabpanel { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
 .dashboard-tabpanel:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+
+/* Settings values and reviewed impacts must wrap even on small displays. */
+.apps-defaults-page .card { min-width: 0; overflow-wrap: anywhere; }
+.apps-defaults-page fieldset { min-inline-size: 0; }
+.apps-defaults-page input:not([type="checkbox"]), .apps-defaults-page select { max-width: 100%; }
+.apps-defaults-page button { white-space: normal; max-width: 100%; }

@@ -80,6 +80,7 @@ export interface SchedulerLimits {
   defaultModuleLimit: number;
   projectLimits: Record<string, number>;
   moduleLimits: Record<string, number>;
+  priorityFloors?: Record<string, number>;
 }
 
 export interface SchedulerWaitingTask {
@@ -371,9 +372,13 @@ export function chooseEligibleTasks(
   batchSize = Number.POSITIVE_INFINITY,
   now = new Date(),
   heldProjects?: ReadonlySet<string>,
+  providerHeldRuns?: ReadonlySet<string>,
 ): SchedulerEligibilityResult {
   const active = tasks.filter(({ status }) => status === 'leased' || status === 'running');
-  const queued = tasks.filter(({ status }) => status === 'queued').sort(compareQueuedTasks);
+  const effectiveRank = (task: SchedulerTask) => Math.max(task.priorityRank, limits.priorityFloors?.[task.projectKey] ?? 0);
+  const queued = tasks.filter(({ status }) => status === 'queued').sort((left, right) =>
+    effectiveRank(left) - effectiveRank(right)
+      || compareQueuedTasks({ ...left, priorityRank: effectiveRank(left) }, { ...right, priorityRank: effectiveRank(right) }));
   const eligible: SchedulerTask[] = [];
   const waiting: SchedulerWaitingTask[] = [];
   const effectiveActive = [...active];
@@ -386,6 +391,7 @@ export function chooseEligibleTasks(
     const reasons: string[] = [];
     if (Date.parse(task.readyAt) > now.getTime()) reasons.push('not-ready');
     if (heldProjects?.has(task.projectKey)) reasons.push('project-hold');
+    if (providerHeldRuns?.has(`${task.jiraKey}/${task.run}`)) reasons.push('provider-capacity');
     const blockers = task.blockedBy.filter((key) => blockerStates[key] !== 'done');
     if (blockers.length) reasons.push(`jira-blockers:${blockers.join(',')}`);
     const globalUsed = effectiveActive.length;

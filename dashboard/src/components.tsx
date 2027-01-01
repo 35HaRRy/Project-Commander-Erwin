@@ -136,6 +136,8 @@ export function gateLabel(gate: DashboardGate): string {
   if (gate === 'task-budget') return 'Task budget approval';
   if (gate === 'clarity-gate') return 'Missing information';
   if (gate === 'dependency-approval') return 'Dependency approval';
+  if (gate === 'review-discussion') return 'Needs Discussion';
+  if (gate === 'provider-fallback') return 'Provider fallback';
   if (gate === 'tool-permission') return 'Tool permission';
   if (gate === 'rollback-approval') return 'Rollback approval';
   return 'PR approval';
@@ -284,6 +286,7 @@ export interface ApprovalDialogProps {
   reason: string;
   onReasonChange: (value: string) => void;
   maxReasonLength?: number;
+  reviewDiscussion?: boolean;
   error?: string | null;
   submitting?: boolean;
   disabled?: boolean;
@@ -320,6 +323,7 @@ export function ApprovalDialog({
   reason,
   onReasonChange,
   maxReasonLength = 500,
+  reviewDiscussion = false,
   error = null,
   submitting = false,
   disabled = false,
@@ -430,7 +434,7 @@ export function ApprovalDialog({
           <div className="action-choice">
             {actions.map(choice => {
               const label = choice === 'approve' ? 'Approve' : choice === 'reject' ? 'Reject'
-                : choice === 'grill' ? 'Grill (answer questions)' : 'Start as is';
+                : choice === 'grill' ? reviewDiscussion ? 'Clarify and correct' : 'Grill (answer questions)' : 'Start as is';
               const negative = choice === 'reject';
               return (
                 <label key={choice} className={negative ? 'reject' : 'approve'}>
@@ -450,20 +454,20 @@ export function ApprovalDialog({
         </fieldset>
         {(action === 'reject' || action === 'grill') && (
           <div className="field">
-            <label htmlFor={reasonId}>{action === 'grill' ? 'Readiness answers' : 'Rejection reason'}</label>
+            <label htmlFor={reasonId}>{action === 'grill' ? reviewDiscussion ? 'Review clarification' : 'Readiness answers' : 'Rejection reason'}</label>
             <textarea
               id={reasonId}
               value={reason}
               onChange={(event) => onReasonChange(event.target.value)}
               rows={3}
               maxLength={action === 'grill' ? 2000 : maxReasonLength}
-              placeholder={action === 'grill' ? 'Answer the missing-information questions' : 'Explain what must be corrected'}
+              placeholder={action === 'grill' ? reviewDiscussion ? 'Clarify the reviewer’s question; a new correction and review are required' : 'Answer the missing-information questions' : 'Explain what must be corrected'}
               disabled={controlsDisabled}
               aria-required="true"
               aria-describedby={hintId}
             />
             <p id={hintId} className="split">
-              <span>{action === 'grill' ? 'Required for readiness answers' : 'Required for rejections'}</span>
+              <span>{action === 'grill' ? reviewDiscussion ? 'Required for review clarification' : 'Required for readiness answers' : 'Required for rejections'}</span>
               <span>{reason.length}/{action === 'grill' ? 2000 : maxReasonLength}</span>
             </p>
           </div>
@@ -476,7 +480,7 @@ export function ApprovalDialog({
           )}
           <button type="submit" className={`primary-button ${action}`} disabled={controlsDisabled}>
             {submitting ? 'Submitting…' : action === 'approve' ? 'Submit approval' : action === 'reject' ? 'Submit rejection'
-              : action === 'grill' ? 'Submit answers' : 'Confirm start as is'}
+              : action === 'grill' ? reviewDiscussion ? 'Submit clarification' : 'Submit answers' : 'Confirm start as is'}
           </button>
         </div>
       </form>

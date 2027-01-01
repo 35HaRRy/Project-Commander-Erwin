@@ -797,6 +797,37 @@ test('backlog approval requires a fresh human Project admin, CSRF, exact action 
   assert.equal((await approve('ALPHA', headers(adminSession))).statusCode, 403);
 });
 
+test('Task paid-cost estimate is scoped to a verified Project admin, not a global admin or another Project', async (t) => {
+  const {registerProviderCapacityApi}=await import('../dist/provider-capacity-api.js');
+  const auth=createInMemoryAuthStore();
+  const admin=await auth.createUser({email:'paid-alpha@example.test',displayName:'Alpha Admin',projectRoles:{ALPHA:'admin'}});
+  const operator=await auth.createUser({email:'paid-operator@example.test',displayName:'Operator',projectRoles:{ALPHA:'operator'}});
+  const adminSession=await auth.createSession({userId:admin.userId,provider:'github'});
+  const operatorSession=await auth.createSession({userId:operator.userId,provider:'github'});
+  let inspected=0;
+  const pool={async query(sql){
+    inspected++;
+    if(sql.includes('FROM subscription_accounts a JOIN'))return {rows:[{account_id:'account',connection_revision:'revision',validation_id:'validation',billing:{choice:'paid-api',paidApiOptIn:true},evidence:{
+      accountId:'account',provider:'codex',accountAlias:'fixture',connectionState:'available',validationStatus:'available',
+      capabilities:{authentication:{status:'verified'},acp:{protocolVersion:1,modelSelection:'verified',availableModels:[{value:'gpt-5.1-codex'}]}},
+      validationSample:{sessionCreated:true,modelSelectionVerified:true}}}]};
+    if(sql.includes('FROM provider_routing_models'))return {rows:[{provider:'openai',is_free:false,trains_on_customer_data:false,input_price_micro_usd_per_million:'10',output_price_micro_usd_per_million:'40'}]};
+    if(sql.includes('FROM run_policy_pins'))return {rows:[{policy_missing:false,confidential:false,permitted_providers:['openai']}]};
+    if(sql.includes('FROM agent_assignment_versions'))return {rows:[]};
+    if(sql.includes('SELECT GREATEST'))return {rows:[{estimate:'10000'}]};
+    throw Error('Unexpected quote query');
+  }};
+  const app=Fastify();t.after(()=>app.close());
+  await registerAuthGuard(app,{store:auth,envServiceTokens:[]});
+  await registerProviderCapacityApi(app,{pool});
+  const request=(session,jiraKey)=>app.inject({method:'GET',url:'/provider-capacity/task-paid-estimate?jiraKey='+jiraKey+'&run=1&adapter=codex&model=gpt-5.1-codex&accountAlias=fixture',headers:{cookie:'erwin_session='+session.rawToken}});
+  assert.equal((await request(operatorSession,'ALPHA-1')).statusCode,403);
+  assert.equal((await request(adminSession,'BETA-1')).statusCode,403);
+  assert.equal(inspected,0);
+  const quote=await request(adminSession,'ALPHA-1');
+  assert.equal(quote.statusCode,200);assert.deepEqual(quote.json(),{estimatedAdditionalCostMicros:10000});
+});
+
 test('decision authorization never treats a configured Slack recipient as granted permission and rechecks revoked Project roles', async () => {
   const { authorizeLinkedSlackOperator } = await import('../dist/decision-authorization.js');
   const auth = createInMemoryAuthStore();
@@ -874,4 +905,66 @@ test('uncertain stuck-work delivery reconciliation requires scoped admin, CSRF, 
   assert.equal(stale.statusCode, 403);
   assert.equal(stale.json().code, 'FRESH_AUTH_REQUIRED');
   assert.equal(calls.length, 1);
+});
+
+test('fallback settings require global human admin, fresh CSRF and exact current revision', async t=>{
+  const {registerProviderCapacityApi}=await import('../dist/provider-capacity-api.js');
+  const auth=createInMemoryAuthStore();let revision=0,mode='controlled',writes=0;
+  const global=await auth.createUser({email:'fallback-admin@example.test',displayName:'Global',globalRole:'admin',projectRoles:{}});
+  const scoped=await auth.createUser({email:'fallback-project@example.test',displayName:'Project',projectRoles:{ALPHA:'admin'}});
+  const [a,b]=await Promise.all([auth.createSession({userId:global.userId,provider:'github'}),auth.createSession({userId:scoped.userId,provider:'github'})]);
+  const db={async query(sql,values){if(sql.startsWith('SELECT revision'))return {rows:[{revision,mode,candidates:[],actor:'fixture'}]};if(sql.startsWith('INSERT INTO provider_fallback_settings')){revision=values[0];mode=values[1];writes++;}return {rows:[]};},async connect(){return {...this,release(){}};}};
+  const app=Fastify();t.after(()=>app.close());await registerAuthGuard(app,{store:auth,envServiceTokens:[]});await registerProviderCapacityApi(app,{pool:db});
+  const url='/api/dashboard/provider-fallback-settings';
+  const headers=(s,csrf=true)=>({cookie:`erwin_session=${s.rawToken}`,...(csrf?{origin:'http://127.0.0.1:3000','x-csrf-token':s.session.csrfToken}:{})});
+  assert.equal((await app.inject({method:'GET',url,headers:headers(b)})).statusCode,403);
+  assert.deepEqual((await app.inject({method:'GET',url,headers:headers(a)})).json(),{revision:0,mode:'controlled',candidates:[]});
+  const put=(s,csrf,expectedRevision)=>app.inject({method:'PUT',url,headers:headers(s,csrf),payload:{expectedRevision,mode:'automatic',candidates:[]}});
+  assert.equal((await put(b,true,0)).statusCode,403);assert.equal((await put(a,false,0)).statusCode,403);assert.equal(writes,0);
+  const changed=await put(a,true,0);assert.equal(changed.statusCode,200,changed.body);assert.equal(changed.json().revision,1);
+  assert.equal((await put(a,true,0)).statusCode,409);assert.equal(writes,1);
+});
+
+test('Apps defaults writes require path-scoped fresh human admin, CSRF and exact confirm', async t => {
+  const {registerAppsDefaultsApi} = await import('../dist/apps-defaults-api.js');
+  let now = Date.now();
+  const auth = createInMemoryAuthStore(() => new Date(now));
+  const users = await Promise.all([
+    auth.createUser({email:'apps-global@example.test',displayName:'Global',globalRole:'admin',projectRoles:{}}),
+    auth.createUser({email:'apps-alpha@example.test',displayName:'Alpha',projectRoles:{ALPHA:'admin'}}),
+    auth.createUser({email:'apps-viewer@example.test',displayName:'Viewer',projectRoles:{ALPHA:'viewer'}}),
+  ]);
+  const [global, alpha, viewer] = await Promise.all(users.map(user=>auth.createSession({userId:user.userId,provider:'github'})));
+  const calls = [];
+  const store = {
+    read: async key => ({scopeKey:key}),
+    preview: async (key,value) => ({scopeKey:key,value}),
+    apply: async (key,value,approval) => { calls.push({key,value,approval}); return {recorded:true}; },
+  };
+  const app=Fastify(); t.after(()=>app.close());
+  await registerAuthGuard(app,{store:auth,now:()=>new Date(now),envServiceTokens:[]});
+  await registerAppsDefaultsApi(app,{store});
+  const url = '/api/dashboard/apps-defaults';
+  const path = url + '/projects/ALPHA';
+  const headers = (session,csrf=true) => ({cookie:'erwin_session='+session.rawToken,
+    ...(csrf ? {origin:'http://127.0.0.1:3000','x-csrf-token':session.session.csrfToken} : {})});
+  const put = (session, target, payload, csrf=true) => app.inject({method:'PUT',url:target,headers:headers(session,csrf),payload});
+  const candidate = {policy:{projectWip:1},revision:'a'.repeat(64),confirmed:true};
+  assert.equal((await app.inject({method:'GET',url:url+'?projectKey=ALPHA',headers:headers(alpha)})).statusCode,403);
+  assert.equal((await app.inject({method:'GET',url:path,headers:headers(viewer)})).statusCode,200);
+  assert.equal((await app.inject({method:'GET',url:url+'/projects/BETA?projectKey=ALPHA',headers:headers(alpha)})).statusCode,403);
+  assert.equal((await put(alpha,url+'?projectKey=ALPHA',candidate)).statusCode,403);
+  assert.equal((await put(viewer,path,candidate)).statusCode,403);
+  assert.equal((await put(alpha,path,candidate,false)).statusCode,403);
+  assert.equal((await put(alpha,path,{...candidate,confirmed:false})).statusCode,400);
+  assert.equal((await put(alpha,path,{...candidate,actor:'spoof'})).statusCode,400);
+  assert.equal((await put(alpha,path,{...candidate,policy:{credential:'synthetic'}})).statusCode,400);
+  assert.equal(calls.length,0);
+  assert.equal((await put(alpha,path,candidate)).statusCode,200);
+  assert.equal(calls[0].key,'ALPHA');
+  assert.equal(calls[0].approval.actor,'apps-alpha@example.test');
+  assert.equal((await put(global,url,candidate)).statusCode,200);
+  now += 20*60*1000;
+  assert.equal((await put(global,url,candidate)).statusCode,403);
+  assert.equal(calls.length,2);
 });

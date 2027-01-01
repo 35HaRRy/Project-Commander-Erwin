@@ -975,7 +975,7 @@ test('a consented Reviewer sharing an interrupted Implementer account enters the
       let rows = [];
       if (sql.includes('FROM implementation_runs')) rows = [{ pull_request: { number: 5, url: 'https://github.com/example/test/pull/5', title: 'test' }, branch: 'test', base_ref: 'main' }];
       else if (sql.includes('FROM verification_runs')) rows = [{ mode: 'native', status: 'verified', rounds: [{ assessment: { headSha: 'test-sha' } }] }];
-      else if (sql.includes('FROM run_agent_assignment_pins')) rows = sql.includes('pin.role') ? [pins[0]] : pins;
+      else if (sql.includes('FROM effective_run_agent_assignment_pins')) rows = sql.includes('pin.role') ? [pins[0]] : pins;
       else if (sql.includes('FROM run_policy_pins')) rows = [{ confidential: true, policy_missing: false, permitted_providers: ['anthropic'] }];
       else if (sql.includes('FROM project_lifecycle')) rows = [{ policy: { confidential: true, permittedProviders: ['anthropic'] } }];
       else if (sql.includes('FROM agent_assignment_decision_options')) rows = [account];
@@ -1115,4 +1115,126 @@ test('human-readable global standards match the deployed trusted defaults', asyn
   for (const [path, content] of Object.entries(globalReviewStandards)) {
     assert.equal(readFileSync(new URL('../' + path, import.meta.url), 'utf8').replace(/\r\n/g, '\n'), content + '\n');
   }
+});
+
+test('Needs Discussion is explicit and never becomes an approval from absence of blocking findings', async () => {
+  const { runIndependentReviewLoop, reviewDiscussionRequest } = await import('../dist/independent-review.js');
+  const headSha = 'a'.repeat(40);
+  let corrections = 0;
+  const opts = reviewInput({changeEvidence: { headSha },
+    reviewer: { async review() { return reviewResult([finding('minor', 'Clarify the requested behavior.')], { status: 'needs-discussion', summary: 'Which behavior is required?' }); } },
+    corrector: async () => { corrections++; return {status:'corrected',headSha:'b'.repeat(40),summary:'corrected'}; },
+    verifier: async () => ({status:'verified',detail:'CI verified'}),
+  });
+  const record = await runIndependentReviewLoop(opts);
+  assert.equal(record.status, 'blocked');
+  assert.equal(record.supervisorEscalation.reason, 'needs-discussion');
+  assert.equal(record.rounds[0].review.findings[0].location.path, 'src/feature.ts');
+  assert.equal(corrections, 0);
+  const request = reviewDiscussionRequest(record, 'https://erwin.example.test/evidence');
+  assert.deepEqual(request.actions, ['grill', 'reject']);
+  assert.equal(request.revision, headSha);
+  assert.equal(request.decisionRound, 1);
+  const stale = {gate:request.gate,revision:'c'.repeat(40),decisionRound:1,actor:'supervisor',action:'grill',reason:'Use behavior A',decidedAt:'2027-01-01T00:00:00Z'};
+  const held = await runIndependentReviewLoop({...opts,resume:record,discussionDecision:stale});
+  assert.equal(held.status,'blocked');
+  assert.equal(corrections,0);
+  const addressed = await runIndependentReviewLoop({...opts,resume:record,
+    discussionDecision:{...stale,revision:headSha},
+    reviewer:{async review(){ return reviewResult([], {sessionId:'fresh-after-discussion'}); }} });
+  assert.equal(addressed.status,'approved');
+  assert.equal(corrections,1);
+  assert.equal(addressed.rounds.length,2);
+  assert.equal(addressed.rounds[0].review.status,'needs-discussion');
+  assert.equal(addressed.rounds[0].discussionDecision.reason,'Use behavior A');
+  assert.equal(addressed.rounds[1].review.sessionId,'fresh-after-discussion');
+});
+
+test('Reviewer v1 schema supports a strict explicit discussion marker without adding keys', async () => {
+  const { validateCodexReviewOutput } = await import('../dist/codex-reviewer.js');
+  assert.equal(validateCodexReviewOutput({ summary:'NEEDS_DISCUSSION: Which behavior is required?', findings:[] }).needsDiscussion,true);
+  assert.equal(validateCodexReviewOutput({ summary:'The phrase NEEDS_DISCUSSION: is not a verdict', findings:[] }).needsDiscussion,undefined);
+  assert.throws(() => validateCodexReviewOutput({ summary:'NEEDS_DISCUSSION:', findings:[] }), /question/i);
+  assert.throws(() => validateCodexReviewOutput({ summary:'Looks good', findings:[], status:'approved' }), /unsupported field/i);
+});
+
+test('discussion submission validation checks durable execution, CI, round and current PR head', async (t) => {
+  const { createIndependentReviewActivities } = await import('../dist/independent-review-activities.js');
+  const { runIndependentReviewLoop, reviewDiscussionRequest } = await import('../dist/independent-review.js');
+  const run = { jiraKey:'PILOT-181',run:1,workflowId:'fixture-review',executionId:crypto.randomUUID() };
+  const head='a'.repeat(40);
+  const pr={number:5,url:'https://github.com/example/test/pull/5',title:'fixture',branch:'fixture'};
+  const held=await runIndependentReviewLoop(reviewInput({target:pr,changeEvidence:{headSha:head},
+    reviewer:{async review(){return reviewResult([], {status:'needs-discussion',summary:'Question'});}},
+    corrector:async()=>assert.fail('must hold'),verifier:async()=>assert.fail('must hold')}));
+  const req=reviewDiscussionRequest(held,'https://example.test/evidence');
+  let remoteHead=head, executionId=run.executionId, ciHead=head, reads=0;
+  const server=createServer((request,response)=>{
+    assert.equal(request.url,'/repos/example/test/pulls/5'); reads++;
+    response.writeHead(200,{'content-type':'application/json'});response.end(JSON.stringify({head:{sha:remoteHead}}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const pool={async query(sql){
+    let rows=[];
+    if(sql.includes('FROM independent_review_runs'))rows=[{workflow_id:run.workflowId,execution_id:executionId,mode:'native',status:held.status,current_round:held.currentRound,
+      implementation_provider:held.implementationProvider,implementation_tier:held.implementationTier,reviewer_provider:held.reviewerProvider,reviewer_tier:held.reviewerTier,
+      pull_request:pr,context:held.context,rounds:held.rounds,detail:held.detail,supervisor_escalation:held.supervisorEscalation}];
+    else if(sql.includes('FROM implementation_runs'))rows=[{pull_request:pr,branch:pr.branch,base_ref:'master'}];
+    else if(sql.includes('FROM verification_runs'))rows=[{mode:'native',status:'verified',rounds:[{assessment:{headSha:ciHead}}]}];
+    return {rows,rowCount:rows.length};
+  }};
+  const activities=createIndependentReviewActivities(pool,{github:{repository:'example/test',token:'fixture-only',apiUrl:`http://127.0.0.1:${server.address().port}`}});
+  assert.equal(await activities.validateReviewDiscussionDecision(run,req),true);
+  assert.equal(await activities.validateReviewDiscussionDecision(run,{...req,decisionRound:2}),false);
+  assert.equal(reads,1);
+  remoteHead='b'.repeat(40);
+  assert.equal(await activities.validateReviewDiscussionDecision(run,req),false);
+  ciHead='b'.repeat(40);
+  assert.equal(await activities.validateReviewDiscussionDecision(run,req),false);
+  executionId=crypto.randomUUID();
+  assert.equal(await activities.validateReviewDiscussionDecision(run,req),false);
+  assert.equal(reads,2);
+});
+
+test('discussion rejection, approval-shaped answers and stale rounds cannot dispatch correction; top-tier blocking remains terminal', async () => {
+  const { runIndependentReviewLoop, reviewDiscussionRequest } = await import('../dist/independent-review.js');
+  const headSha='e'.repeat(40);
+  const opts=reviewInput({ implementationTier:'top', changeEvidence:{headSha},
+    reviewer:{async review(){return reviewResult([finding('critical','Unsafe behavior')],{status:'needs-discussion',summary:'Clarification?'});}},
+    corrector:async()=>assert.fail('must not correct'),verifier:async()=>assert.fail('must not verify')});
+  const held=await runIndependentReviewLoop(opts);
+  const req=reviewDiscussionRequest(held,'https://example.test/evidence');
+  const decision={gate:req.gate,revision:req.revision,decisionRound:req.decisionRound,actor:'supervisor',reason:'Clarify safely',action:'grill',decidedAt:'2027-01-01T00:00:00Z'};
+  for(const changed of [{...decision,action:'approve'},{...decision,decisionRound:2}]) {
+    const result=await runIndependentReviewLoop({...opts,resume:held,discussionDecision:changed});
+    assert.equal(result.status,'blocked');
+    assert.equal(result.rounds.length,1);
+    assert.equal(result.rounds[0].discussionDecision,undefined);
+  }
+  const rejected=await runIndependentReviewLoop({...opts,resume:held,discussionDecision:{...decision,action:'reject'}});
+  assert.equal(rejected.status,'blocked');
+  assert.equal(rejected.rounds[0].discussionDecision.action,'reject');
+  assert.equal(reviewDiscussionRequest(rejected,'https://example.test/evidence'),null);
+  const blocked=await runIndependentReviewLoop({...opts,resume:held,discussionDecision:decision});
+  assert.equal(blocked.status,'blocked');
+  assert.equal(blocked.supervisorEscalation.reason,'top-tier-rejected');
+  assert.equal(blocked.rounds[0].blockingFindings[0].severity,'critical');
+});
+
+test('actual synthetic read-only ACP session returns typed Needs Discussion and keeps finding severity', async(t) => {
+  const {runReadOnlyReviewer}=await import('../dist/codex-reviewer.js');
+  const workspace=mkdtempSync(join(tmpdir(),'erwin-review-discussion-'));
+  t.after(()=>rmSync(workspace,{recursive:true,force:true}));
+  writeFileSync(join(workspace,'package.json'),'{"name":"review-discussion-fixture"}\n');
+  const capture=join(workspace,'prompt.txt');
+  const result=await runReadOnlyReviewer({command:process.execPath,
+    args:[fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs',import.meta.url)),'reviewer','',capture], cwd:workspace,
+    env:{PATH:process.env.PATH??'',HOME:workspace,FAKE_ACP_REVIEW_JSON:JSON.stringify({summary:'NEEDS_DISCUSSION: Confirm behavior A?',findings:[finding('minor')]})},
+    model:'gpt-5.1-codex',modelConfigId:'model',modelSelectionMode:'exact', request:reviewInput({reviewerTier:'mid',round:1})});
+  assert.equal(result.status,'needs-discussion');
+  assert.equal(result.readOnly,true);
+  assert.equal(result.freshSession,true);
+  assert.equal(result.findings[0].severity,'minor');
+  assert.match(readFileSync(capture,'utf8'),/NEEDS_DISCUSSION:/);
 });

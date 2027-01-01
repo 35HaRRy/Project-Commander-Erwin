@@ -16,6 +16,7 @@ import { probeAuthSession, readAuthProviders, type DashboardAuthProvider, type D
 import { VerifiedSessionContext, useVerifiedActor, useVerifiedSession, projectChoices, projectFilterForSession } from './operator-session';
 import { useRetainedSnapshot } from './retained-snapshot';
 import { AgentsSettingsPage } from './AgentsSettingsPage';
+import { AppsDefaultsPage } from './AppsDefaultsPage';
 import { BudgetsQuotasPage } from './BudgetsQuotasPage';
 import { BudgetHoldControls } from './BudgetHoldControls';
 import { ProjectHealthPage } from './ProjectHealthPage';
@@ -200,6 +201,7 @@ function EvidenceSection({ detail }: { detail: DashboardTaskDetail }) {
     ?? detail.prApproval?.rounds.at(-1);
   const evidence = prRound?.evidence;
   const planSha = detail.plan?.planSha256 ?? evidence?.plan.sha256;
+  const discussions = detail.independentReview?.rounds?.filter(round => round.review.status === 'needs-discussion') ?? [];
   return (
     <>
       <EvidenceCard icon="document" title="Plan evidence" meta={planSha && <span className="badge neutral mono">SHA {planSha.slice(0, 12)}</span>}>
@@ -237,12 +239,23 @@ function EvidenceSection({ detail }: { detail: DashboardTaskDetail }) {
               <p>Reviewer: {evidence.independentReview.reviewerProvider}</p>
             </div>
           </>
+        ) : discussions.length ? (
+          <div className="inset"><strong>Independent review — Needs Discussion</strong><p>Merge remains on hold until authorized clarification, correction, CI and fresh independent review.</p></div>
         ) : detail.pendingDecision?.gate === 'plan-approval' ? (
           <div className="inset centered">
             <strong>Plan approval stage</strong>
             <p>PR, CI and review evidence appears when a reviewed PR is waiting.</p>
           </div>
         ) : <p className="inset">No reviewed PR is recorded for this Run.</p>}
+        {discussions.map(round => <div className="inset" key={round.round}>
+          <p><strong>Review round {round.round}: Needs Discussion</strong></p>
+          <p>{round.review.summary}</p>
+          {round.review.evidence?.changeEvidence?.headSha && <p>Reviewed head: <span className="mono">{round.review.evidence.changeEvidence.headSha}</span></p>}
+          {round.discussionDecision && <p>Decision recorded: {round.discussionDecision.action === 'grill' ? 'Clarification supplied' : 'Rejected'}</p>}
+          <ul>{round.review.findings.map((finding, index) => <li key={index}>
+            <strong>{finding.severity}</strong> at <span className="mono">{finding.location.path}{finding.location.line ? `:${finding.location.line}` : ''}</span>: {finding.detail}
+          </li>)}</ul>
+        </div>)}
       </EvidenceCard>
       <EvidenceCard icon="clock" title="Pipeline timeline">
         <ol className="timeline">
@@ -429,6 +442,7 @@ function DecisionPanel({ detail, fixture, query, onReload, stale, draftRef, read
       variant="panel"
       titleId="decision-title"
       subjectLabel={gateLabel(pending.gate)}
+      reviewDiscussion={pending.gate === 'review-discussion'}
       description={pending.reason}
       actor={actor}
       onActorChange={next => { setActor(next); saveDraft({ enteredActor: next }); }}
@@ -561,6 +575,7 @@ export default function App() {
   const isReports = /^\/dashboard\/reports\/?$/.test(path);
   const isControls = /^\/dashboard\/controls\/?$/.test(path);
   const isAgentsSettings = /^\/dashboard\/settings\/agents\/?$/.test(path);
+  const isAppsDefaults = /^\/dashboard\/settings\/apps\/?$/.test(path);
   const isSessionsSettings = /^\/dashboard\/settings\/sessions\/?$/.test(path);
 
   const [authChecked, setAuthChecked] = useState(Boolean(fixture));
@@ -613,7 +628,7 @@ export default function App() {
     return () => { cancelled = true; };
   }, [fixture, authRetry]);
 
-  const queueHref = (isAgentsSettings || isSessionsSettings || isHealth || isBudgets || isReports || isControls) ? '/dashboard/' : withFixture(query, '/dashboard/');
+  const queueHref = (isAgentsSettings || isAppsDefaults || isSessionsSettings || isHealth || isBudgets || isReports || isControls) ? '/dashboard/' : withFixture(query, '/dashboard/');
   const healthHref = '/dashboard/health';
   const budgetsHref = '/dashboard/budgets';
   const reportsHref = '/dashboard/reports';
@@ -633,6 +648,9 @@ export default function App() {
           : []),
         ...(!fixture && ['admin','owner'].includes(authSession?.user.globalRole ?? '')
           ? [{ id: 'backups', label: 'Backup assurance', href: '/dashboard/maintenance', active: isMaintenance }]
+          : []),
+        ...(!fixture || isAppsDefaults
+          ? [{ id: 'apps-defaults', label: 'Apps defaults', href: '/dashboard/settings/apps', active: isAppsDefaults }]
           : []),
         ...(!fixture || isSessionsSettings
           ? [{ id: 'sessions', label: 'Sessions & Auth', href: sessionsHref, active: isSessionsSettings }]
@@ -666,7 +684,9 @@ export default function App() {
                         : undefined
                     }
                   />
-                : isSessionsSettings
+                : isAppsDefaults
+                  ? <AppsDefaultsPage key={authSession?.sessionId ?? 'no-session'} />
+                  : isSessionsSettings
                   ? <SessionsSettingsPage session={authSession} onSignedOut={() => setAuthSession(null)} />
                   : match
                     ? <TaskDetailPage key={`${match[1]}/${match[2]}`} jiraKey={match[1]} run={Number(match[2])} query={query} draftRef={decisionDraft} />
@@ -679,7 +699,7 @@ export default function App() {
     const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[href]');
     if (!anchor || anchor.hasAttribute('download') || (anchor.target && anchor.target !== '_self')) return;
     const url = new URL(anchor.href);
-    const dashboardRoute = /^\/dashboard(?:\/(?:health|budgets|reports|controls|baseline|settings\/(?:agents|sessions)|tasks\/[A-Z][A-Z0-9_]{1,19}-\d+\/\d+))?\/?$/;
+    const dashboardRoute = /^\/dashboard(?:\/(?:health|budgets|reports|controls|baseline|settings\/(?:agents|apps|sessions)|tasks\/[A-Z][A-Z0-9_]{1,19}-\d+\/\d+))?\/?$/;
     if (url.origin !== window.location.origin || !dashboardRoute.test(url.pathname) || url.hash) return;
     if (readFixtureSelector(url.searchParams) !== fixture) return;
     event.preventDefault();

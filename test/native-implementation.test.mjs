@@ -822,3 +822,16 @@ test('a correction round restores its red checkpoint from durable evidence inste
   assert.equal(reused.pullRequest.number, result.pullRequest.number);
   assert.deepEqual(verify.calls, ['red', 'green', 'red', 'green']);
 });
+
+test('successful-looking green checkpoint without actual test evidence cannot publish', async () => {
+  const { runNativeImplementation } = await import('../dist/implementation.js');
+  const repo = await repository();
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'erwin-native-workspaces-'));
+  const pr = prClient();
+  await assert.rejects(() => runNativeImplementation(inputFor(repo, workspaceRoot, writes), {
+    verificationRunner: async phase => phase === 'red' ? verification().runner(phase)
+      : { status: 'succeeded', evidencePath: null, evidenceSha256: null, testsPassed: null, testsFailed: null, detail: 'no tests ran' },
+    pullRequestClient: pr.client, pushBranch: async () => assert.fail('must not push without evidence'),
+  }), /green TDD checkpoint.*evidence|green TDD checkpoint did not pass/i);
+  assert.equal(pr.state.createAttempts, 0);
+});

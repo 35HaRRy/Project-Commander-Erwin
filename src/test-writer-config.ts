@@ -28,6 +28,7 @@ export function testWriterActivityConfig(
   fallback: TestWriterActivityConfig = {},
 ): TestWriterActivityConfig {
   const specificKeys = [
+    'CLAUDE_CODE_TEST_WRITER_ACCOUNT_ALIAS',
     'CLAUDE_CODE_TEST_WRITER_ACP_COMMAND',
     'CLAUDE_CODE_TEST_WRITER_ACP_ARGS',
     'CLAUDE_CODE_TEST_WRITER_ACP_ENV',
@@ -38,11 +39,12 @@ export function testWriterActivityConfig(
   ];
   if (!specificKeys.some((key) => env[key])) return { ...fallback };
 
+  const accountAlias=nonempty(env.CLAUDE_CODE_TEST_WRITER_ACCOUNT_ALIAS);
   const command = nonempty(env.CLAUDE_CODE_TEST_WRITER_ACP_COMMAND) ?? fallback.command ?? nonempty(env.CLAUDE_CODE_ACP_COMMAND);
   const repositoryPath = nonempty(env.TEST_WRITER_REPOSITORY_PATH) ?? fallback.repositoryPath;
   const workspaceRoot = nonempty(env.TEST_WRITER_WORKSPACE_ROOT) ?? fallback.workspaceRoot;
   const hasProjectDelivery = Boolean(fallback.projectDelivery || nonempty(env.PC_ERWIN_PROJECT_REPOSITORIES));
-  if (!command || (!hasProjectDelivery && (!repositoryPath || !workspaceRoot))) {
+  if ((!command && !accountAlias) || (!hasProjectDelivery && (!repositoryPath || !workspaceRoot))) {
     throw new Error('Independent Test writer configuration requires CLAUDE_CODE_TEST_WRITER_ACP_COMMAND, TEST_WRITER_REPOSITORY_PATH and TEST_WRITER_WORKSPACE_ROOT.');
   }
   const args = env.CLAUDE_CODE_TEST_WRITER_ACP_ARGS
@@ -51,6 +53,7 @@ export function testWriterActivityConfig(
   return {
     ...fallback,
     command,
+    ...(accountAlias ? {accountAlias,accountEnvironment:env} : {}),
     args,
     env: acpEnvironment(
       env,

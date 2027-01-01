@@ -10,3 +10,5 @@
 !src/**
 !db/
 !db/**
+!scripts/
+!scripts/ci-artifacts.mjs

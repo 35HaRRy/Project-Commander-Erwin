@@ -56,7 +56,7 @@ async function installWorkflows(dir) {
     compose('exec', '-T', 'n8n', 'n8n', 'publish:workflow', `--id=${id}`);
   }
   compose('restart', 'n8n');
-  compose('up', '-d', '--wait');
+  compose('up', '-d', ...(process.env.ERWIN_CI_BUILD_ARTIFACT ? ['--no-build'] : []), '--wait');
 }
 
 async function until(read, predicate) {
@@ -116,7 +116,7 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
       await rm(dir, { recursive: true, force: true });
     }
   });
-  compose('up', '-d', '--wait');
+  compose('up', '-d', ...(process.env.ERWIN_CI_BUILD_ARTIFACT ? ['--no-build'] : []), '--wait');
   for (const target of ['/tmp/claude-agent-acp', '/tmp/codex-acp']) {
     compose('cp', 'test/fixtures/fake-acp-agent.mjs', `api:${target}`);
     compose('cp', 'test/fixtures/fake-acp-agent.mjs', `worker:${target}`);

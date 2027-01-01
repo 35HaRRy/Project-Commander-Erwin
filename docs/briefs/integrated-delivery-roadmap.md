@@ -39,6 +39,9 @@ flowchart TD
     T --> N["#209 live Claude validation"]
     N --> V
     T --> Q["#141 Capacity"]
+    Q --> L["#228 Authorized real quota verification"]
+    N --> L
+    Y["#195 Provider research"] --> L
     Q --> F["#184 Refusals"]
     F --> V
     T --> H["#149 Tracker contract"]
@@ -57,7 +60,7 @@ flowchart TD
 | Observability | Temporal owns execution state. Code writes the authoritative append-only event log. #175 correlates Claude Code, ACP and Lead activity through OpenTelemetry, including missing coverage on existing paths. #149 preserves legacy correlation when introducing permanent Task IDs. #175 uses offline synthetic ACP/native events through an actual collector; #209 independently requires authorized live Claude Code and managed settings validation before #194 or production activation. #209 is not a development prerequisite. |
 | Permissions | #171 defines role limits. #174 applies deny before ask before allow. #177 protects files and commands inside #120 isolation. #178 treats external content as data. Overrides cannot relax global restrictions. |
 | Decisions | #147 owns authorization, revision checks and the first valid response across Slack, dashboard and T3 Code. #174, #181 and #190 supply requests; #183 adds a channel. Reject stale answers even after reconnect. |
-| Routing | #132 owns provider eligibility and ADR-0013 consent. #141 handles capacity, outages and Task-specific paid API consent. #148 owns grants. #184 handles confirmed capability mismatches only. Stop on safety, policy or ambiguous refusals. #195 gates each new model's activation without blocking policy implementation. |
+| Routing | #132 owns provider eligibility and ADR-0013 consent. #141 handles capacity, outages, operator-selected fallback modes and Task-specific paid API consent. #228 tracks actual read-only quota collector validation separately; it remains blocked until #195, #209 and separately authorized provider access. #148 owns grants. #184 handles confirmed capability mismatches only. Stop on safety, policy or ambiguous refusals. #195 gates each new model's activation without blocking policy implementation. |
 | Recovery and delivery | #134 preserves workflow state. #180 restores Git content. #145 retains successful siblings and invalidates affected evidence on changes. #150 owns one integrated delivery PR per Task, including repairs (#189) and external workers. A post-merge documentation change requires a separately activated Task (#182). |
 | Issue Trackers | Jira can ship first. #149 supplies identity and deduplication. #151 and #152 provide GitHub parity for delivery and proposals from #179, #182, #192 and #193. Create proposals in Awaiting Human with `disengaged`. Comment text never executes commands. #188 may match authenticated events to predefined workflows; reject bot echoes and replay. |
 | Operations | #139 enforces global and Project controls. Emergency Stop takes precedence over Emergency Pause. Pause Intake only affects new Runs. #176 holds individual steps; #146 exposes those controls in Apps. Releasing a narrower hold preserves broader restrictions. |
@@ -112,6 +115,7 @@ The last column lists direct prerequisites, including completed ones. Read each 
 | [#138](https://github.com/35HaRRy/Project-Commander-Erwin/issues/138) | [A1.1] Execute real child changes under isolation | Open | critical | #117, #120, #123, #132, #171, #174, #177, #178 |
 | [#140](https://github.com/35HaRRy/Project-Commander-Erwin/issues/140) | [B3] Settle real model costs and resolve budget holds | Open | critical | #118, #134, #175 |
 | [#141](https://github.com/35HaRRy/Project-Commander-Erwin/issues/141) | [B5] Apply capacity decisions to real execution | Open | high | #132, #135, #175 |
+| [#228](https://github.com/35HaRRy/Project-Commander-Erwin/issues/228) | Verify actual authorized provider quota readings and reset receipts | Blocked (authorized actual source required) | high | #141, #195, #209 |
 | [#145](https://github.com/35HaRRy/Project-Commander-Erwin/issues/145) | [A1.2] Integrate children and recover partial failures | Open | critical | #134, #138, #180 |
 | [#150](https://github.com/35HaRRy/Project-Commander-Erwin/issues/150) | [A1.3] Settle child costs and deliver one verified PR | Open | critical | #140, #145 |
 | [#172](https://github.com/35HaRRy/Project-Commander-Erwin/issues/172) | Provide reusable planning, implementation and review skills | Open | high | #171 |
@@ -193,3 +197,42 @@ The last column lists direct prerequisites, including completed ones. Read each 
 | [#200](https://github.com/35HaRRy/Project-Commander-Erwin/issues/200) | [Optional] Add OpenHands as an alternative worker | Held | low | #171, #174 |
 | [#201](https://github.com/35HaRRy/Project-Commander-Erwin/issues/201) | [Optional] Keep agent sessions running across T3 Code disconnects | Held | low | #176, #183 |
 | [#202](https://github.com/35HaRRy/Project-Commander-Erwin/issues/202) | [Optional] Evaluate LangGraph for reasoning within Temporal activities | Held | low | #175 |
+
+### Versioned Apps policy boundaries (#136)
+
+The Apps defaults page (`/dashboard/settings/apps`) and its Project-scoped
+variant manage a **nonsecret restrictive overlay**; they do not replace role
+assignments, authenticated operator decisions, kill switches, provider
+capacity/paid-API gates, or budget accounts. No change is required to migrate
+an existing installation: absent fields leave existing controls authoritative.
+
+- The global Apps values are inherited by every Project; a Project can
+  further reduce monthly/Task budget caps (whole micro-USD), queued WIP,
+  children per approved plan, and children per parallel group. A higher
+  numeric priority floor only demotes queue order (not the recorded Jira
+  priority or the independent provider quota policy). File/module/dependency
+  conflict locks never turn off; the stricter policy serializes new Project
+  Tasks.
+- Effective overlay fields report their source. All applicable legacy
+  account ceilings, buffers, global/module WIP, holds and safety rules still
+  apply, even when more restrictive than the overlay. Preview before/after
+  values for the selected Project, or every registered Project for an Apps
+  default change. Apply via a fresh authenticated human administrator,
+  CSRF and explicit same-actor exact-revision confirmation. A concurrent
+  change invalidates the preview; read again rather than blindly retry.
+- Applying/restoring appends an immutable numeric/enum-only policy version
+  with verified actor/time, operation and source revision where applicable.
+  No arbitrary settings payloads, role/security/secret fields or historical
+  credentials are persisted. A historical restore is re-evaluated against
+  the current global overlay, and restores cannot remove a current explicit
+  zero cap. Existing control holds are never modified by this API.
+- New scheduler leases and budget reservations/Task-increase decisions
+  resolve the current overlay while a shared policy lock is held. The
+  exclusive settings write cannot race admission. Existing reservations
+  and admitted child generations remain immutable; no cancellation, spend,
+  or retrospective budget settlement is triggered by a config change.
+  New child-generation creation constrains persisted schedules under the
+  same lock (splitting independent groups without changing budget allocation,
+  dependencies, write claims or review requirements). #138 must reuse that
+  admission boundary for real children; this does not activate any real
+  adapter or change tool permissions.

@@ -40,7 +40,7 @@ import {
   createAssignmentChange,
   disconnectSubscriptionAccount,
   listAssignmentChanges,
-  listSubscriptionAccounts,
+  listSubscriptionAccounts,projectSubscriptionStatus,changeProjectSubscriptionPriority,type ProjectSubscriptionStatus,type ProjectSubscriptionPriority,
   previewAssignments,
   readDecisionTable,
   readEffectiveAssignments,
@@ -688,6 +688,12 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
   const [paidApiOptIn, setPaidApiOptIn] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [connectSubmitting, setConnectSubmitting] = useState(false);
+  const [projectAccounts,setProjectAccounts]=useState<ProjectSubscriptionStatus[]>([]);
+  const [projectAccountError,setProjectAccountError]=useState(false);
+  const [projectPriority,setProjectPriority]=useState<ProjectSubscriptionPriority>({accountIds:[],revision:null});
+  const [orderedAccounts,setOrderedAccounts]=useState('');
+  const [priorityMessage,setPriorityMessage]=useState('');
+  useEffect(()=>{let active=true;setProjectAccounts([]);setProjectAccountError(false);if(session&&activeProjectKey)void projectSubscriptionStatus(activeProjectKey).then(value=>{if(active){setProjectAccounts(value.accounts);setProjectPriority(value.priority);setOrderedAccounts(value.priority.accountIds.join(', '));}},()=>{if(active)setProjectAccountError(true);});return()=>{active=false;};},[session,activeProjectKey,reloadIndex]);
   const [accountNotice, setAccountNotice] = useState<{ tone: 'accepted' | 'invalid'; text: string } | null>(null);
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
   const [disconnectDialog, setDisconnectDialog] = useState<{
@@ -792,7 +798,7 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
         if (error instanceof AgentsApiError && error.status === 403) return [];
         throw error;
       }),
-      readDecisionTable(),
+      readDecisionTable(effectiveKey||undefined),
       readModelCatalog(),
       readEffectiveAssignments(effectiveKey || undefined),
       listAssignmentChanges(),
@@ -1633,7 +1639,10 @@ export function AgentsSettingsPage({ query, navigate, defaultProjectKey }: { que
 
       {!fixture && (session?.user.globalRole==='admin'||session?.user.globalRole==='owner') && <ProviderFallbackSettings choices={snapshot.decisionTable.assignments} disabled={controlsLocked} />}
       <TabPanel group="agents-view" tab={activeTab}>
-      {activeTab === 'subscriptions' && (
+      {activeTab === 'subscriptions' && session && (
+        <section className="agents-subview" aria-label="Project subscription status"><h2>Project subscription status</h2><p>Personal account lifecycle and grants are managed in <a href="/dashboard/settings/profile">User Profile</a>. Project administrators see only granted account status.</p>{projectAccountError?<p>Project account status is unavailable or not authorized.</p>:projectAccounts.length===0?<p>No currently granted Project accounts.</p>:<ul>{projectAccounts.map(account=><li key={account.accountId}>{account.provider} · {account.connectionState} · {account.validationStatus} · {account.accountId}</li>)}</ul>}{!projectAccountError&&projectAccounts.length>0&&<form onSubmit={e=>{e.preventDefault();setPriorityMessage('');void changeProjectSubscriptionPriority(activeProjectKey,orderedAccounts.split(',').map(id=>id.trim()).filter(Boolean),projectPriority.revision).then(value=>{setProjectPriority(value);setPriorityMessage('Project account order saved.');},error=>setPriorityMessage(error instanceof Error?error.message:'Unable to save account order'));}}><label>Authorized account IDs in preferred order (comma separated)<input value={orderedAccounts} onChange={e=>setOrderedAccounts(e.target.value)} disabled={controlsLocked}/></label><button className="secondary-button" disabled={controlsLocked}>Save account order</button><p role="status">{priorityMessage}</p></form>}</section>
+      )}
+      {activeTab === 'subscriptions' && !session && (
         <section className="agents-subview" aria-label="Subscription accounts">
           <div className="agents-subview-header">
             <div>

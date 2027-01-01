@@ -122,7 +122,7 @@ test('Slack through n8n waits and resumes one Lead, including interrupted delive
     compose('cp', 'test/fixtures/fake-acp-agent.mjs', `worker:${target}`);
   }
   execFileSync(process.execPath, ['test/fixtures/bootstrap-test-accounts.mjs'], {
-    env: { ...env, PC_ERWIN_TEST_API_URL: api, PC_ERWIN_TEST_SKIP_COPY: '1' },
+    env: { ...env, PC_ERWIN_TEST_API_URL: api, PC_ERWIN_TEST_SKIP_COPY: '1',COMPOSE_PROJECT_NAME:`erwin-slack-test-${process.pid}`,COMPOSE_FILE:'compose.yaml:compose.slack.yaml:test/fixtures/compose.slack.yaml' },
     stdio: ['ignore', 'inherit', 'inherit'],
   });
   await installWorkflows(dir);

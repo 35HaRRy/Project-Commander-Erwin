@@ -213,8 +213,9 @@ export async function resolveConfiguredTestWriterExecution(
               connection_config, capabilities, validation_sample, account_alias
          FROM subscription_accounts a
         WHERE provider='claude-code' AND account_alias=$1 AND connection_state='available' AND validation_status='available'
+          AND subscription_project_authorized(a.account_id,split_part($2,'-',1))
           AND EXISTS (SELECT 1 FROM subscription_account_validations v WHERE v.account_id=a.account_id AND v.validation_id=a.validation_id AND v.status='available')`,
-      [accountAlias],
+      [accountAlias,run.jiraKey],
     );
     const row=rows[0];
     if (!row?.account_id || !row.connection_revision || !row.validation_id || !row.connection_config || !row.billing ||
@@ -272,6 +273,7 @@ export async function resolvePinnedAgentExecution(
      FROM effective_run_agent_assignment_pins pin
      LEFT JOIN subscription_accounts account
        ON account.provider = pin.agent AND account.account_alias = pin.account_alias
+       AND subscription_project_authorized(account.account_id,split_part($1,'-',1))
      LEFT JOIN agent_assignment_decision_options decision
        ON decision.role = pin.role AND decision.agent = pin.agent AND decision.model = pin.model
      WHERE pin.jira_key = $1 AND pin.run = $2 AND pin.role = $3`,
@@ -350,8 +352,9 @@ async function resolveReviewerCandidate(
        ${executionColumns}
      FROM agent_assignment_decision_options decision
      JOIN subscription_accounts account ON account.provider = decision.agent
-     WHERE decision.role = 'reviewer' AND decision.agent = $1 AND decision.model = $2 AND account.account_alias = $3`,
-    [candidate.agent, candidate.model, candidate.accountAlias],
+     WHERE decision.role = 'reviewer' AND decision.agent = $1 AND decision.model = $2 AND account.account_alias = $3
+       AND subscription_project_authorized(account.account_id,split_part($4,'-',1))`,
+    [candidate.agent, candidate.model, candidate.accountAlias,run.jiraKey],
   );
   if (!rows[0]) fail('assignment-account-missing', `The reviewer account alias '${candidate.accountAlias}' is not connected.`);
   const roleContext = await resolveRoleContext(pool, run, 'reviewer', assignment, stepNumber);

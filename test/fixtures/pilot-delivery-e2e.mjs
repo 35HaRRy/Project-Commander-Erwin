@@ -917,6 +917,16 @@ try {
 
   // Connect synthetic claude-code and codex accounts pointing at fake-pilot-acp.mjs
   const claudeAlias = `pilot-e2e-claude-${suffix}@example.test`;
+  // Synthetic local pilot session; application mutations never trust an actor string or service token.
+  const subscriptionPrincipal='pilot-subscription-owner-'+suffix;
+  const subscriptionEmail=subscriptionPrincipal+'@example.test';
+  const token=randomUUID()+randomUUID(),csrf=randomUUID()+randomUUID();
+  const controlPool=new Pool({connectionString:'postgresql://control_writer:local-control-writer@postgres:5432/erwin'});
+  try {
+    await controlPool.query('INSERT INTO auth_users(user_id,email,display_name,global_role) VALUES($1,$2,$3,$4)',[subscriptionPrincipal,subscriptionEmail,'Synthetic pilot owner','owner']);
+    await controlPool.query(`INSERT INTO auth_sessions(session_id,token_hash,csrf_token,user_id,provider,expires_at) VALUES($1,$2,$3,$4,'github',clock_timestamp()+interval '12 hours')`,[randomUUID(),createHash('sha256').update(token).digest('hex'),csrf,subscriptionPrincipal]);
+  }finally{await controlPool.end();}
+  const subscriptionHeaders={'content-type':'application/json',cookie:`erwin_session=${token}`,origin:apiBaseUrl,'x-csrf-token':csrf};
   const codexAlias = `pilot-e2e-codex-${suffix}@example.test`;
   for (const [provider, alias, commandPath] of [
     ['claude-code', claudeAlias, claudeAcpPath],
@@ -924,7 +934,7 @@ try {
   ]) {
     const resp = await fetch(`${apiBaseUrl}/subscription-accounts`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: subscriptionHeaders,
       body: JSON.stringify({
         provider,
         accountAlias: alias,
@@ -947,6 +957,8 @@ try {
     assert.equal(resp.status, 201, `connect ${provider}: ${createdText}`);
     const createdBody = JSON.parse(createdText);
     assert.equal(createdBody.connectionState, 'available', `account ${provider} not available: ${createdText}`);
+    const granted=await fetch(`${apiBaseUrl}/subscription-accounts/${createdBody.accountId}/grant`,{method:'POST',headers:subscriptionHeaders,body:JSON.stringify({mode:'selected-projects',projectKeys:[projectKey],expectedRevision:createdBody.projectAccess.revision})});
+    assert.equal(granted.status,200);
   }
 
   // Pin project-scoped assignments for this unique pilot project key

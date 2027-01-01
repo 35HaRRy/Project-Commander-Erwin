@@ -193,13 +193,14 @@ export async function registerAgentAssignments(
       ? versions.project
       : { versionId: 'preview', assignments: overrides };
     const effective = resolveEffectiveAssignments(versions.global, projectVersion);
-    return applyExecutableDefaultAccounts(effective, await store.executableDecisionAssignments(client));
+    return applyExecutableDefaultAccounts(effective, await store.executableDecisionAssignments(client,projectKey));
   }
 
-  app.get('/agent-assignment-decision-table', async () => {
+  app.get<{Querystring:{projectKey?:string}}>('/agent-assignment-decision-table',{schema:{querystring:{type:'object',additionalProperties:false,properties:{projectKey:projectKeySchema}}}}, async (request) => {
+    const projectKey=request.query.projectKey;
     const [catalog, assignments] = await Promise.all([
       store.decisionCatalog(),
-      store.executableDecisionAssignments(),
+      store.executableDecisionAssignments(undefined,projectKey),
     ]);
     const missingDefaults = assignmentRoles.flatMap((role) => {
       const fallback = defaultRoleAssignments[role];
@@ -263,7 +264,7 @@ export async function registerAgentAssignments(
     try {
       const projectKey = request.query.projectKey ? parseProjectKey(request.query.projectKey) : undefined;
       const effective = await resolveStored(projectKey);
-      const validation = await validateExecutableAssignments(store, effective);
+      const validation = await validateExecutableAssignments(store, effective,{projectKey});
       return {
         projectKey: projectKey ?? null,
         assignments: publicAssignments(effective),
@@ -313,7 +314,7 @@ export async function registerAgentAssignments(
             assignments: projectVersion.assignments,
           });
           const projectValidation = await validateExecutableAssignments(store, projectEffective, {
-            project: projectVersion.projectPolicy ?? undefined,
+            project: projectVersion.projectPolicy ?? undefined,projectKey:projectVersion.projectKey??undefined,
           });
           issues.push(...projectValidation.issues.map((issue) => ({
             ...issue,
@@ -327,7 +328,7 @@ export async function registerAgentAssignments(
         };
       }
       const effective = await resolveStored(projectKey, overrides);
-      const validation = await validateExecutableAssignments(store, effective, { project, implementerActualProvider });
+      const validation = await validateExecutableAssignments(store, effective, { project, implementerActualProvider,projectKey });
       return {
         projectKey: projectKey ?? null,
         assignments: publicAssignments(effective),

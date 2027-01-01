@@ -1,3 +1,4 @@
+import { subscriptionOwnerHeaders } from './fixtures/subscription-owner-auth.mjs';
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -27,12 +28,15 @@ async function request(path, body, method = body === undefined ? 'GET' : 'POST')
   const response = await fetch(baseUrl + path, {
     method,
     signal: AbortSignal.timeout(10_000),
-    ...(body !== undefined && {
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
+    headers: path.startsWith('/subscription-accounts') ? subscriptionOwnerHeaders(body!==undefined?{'content-type':'application/json'}:{}) : (body!==undefined?{'content-type':'application/json'}:{}),
+    ...(body !== undefined && {body: JSON.stringify(body)}),
   });
-  return { status: response.status, body: await response.json() };
+  const result={status:response.status,body:await response.json()};
+  if(path==='/subscription-accounts' && result.status===201){
+    const grant=await request(`/subscription-accounts/${result.body.accountId}/grant`,{mode:'all-my-projects',projectKeys:[],expectedRevision:result.body.projectAccess.revision});
+    assert.equal(grant.status,200);
+  }
+  return result;
 }
 
 function compose(...args) {

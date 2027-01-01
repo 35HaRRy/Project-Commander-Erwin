@@ -1,3 +1,4 @@
+import { createRunSkillRecorder } from './role-skill-evidence';
 import { createRunToolPermissionPolicy } from './tool-permission-store';
 import { resolveReviewStandards, reviewStandardsMatch, standardPaths, type StandardPath } from './review-standards';
 import { ApplicationFailure, Context } from '@temporalio/activity';
@@ -557,8 +558,15 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
         // A completed implementation can be reviewed while its account is unavailable.
         // Only an actual correction model call needs current Implementer execution authorization.
         const pinnedImplementer = await resolvePinnedAgentExecution(pool, run, 'implementer', process.env, task, index);
+        const skills = await createRunSkillRecorder(pool, {
+          run, index, step: 'independent-review', roleVersion: pinnedImplementer.roleContractVersion,
+          revision: correctionKey, model: pinnedImplementer.model, provider: pinnedImplementer.agent,
+        });
         const correction = await runNativeImplementation({
           run,
+          skillsVersion: skills.skillsVersion,
+          beforeSkillPrompt: skills.invoked,
+          afterSkillVerification: skills.verified,
           task: {
             ...task,
             title: `${task?.title ?? produced.record.plan.subtasks[0]?.id ?? run.jiraKey} — ${input.source} correction round ${input.round}`.slice(0, 500),
@@ -717,7 +725,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               const latestVerification = await verificationStore.read(run);
               const latestImplementation = await implementationStore.read(run);
               const headSha = latestVerificationHead(latestVerification);
-              if (!latestVerification || !latestImplementation?.baseRef || !latestImplementation.branch || !headSha) {
+              if (!latestVerification || !latestImplementation?.baseRef || !latestImplementation.branch || !headSha || !verifiedNativeHead(latestVerification, headSha)) {
                 throw new Error('Review evidence is missing the implementation base ref or verified PR head.');
               }
               const implementationBranch = latestImplementation.branch;
@@ -759,7 +767,13 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                   throw new Error('The reviewer changed the review workspace; its read-only evidence is invalid.');
                 }
               };
+              const reviewerSkills = await createRunSkillRecorder(pool, {
+                run, index, step: 'independent-review', roleVersion: pinnedReviewer.roleContractVersion,
+                revision: JSON.stringify([request.round, headSha]), model: pinnedReviewer.model, provider: pinnedReviewer.agent,
+              });
               const reviewed = await runReadOnlyReviewer({
+                skillsVersion: reviewerSkills.skillsVersion,
+                beforePrompt: () => reviewerSkills.invoked('review'),
                 command: pinnedReviewer.command,
                 args: pinnedReviewer.agent === 'codex'
                   ? [...(implementationConfig.reviewerArgs ?? []), ...pinnedReviewer.args]
@@ -794,6 +808,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
                 },
                 cancellationSignal: activity?.cancellationSignal,
               }).catch(async (error: unknown) => {
+                reviewerSkills.verified('review', false);
                 // An interrupted session cannot bypass the read-only and head integrity gates.
                 if (error instanceof ReviewerAccountInterruptedError) {
                   await assertWorkspaceUnchanged();
@@ -807,6 +822,7 @@ export function createIndependentReviewActivities(pool: Pool, implementationConf
               if (postReviewBaseRef !== roundBaseRef) {
                 throw new Error(`The PR target branch advanced to ${postReviewBaseRef} while ${roundBaseRef} was being reviewed; independent review cannot use stale evidence.`);
               }
+              reviewerSkills.verified('review', true);
               return reviewed;
             },
           },

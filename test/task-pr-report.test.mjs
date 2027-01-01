@@ -845,6 +845,14 @@ test('registerTaskPrReportApi exposes Run, Task, and cross-project endpoints and
     },
   });
   assert.equal(badSkillRes.statusCode, 400);
+  for (const [idempotencyKey, skillName] of [
+    ['role-skill:v1:fake', 'other'], ['untrusted-key', 'implementer-red@1.0.0'],
+  ]) {
+    const forged = await app.inject({ method: 'POST', url: '/runs/ALPHA-500/1/skill-invocations',
+      payload: { idempotencyKey, stepNumber: 5, step: 'implement', role: 'implementer', skillName } });
+    assert.equal(forged.statusCode, 400);
+  }
+
 
   const okSkillRes = await app.inject({
     method: 'POST',

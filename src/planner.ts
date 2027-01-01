@@ -1,3 +1,4 @@
+import { roleSkillInstructions } from './role-skills';
 import { rolePrompt } from './agent-content-boundary';
 import { createHash } from 'node:crypto';
 import type { SimulatedPlanInput, SimulatedTaskInput } from './contracts';
@@ -24,6 +25,7 @@ export interface CreateTaskPlanInput {
   planFixture?: SimulatedPlanInput;
   requiredFiles?: string[];
   planRejectionReasons?: string[];
+  skillsVersion?: string;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -256,6 +258,7 @@ export function createClaudePlannerPrompt(input: CreateTaskPlanInput): string {
   const task = input.task ?? {};
   return rolePrompt([
     `Produce a Claude Code implementation plan for Jira Task ${input.jiraKey}.`,
+    ...roleSkillInstructions('plan', input.skillsVersion),
     'Return exactly one JSON object and no Markdown fence or commentary.',
     'The object must contain exactly these keys: specification, acceptanceCriteria, subtasks, intendedFiles.',
     'Project code is read-only except for the scoped plan artifacts. Do not inspect credentials or run commands.',

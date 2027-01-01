@@ -1,3 +1,4 @@
+import { roleSkillInstructions } from './role-skills';
 import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
 import type { ToolPermissionPolicy } from './tool-permissions';
 import { rolePrompt } from './agent-content-boundary';
@@ -81,6 +82,9 @@ export interface NativeImplementationInput {
   agentTaskProposalsEnabled?: boolean;
   cancellationSignal?: AbortSignal;
   resetWorkspace?: boolean;
+  skillsVersion?: string;
+  beforeSkillPrompt?: (phase: ImplementationCheckpointPhase) => Promise<void>;
+  afterSkillVerification?: (phase: ImplementationCheckpointPhase, succeeded: boolean) => void;
   resume?: {
     branch?: string | null;
     baseRef?: string | null;
@@ -543,12 +547,14 @@ export function createImplementerPrompts(input: NativeImplementationInput): { re
   return {
     red: rolePrompt([
       'You are the native Implementer for the red TDD phase.',
+      ...roleSkillInstructions('red', input.skillsVersion),
       ...shared,
       'Write only the failing test or tests needed by the plan. Do not implement production behavior yet.',
       'Return a short plain-text summary of the failing test you wrote.',
     ], evidence),
     green: rolePrompt([
       'You are the native Implementer for the green TDD phase.',
+      ...roleSkillInstructions('green', input.skillsVersion),
       ...shared,
       'Implement the smallest production change that makes the previously written test pass. Keep the test unless the plan requires otherwise.',
       'Return a short plain-text summary of the implementation.',
@@ -690,11 +696,11 @@ function verifyCheckpoint(phase: ImplementationCheckpointPhase, evidence: Verifi
   if (evidence.status === 'blocked') {
     throw new ImplementationError(`The isolated ${phase} verification was blocked: ${evidence.detail}`, 'ImplementationVerificationBlocked');
   }
-  if (phase === 'red' && (evidence.status !== 'failed' || typeof evidence.testsFailed !== 'number' || evidence.testsFailed < 1)) {
+  if (phase === 'red' && (evidence.status !== 'failed' || !Number.isSafeInteger(evidence.testsFailed) || evidence.testsFailed! < 1 || !evidence.evidencePath || !evidence.evidenceSha256)) {
     throw new ImplementationError('The red TDD checkpoint did not observe a failing test.', 'RedCheckpointMissing');
   }
-  if (phase === 'green' && evidence.status !== 'succeeded') {
-    throw new ImplementationError(`The green TDD checkpoint did not pass: ${evidence.detail}`, 'GreenCheckpointFailed');
+  if (phase === 'green' && (evidence.status !== 'succeeded' || !Number.isSafeInteger(evidence.testsPassed) || evidence.testsPassed! < 1 || evidence.testsFailed !== 0 || !evidence.evidencePath || !evidence.evidenceSha256)) {
+    throw new ImplementationError(`The green TDD checkpoint did not pass with test evidence: ${evidence.detail}`, 'GreenCheckpointFailed');
   }
 }
 
@@ -1046,6 +1052,12 @@ export async function runNativeImplementation(
   let savedRevision: WorkspaceRevision | undefined;
   for (const phase of ['red', 'green'] as const) {
     if (!checkpoints[phase]) continue;
+    const saved = checkpoints[phase];
+    verifyCheckpoint(phase, {
+      status: saved.status === 'failing-test-observed' ? 'failed' : 'succeeded',
+      evidencePath: saved.evidencePath, evidenceSha256: saved.evidenceSha256,
+      testsPassed: saved.testsPassed, testsFailed: saved.testsFailed, detail: 'Persisted checkpoint evidence incomplete.',
+    });
     if (checkpoints[phase].correctionKey !== correctionKey) {
       throw new ImplementationError('Workspace checkpoint belongs to a different correction round.');
     }
@@ -1142,10 +1154,17 @@ export async function runNativeImplementation(
       reservedCostMicros: input.acp.reservedCostMicros,
       writeScope: input.plan.plan.intendedFiles,
       prompts: pendingPrompts,
+      beforePrompt: input.beforeSkillPrompt,
       cancellationSignal: input.cancellationSignal,
       afterPrompt: async (phase) => {
         addUsage(usage, phase.sessionId ?? 'unknown', [phase]);
-        await verifyAndCheckpoint(phase.phase);
+        try {
+          await verifyAndCheckpoint(phase.phase);
+        } catch (error) {
+          input.afterSkillVerification?.(phase.phase, false);
+          throw error;
+        }
+        input.afterSkillVerification?.(phase.phase, true);
       },
     });
     implementerPhases = implementerResult.phases;

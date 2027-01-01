@@ -1668,6 +1668,25 @@ function emptyReport(input: IsolatedBuildInput, role: IsolatedBuildRole, paths: 
   };
 }
 
+/** Preserve a real test result independently of a successful compile. Multiple
+ * TAP summaries are conservative: any reported failure survives later passes. */
+export function buildTestSummary(output: string, commandSucceeded: boolean): { testsPassed: number | null; testsFailed: number | null } {
+  const tapCount = (kind: 'pass' | 'fail') => {
+    const matches = [...output.matchAll(new RegExp(`(?:^|\\n)\\s*(?:(?:ℹ|#)\\s*)?${kind}\\s+(\\d+)\\s*(?=\\n|$)`, 'g'))]
+      .map(match => Number(match[1])).filter(Number.isSafeInteger);
+    return matches.length ? Math.max(...matches) : null;
+  };
+  const maximum = (values: Array<number | null>): number | null => values.reduce<number | null>((max, value) =>
+    value !== null && Number.isSafeInteger(value) ? Math.max(max ?? 0, value) : max, null);
+  const pass = [...output.matchAll(/(?:tests:\s*)?(\d+)\s+(?:tests\s+)?passed/gi),
+    ...output.matchAll(/^[ \t]*(\d+)[ \t]+passing[ \t]+\(\d+(?:\.\d+)?(?:ms|s|m|h|d)\)[ \t]*\r?$/gim)].map(match => Number(match[1]));
+  const fail = [...output.matchAll(/(\d+)\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/gi),
+    ...output.matchAll(/(?:failures?|failed)\s*[:=]\s*(\d+)\b/gi)].map(match => Number(match[1]));
+  const testsPassed = maximum([tapCount('pass'), ...pass]);
+  const testsFailed = maximum([tapCount('fail'), ...fail]);
+  return { testsPassed, testsFailed: testsFailed ?? (commandSucceeded && testsPassed !== null && testsPassed > 0 ? 0 : null) };
+}
+
 async function finalizeEvidence(
   report: IsolatedBuildReport,
   evidenceDirectory: string,
@@ -1691,23 +1710,10 @@ async function finalizeEvidence(
   report.evidence = {
     path,
     sha256,
-    summary: {
-      testsPassed: (() => {
-        const build = report.steps.findLast((step) => step.phase === 'build');
-        const match = /(?:tests:\s*)?(\d+)\s+(?:tests\s+)?passed/i.exec(build?.stdout ?? '');
-        return match ? Number(match[1]) : null;
-      })(),
-      testsFailed: (() => {
-        const build = report.steps.findLast((step) => step.phase === 'build');
-        const output = `${build?.stdout ?? ''}\n${build?.stderr ?? ''}`;
-        const tapFailures = [...output.matchAll(/(?:^|\n)\s*(?:(?:ℹ|#)\s*)?fail\s+(\d+)\s*(?=\n|$)/g)]
-          .map((match) => Number(match[1]));
-        if (tapFailures.length) return Math.max(...tapFailures);
-        const match = /(\d+)\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/i.exec(output)
-          ?? /(?:failures?|failed)\s*[:=]\s*(\d+)\b/i.exec(output);
-        return match ? Number(match[1]) : null;
-      })(),
-    },
+    summary: (() => {
+      const build = report.steps.findLast((step) => step.phase === 'build');
+      return buildTestSummary(`${build?.stdout ?? ''}\n${build?.stderr ?? ''}`, report.status === 'succeeded');
+    })(),
   };
 }
 

@@ -1,3 +1,4 @@
+import { createRunSkillRecorder } from './role-skill-evidence';
 import { prepareProviderFallback, applyProviderFallback } from './provider-fallback-store.js';
 import type {FallbackDenialProof} from './provider-fallback-policy.js';
 import { createRunToolPermissionPolicy, toolPermissionStore } from './tool-permission-store';
@@ -369,11 +370,16 @@ export function createActivities(
       };
       let plan;
       let plannerMode: 'acp' | 'simulated' = 'simulated';
+      let planSkills: Awaited<ReturnType<typeof createRunSkillRecorder>> | undefined;
       try {
         if (plannerConfig.command) {
           if (!pinnedPlanner) {
             throw new Error('Pinned planner execution was not resolved');
           }
+          const skills = planSkills = await createRunSkillRecorder(pool, {
+            run, index, step: 'plan', roleVersion: pinnedPlanner.roleContractVersion,
+            revision: JSON.stringify(input), model: pinnedPlanner.model, provider: pinnedPlanner.agent,
+          });
           const heartbeats = setInterval(() => activity?.heartbeat('Claude Code planning'), 1_000);
           heartbeats.unref();
           try {
@@ -383,7 +389,8 @@ export function createActivities(
               cwd: plannerConfig.cwd ?? process.cwd(),
               env: pinnedPlanner.env,
               jiraKey: run.jiraKey,
-              prompt: createClaudePlannerPrompt(input),
+              prompt: createClaudePlannerPrompt({ ...input, skillsVersion: skills.skillsVersion }),
+              beforePrompt: () => skills.invoked('plan'),
               model: pinnedPlanner.model,
               costModel: pinnedPlanner.costModel,
               costBillingMode: pinnedPlanner.costBillingMode,
@@ -405,6 +412,7 @@ export function createActivities(
         }
         plan = assertTaskPlanUsesRequiredFiles(assertPlanUsesStandards(plan, standards), requiredFiles);
       } catch (error) {
+        planSkills?.verified('plan', false);
         if (error instanceof PlannerCancelledError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         await recordOutcome(pool, run, index, 'failed', `Claude Code planning failed: ${message.slice(0, 500)}`);
@@ -433,6 +441,7 @@ export function createActivities(
         await writeTaskPlanArtifacts(plannerConfig.cwd, run.jiraKey, record.plan, cancellationSignal);
       }
       const { outcome: reassessment } = await triageRunner.runPlanReassessment(run, { subtasks: record.plan.subtasks });
+      planSkills?.verified('plan', true);
       return { record, reassessment } satisfies ProducedTaskPlan;
     },
     async failTaskPlan(run: RunIdentity, index: number, detail: string) {
@@ -505,8 +514,15 @@ export function createActivities(
       const heartbeats = setInterval(() => activity?.heartbeat('Claude Code implementation'), 1_000);
       heartbeats.unref();
       try {
+        const skills = await createRunSkillRecorder(pool, {
+          run, index, step: 'implement', roleVersion: pinnedImplementer.roleContractVersion,
+          revision: produced.record.planSha256, provider: pinnedImplementer.agent, model: pinnedImplementer.model,
+        });
         const result = await runNativeImplementation({
           run,
+          skillsVersion: skills.skillsVersion,
+          beforeSkillPrompt: skills.invoked,
+          afterSkillVerification: skills.verified,
           task,
           plan: produced.record,
           resetWorkspace,

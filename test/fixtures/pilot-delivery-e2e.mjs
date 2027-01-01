@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHmac, randomInt } from 'node:crypto';
+import { createHash, createHmac, randomInt, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -414,6 +414,7 @@ const githubOwner = 'pilot-owner';
 const githubRepo = 'personal-pilot';
 
 // --- Fake Jira server ---
+const skillClarityGap = process.env.ROLE_SKILL_CLARITY_GAP === '1';
 const jiraState = {
   status: 'Ready',
   step: '',
@@ -423,9 +424,9 @@ const jiraState = {
   description: [
     'Add a small greeting helper for the personal pilot repository.',
     '',
-    '## Acceptance criteria',
-    '- Export greetPilot() returning a non-empty greeting.',
-    '- Cover greetPilot() with a unit test.',
+    ...(skillClarityGap ? [] : ['## Acceptance criteria',
+      '- Export greetPilot() returning a non-empty greeting.',
+      '- Cover greetPilot() with a unit test.']),
   ].join('\n'),
   transitions: [],
   remoteLinks: [],
@@ -1066,31 +1067,29 @@ try {
         reviewerArgs: [],
         requiredVerificationChecks: [{ name: 'test', appId: 1 }],
         verificationPollIntervalMs: 50,
-        verificationRunner: async (_phase, workspace) => {
+        verificationRunner: async (phase, workspace) => {
+          let output, status;
           try {
-            const stdout = execFileSync('node', ['--test', 'test/pilot.test.js'], {
-              cwd: workspace,
-              encoding: 'utf8',
-              stdio: ['ignore', 'pipe', 'pipe'],
+            output = execFileSync('node', ['--test', 'test/pilot.test.js'], {
+              cwd: workspace, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
             });
-            return {
-              status: 'succeeded',
-              evidencePath: null,
-              evidenceSha256: null,
-              testsPassed: 1,
-              testsFailed: 0,
-              detail: stdout.trim().slice(0, 500) || 'node --test test/pilot.test.js passed',
-            };
+            status = 'succeeded';
           } catch (error) {
-            return {
-              status: 'failed',
-              evidencePath: null,
-              evidenceSha256: null,
-              testsPassed: 0,
-              testsFailed: 1,
-              detail: String(error?.stdout ?? error?.stderr ?? error?.message ?? 'test failed').trim().slice(0, 500),
-            };
+            output = String(error?.stdout ?? '') + '\n' + String(error?.stderr ?? '');
+            status = 'failed';
           }
+          // Keep the observed test evidence outside the tracked worktree.
+          const evidencePath = join(root, `verification-${phase}-${randomUUID()}.txt`);
+          writeFileSync(evidencePath, output);
+          const evidenceSha256 = createHash('sha256').update(output).digest('hex');
+          const count = key => {
+            const match = new RegExp(`(?:^|\\n)\\s*(?:#|ℹ)\\s*${key}\\s+(\\d+)\\s*(?=\\n|$)`).exec(output);
+            return match ? Number(match[1]) : null;
+          };
+          return { status, evidencePath, evidenceSha256,
+            testsPassed: count('pass'), testsFailed: count('fail'),
+            detail: output.trim().slice(0, 500) || 'test output unavailable' };
+
         },
       },
       {},
@@ -1194,6 +1193,28 @@ try {
     origin: apiBaseUrl,
     referer: `${apiBaseUrl}/dashboard/`,
   };
+  if (skillClarityGap) {
+    const pendingClarity = await waitFor(async () => {
+      const res = await fetch(`${apiBaseUrl}/api/dashboard/queue?project=${encodeURIComponent(projectKey)}`, { headers: dashboardHeaders });
+      const items = res.ok ? (await res.json()).items ?? [] : [];
+      return items.find(item => item.jiraKey === jiraKey && item.run === runNumber && item.gate === 'clarity-gate') ?? null;
+    }, 'explicit missing-criteria clarity gate', 60_000);
+    const configResp = await fetch(`${apiBaseUrl}/api/dashboard/config`, { headers: dashboardHeaders });
+    assert.equal(configResp.status, 200);
+    const config = await configResp.json();
+    const response = await fetch(`${apiBaseUrl}/api/dashboard/decisions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json',
+        ...(config.decisionToken ? { 'x-dashboard-token': config.decisionToken } : {}), ...dashboardHeaders },
+      body: JSON.stringify({ jiraKey, run: runNumber, executionId: pendingClarity.executionId,
+        gate: 'clarity-gate', revision: pendingClarity.revision, decisionRound: pendingClarity.decisionRound,
+        action: 'grill', actor: config.supervisor ?? 'U01PILOTSUP',
+        reason: 'Export greetPilot returning a non-empty greeting and cover it with a unit test.' }),
+    });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    assert.equal(JSON.parse(text).status, 'accepted');
+  }
   const pendingDecision = await waitFor(async () => {
     const res = await fetch(`${apiBaseUrl}/api/dashboard/queue?project=${encodeURIComponent(projectKey)}`, {
       headers: dashboardHeaders,
@@ -1217,6 +1238,13 @@ try {
   assert.equal(runDetailResp.status, 200);
   const runDetail = await runDetailResp.json();
   assert.equal(runDetail.jiraKey, jiraKey);
+  if (skillClarityGap) {
+    const savedPlan = await fetch(`${apiBaseUrl}/runs/${encodeURIComponent(jiraKey)}/${runNumber}/plan`);
+    assert.equal(savedPlan.status, 200);
+    const plan = await savedPlan.json();
+    assert.equal(plan.clarity.action, 'grill');
+    assert.equal(plan.clarity.status, 'missing-information');
+  }
   assert.equal(runDetail.verification?.status, 'verified', 'Task detail must confirm CI passed');
   assert.equal(runDetail.independentReview?.status, 'approved', 'Task detail must confirm fresh independent review passed');
 
@@ -1230,6 +1258,17 @@ try {
   assert.equal(reviewRecord.rounds[1].blockingFindings.length, 0);
   assert.equal(reviewRecord.status, 'approved');
   assert.equal(githubState.pullRequests.length, 1, 'Correction must reuse the single PR #1');
+  const { rows: skillRows } = await pool.query(
+    'SELECT skill_name, COUNT(*)::int AS count FROM skill_invocation_events WHERE jira_key=$1 AND run=$2 GROUP BY skill_name ORDER BY skill_name',
+    [jiraKey, runNumber],
+  );
+  assert.deepEqual(Object.fromEntries(skillRows.map(row => [row.skill_name, row.count])), {
+    'planner-clarity@1.0.0': 1,
+    'implementer-red@1.0.0': 2,
+    'implementer-green@1.0.0': 2,
+    'review-acceptance@1.0.0': 2,
+  }, 'real native workflow records each logical role skill once, including correction and fresh review');
+
 
   // 4. Approve the PR once through the working pair dashboard API
   const configResp = await fetch(`${apiBaseUrl}/api/dashboard/config`, { headers: dashboardHeaders });
@@ -1350,7 +1389,7 @@ try {
   const { rows: runRows } = await pool.query('SELECT COUNT(*)::int AS count FROM jira_runs WHERE jira_key = $1', [jiraKey]);
   const { rows: decisionRows } = await pool.query('SELECT COUNT(*)::int AS count FROM human_decisions WHERE jira_key = $1 AND run = $2', [jiraKey, runNumber]);
   assert.equal(runRows[0].count, 1, 'Expected exactly 1 Jira Run');
-  assert.equal(decisionRows[0].count, 1, 'Expected exactly 1 human decision');
+  assert.equal(decisionRows[0].count, skillClarityGap ? 2 : 1, 'Expected one PR decision and one clarity decision only when required');
 
   const postMergeResp = await fetch(`${apiBaseUrl}/runs/${encodeURIComponent(jiraKey)}/${runNumber}/post-merge`);
   assert.equal(postMergeResp.status, 200);

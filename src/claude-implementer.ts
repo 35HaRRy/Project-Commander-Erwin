@@ -52,6 +52,7 @@ export interface ClaudeCodeImplementerOptions {
   capacityAccount?: CapacityAccountBinding;
   modelConfigId?: string;
   modelSelectionMode?: 'exact' | 'family';
+  beforePrompt?: (phase: ImplementerPrompt['phase']) => Promise<void>;
   afterPrompt?: (phase: ImplementerPhaseResult) => Promise<void> | void;
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
@@ -268,7 +269,9 @@ export async function runClaudeCodeImplementer(options: ClaudeCodeImplementerOpt
       };
       phaseResults.push(phase);
       phase.sessionId = sessionId;
+      await options.beforePrompt?.(prompt.phase);
       await options.authorize?.();
+      throwIfImplementerCancelled(options.cancellationSignal);
       const result = await client.request('session/prompt', {
         sessionId,
         prompt: [{ type: 'text', text: prompt.text }],

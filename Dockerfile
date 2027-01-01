@@ -7,6 +7,7 @@ RUN npm ci
 COPY tsconfig.json tsconfig.dashboard.json vite.config.ts ./
 COPY dashboard ./dashboard
 COPY src ./src
+COPY scripts/ci-artifacts.mjs ./scripts/ci-artifacts.mjs
 RUN npm run build && npm run build:dashboard && npm prune --omit=dev
 
 FROM node:24-bookworm-slim

@@ -416,4 +416,5 @@ test('real jiraLead workflow routes recovery and edits to active stored executio
     { input: fixture, encoding: 'utf8', timeout: 180_000 },
   );
   assert.match(output, /JIRA_RECOVERY_COMPOSE_OK/);
+  assert.match(output, /JIRA_RECOVERY_CONTRACT_OK/);
 });

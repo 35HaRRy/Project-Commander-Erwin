@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { createHash, randomInt } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection } from '@temporalio/client';
@@ -12,6 +13,8 @@ import { createWorkflowStepControlActivities } from '/app/dist/emergency-control
 import { jiraRunStore } from '/app/dist/jira-runs.js';
 import { createTaskPlan, taskPlanSha256 } from '/app/dist/planner.js';
 import { decisionUpdateName } from '/app/dist/human-decision.js';
+import { TelemetryExporter } from '/app/dist/telemetry.js';
+import { withWorkerTelemetry } from '/app/dist/worker-telemetry.js';
 
 const baseUrl = process.env.API_URL ?? 'http://api:3000';
 const databaseUrl = process.env.DATABASE_URL ?? 'postgresql://erwin:local-postgres@postgres:5432/erwin';
@@ -20,15 +23,15 @@ const suffix = randomInt(1, 1_000_000_000);
 
 const serviceToken = process.env.ERWIN_TEST_SERVICE_TOKEN || 'local-erwin-service-token';
 
-async function request(path, body) {
+async function request(path, body, token = serviceToken, method = body ? 'POST' : 'GET') {
   const response = await fetch(baseUrl + path, {
     signal: AbortSignal.timeout(10_000),
     headers: {
-      authorization: `Bearer ${serviceToken}`,
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
       ...(body ? { 'content-type': 'application/json' } : {}),
     },
+    method,
     ...(body && {
-      method: 'POST',
       body: JSON.stringify(body),
     }),
   });
@@ -57,6 +60,26 @@ const pool = new Pool({ connectionString: databaseUrl });
 const clientConnection = await Connection.connect({ address: temporalAddress });
 const client = new Client({ connection: clientConnection });
 const workerConnection = await NativeConnection.connect({ address: temporalAddress });
+
+// An actual local HTTP receiver observes OTLP from the real Temporal worker.
+// A 503 models a disconnected collector without changing workflow activities.
+const collectorBatches = [];
+let collectorAvailable = true;
+const collector = createServer(async (req, res) => {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  assert.equal(req.url, '/v1/traces');
+  collectorBatches.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+  res.writeHead(collectorAvailable ? 200 : 503, { 'content-type': 'application/json' });
+  res.end('{}');
+});
+await new Promise(resolve => collector.listen(0, '127.0.0.1', resolve));
+const exporter = new TelemetryExporter(`http://127.0.0.1:${collector.address().port}/v1/traces`);
+const privateFixture = 'synthetic-private-' + randomUUID();
+const spans = () => collectorBatches.flatMap(batch => batch.resourceSpans.flatMap(resource => resource.scopeSpans.flatMap(scope => scope.spans)));
+const attribute = (span, key) => span.attributes.find(attribute => attribute.key === key)?.value;
+const traceSpans = (reference) => spans().filter(span => attribute(span, 'erwin.task.reference')?.stringValue === reference);
+const scopedTokens = [];
 
 const jiraKey = `JREC-${suffix}`;
 const restartKey = `JRST-${suffix}`;
@@ -290,7 +313,7 @@ const worker = await Worker.create({
   connection: workerConnection,
   taskQueue,
   workflowsPath: resolve('/app/dist/workflows.js'),
-  activities,
+  activities: withWorkerTelemetry(activities, exporter),
 });
 const workerRun = worker.run();
 
@@ -320,7 +343,7 @@ try {
       revision: firstPlanReq.revision,
       action: 'reject',
       actor: 'U123456',
-      reason: 'Include rollback verification steps',
+      reason: 'Include rollback verification steps: ' + privateFixture,
     }],
   });
   assert.equal(rejectResult.status, 'accepted');
@@ -354,6 +377,43 @@ try {
   const failedCp = waitingSnapshot.checkpoints.find((cp) => cp.kind === 'failed-step' && cp.status === 'waiting');
   assert.equal(failedCp.workflowId, workflowId);
   assert.equal(failedCp.executionId, executionId);
+
+  // Before recovery, the live exporter has emitted one joined trace with actual
+  // Run/execution and Temporal activity context. Secret-shaped fixture inputs are
+  // intentionally not included in the exported span payloads.
+  await exporter.flush();
+  await until(async () => traceSpans(jiraKey).some(span => attribute(span, 'erwin.activity.name')?.stringValue === 'openRecoveryCheckpoint'), Boolean);
+  assert.equal(new Set(traceSpans(jiraKey).map(span => span.traceId)).size, 1);
+  assert.ok(traceSpans(jiraKey).every(span => attribute(span, 'erwin.run')?.intValue === '1'));
+  assert.ok(traceSpans(jiraKey).every(span => attribute(span, 'erwin.execution.id')?.stringValue === executionId));
+  assert.ok(traceSpans(jiraKey).every(span => attribute(span, 'erwin.workflow.id')?.stringValue === workflowId));
+  assert.ok(traceSpans(jiraKey).some(span => attribute(span, 'erwin.project.key')?.stringValue === 'JREC' && attribute(span, 'erwin.step.number') && attribute(span, 'erwin.attempt')));
+
+  // Exercise the live API and PostgreSQL command ledger at the real waiting
+  // checkpoint: no credential, read-only scope and unrelated Project all deny.
+  for (const spec of [
+    { role: 'viewer', scopes: ['api:read'], projectKeys: ['JREC'] },
+    { role: 'operator', scopes: ['api:read', 'api:write'], projectKeys: ['ALPHA'] },
+  ]) {
+    const minted = await request('/api/auth/service-tokens', { name: `recovery-negative-${randomUUID()}`, ...spec });
+    assert.equal(minted.status, 201);
+    scopedTokens.push(minted.body);
+  }
+  const deniedCommand = `denied-recovery-${suffix}`;
+  const recoveryPath = `/runs/${jiraKey}/1/recovery`;
+  const deniedInput = { command: 'continue', actor: 'fixture-operator', commandId: deniedCommand, checkpointId: failedCp.checkpointId, executionId };
+  assert.equal((await request(recoveryPath, deniedInput, null)).status, 401);
+  assert.equal((await request(recoveryPath, deniedInput, scopedTokens[0].token)).status, 403);
+  assert.equal((await request(recoveryPath, deniedInput, scopedTokens[1].token)).status, 403);
+  assert.equal((await request(recoveryPath, undefined, scopedTokens[1].token)).status, 403);
+  assert.equal((await pool.query('SELECT count(*)::int AS count FROM run_recovery_commands WHERE command_id=$1', [deniedCommand])).rows[0].count, 0);
+  assert.ok((await readRecovery(jiraKey, 1)).checkpoints.some(cp => cp.checkpointId === failedCp.checkpointId && cp.status === 'waiting'));
+  assert.equal(mergedCount, 0);
+
+  // Make exporter failures real HTTP 503 responses while the recovery command
+  // and implementation resume. The authoritative state must continue normally.
+  const droppedBefore = exporter.dropped;
+  collectorAvailable = false;
 
   // 3. Stale executionId MUST be rejected (HTTP 409)
   const staleCmd = await request(`/runs/${jiraKey}/1/recovery`, {
@@ -393,22 +453,30 @@ try {
   assert.equal(fmtRes.body.descriptionChanged, false);
 
   // 5. Continue routes to active stored jira-lead/... execution
-  const continueCmd = await request(`/runs/${jiraKey}/1/recovery`, {
+  const continueInput = {
     command: 'continue',
     actor: 'U123456',
     channel: 'api',
     commandId: `continue-jira-${suffix}`,
     executionId,
     checkpointId: failedCp.checkpointId,
-  });
+  };
+  const continueCmd = await request(recoveryPath, continueInput);
   assert.equal(continueCmd.status, 200, JSON.stringify(continueCmd.body));
   assert.equal(continueCmd.body.status, 'accepted');
+  const duplicateContinue = await request(recoveryPath, continueInput);
+  assert.equal(duplicateContinue.status, 200);
+  assert.equal(duplicateContinue.body.status, 'duplicate');
+  assert.equal((await pool.query('SELECT count(*)::int AS count FROM run_recovery_commands WHERE command_id=$1', [continueInput.commandId])).rows[0].count, 1);
 
   // 6. Approve PR round 1 -> pre-merge scope recheck detects live Jira scope change -> replans BEFORE merge!
   await until(
     () => (planRequests.get(jiraKey) ?? []).filter((r) => r.gate === 'pr-approval'),
     (reqs) => reqs.length >= 1,
   );
+  await exporter.flush();
+  await until(async () => exporter.dropped, count => count > droppedBefore);
+  collectorAvailable = true;
   const prReq1 = (planRequests.get(jiraKey) ?? []).find((r) => r.gate === 'pr-approval');
   await handle.executeUpdate(decisionUpdateName, {
     args: [{
@@ -562,10 +630,24 @@ try {
   assert.ok(restartRecovery.events.some((e) => e.eventType === 'replan-queued'));
   assert.ok(restartRecovery.events.some((e) => e.eventType === 'replan-executed'));
 
+  await exporter.flush();
+  const trace = traceSpans(jiraKey);
+  assert.ok(trace.some(span => attribute(span, 'erwin.activity.name')?.stringValue === 'mergeNativeApprovedPr'));
+  assert.equal(new Set(trace.map(span => span.traceId)).size, 1);
+  assert.ok(exporter.dropped > 0, 'collector outage must be observed');
+  const serialized = JSON.stringify(collectorBatches);
+  for (const sensitive of [privateFixture, serviceToken, ...scopedTokens.map(token => token.token)]) {
+    assert.ok(!serialized.includes(sensitive), 'telemetry exposed private fixture data');
+  }
+  assert.equal(mergedCount, 2, 'exactly one fixture merge per real Run');
   console.log('JIRA_RECOVERY_COMPOSE_OK');
+  console.log('JIRA_RECOVERY_CONTRACT_OK: denied requests left no command; duplicate admitted once; collector outage did not interrupt either Run; joined and redacted trace');
 } finally {
   worker.shutdown();
   await workerRun.catch(() => undefined);
+  await exporter.flush();
+  await new Promise(resolve => collector.close(resolve));
+  for (const token of scopedTokens) await request(`/api/auth/service-tokens/${encodeURIComponent(token.tokenId)}`, undefined, serviceToken, 'DELETE').catch(() => undefined);
   await workerConnection.close();
   await clientConnection.close();
   await pool.end();

@@ -5,7 +5,7 @@
   "type": "commonjs",
   "engines": { "node": ">=24" },
   "scripts": {
-    "build": "tsc",
+    "build": "node scripts/ci-artifacts.mjs build server",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.dashboard.json",
     "lint": "eslint src test dashboard/src vite.config.ts",
     "pretest": "npm run test:acceptance-tests && node test/fixtures/bootstrap-test-accounts.mjs",
@@ -51,7 +51,7 @@
     "test:review-approval": "npm run build && node --test test/independent-review.test.mjs test/pr-approval.test.mjs",
     "test:subagent-execution": "npm run build && node --test test/subagent-execution.test.mjs",
     "test:agent-task-proposals": "npm run build && node --test test/agent-task-proposals.test.mjs",
-    "build:dashboard": "vite build",
+    "build:dashboard": "node scripts/ci-artifacts.mjs build dashboard",
     "dev:dashboard": "vite",
     "test:dashboard": "npm run build && npm run build:dashboard && node --test test/secure-dashboard-origin.test.mjs test/http-webhook-security.test.mjs test/http-webhook-security-compose.test.mjs test/dashboard-api.test.mjs test/dashboard-ui.test.mjs test/dashboard-static.test.mjs test/dashboard-decision-recovery.test.mjs test/dashboard-behavior.test.mjs test/dashboard-agents-behavior.test.mjs test/dashboard-health-behavior.test.mjs test/dashboard-budgets-behavior.test.mjs test/dashboard-reports-behavior.test.mjs test/dashboard-operator-controls.test.mjs",
     "test:dashboard-compose": "node --test test/dashboard-compose.test.mjs",

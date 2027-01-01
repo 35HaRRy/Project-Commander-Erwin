@@ -432,7 +432,7 @@ export function pgAgentAssignmentStore(pool: Pool) {
     async accountsEvidence(client: Queryable = pool,projectKey?:string): Promise<Map<string, AssignmentAccountEvidence>> {
       const { rows } = await client.query<AccountRow>(
         `SELECT account_id, provider, account_alias, connection_state, validation_status, capabilities, validation_sample
-         FROM subscription_accounts WHERE subscription_account_owned(account_id) AND ($1::text IS NULL OR subscription_project_authorized(account_id,$1))`,[projectKey??null]
+         FROM subscription_accounts WHERE (($1::text IS NULL AND subscription_global_project_granted(account_id)) OR ($1::text IS NOT NULL AND subscription_project_authorized(account_id,$1)))`,[projectKey??null]
       );
       const accounts = new Map<string, AssignmentAccountEvidence>();
       for (const row of rows) {

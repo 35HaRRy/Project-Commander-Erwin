@@ -8,7 +8,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
  SELECT EXISTS (SELECT 1 FROM public.subscription_accounts a JOIN public.auth_users u ON u.user_id=a.owner_user_id WHERE a.account_id=target_account AND u.status='active')
 $$;
 REVOKE ALL ON FUNCTION subscription_account_owned(uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION subscription_account_owned(uuid) TO control_writer,event_writer,event_reader,maintenance_writer,maintenance_reader;
+GRANT EXECUTE ON FUNCTION subscription_account_owned(uuid) TO control_writer,event_writer,event_reader,maintenance_writer;
 CREATE OR REPLACE FUNCTION subscription_project_granted(target_account uuid, target_project text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
  SELECT EXISTS (SELECT 1 FROM public.subscription_accounts a JOIN public.auth_users u ON u.user_id=a.owner_user_id
@@ -24,6 +24,16 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
 $$;
 REVOKE ALL ON FUNCTION subscription_project_authorized(uuid,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION subscription_project_authorized(uuid,text) TO control_writer,event_writer,event_reader,maintenance_writer,maintenance_reader;
+
+-- A global default must be usable in any Project, not merely owned or granted for one Project.
+CREATE OR REPLACE FUNCTION subscription_global_project_granted(target_account uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS (SELECT 1 FROM public.subscription_accounts a JOIN public.auth_users u ON u.user_id=a.owner_user_id
+ WHERE a.account_id=target_account AND u.status='active' AND u.global_role IS NOT NULL AND a.project_access_mode='all-my-projects'
+ AND a.connection_state='available' AND a.validation_status='available')
+$$;
+REVOKE ALL ON FUNCTION subscription_global_project_granted(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION subscription_global_project_granted(uuid) TO control_writer,event_writer,event_reader,maintenance_writer,maintenance_reader;
 
 CREATE OR REPLACE FUNCTION effective_review_billing_account(changed_project text, wanted_role text)
 RETURNS TABLE(agent text, account_alias text)

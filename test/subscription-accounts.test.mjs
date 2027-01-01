@@ -499,11 +499,11 @@ test('Project ownership grants deny empty, legacy, revoked, disconnected, and di
   const allowed=project=>psql(`SELECT subscription_project_authorized('${id}','${project}')`);
   assert.equal(allowed('ALPHA'),'f');
   const grant=await request(`/subscription-accounts/${id}/grant`,{mode:'selected-projects',projectKeys:['ALPHA'],expectedRevision:account.projectAccess.revision});
-  assert.equal(grant.status,200,JSON.stringify(grant.body));assert.equal(allowed('ALPHA'),'t');assert.equal(allowed('BETA'),'f');
+  assert.equal(grant.status,200,JSON.stringify(grant.body));assert.equal(allowed('ALPHA'),'t');assert.equal(allowed('BETA'),'f');assert.equal(psql(`SELECT subscription_global_project_granted('${id}')`),'f');
   assert.equal(psql(`SELECT has_column_privilege('maintenance_writer','subscription_accounts','owner_user_id','SELECT'),has_column_privilege('maintenance_writer','subscription_accounts','connection_config','SELECT')`),'f|f');
   assert.match(psql(`SET ROLE maintenance_writer; SELECT subscription_account_owned('${id}'),subscription_project_authorized('${id}','ALPHA'),subscription_project_authorized('${id}','BETA')`),/t\|t\|f$/);
-  assert.match(psql(`SET ROLE maintenance_reader; SELECT subscription_account_owned('${id}'),subscription_project_authorized('${id}','ALPHA'),subscription_project_authorized('${id}','BETA')`),/t\|t\|f$/);
-  assert.equal(psql(`SELECT count(*) FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.proname IN ('subscription_account_owned','subscription_project_granted','subscription_project_authorized') AND a.grantee=0 AND a.privilege_type='EXECUTE'`),'0');
+  assert.match(psql(`SET ROLE maintenance_reader; SELECT subscription_global_project_granted('${id}'),subscription_project_authorized('${id}','ALPHA'),subscription_project_authorized('${id}','BETA')`),/f\|t\|f$/);
+  assert.equal(psql(`SELECT count(*) FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.proname IN ('subscription_account_owned','subscription_project_granted','subscription_project_authorized','subscription_global_project_granted') AND a.grantee=0 AND a.privilege_type='EXECUTE'`),'0');
   const stale=await request(`/subscription-accounts/${id}/grant`,{mode:'all-my-projects',projectKeys:[],expectedRevision:account.projectAccess.revision});assert.equal(stale.status,409);
   const projectStatus=await request('/subscription-accounts/projects/ALPHA/status');assert.equal(projectStatus.status,200);const shared=projectStatus.body.accounts.find(a=>a.accountId===id);assert.equal(shared.provider,'claude-code');assert.equal('billing' in shared,false);assert.equal('connectionConfig' in shared,false);assert.equal('accountAlias' in shared,false);
   const priority=await request('/subscription-accounts/projects/ALPHA/priority',{accountIds:[id],expectedRevision:projectStatus.body.priority.revision});assert.equal(priority.status,200);assert.deepEqual(priority.body.accountIds,[id]);
@@ -519,9 +519,9 @@ test('Project ownership grants deny empty, legacy, revoked, disconnected, and di
   const missing=connectionPayload(`implicit-grants-${suffix}@example.test`);delete missing.configHome;assert.equal((await request('/subscription-accounts',missing)).status,400);
   const denied=await fetch(baseUrl+`/subscription-accounts/${id}/test`,{method:'POST',headers:{'content-type':'application/json'},body:'{}'});assert.equal(denied.status,403,'service identity cannot test owner account');
   const revoke=await request(`/subscription-accounts/${id}/grant`,{mode:'no-project-access',projectKeys:[],expectedRevision:grant.body.projectAccess.revision});assert.equal(revoke.status,200);assert.equal(allowed('ALPHA'),'f');
-  const all=await request(`/subscription-accounts/${id}/grant`,{mode:'all-my-projects',projectKeys:[],expectedRevision:revoke.body.projectAccess.revision});assert.equal(all.status,200);assert.equal(allowed('ALPHA'),'t');
+  const all=await request(`/subscription-accounts/${id}/grant`,{mode:'all-my-projects',projectKeys:[],expectedRevision:revoke.body.projectAccess.revision});assert.equal(all.status,200);assert.equal(allowed('ALPHA'),'t');assert.equal(psql(`SELECT subscription_global_project_granted('${id}')`),'t');
   // Change no real identity or provider credentials: these synthetic fixture rows only.
-  psql(`UPDATE subscription_accounts SET owner_user_id=NULL WHERE account_id='${id}'`);assert.equal(allowed('ALPHA'),'f');
+  psql(`UPDATE subscription_accounts SET owner_user_id=NULL WHERE account_id='${id}'`);assert.equal(allowed('ALPHA'),'f');assert.equal(psql(`SELECT subscription_global_project_granted('${id}')`),'f');
   assert.equal((await request(`/subscription-accounts/${id}/test`,{})).status,404);
   const attack=await request('/subscription-accounts',connectionPayload(`grants-${suffix}@example.test`));assert.equal(attack.status,409,'unclaimed alias cannot be silently assigned');
   psql(`UPDATE subscription_accounts SET owner_user_id='subscription-test-fixture-owner' WHERE account_id='${id}'`);

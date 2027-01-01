@@ -174,7 +174,7 @@ test('compose: simulated database loss fails readiness while liveness stays heal
   `;
 
   const output = execFileSync('docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node',
-    'api', '--input-type=module', '-'], { input: script, encoding: 'utf8', timeout: 60_000 });
+    'api', '-'], { input: script, encoding: 'utf8', timeout: 60_000 });
   assert.match(output, /DB_LOSS_AND_POOL_BOUNDS_OK/);
 });
 

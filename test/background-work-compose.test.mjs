@@ -7,7 +7,7 @@ function compose(...args) {
   return execFileSync('docker', ['compose', ...args], { encoding: 'utf8', timeout: 120_000 });
 }
 function maintenanceNode(script) {
-  return execFileSync('docker', ['compose', 'exec', '-T', 'maintenance-worker', 'node', '--input-type=module', '-'],
+  return execFileSync('docker', ['compose', 'exec', '-T', 'maintenance-worker', 'node', '-'],
     { input: script, encoding: 'utf8', timeout: 120_000 });
 }
 

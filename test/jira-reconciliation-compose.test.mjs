@@ -21,7 +21,7 @@ async function runInWorker(mode) {
       '-e', `TEST_MODE=${mode}`,
       '-e', 'DATABASE_URL=postgresql://erwin:local-postgres@postgres:5432/erwin',
       '-e', 'API_URL=http://api:3000',
-      'worker', 'node', '--input-type=module', '-',
+      'worker', 'node', '-',
     ],
     { input: fixture, encoding: 'utf8', timeout: 120_000 },
   );
@@ -46,7 +46,7 @@ test('compose: workflow version upgrade keeps active v1 Run pinned while new Run
 
 test('compose: a changed backlog Run requires fresh scoped approval while retaining immutable receipts', async () => {
   const fixture = await readFile(new URL('./fixtures/jira-backlog-reapproval.mjs', import.meta.url));
-  const output = execFileSync('docker', ['compose', 'exec', '-T', 'worker', 'node', '--input-type=module', '-'],
+  const output = execFileSync('docker', ['compose', 'exec', '-T', 'worker', 'node', '-'],
     { input: fixture, encoding: 'utf8', timeout: 60_000 });
   assert.match(output, /JIRA_BACKLOG_REAPPROVAL_OK/);
 });

@@ -5,7 +5,7 @@ import { randomInt } from 'node:crypto';
 import { test } from 'node:test';
 
 function workerNode(script) {
-  return execFileSync('docker', ['compose', 'exec', '-T', 'worker', 'node', '--input-type=module', '-'],
+  return execFileSync('docker', ['compose', 'exec', '-T', 'worker', 'node', '-'],
     { encoding: 'utf8', timeout: 20_000, input: script }).trim();
 }
 

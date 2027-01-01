@@ -250,7 +250,7 @@ test('smoke: API and worker survive an idle PostgreSQL disconnect', { skip: proc
 test('API pool replaces terminated idle connections without replaying statements', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
   const fixture = await readFile(new URL('./fixtures/postgres-disconnect.mjs', import.meta.url));
   const output = execFileSync('docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node',
-    'api', '--input-type=module', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
+    'api', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
   assert.match(output, /in-flight statements were not replayed/);
 });
 
@@ -261,7 +261,7 @@ test('Jira intake rechecks a Ready update delivered during an in-flight rejectio
   compose('stop', 'api', 'worker', 'maintenance-worker');
   try {
     const output = execFileSync('docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node',
-      'worker', '--input-type=module', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
+      'worker', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
     assert.match(output, /Ready delivery triggered a second admission check and one projection/);
   } finally {
     compose('start', '--wait', 'api', 'worker', 'maintenance-worker');
@@ -449,7 +449,7 @@ test('Stage 1 triage pins versions, logs explanations and reassesses execution m
 
   const tableChangeFixture = await readFile(new URL('./fixtures/triage-table-change.mjs', import.meta.url));
   const pinOutput = execFileSync('docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node',
-    'worker', '--input-type=module', '-'], { input: tableChangeFixture, encoding: 'utf8', timeout: 60_000 });
+    'worker', '-'], { input: tableChangeFixture, encoding: 'utf8', timeout: 60_000 });
   assert.match(pinOutput, /PostgreSQL pin isolation verified/);
 });
 
@@ -505,7 +505,7 @@ test('replay: retries a committed Activity after a worker crash and isolates a f
 test('PostgreSQL budget ledger reserves competitively and settles exactly once', { skip: process.env.REPLAY_CHECK === '1' }, async () => {
   const fixture = await readFile(new URL('./fixtures/budget-race.mjs', import.meta.url));
   const output = execFileSync('docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node',
-    'worker', '--input-type=module', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
+    'worker', '-'], { input: fixture, encoding: 'utf8', timeout: 60_000 });
   assert.match(output, /PostgreSQL budget ledger verified/);
 });
 

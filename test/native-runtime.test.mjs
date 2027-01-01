@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { AcpClient } from '../dist/acp-client.js';
 import { getRoleContract, RoleSessionGuard } from '../dist/role-contract.js';
@@ -51,4 +52,19 @@ else if(m.id==='write'&&m.result) send({jsonrpc:'2.0',id:prompt,result:{stopReas
     assert.equal(await readFile(join(cwd,'ordinary.txt'),'utf8'),'host-mediated');
     assert.equal(await readFile(join(cwd,'.env'),'utf8'),'synthetic-hidden');
   } finally { await client.shutdown(); }
+});
+
+
+test('synthetic Node24 stdin fixtures use automatic ESM detection and can start worker threads with the fixture preload', async t => {
+  const directory = await mkdtemp(join(process.cwd(), '.native-runtime-thread-'));
+  t.after(() => rm(directory,{recursive:true,force:true}));
+  const worker = join(directory,'worker.mjs');
+  await writeFile(worker, 'console.log("fixture thread ready");');
+  const preload = fileURLToPath(new URL('./fixtures/native-transport-preload.mjs',import.meta.url));
+  const result = spawnSync(process.execPath,['-'],{
+    input:`import { Worker } from 'node:worker_threads'; new Worker(new URL(${JSON.stringify(pathToFileURL(worker).href)}));`,
+    encoding:'utf8',env:{...process.env,ERWIN_NATIVE_FIXTURE_HARNESS:'isolated-ci',NODE_OPTIONS:`--import ${pathToFileURL(preload).href}`},
+  });
+  assert.equal(result.status,0,result.stderr);
+  assert.match(result.stdout,/fixture thread ready/);
 });

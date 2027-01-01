@@ -2111,3 +2111,21 @@ test('plan queue exposes the actual current durable approval round, even for an 
   assert.equal(queue.json().items[0].requestedAt, '2026-12-16T11:25:00.000Z');
   await app.close();
 });
+
+test('review discussion queue exposes reviewed SHA and never offers a direct approval', async () => {
+  const app = await dashboardApp({ pool: poolWith({openDecisionRequests:[{
+    jira_key: 'ALPHA-101', run: 1, execution_id: executionId, workflow_id: 'jira-lead/ALPHA-101/1',
+    gate: 'review-discussion', revision:'a'.repeat(40), decision_round:2,
+    requested_at:new Date('2026-12-16T11:50:00.000Z'), reason:'Reviewer requires clarification',
+    actions:['approve','grill','reject'],
+  }]}) });
+  const response=await app.inject({method:'GET',url:'/api/dashboard/queue'});
+  assert.equal(response.statusCode,200);
+  const item=response.json().items.find(i=>i.gate==='review-discussion');
+  assert.equal(item.kind,'review-discussion');
+  assert.equal(item.revision,'a'.repeat(40));
+  assert.equal(item.decisionRound,2);
+  assert.deepEqual(item.actions,['grill','reject']);
+  assert.equal(item.evidenceUrl,'/dashboard/tasks/ALPHA-101/1');
+  await app.close();
+});

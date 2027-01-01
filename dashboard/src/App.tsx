@@ -199,6 +199,7 @@ function EvidenceSection({ detail }: { detail: DashboardTaskDetail }) {
     ?? detail.prApproval?.rounds.at(-1);
   const evidence = prRound?.evidence;
   const planSha = detail.plan?.planSha256 ?? evidence?.plan.sha256;
+  const discussions = detail.independentReview?.rounds?.filter(round => round.review.status === 'needs-discussion') ?? [];
   return (
     <>
       <EvidenceCard icon="document" title="Plan evidence" meta={planSha && <span className="badge neutral mono">SHA {planSha.slice(0, 12)}</span>}>
@@ -236,12 +237,23 @@ function EvidenceSection({ detail }: { detail: DashboardTaskDetail }) {
               <p>Reviewer: {evidence.independentReview.reviewerProvider}</p>
             </div>
           </>
+        ) : discussions.length ? (
+          <div className="inset"><strong>Independent review — Needs Discussion</strong><p>Merge remains on hold until authorized clarification, correction, CI and fresh independent review.</p></div>
         ) : detail.pendingDecision?.gate === 'plan-approval' ? (
           <div className="inset centered">
             <strong>Plan approval stage</strong>
             <p>PR, CI and review evidence appears when a reviewed PR is waiting.</p>
           </div>
         ) : <p className="inset">No reviewed PR is recorded for this Run.</p>}
+        {discussions.map(round => <div className="inset" key={round.round}>
+          <p><strong>Review round {round.round}: Needs Discussion</strong></p>
+          <p>{round.review.summary}</p>
+          {round.review.evidence?.changeEvidence?.headSha && <p>Reviewed head: <span className="mono">{round.review.evidence.changeEvidence.headSha}</span></p>}
+          {round.discussionDecision && <p>Decision recorded: {round.discussionDecision.action === 'grill' ? 'Clarification supplied' : 'Rejected'}</p>}
+          <ul>{round.review.findings.map((finding, index) => <li key={index}>
+            <strong>{finding.severity}</strong> at <span className="mono">{finding.location.path}{finding.location.line ? `:${finding.location.line}` : ''}</span>: {finding.detail}
+          </li>)}</ul>
+        </div>)}
       </EvidenceCard>
       <EvidenceCard icon="clock" title="Pipeline timeline">
         <ol className="timeline">
@@ -428,6 +440,7 @@ function DecisionPanel({ detail, fixture, query, onReload, stale, draftRef, read
       variant="panel"
       titleId="decision-title"
       subjectLabel={gateLabel(pending.gate)}
+      reviewDiscussion={pending.gate === 'review-discussion'}
       description={pending.reason}
       actor={actor}
       onActorChange={next => { setActor(next); saveDraft({ enteredActor: next }); }}

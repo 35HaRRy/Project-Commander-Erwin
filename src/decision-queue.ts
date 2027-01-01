@@ -2,7 +2,7 @@ import type { Pool } from 'pg';
 import type { DashboardQueueItem } from './dashboard-ui-contract';
 import { decisionActions, type DecisionAction } from './human-decision';
 
-type ExtraGate = 'clarity-gate' | 'dependency-approval' | 'task-budget' | 'rollback-approval' | 'tool-permission' | 'provider-fallback';
+type ExtraGate = 'clarity-gate' | 'dependency-approval' | 'task-budget' | 'rollback-approval' | 'tool-permission' | 'provider-fallback' | 'review-discussion';
 interface RequestRow {
   jira_key: string;
   run: number;
@@ -28,6 +28,7 @@ const gates: Record<ExtraGate, { kind: DashboardQueueItem['kind']; title: string
   'clarity-gate': {kind: 'clarity', title: 'Missing Task information', actions: ['grill', 'start-as-is']},
   'dependency-approval': {kind: 'dependency', title: 'New dependency approval', actions: ['approve', 'reject']},
   'task-budget': {kind: 'budget', title: 'Task budget increase approval', actions: ['approve', 'reject']},
+  'review-discussion': {kind: 'review-discussion', title: 'Needs Discussion review', actions: ['grill', 'reject']},
   'provider-fallback': {kind:'provider-fallback',title:'Provider fallback approval',actions:['approve','reject']},
   'tool-permission': {kind: 'tool-permission', title: 'Tool permission approval', actions: ['approve', 'reject']},
   'rollback-approval': {kind: 'rollback', title: 'Deployment rollback approval', actions: ['approve', 'reject']},
@@ -36,6 +37,7 @@ function evidencePath(gate: ExtraGate, key: string, run: number) {
   const prefix = `/runs/${encodeURIComponent(key)}/${run}`;
   switch (gate) {
     case 'task-budget': return `/dashboard/budgets?project=${encodeURIComponent(key.split('-', 1)[0])}`;
+    case 'review-discussion':
     case 'provider-fallback':
     case 'tool-permission':
     case 'clarity-gate': return `/dashboard/tasks/${encodeURIComponent(key)}/${run}`;
@@ -86,7 +88,7 @@ export async function readAdditionalDecisionQueue(pool: Pool, now: Date): Promis
         SELECT DISTINCT ON (hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate, CASE WHEN hdr.gate = 'tool-permission' THEN hdr.revision ELSE '' END)
           hdr.*
         FROM human_decision_requests hdr
-        WHERE hdr.gate IN ('clarity-gate', 'dependency-approval', 'task-budget', 'rollback-approval', 'tool-permission', 'provider-fallback')
+        WHERE hdr.gate IN ('clarity-gate', 'dependency-approval', 'task-budget', 'rollback-approval', 'tool-permission', 'provider-fallback', 'review-discussion')
         ORDER BY hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate, CASE WHEN hdr.gate = 'tool-permission' THEN hdr.revision ELSE '' END,
           hdr.requested_at DESC, hdr.decision_round DESC, hdr.revision DESC
       )

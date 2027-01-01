@@ -1,3 +1,4 @@
+import { reviewDiscussionRequest } from './independent-review';
 import {fallbackDenialProof} from './provider-fallback-policy';
 import { providerCapacityRetryDelay } from './provider-capacity-retry';
 import {
@@ -149,6 +150,10 @@ const { reviewNativeChange } = proxyActivities<ReturnType<typeof createActivitie
   startToCloseTimeout: '2 hours',
   heartbeatTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 3 },
+});
+
+const { validateReviewDiscussionDecision } = proxyActivities<ReturnType<typeof createActivities>>({
+  startToCloseTimeout: '30 seconds', retry: { maximumAttempts: 2 },
 });
 
 const {
@@ -365,7 +370,7 @@ async function reviewUnderPolicy(
 type DecisionGate = ReturnType<typeof createDecisionGate>;
 
 function installDecisionHandler(run: RunIdentity) {
-  const decisions = new Map<string, { gate: DecisionGate; recording?: Promise<void> }>();
+  const decisions = new Map<string, { gate: DecisionGate; recording?: Promise<void>; validate?: () => Promise<boolean>; supervisor?: string }>();
   const key = (request: { gate: string; revision: string; decisionRound?: number }) => `${request.gate}/${request.revision}/${request.decisionRound ?? 1}`;
   setHandler(submitHumanDecision, async (reply) => {
     // A live host-mediated ask is registered by the running activity, so it
@@ -374,6 +379,12 @@ function installDecisionHandler(run: RunIdentity) {
     if (reply.gate === 'tool-permission') return recordToolPermissionDecision(run, reply);
     const registration = decisions.get(key(reply));
     if (!registration) return { status: 'stale' as const, current: null };
+    if (registration.validate && !reply.verifiedByServer && reply.actor !== registration.supervisor) return { status: 'unauthorized' as const };
+    if (!registration.gate.current() && registration.validate && !(await registration.validate())) {
+      return { status: 'stale' as const, current: null };
+    }
+    // A registration may have been invalidated while an async validation ran.
+    if (decisions.get(key(reply)) !== registration) return { status: 'stale' as const, current: null };
     const result = registration.gate.submit(reply);
     if (result.status === 'accepted' && result.current) {
       registration.recording = recordHumanDecision(run, result.current);
@@ -382,12 +393,12 @@ function installDecisionHandler(run: RunIdentity) {
     return result;
   });
   return {
-    register(request: DecisionRequest, gate: DecisionGate) {
+    register(request: DecisionRequest, gate: DecisionGate, validate?: () => Promise<boolean>, supervisor?: string) {
       const bindingKey = key(request);
       if (decisions.has(bindingKey)) {
         throw ApplicationFailure.nonRetryable(`Duplicate human decision binding ${bindingKey}`, 'DuplicateDecisionBinding');
       }
-      decisions.set(bindingKey, { gate });
+      decisions.set(bindingKey, { gate, validate, supervisor });
     },
     async recording(request: DecisionRequest) {
       await decisions.get(key(request))?.recording;
@@ -404,9 +415,10 @@ async function resolveHumanDecision(
   supervisor: string,
   registry: ReturnType<typeof installDecisionHandler>,
   recordRequest = false,
+  validate?: () => Promise<boolean>,
 ) {
   const gate = createDecisionGate(run, request, supervisor, Date.now);
-  registry.register(request, gate);
+  registry.register(request, gate, validate, supervisor);
   if (recordRequest) await recordHumanDecisionRequest(run, request);
   const outcome = await waitForDecision(gate, (reminder) => {
     void notifyHumanDecision({ run, request, supervisor, reminder }).catch(() => {
@@ -416,6 +428,32 @@ async function resolveHumanDecision(
   await registry.recording(request);
   await condition(allHandlersFinished);
   return outcome;
+}
+
+
+/** Discussion is a distinct authorized decision, never an approval. The activity
+ * validates the durable answer and exact head again before any correction. */
+async function reviewWithDiscussion(
+  controller: ReviewHoldController,
+  supervisor: string | undefined,
+  evidenceBaseUrl: string | undefined,
+  review: (decision?: DecisionOutcome) => Promise<NativeReview>,
+  identity: RunIdentity,
+  registry: ReturnType<typeof installDecisionHandler>,
+  initialAlreadyAdmitted = false,
+): Promise<Exclude<NativeReview, ReviewWaiting>> {
+  let result = await reviewUnderPolicy(controller, supervisor, evidenceBaseUrl, () => review(), identity, initialAlreadyAdmitted);
+  while (result.status === 'blocked' && result.supervisorEscalation?.reason === 'needs-discussion' && supervisor) {
+    if (!patched('review-discussion-v1')) return result;
+    const request = reviewDiscussionRequest(result, `${decisionEvidenceBase(evidenceBaseUrl)}/dashboard/tasks/${encodeURIComponent(identity.jiraKey)}/${identity.run}`);
+    if (!request) return result;
+    const decision = await resolveHumanDecision(identity, request, supervisor, registry, true,
+      () => validateReviewDiscussionDecision(identity, request));
+    registry.invalidate(request);
+    if (decision.action === 'grill') await controller.stepGate?.('implement');
+    result = await reviewUnderPolicy(controller, supervisor, evidenceBaseUrl, () => review(decision), identity);
+  }
+  return result;
 }
 
 
@@ -1374,6 +1412,7 @@ async function refreshReviewedNativePr(
   input: Simulation,
   identity: RunIdentity,
   supervisor: string | undefined,
+  registry: ReturnType<typeof installDecisionHandler>,
   planning: PlanningState,
   evidenceBaseUrl: string | undefined,
 ): Promise<{ status: 'approved' | 'rejected'; detail: string }> {
@@ -1400,14 +1439,17 @@ async function refreshReviewedNativePr(
   }
 
   const reviewIndex = steps.indexOf('independent-review') + 1;
-  const review = await reviewUnderPolicy(planning.reviewHolds, supervisor, evidenceBaseUrl, () => reviewNativeChange(
+  const review = await reviewWithDiscussion(planning.reviewHolds, supervisor, evidenceBaseUrl, (decision) => decision ? reviewNativeChange(
+    identity, reviewIndex, input.task, planning.plan!, planning.triageOutcome?.routing.tier ?? 'mid',
+    planning.triageOutcome?.risk.isRisky === true, false, decision,
+  ) : reviewNativeChange(
     identity,
     reviewIndex,
     input.task,
     planning.plan!,
     planning.triageOutcome?.routing.tier ?? 'mid',
     planning.triageOutcome?.risk.isRisky === true,
-  ), identity);
+  ), identity, registry);
   if (review.status === 'unavailable') {
     throw ApplicationFailure.nonRetryable(
       review.detail ?? 'Independent review became unavailable while refreshing PR approval evidence',
@@ -1450,7 +1492,7 @@ async function runNativePrApprovalLoop(
       throw ApplicationFailure.nonRetryable(prepared.detail, 'PrApprovalEvidenceUnavailable');
     }
     if (prepared.status === 'stale') {
-      const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl);
+      const refreshed = await refreshReviewedNativePr(input, identity, supervisor, registry, planning, evidenceBaseUrl);
       if (refreshed.status === 'rejected') return refreshed;
       continue;
     }
@@ -1474,14 +1516,14 @@ async function runNativePrApprovalLoop(
       planning.triageOutcome?.routing.effort ?? 'medium',
     );
     if (correction.status === 'stale') {
-      const staleRefresh = await refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl);
+      const staleRefresh = await refreshReviewedNativePr(input, identity, supervisor, registry, planning, evidenceBaseUrl);
       if (staleRefresh.status === 'rejected') return staleRefresh;
       continue;
     }
     if (correction.status !== 'corrected') {
       return { status: 'rejected', detail: correction.detail };
     }
-    const refreshed = await refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl);
+    const refreshed = await refreshReviewedNativePr(input, identity, supervisor, registry, planning, evidenceBaseUrl);
     if (refreshed.status === 'rejected') return refreshed;
   }
 }
@@ -1788,7 +1830,10 @@ async function runBudgetedStep(
     if (patched('independent-review-loop') && step === 'independent-review' && planning.implementation?.pullRequest) {
       const forceReview = planning.forceReview === true;
       planning.forceReview = false;
-      const review = await reviewUnderPolicy(planning.reviewHolds, supervisor, evidenceBaseUrl, () => (forceReview
+      const review = await reviewWithDiscussion(planning.reviewHolds, supervisor, evidenceBaseUrl, (decision) => decision ? reviewNativeChange(
+        identity, index, input.task, planning.plan!, planning.triageOutcome?.routing.tier ?? 'mid',
+        planning.triageOutcome?.risk.isRisky === true, false, decision,
+      ) : (forceReview
         ? reviewNativeChange(
           identity,
           index,
@@ -1805,7 +1850,7 @@ async function runBudgetedStep(
           planning.plan!,
           planning.triageOutcome?.routing.tier ?? 'mid',
           planning.triageOutcome?.risk.isRisky === true,
-        )), identity, true);
+        )), identity, registry, true);
       if (review.status === 'unavailable') {
         const detail = review.detail ?? 'Independent review became unavailable after implementation produced a verified PR';
         await settleCurrentStep('failed');
@@ -1896,7 +1941,7 @@ async function runBudgetedStep(
               planning.triageOutcome?.routing.effort ?? 'medium',
             );
           },
-          verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, planning, evidenceBaseUrl),
+          verifyAndReview: async () => refreshReviewedNativePr(input, identity, supervisor, registry, planning, evidenceBaseUrl),
           renewApproval: async () => {
             const renewed = await runNativePrApprovalLoop(
               input,

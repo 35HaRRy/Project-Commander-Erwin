@@ -93,6 +93,38 @@ test('Browser mutation requires exact origin, same session CSRF and real trusted
   assert.equal(JSON.stringify(audits).includes(alpha.rawToken), false);
 });
 
+test('only an authorized same-origin decision with a stale CSRF token gets a retryable pre-write code', async t => {
+  const { app, other, alpha, beta, cookie, via, writes, expire } = await fixture(t);
+  const action = { method: 'POST', url: '/api/dashboard/decisions', payload: { jiraKey: 'ALPHA-1' } };
+  const headers = { ...cookie(alpha), origin: publicOrigin, 'x-csrf-token': beta.session.csrfToken };
+  const stale = await via(app, action, headers);
+  assert.equal(stale.statusCode, 403);
+  assert.equal(stale.json().code, 'STALE_CSRF');
+  assert.equal(writes(), 0);
+  for (const [request, supplied, addr] of [
+    [action, { ...headers, origin: 'https://foreign.example.test' }],
+    [action, { ...headers, 'x-csrf-token': '' }],
+    [action, { ...headers, 'x-forwarded-proto': 'http' }],
+    [action, headers, '192.0.2.9'],
+    [{ ...action, payload: { jiraKey: 'BETA-1' } }, headers],
+    [{ ...action, url: '/api/dashboard/decisions?project=BETA' }, headers],
+  ]) {
+    const denied = await via(app, request, supplied, addr);
+    assert.equal(denied.statusCode, 403);
+    assert.notEqual(denied.json().code, 'STALE_CSRF');
+  }
+  assert.equal(writes(), 0);
+  const refreshed = await via(other, { method: 'GET', url: '/api/auth/session' }, cookie(alpha));
+  assert.equal(refreshed.statusCode, 200);
+  const accepted = await via(other, action, { ...cookie(alpha), origin: publicOrigin, 'x-csrf-token': refreshed.json().csrfToken });
+  assert.equal(accepted.statusCode, 200);
+  assert.equal(writes(), 1);
+  expire();
+  const expired = await via(other, action, headers);
+  assert.equal(expired.statusCode, 401);
+  assert.notEqual(expired.json().code, 'STALE_CSRF');
+});
+
 test('real loopback HTTPS proxy overwrites spoofed headers; a shared session survives a backend switch', async t => {
   const { createServer, request: httpsRequest } = await import('node:https');
   const { request: httpRequest } = await import('node:http');

@@ -185,8 +185,27 @@ test('browser-driven detail inspection rejects a real pending plan and returns t
     reasonSetter.call(reason, 'Browser-driven rejection; revise the evidence.');
     reason.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
+  // Rotate only this synthetic PostgreSQL session's CSRF token after the
+  // browser has cached it. The decision must survive the pre-write rejection.
+  const tokenHash = createHash('sha256').update(await ensureComposeSessionToken()).digest('hex');
+  await composeSql(`UPDATE auth_sessions SET csrf_token = ${sqlLiteral(randomBytes(24).toString('base64url'))} WHERE token_hash = ${sqlLiteral(tokenHash)};`);
   await page.evaluate(`[...document.querySelectorAll('button')].find((button) => button.textContent.includes('Submit rejection'))?.click()`);
   await untilBrowser(page, `document.body.innerText.toLowerCase().includes('decision recorded')`, 'the accepted decision outcome');
+  // The retried browser answer is the unique recorded decision, not a new
+  // revision or a second write. Another authorized channel gets duplicate.
+  const resolved = await until(
+    async () => (await request(`/api/dashboard/tasks/${jiraKey}/1`)).body,
+    body => body && !body.pendingDecision && body.plan?.planSha256,
+  );
+  const duplicate = await request('/api/dashboard/decisions', {
+    jiraKey, run: 1, executionId: started.body.executionId,
+    gate: 'plan-approval', revision: resolved.plan.planSha256, decisionRound: 1,
+    actor: 'dashboard-supervisor', action: 'approve',
+  });
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.body.status, 'duplicate');
+  assert.equal(duplicate.body.current.reason, 'Browser-driven rejection; revise the evidence.');
+
   await page.evaluate(`document.querySelector('.decision-panel .secondary-button')?.click()`);
   await untilBrowser(page, `document.querySelector('h1')?.textContent.includes('Decisions waiting')`, 'the return to the human queue');
   await untilBrowser(page, `!document.body.innerText.includes(${JSON.stringify(jiraKey)})`, 'the decided plan to leave the queue');

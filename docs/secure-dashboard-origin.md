@@ -115,3 +115,33 @@ and sanitized deployment/rollback and renewal-monitoring evidence. The operator 
 approve the target and each live action before proceeding. Ingress denial telemetry emits sanitized endpoint/outcome,
 applicable Task/Run and duration (no headers, cookies, credentials, request body or trace
 payload). It is best effort; collector failure never changes authorization or dispatch. Caddy error logs remove the entire request object and response headers; request access logs are not enabled.
+
+## F6 decision and rendering recovery (#144)
+
+The dashboard's decision POST can receive a structured `STALE_CSRF` only on
+a same-origin, trusted browser request with a nonempty mismatched session
+token, after Project/role/fresh-auth authorization and before the decision
+handler. Missing/foreign origin, invalid transport, missing token, expired
+session and genuine permission denial do not produce this retry signal.
+The client re-reads the authenticated session without cache, confirms the
+same session and user with a different token and retries the exact serialized
+Run/execution/gate/revision/round/action/reason once. No other error or
+second stale rejection is automatically retried. Existing Lead decision
+idempotency still determines accepted/duplicate/stale outcomes; uncertain
+transport responses require a fresh Task read before a further human action.
+
+Config and session read failures have retry states; retrying is a read only.
+The application and route/evidence boundaries recover from render failures
+without replaying mutations. A failed evidence panel blocks decisions until
+a successfully rendered fresh snapshot. An in-memory form draft is scoped
+to the current route, authenticated session and exact decision binding; a
+page render recovery retains the draft, while navigation, session change
+or a new revision discards it. No input is saved to browser storage.
+
+Local synthetic auth and frontend transport tests exercise retry scope.
+Browser tests exercise config/session rejection and recovery, render
+exceptions, uncertain responses and exact one-time CSRF replay; Compose
+rotates a synthetic PostgreSQL session token during a real pending Temporal
+plan decision and confirms the first accepted result remains authoritative.
+Production pilot evidence is operator-owned under #194; these are isolated
+tests, not a deployment or live provider verification.

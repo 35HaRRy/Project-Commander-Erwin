@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 /** A global ceiling, shared by role entry points and the isolated build.
  * Never include a requested name, command, content or credential in errors. */
@@ -16,6 +16,20 @@ export function protectedWorkspacePath(target: string): boolean {
   return target.replace(/\\/g, '/').split('/').some(part =>
     /^\.(?:git|env(?:\..*)?|ssh|aws|claude|codex|gnupg)$/i.test(part)
     || /^(?:id_(?:rsa|ed25519|ecdsa)(?:\.pub)?|credentials(?:\.json)?|.*\.(?:pem|key|p12|pfx))$/i.test(part));
+}
+
+/** Check every existing parent before a recursive mkdir can follow a link.
+ * Callers pass a validated project-relative file path and canonical root. */
+export async function assertUnlinkedWorkspaceParent(root: string, rel: string): Promise<void> {
+  let componentPath = root;
+  for (const component of dirname(rel).split('/').filter(part => part !== '.')) {
+    componentPath = join(componentPath, component);
+    const info = await lstat(componentPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (info && !info.isDirectory()) throw new Error('The workspace write path must not use linked directories.');
+  }
 }
 
 // Git execution in a sandbox is evidence-only. No global options (which can

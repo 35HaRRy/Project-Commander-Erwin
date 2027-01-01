@@ -136,3 +136,34 @@ test('a protected denial emits only a stable reason and Run correlation despite 
   assert.ok(exporter.dropped > 0);
   assert.equal(await readFile(join(cwd,'.env.fixture-hidden'),'utf8'), 'synthetic-original-not-exported');
 });
+
+test('a lexically external alias cannot read a protected canonical workspace file without Project rules', async t => {
+  const { mkdir, symlink } = await import('node:fs/promises');
+  const { runClaudeCodePlanner } = await import('../dist/claude-planner.js');
+  const base = await mkdtemp(join(tmpdir(), 'erwin-outside-alias-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const cwd = join(base,'worktree');
+  await mkdir(cwd);
+  await writeFile(join(cwd,'.env'), '{"name":"synthetic-protected"}');
+  await symlink(cwd, join(base,'outside-alias'));
+  const env = { ...process.env, FAKE_ACP_READ_PATH: join(base,'outside-alias','.env'),
+    FAKE_ACP_PERMISSION_MAIN_ONLY: '1',
+    FAKE_ACP_PLAN_JSON: JSON.stringify({ specification:'# Goal\nPlan only', acceptanceCriteria:['works'],
+      subtasks:[{ id:'one', files:['normal.txt'] }], intendedFiles:['normal.txt'] }) };
+  await assert.rejects(runClaudeCodePlanner({ command: process.execPath, args: [fixture,'planner'], cwd,
+    jiraKey:'PILOT-11', prompt:'Plan', env }), /tool-denied/);
+});
+
+test('direct Planner artifact materialization cannot create directories through a protected ancestor', async t => {
+  const { mkdir, symlink, stat } = await import('node:fs/promises');
+  const { writeTaskPlanArtifacts } = await import('../dist/claude-planner.js');
+  const cwd = await mkdtemp(join(tmpdir(), 'erwin-planner-materialize-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await mkdir(join(cwd,'.ssh'));
+  await symlink(join(cwd,'.ssh'),join(cwd,'specs'));
+  await assert.rejects(writeTaskPlanArtifacts(cwd,'PILOT-11',{
+    specification:'# Goal\nPlan only', acceptanceCriteria:['works'],
+    subtasks:[{ id:'one', files:['normal.txt'] }], intendedFiles:['normal.txt'],
+  }), /linked directories/);
+  await assert.rejects(stat(join(cwd,'.ssh','PILOT-11')), { code: 'ENOENT' });
+});

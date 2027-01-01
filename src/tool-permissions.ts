@@ -95,7 +95,10 @@ export async function assertProtectedMediatedPath(cwd: string, path: string): Pr
   const root = await realpath(lexicalRoot);
   const target = resolve(path);
   const rel = containedRelative(lexicalRoot, target) ?? containedRelative(root, target);
-  if (!rel) return; // independent role handlers enforce containment
+  // External lexical aliases are not authoritative even if realpath would
+  // resolve them back into the workspace. Only the configured lexical and
+  // canonical root are valid request prefixes.
+  if (!rel) throw new RoleContractError('tool-denied');
   if (protectedWorkspacePath(rel)) throw new RoleContractError('tool-denied');
   const canonical = await canonicalTarget(target);
   const relativeCanonical = containedRelative(root, canonical);

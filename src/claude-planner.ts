@@ -1,3 +1,4 @@
+import { assertUnlinkedWorkspaceParent } from './workspace-protection';
 import { rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
 import { emitTelemetry } from './telemetry.js';
@@ -101,6 +102,7 @@ async function writeScopedPlanFile(cwd: string, jiraKey: string, rel: string, co
   }
   const path = resolve(cwd, rel);
   const parent = dirname(path);
+  await assertUnlinkedWorkspaceParent(root, rel);
   await mkdir(parent, { recursive: true });
   const realParent = await realpath(parent);
   if (!insidePath(root, realParent)) throw new Error('The Planner write parent escapes the project workspace.');

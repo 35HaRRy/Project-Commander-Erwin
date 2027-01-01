@@ -18,10 +18,20 @@ async function startDashboard(t, options = {}) {
     queueFails: false,
     taskDelayMs: 0,
     renewed: false,
+    configFails: false, sessionFails: false, sessionReads: 0, sessionId: 'session-a',
+    csrfToken: 'token-old', malformedTask: false, malformedPage: false, taskMarker: null,
     reply: (body) => ({ code: 200, body: { status: 'accepted', current: { ...body, decidedAt: '2026-12-16T12:00:00.000Z' } } }),
   };
   const app = Fastify();
-  app.get('/api/dashboard/config', async () => ({ supervisor: 'supervisor@example.test', decisionToken: 'test-token' }));
+  app.get('/api/dashboard/config', async (_request, reply) => state.configFails
+    ? reply.code(503).send({ message: 'Config unavailable' })
+    : ({ supervisor: 'supervisor@example.test', decisionToken: 'test-token' }));
+  if (options.auth) app.get('/api/auth/session', async (_request, reply) => {
+    state.sessionReads++;
+    if (state.sessionFails) return reply.code(503).send({ message: 'Session unavailable' });
+    return { kind: 'user', sessionId: state.sessionId, csrfToken: state.csrfToken,
+      user: { userId: 'user-a', email: 'supervisor@example.test', globalRole: 'admin', projectRoles: {} } };
+  });
   app.get('/api/dashboard/queue', async (request, reply) => {
     if (state.queueFails) return reply.code(500).send({ message: 'The queue read failed' });
     const queue = fixtureQueue('queue', request.query.project);
@@ -31,12 +41,15 @@ async function startDashboard(t, options = {}) {
     if (state.taskDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, state.taskDelayMs));
     const detail = fixtureTaskDetail(request.params.jiraKey, Number(request.params.run));
     if (state.decided.has(detail.jiraKey)) return { ...detail, status: 'In Progress', pendingDecision: null };
+    if (state.malformedPage) return { ...detail, pendingDecision: { ...detail.pendingDecision, actions: null } };
+    if (state.malformedTask) return { ...detail, timeline: null };
+    if (state.taskMarker) return { ...detail, pendingDecision: { ...detail.pendingDecision, title: state.taskMarker } };
     if (state.renewed) return { ...detail, pendingDecision: { ...detail.pendingDecision, decisionRound: 2, revision: 'f'.repeat(40) } };
     return detail;
   });
   app.post('/api/dashboard/decisions', async (request, reply) => {
-    state.submissions.push({ body: request.body, token: request.headers['x-dashboard-token'] });
-    const result = state.reply(request.body);
+    state.submissions.push({ body: request.body, token: request.headers['x-csrf-token'] });
+    const result = await state.reply(request.body, request.headers);
     if (result.body.status === 'accepted') state.decided.add(request.body.jiraKey);
     return reply.code(result.code).send(result.body);
   });
@@ -161,6 +174,147 @@ test('an unauthorized actor sees the refusal and can correct it', async (t) => {
   await click('Submit approval');
   await sees('This actor is not authorized to decide.');
   assert.equal(await page.evaluate(controlsLocked), false);
+});
+
+test('a stale CSRF pre-write rejection retries exactly once with unchanged binding and reason', async t => {
+  const { state, click, sees, fill, openTask } = await startDashboard(t, { auth: true });
+  await openTask('tasks/BETA-42/2');
+  state.reply = (body, headers) => {
+    if (headers['x-csrf-token'] === 'token-old') {
+      state.csrfToken = 'token-new';
+      return { code: 403, body: { code: 'STALE_CSRF', message: 'stale token' } };
+    }
+    return { code: 200, body: { status: 'accepted', current: { ...body, decidedAt: '2026-12-16T12:00:00.000Z' } } };
+  };
+  await click('Reject');
+  await fill('.decision-form textarea', 'Preserve the revision and reason');
+  await click('Submit rejection');
+  await sees('Decision recorded by supervisor@example.test.');
+  assert.equal(state.submissions.length, 2);
+  assert.deepEqual(state.submissions.map(s => s.token), ['token-old', 'token-new']);
+  assert.deepEqual(state.submissions[0].body, state.submissions[1].body);
+  assert.equal(state.submissions[1].body.reason, 'Preserve the revision and reason');
+});
+
+test('stale token recovery never replays a decision in a different session', async t => {
+  const { state, click, sees, openTask } = await startDashboard(t, { auth: true });
+  await openTask('tasks/BETA-42/2');
+  state.reply = () => {
+    state.sessionId = 'session-b';
+    state.csrfToken = 'token-new';
+    return { code: 403, body: { code: 'STALE_CSRF', message: 'stale token' } };
+  };
+  await click('Submit approval');
+  await sees('Session could not be refreshed safely');
+  assert.equal(state.submissions.length, 1);
+});
+
+test('second stale-CSRF rejection and ordinary forbidden responses never retry repeatedly', async t => {
+  const { state, click, sees, openTask } = await startDashboard(t, { auth: true });
+  await openTask('tasks/BETA-42/2');
+  state.reply = () => { state.csrfToken = 'token-new'; return { code: 403, body: { code: 'STALE_CSRF', message: 'still stale' } }; };
+  await click('Submit approval');
+  await sees('still stale');
+  assert.equal(state.submissions.length, 2);
+  state.reply = () => ({ code: 403, body: { code: 'FORBIDDEN', message: 'Permission denied' } });
+  await click('Submit approval');
+  await sees('Permission denied');
+  assert.equal(state.submissions.length, 3);
+});
+
+test('failed session probe offers retry, not a misleading sign-in', async t => {
+  const { state, page, url, click, sees } = await startDashboard(t, { auth: true });
+  state.sessionFails = true;
+  await page.navigate(url);
+  await sees('Session unavailable');
+  state.sessionFails = false;
+  await click('Retry');
+  await sees('2 pending');
+});
+
+test('failed configuration read can be retried without losing the selected decision reason', async t => {
+  const { state, page, url, click, fill, sees } = await startDashboard(t);
+  state.configFails = true;
+  await page.navigate(url + 'tasks/BETA-42/2');
+  await sees('Configuration unavailable');
+  await click('Reject');
+  await fill('.decision-form textarea', 'Keep my draft');
+  state.configFails = false;
+  await click('Retry configuration');
+  await untilBrowser(page, "document.querySelector('.decision-form input[name=actor]')?.value === 'supervisor@example.test'", 'retry resolved config');
+  assert.equal(await page.evaluate("document.querySelector('.decision-form textarea').value"), 'Keep my draft');
+});
+
+test('an evidence render exception fails closed and reloads without submitting any decision', async t => {
+  const { state, page, url, click, sees } = await startDashboard(t);
+  state.malformedTask = true;
+  await page.navigate(url + 'tasks/BETA-42/2');
+  await sees('Evidence unavailable');
+  assert.equal(await page.evaluate(controlsLocked), true);
+  assert.equal(state.submissions.length, 0);
+  assert.equal(await page.evaluate("Boolean(document.querySelector('.topbar'))"), true);
+  state.malformedTask = false;
+  await click('Retry page');
+  await sees('Pipeline timeline');
+  await untilBrowser(page, `!(${controlsLocked})`, 'recovered evidence allows decision');
+  assert.equal(state.submissions.length, 0);
+});
+
+test('a page render failure can be recovered without automatically sending a decision', async t => {
+  const { state, page, click, fill, sees, openTask } = await startDashboard(t);
+  await openTask('tasks/BETA-42/2');
+  await click('Reject');
+  await fill('.decision-form textarea', 'Retain this exact draft');
+  state.malformedPage = true;
+  await click('Refresh decision');
+  await sees('Page unavailable');
+  assert.equal(state.submissions.length, 0);
+  state.malformedPage = false;
+  await click('Retry page');
+  await sees('Pipeline timeline');
+  assert.equal(await page.evaluate("document.querySelector('.decision-form textarea')?.value"), 'Retain this exact draft');
+  assert.equal(state.submissions.length, 0);
+});
+
+test('an ambiguous decision response requires loading current state before another submission', async t => {
+  const { state, page, click, sees, openTask } = await startDashboard(t);
+  await openTask('tasks/BETA-42/2');
+  state.reply = () => {
+    state.decided.add('BETA-42');
+    return { code: 503, body: { message: 'Uncertain outcome' } };
+  };
+  await click('Submit approval');
+  await sees('Uncertain outcome');
+  assert.equal(await page.evaluate(controlsLocked), true);
+  assert.equal(state.submissions.length, 1);
+  await click('Load current state');
+  await sees('No pending decision');
+  assert.equal(state.submissions.length, 1);
+});
+
+test('a successful Task poll before an ambiguous POST failure cannot unlock reconciliation', async t => {
+  const { state, page, click, sees, openTask } = await startDashboard(t);
+  await openTask('tasks/BETA-42/2');
+  const held = Promise.withResolvers();
+  state.reply = async () => {
+    await held.promise;
+    return { code: 503, body: { message: 'Uncertain outcome after earlier poll' } };
+  };
+  t.after(() => held.resolve());
+  await click('Submit approval');
+  await sees('Submitting…');
+  state.taskMarker = 'Earlier snapshot loaded';
+  await click('Refresh decision');
+  await sees('Earlier snapshot loaded');
+  held.resolve();
+  await sees('Uncertain outcome after earlier poll');
+  assert.equal(await page.evaluate(controlsLocked), true);
+  assert.equal(state.submissions.length, 1);
+  state.taskMarker = 'Post-failure snapshot loaded';
+  await click('Load current state');
+  await sees('Post-failure snapshot loaded');
+  await untilBrowser(page, `!(${controlsLocked})`, 'subsequent successful read reconciles');
+  assert.equal(state.submissions.length, 1);
 });
 
 test('a failed queue read can be retried', async (t) => {

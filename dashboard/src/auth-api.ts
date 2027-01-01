@@ -42,9 +42,11 @@ export interface ActiveSessionSummary {
 }
 
 let cachedCsrfToken: string | null = null;
+let cachedIdentity: { sessionId: string; userId: string } | null = null;
 
 export function setCachedCsrfToken(token: string | null): void {
   cachedCsrfToken = token;
+  cachedIdentity = null;
 }
 
 export type AuthSessionProbe =
@@ -53,21 +55,24 @@ export type AuthSessionProbe =
   | { status: 'unmounted' };
 
 export async function probeAuthSession(): Promise<AuthSessionProbe> {
-  const response = await fetch('/api/auth/session', { credentials: 'same-origin' });
+  const response = await fetch('/api/auth/session', { credentials: 'same-origin', cache: 'no-store' });
   if (response.status === 401) {
-    cachedCsrfToken = null;
+    setCachedCsrfToken(null);
     return { status: 'unauthenticated' };
   }
   if (response.status === 404) {
-    cachedCsrfToken = null;
+    setCachedCsrfToken(null);
     return { status: 'unmounted' };
   }
   const body = await response.json().catch(() => ({})) as Partial<DashboardAuthSession> & { message?: string };
   if (!response.ok) {
     throw new Error(typeof body.message === 'string' ? body.message : `Session check failed with HTTP ${response.status}`);
   }
-  if (body.kind === 'user' && typeof body.csrfToken === 'string') {
+  setCachedCsrfToken(null);
+  if (body.kind === 'user' && typeof body.csrfToken === 'string'
+      && typeof body.sessionId === 'string' && typeof body.user?.userId === 'string') {
     cachedCsrfToken = body.csrfToken;
+    cachedIdentity = { sessionId: body.sessionId, userId: body.user.userId };
   }
   return body.kind === 'user'
     ? { status: 'authenticated', session: body as DashboardAuthSession }
@@ -83,6 +88,23 @@ export async function getCsrfToken(): Promise<string | null> {
   if (cachedCsrfToken) return cachedCsrfToken;
   const session = await readAuthSession();
   return session?.csrfToken ?? null;
+}
+
+/** Capture the exact session binding of the token sent with a decision. */
+export function currentCsrfBinding(token: string | null) {
+  return token && token === cachedCsrfToken && cachedIdentity ? { ...cachedIdentity } : null;
+}
+
+/** No decision may be retried in a different session or as another user. */
+export async function refreshSameSessionCsrf(binding: { sessionId: string; userId: string } | null): Promise<string | null> {
+  if (!binding) return null;
+  setCachedCsrfToken(null);
+  const session = await readAuthSession();
+  if (!session || session.sessionId !== binding.sessionId || session.user.userId !== binding.userId) {
+    setCachedCsrfToken(null);
+    return null;
+  }
+  return session.csrfToken;
 }
 
 export async function readAuthProviders(): Promise<DashboardAuthProvidersResponse> {
@@ -123,7 +145,7 @@ export async function signOut(): Promise<void> {
     credentials: 'same-origin',
     headers: csrf ? { 'x-csrf-token': csrf } : {},
   });
-  cachedCsrfToken = null;
+  setCachedCsrfToken(null);
   if (!response.ok) {
     const body = await response.json().catch(() => ({})) as { message?: string };
     throw new Error(typeof body.message === 'string' ? body.message : `Sign-out failed (HTTP ${response.status})`);

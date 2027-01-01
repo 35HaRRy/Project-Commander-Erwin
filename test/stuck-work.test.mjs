@@ -401,7 +401,7 @@ test('Slack alert payload includes Task, workflow, step, reason, and validated d
   };
   const obs = baseObservation();
   const links = buildDiagnosticLinks(obs, config);
-  assert.equal(links.taskUrl, 'http://127.0.0.1:3000/api/dashboard/tasks/ERW-44/1');
+  assert.equal(links.taskUrl, 'http://127.0.0.1:3000/dashboard/tasks/ERW-44/1');
   assert.equal(links.workflowUrl, 'http://127.0.0.1:8233/namespaces/default/workflows/lead%2FERW-44%2F1/exec-44-1');
   assert.equal(links.eventsUrl, 'http://127.0.0.1:3000/simulated-runs/ERW-44/1/events');
   assert.equal(links.stuckWorkUrl, 'http://127.0.0.1:3000/runs/ERW-44/1/stuck-work');
@@ -429,7 +429,7 @@ test('Slack alert payload includes Task, workflow, step, reason, and validated d
   assert.match(payload.message.text, /ERW-44 Run 1/);
   assert.match(payload.message.text, /lead\/ERW-44\/1/);
   assert.match(payload.message.text, /delayed-heartbeat/);
-  assert.match(payload.message.text, /http:\/\/127\.0\.0\.1:3000\/api\/dashboard\/tasks\/ERW-44\/1/);
+  assert.match(payload.message.text, /http:\/\/127\.0\.0\.1:3000\/dashboard\/tasks\/ERW-44\/1/);
   assert.match(payload.message.text, /http:\/\/127\.0\.0\.1:8233\/namespaces\/default\/workflows\/lead%2FERW-44%2F1\/exec-44-1/);
 
   const calls = [];

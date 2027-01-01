@@ -13,7 +13,7 @@ All thresholds are configurable via environment variables on the API service (`c
 | Repeat suppression window | `STUCK_WORK_REPEAT_SUPPRESSION_MS` | `1800000` (30 minutes) | Suppresses duplicate alerts for the same active incident until the window expires |
 | Check interval | `STUCK_WORK_CHECK_INTERVAL_MS` | `60000` (1 minute) | Durable Temporal Schedule interval at creation |
 
-Diagnostic link base URLs are configured with `PC_ERWIN_PUBLIC_API_URL`, `TEMPORAL_UI_URL`, `STUCK_WORK_DASHBOARD_URL` (optional), and `JIRA_BASE_URL` (optional). Every link is validated as HTTPS (or loopback HTTP for local fixtures) without embedded credentials.
+Diagnostic link base URLs are configured with `PC_ERWIN_PUBLIC_API_URL`, `TEMPORAL_UI_URL`, `STUCK_WORK_DASHBOARD_URL` (optional), and `JIRA_BASE_URL` (optional). Every link is validated as HTTPS (or loopback HTTP for local fixtures) without embedded credentials. In production, the canonical `PC_ERWIN_PUBLIC_API_URL` overrides separate dashboard/Temporal link settings: no private Temporal UI link is published. The authenticated Task detail and scoped evidence routes use the same HTTPS origin.
 
 ## Distinguishing stalled work from deliberate waits
 
@@ -37,7 +37,7 @@ Each alert includes:
 - **Task:** Jira key and Run number (e.g., `ERW-44 Run 1`)
 - **Workflow:** Temporal `workflowId`, `executionId`, current `step`, and `activityType`
 - **Diagnosis:** alert reason (`delayed-heartbeat`, `heartbeat-timeout`, or `elapsed-timeout`), heartbeat age, elapsed time, and actionable supervisor guidance
-- **Diagnostic links:** Task diagnostics (`/api/dashboard/tasks/:jiraKey/:run`), Temporal workflow UI, Run event timeline (`/simulated-runs/:jiraKey/:run/events`), stuck-work history (`/runs/:jiraKey/:run/stuck-work`), and Jira Task URL when configured
+- **Diagnostic links:** Task diagnostics (`/dashboard/tasks/:jiraKey/:run`), Temporal workflow UI (local fixtures only), Run event timeline (`/simulated-runs/:jiraKey/:run/events`), stuck-work history (`/runs/:jiraKey/:run/stuck-work`), and Jira Task URL when configured
 
 ## API endpoints and operational checks
 

@@ -1,0 +1,13 @@
+# Even an upstream-unavailable error must not record OAuth callback queries,
+# ambient cookies, CSRF headers, or response cookies. The API owns sanitized
+# event/authorization telemetry; request access logging is not enabled here.
+log {
+	format filter {
+		wrap json
+		fields {
+			request delete
+			resp_headers delete
+			headers delete
+		}
+	}
+}

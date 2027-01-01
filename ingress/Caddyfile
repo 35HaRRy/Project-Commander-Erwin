@@ -1,0 +1,16 @@
+{
+	admin off
+	import /etc/caddy/erwin-log-options.caddy
+	servers {
+		strict_sni_host on
+		protocols h1 h2
+	}
+}
+
+import /etc/caddy/erwin-upstream.caddy
+
+# The API validates this same canonical HTTPS DNS origin before ingress starts.
+# Caddy automates TLS issuance, renewal and HTTP -> HTTPS redirection.
+{$PC_ERWIN_PUBLIC_API_URL} {
+	import /etc/caddy/erwin-routes.caddy
+}

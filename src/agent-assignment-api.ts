@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
+import { allowedProjectsForRequest } from './auth-middleware';
 import { agentProviders, type AgentProvider } from './acp-validation.js';
 import {
   assignmentRoles,
@@ -407,13 +408,17 @@ export async function registerAgentAssignments(
         },
       },
     },
-  }, async (request) => ({
-    changes: await store.listChanges({
+  }, async (request) => {
+    const changes = await store.listChanges({
       scopeType: request.query.scopeType as AssignmentScopeType | undefined,
       projectKey: request.query.projectKey,
       status: request.query.status as AssignmentChangeStatus | undefined,
-    }),
-  }));
+    });
+    const allowed = allowedProjectsForRequest(request);
+    return { changes: allowed && allowed !== 'all'
+      ? changes.filter(change => change.projectKey !== null && allowed.has(change.projectKey))
+      : changes };
+  });
 
   app.post<{ Params: { versionId: string }; Body: unknown }>('/agent-assignment-changes/:versionId/activate', {
     schema: {

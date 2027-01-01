@@ -3,6 +3,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { Pool } from 'pg';
 import { workflowIdFor, type RunIdentity, type RunKey } from './contracts';
 import {
+  deriveProjectKey,
   isVerifiedInvalidationSource,
   UnverifiedInvalidationSourceError,
   type MemoryProposalKind,
@@ -145,6 +146,10 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
     const run = Number(request.params.run);
     if (run > 2_147_483_647) return reply.code(400).send({ message: 'Run number is out of range' });
     const body = request.body ?? {};
+    const projectKey = deriveProjectKey(request.params.jiraKey);
+    if (body.projectKey !== undefined && body.projectKey !== projectKey) {
+      return reply.code(403).send({ message: 'Retro Project must match the Run Task reference' });
+    }
     const identity = await resolveRunIdentity(
       options.pool,
       store,
@@ -153,7 +158,7 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
     );
     const result = await activities.captureRetroLessons(
       identity,
-      body.projectKey ? { projectKey: body.projectKey } : {},
+      { projectKey },
     );
     return reply.code(200).send(result);
   });
@@ -269,6 +274,10 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
   }, async (request, reply) => {
     const body = request.body;
     const key = { jiraKey: body.jiraKey, run: body.run };
+    const projectKey = deriveProjectKey(key.jiraKey);
+    if (body.projectKey != null && (body.scope !== 'project' || body.projectKey !== projectKey)) {
+      return reply.code(403).send({ message: 'Invalidation destination does not match source Task Project' });
+    }
     if (!isVerifiedInvalidationSource(body.sourceKind)) {
       return reply.code(403).send({
         error: 'UnverifiedInvalidationSourceError',
@@ -288,7 +297,7 @@ export const registerRetroMemoryApi: FastifyPluginAsync<RetroMemoryApiOptions> =
         identity,
         {
           scope: body.scope,
-          projectKey: body.projectKey,
+          projectKey: body.scope === 'project' ? projectKey : null,
           invalidatesEntryId: body.invalidatesEntryId,
           targetPath: body.targetPath,
           title: body.title,

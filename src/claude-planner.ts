@@ -37,6 +37,7 @@ export interface ClaudeCodePlannerOptions {
   /** Rechecks Project policy, account and billing immediately before each prompt. */
   authorize?: () => Promise<void>;
   roleContractVersion?: RoleContractVersion;
+  beforePrompt?: () => Promise<void>;
   toolPermissionPolicy?: ToolPermissionPolicy;
   reservedCostMicros?: number;
 }
@@ -228,7 +229,9 @@ export async function runClaudeCodePlanner(options: ClaudeCodePlannerOptions): P
       role: 'planner',
       timeoutMs: options.timeoutMs,
     });
+    await options.beforePrompt?.();
     await options.authorize?.();
+    throwIfPlannerCancelled(options.cancellationSignal);
     const prompt = await client.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: options.prompt }],

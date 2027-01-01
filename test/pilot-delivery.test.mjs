@@ -176,7 +176,7 @@ test('repeatable end-to-end pilot delivery runs from Jira intake through correct
   try {
     const output = execFileSync(
       'docker',
-      ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'worker', '--input-type=module', '-'],
+      ['compose', 'run', '--rm', '--no-deps', '-T', '-e', 'ROLE_SKILL_CLARITY_GAP=1', '--entrypoint', 'node', 'worker', '--input-type=module', '-'],
       { input: fixture, encoding: 'utf8', timeout: 150_000 },
     );
     assert.match(output, /Pilot delivery end-to-end acceptance scenario passed\./);
@@ -187,7 +187,7 @@ test('repeatable end-to-end pilot delivery runs from Jira intake through correct
     assert.equal(evidence.github.mergePath, 'serialized-fallback');
     assert.equal(evidence.idempotency.runs, 1);
     assert.equal(evidence.idempotency.pullRequests, 1);
-    assert.equal(evidence.idempotency.humanDecisions, 1);
+    assert.equal(evidence.idempotency.humanDecisions, 2);
     assert.equal(evidence.idempotency.correctionRounds, 1);
     assert.equal(evidence.idempotency.staleChannelRepliesRejected, 1);
     assert.ok(evidence.idempotency.duplicateJiraDeliveriesIgnored >= 1);

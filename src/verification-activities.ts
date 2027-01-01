@@ -1,3 +1,4 @@
+import { createRunSkillRecorder } from './role-skill-evidence';
 import { createRunToolPermissionPolicy } from './tool-permission-store';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Pool } from 'pg';
@@ -248,8 +249,15 @@ export function createVerificationActivities(pool: Pool, implementationConfig: V
             const approval = latest.dependency.approval;
             const correctionKey = `ci:${request.round}:${request.assessment.headSha}`;
             const prerequisite = buildPrerequisiteHandling(implementationConfig, prerequisiteContext, run, 'verify', index, activity?.cancellationSignal);
+            const skills = await createRunSkillRecorder(pool, {
+              run, index, step: 'verify', roleVersion: pinnedImplementer.roleContractVersion,
+              revision: correctionKey, model: pinnedImplementer.model, provider: pinnedImplementer.agent,
+            });
             const correction = await runNativeImplementation({
               run,
+              skillsVersion: skills.skillsVersion,
+              beforeSkillPrompt: skills.invoked,
+              afterSkillVerification: skills.verified,
               task: {
                 ...task,
                 title: `${task?.title ?? produced.record.plan.subtasks[0]?.id ?? run.jiraKey} — CI correction round ${request.round}`.slice(0, 500),

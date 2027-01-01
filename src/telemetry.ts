@@ -136,6 +136,7 @@ function common(run: RunTelemetryContext): Attributes {
 type EventName = 'lead.step.started' | 'lead.step.succeeded' | 'lead.step.failed' | 'lead.step.cancelled' | 'lead.step.rejected'
   | 'workspace.checkpoint.saved' | 'workspace.checkpoint.validated' | 'workspace.checkpoint.restored'
   | 'lead.role.rejected' | 'lead.role.validated'
+  | 'lead.skill.invoked' | 'lead.skill.verified'
   | 'lead.step.held' | 'lead.step.released' | 'lead.step.abandoned'
   | 'lead.capacity.decision' | 'lead.build.prerequisite'
   | 'lead.approval.decision' | 'lead.budget.settlement' | 'lead.memory.proposal'
@@ -148,6 +149,7 @@ export interface EventFields {
   adapterSessionId?: string;
   role?: 'planner' | 'implementer' | 'reviewer' | 'test-writer' | 'validation' | 'subscription-auth';
   roleVersion?: '1.0.0';
+  skillName?: 'planner-clarity@1.0.0' | 'implementer-red@1.0.0' | 'implementer-green@1.0.0' | 'review-acceptance@1.0.0';
   roleReason?: 'risk-scope-expanded' | 'risk-scope-unverified' | 'version-invalid' | 'definition-invalid' | 'model-invalid' | 'tool-denied' | 'nesting-denied' | 'input-schema-invalid' | 'output-schema-invalid' | 'budget-unavailable' | 'prompt-limit' | 'tool-limit' | 'context-limit' | 'output-limit' | 'cost-limit' | 'stop-limit' | 'time-limit';
   provider?: 'claude-code' | 'codex';
   promptId?: string;
@@ -201,7 +203,7 @@ export function emitTelemetry(name: EventName, fields: EventFields = {}, scope =
         'erwin.workspace.step': fields.workspaceStep, 'erwin.workspace.child.id': opaqueId(fields.workspaceChildId),
         'erwin.duration_ms': metric(fields.durationMs), 'erwin.session.id': opaqueId(fields.sessionId),
         'erwin.adapter_session.id': opaqueId(fields.adapterSessionId),
-        'erwin.role': fields.role, 'erwin.role.version': fields.roleVersion, 'erwin.role.reason': fields.roleReason, 'erwin.provider': fields.provider,
+        'erwin.role': fields.role, 'erwin.role.version': fields.roleVersion, 'erwin.role.reason': fields.roleReason, 'erwin.provider': fields.provider, 'erwin.skill.name': fields.skillName,
         'erwin.prompt.id': opaqueId(fields.promptId), 'erwin.tool.id': opaqueId(fields.toolId),
         'rpc.method': fields.rpcMethod, 'erwin.usage.tokens.sample': metric(fields.usageTokens),
         'erwin.context.tokens.sample': metric(fields.contextTokens), 'erwin.usage.output_tokens.sample': metric(fields.outputTokenSample),

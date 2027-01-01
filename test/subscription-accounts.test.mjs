@@ -1,7 +1,7 @@
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomInt } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -396,7 +396,7 @@ test('rejects credential-shaped connection configuration without storing it', as
   assert.equal(arbitrary.status, 400);
   assert.equal(arbitrary.body.code, 'provider-command-rejected');
 
-  const secret = 'sk-testsecret123456789';
+  const secret = 'sk-' + randomBytes(18).toString('hex');
   const inline = await request('/subscription-accounts', connectionPayload(`secret-${suffix}@example.test`, {
     args: [`--api-key=${secret}`],
   }));

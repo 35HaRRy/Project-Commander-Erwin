@@ -268,10 +268,11 @@ interface DecisionDraft {
   result: DecisionOutcome | null;
   inFlight: boolean;
   uncertain: boolean;
+  uncertainAfter: number | null;
 }
 
-function DecisionPanel({ detail, fixture, query, onReload, stale, draftRef }: {
-  detail: DashboardTaskDetail; fixture: string | null; query: URLSearchParams; onReload: () => void; stale: boolean; draftRef: RefObject<DecisionDraft | null>;
+function DecisionPanel({ detail, fixture, query, onReload, stale, draftRef, readStartedAt }: {
+  detail: DashboardTaskDetail; fixture: string | null; query: URLSearchParams; onReload: () => void; stale: boolean; draftRef: RefObject<DecisionDraft | null>; readStartedAt: number;
 }) {
   const pending = detail.pendingDecision;
   const bindingKey = pending ? `${pending.executionId}:${pending.gate}:${pending.revision}:${pending.decisionRound}` : null;
@@ -286,14 +287,14 @@ function DecisionPanel({ detail, fixture, query, onReload, stale, draftRef }: {
   const [configRetry, setConfigRetry] = useState(0);
   const submittingRef = useRef(false);
   const [awaitingReconciliation, setAwaitingReconciliation] = useState(Boolean(restored?.uncertain || restored?.inFlight));
-  const reconciliationSnapshot = useRef<DashboardTaskDetail | null>(restored?.uncertain || restored?.inFlight ? detail : null);
+  const reconciliationBarrier = useRef<number | null>(restored?.uncertain || restored?.inFlight ? performance.now() : null);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<DecisionOutcome | null>(() => restored?.result ?? (fixture === 'stale' ? fixtureStaleDecisionOutcome() : null));
   const bindingRef = useRef(bindingKey);
   function saveDraft(patch: Partial<Omit<DecisionDraft, 'bindingKey'>>) {
     if (!bindingKey) return;
     const current = draftRef.current?.bindingKey === bindingKey ? draftRef.current : {
-      bindingKey, enteredActor, action, reason, result, inFlight: false, uncertain: false,
+      bindingKey, enteredActor, action, reason, result, inFlight: false, uncertain: false, uncertainAfter: null,
     };
     draftRef.current = { ...current, ...patch };
   }
@@ -305,23 +306,25 @@ function DecisionPanel({ detail, fixture, query, onReload, stale, draftRef }: {
     setResult(null);
     setError(null);
     setAwaitingReconciliation(false);
-    reconciliationSnapshot.current = null;
+    reconciliationBarrier.current = null;
     setReason('');
     setAction(pending?.actions[0] ?? 'approve');
   }, [bindingKey, pending]);
 
   useEffect(() => {
-    if (awaitingReconciliation && !stale && reconciliationSnapshot.current && reconciliationSnapshot.current !== detail
+    if (awaitingReconciliation && !stale && reconciliationBarrier.current !== null && readStartedAt > Math.max(reconciliationBarrier.current,
+        draftRef.current?.bindingKey === bindingKey ? draftRef.current.uncertainAfter ?? 0 : 0)
         && !(draftRef.current?.bindingKey === bindingKey && draftRef.current.inFlight)) {
-      reconciliationSnapshot.current = null;
+      reconciliationBarrier.current = null;
       if (draftRef.current?.bindingKey === bindingKey) {
         draftRef.current.uncertain = false;
+        draftRef.current.uncertainAfter = null;
         if (draftRef.current.result) setResult(draftRef.current.result);
       }
       setAwaitingReconciliation(false);
       setError(null);
     }
-  }, [detail, stale, awaitingReconciliation, bindingKey, draftRef]);
+  }, [readStartedAt, stale, awaitingReconciliation, bindingKey, draftRef]);
 
   useEffect(() => {
     if (fixture || verifiedActor) return;
@@ -371,7 +374,7 @@ function DecisionPanel({ detail, fixture, query, onReload, stale, draftRef }: {
     }
     setError(null);
     submittingRef.current = true;
-    saveDraft({ action, reason, enteredActor, result: null, inFlight: true, uncertain: false });
+    saveDraft({ action, reason, enteredActor, result: null, inFlight: true, uncertain: false, uncertainAfter: null });
     const submittedDraft = draftRef.current;
     setSubmitting(true);
     try {
@@ -395,8 +398,14 @@ function DecisionPanel({ detail, fixture, query, onReload, stale, draftRef }: {
       if (bindingRef.current === bindingKey) {
         const status = (submitError as { status?: number } | null)?.status;
         if (typeof status !== 'number' || status >= 500) {
-          if (draftRef.current === submittedDraft && submittedDraft) submittedDraft.uncertain = true;
-          reconciliationSnapshot.current = detail;
+          if (draftRef.current === submittedDraft && submittedDraft) {
+            submittedDraft.uncertain = true;
+            submittedDraft.uncertainAfter = performance.now();
+          }
+          // A poll begun before the ambiguous failure may finish afterward and
+          // still observe an earlier state. Only a subsequent successful read
+          // *started* after this barrier permits a new human submission.
+          reconciliationBarrier.current = performance.now();
           setAwaitingReconciliation(true);
         }
         setError(submitError instanceof Error ? submitError.message : 'The decision could not be submitted.');
@@ -450,7 +459,7 @@ function TaskDetailPage({ jiraKey, run, query, draftRef }: { jiraKey: string; ru
   const fixture = readFixtureSelector(query);
   const [reloadIndex, setReloadIndex] = useState(0);
   const [evidenceFailed, setEvidenceFailed] = useState(false);
-  const { state, refreshError } = useRetainedSnapshot<DashboardTaskDetail>(JSON.stringify([fixture, jiraKey, run]), reloadIndex, () => {
+  const { state, refreshError, readStartedAt } = useRetainedSnapshot<DashboardTaskDetail>(JSON.stringify([fixture, jiraKey, run]), reloadIndex, () => {
     if (fixture === 'loading') return null;
     if (fixture === 'error') throw new Error(fixtureModeCopy.error.body);
     if (fixture) return fixtureTaskDetail(jiraKey, run);
@@ -489,7 +498,7 @@ function TaskDetailPage({ jiraKey, run, query, draftRef }: { jiraKey: string; ru
           </dl>
         )}
       </header>
-      <DecisionPanel key={`${jiraKey}/${run}`} detail={detail} fixture={fixture} query={query} onReload={reload} stale={refreshError !== null || evidenceFailed} draftRef={draftRef} />
+      <DecisionPanel key={`${jiraKey}/${run}`} detail={detail} fixture={fixture} query={query} onReload={reload} stale={refreshError !== null || evidenceFailed} draftRef={draftRef} readStartedAt={readStartedAt} />
       <RecoveryBoundary key={`${jiraKey}/${run}/evidence`} title="Evidence unavailable" resetOn={detail} onRetry={reload} onFailed={() => setEvidenceFailed(true)} onRecovered={() => setEvidenceFailed(false)}><EvidenceSection detail={detail} /></RecoveryBoundary>
     </main>
   );

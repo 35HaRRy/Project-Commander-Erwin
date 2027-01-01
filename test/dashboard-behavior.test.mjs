@@ -19,7 +19,7 @@ async function startDashboard(t, options = {}) {
     taskDelayMs: 0,
     renewed: false,
     configFails: false, sessionFails: false, sessionReads: 0, sessionId: 'session-a',
-    csrfToken: 'token-old', malformedTask: false, malformedPage: false,
+    csrfToken: 'token-old', malformedTask: false, malformedPage: false, taskMarker: null,
     reply: (body) => ({ code: 200, body: { status: 'accepted', current: { ...body, decidedAt: '2026-12-16T12:00:00.000Z' } } }),
   };
   const app = Fastify();
@@ -43,12 +43,13 @@ async function startDashboard(t, options = {}) {
     if (state.decided.has(detail.jiraKey)) return { ...detail, status: 'In Progress', pendingDecision: null };
     if (state.malformedPage) return { ...detail, pendingDecision: { ...detail.pendingDecision, actions: null } };
     if (state.malformedTask) return { ...detail, timeline: null };
+    if (state.taskMarker) return { ...detail, pendingDecision: { ...detail.pendingDecision, title: state.taskMarker } };
     if (state.renewed) return { ...detail, pendingDecision: { ...detail.pendingDecision, decisionRound: 2, revision: 'f'.repeat(40) } };
     return detail;
   });
   app.post('/api/dashboard/decisions', async (request, reply) => {
     state.submissions.push({ body: request.body, token: request.headers['x-csrf-token'] });
-    const result = state.reply(request.body, request.headers);
+    const result = await state.reply(request.body, request.headers);
     if (result.body.status === 'accepted') state.decided.add(request.body.jiraKey);
     return reply.code(result.code).send(result.body);
   });
@@ -288,6 +289,31 @@ test('an ambiguous decision response requires loading current state before anoth
   assert.equal(state.submissions.length, 1);
   await click('Load current state');
   await sees('No pending decision');
+  assert.equal(state.submissions.length, 1);
+});
+
+test('a successful Task poll before an ambiguous POST failure cannot unlock reconciliation', async t => {
+  const { state, page, click, sees, openTask } = await startDashboard(t);
+  await openTask('tasks/BETA-42/2');
+  const held = Promise.withResolvers();
+  state.reply = async () => {
+    await held.promise;
+    return { code: 503, body: { message: 'Uncertain outcome after earlier poll' } };
+  };
+  t.after(() => held.resolve());
+  await click('Submit approval');
+  await sees('Submitting…');
+  state.taskMarker = 'Earlier snapshot loaded';
+  await click('Refresh decision');
+  await sees('Earlier snapshot loaded');
+  held.resolve();
+  await sees('Uncertain outcome after earlier poll');
+  assert.equal(await page.evaluate(controlsLocked), true);
+  assert.equal(state.submissions.length, 1);
+  state.taskMarker = 'Post-failure snapshot loaded';
+  await click('Load current state');
+  await sees('Post-failure snapshot loaded');
+  await untilBrowser(page, `!(${controlsLocked})`, 'subsequent successful read reconciles');
   assert.equal(state.submissions.length, 1);
 });
 

@@ -17,8 +17,8 @@ import {
 } from './auth';
 import { pgAuthStore } from './auth-store';
 import { assertProductionRuntimeConfig } from './deployment-security';
-import { registerBackupAlertDeliveryApi } from './backup-alert-delivery-api';
-import { pgBackgroundNotifications } from './background-notifications';
+import { isBackupAlertDeliveryRoute, registerBackupAlertDeliveryApi } from './backup-alert-delivery-api';
+import { backupAlertDeliveryScope, parseBackupDeliveryBinding, pgBackupDeliveryStore } from './backup-alert-delivery-binding';
 import { maintenanceDatabaseConfig, maintenanceTaskQueue } from './maintenance';
 
 type JobRow = {
@@ -102,7 +102,7 @@ async function main(): Promise<void> {
     }
     request.auth = principal;
     const isRead = request.method === 'GET' || request.method === 'HEAD';
-    const requiredScope = isRead ? 'maintenance:read' : 'maintenance:write';
+    const requiredScope = isBackupAlertDeliveryRoute(request.method,pathname) ? backupAlertDeliveryScope : isRead ? 'maintenance:read' : 'maintenance:write';
     if (!hasScope(principal, requiredScope)) {
       return reply.code(403).send({ message: `Service credential lacks required scope: ${requiredScope}` });
     }
@@ -118,9 +118,8 @@ async function main(): Promise<void> {
 
   // The existing private Maintenance API bearer/role guard above applies.
   await registerBackupAlertDeliveryApi(app, {
-    store: pgBackgroundNotifications(pool),
-    belongsToInstallationBackup: async id => Boolean((await pool.query(
-      "SELECT 1 FROM background_notifications WHERE notification_id=$1::uuid AND kind='backup-health' AND scope_key='installation'",[id])).rowCount),
+    store: pgBackupDeliveryStore(pool),
+    binding: parseBackupDeliveryBinding(process.env.BACKUP_ALERT_DELIVERY_BINDING),
     audit: event => app.log.info(event),
   });
 

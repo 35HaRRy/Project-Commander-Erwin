@@ -270,29 +270,47 @@ test('backup failure alerts use durable reservations and never duplicate across 
   }
 });
 
-test('private authenticated backup pull/ack uses real durable leases, never sends external messages or retries uncertain attempts',async t=>{
+test('private backup delivery denies legacy maintenance token; actual receipt-bound leases verified with isolated mock consumer',async t=>{
   if(process.env.REPLAY_CHECK==='1')return t.skip('replay check does not exercise maintenance');
   const id='backup-pull-fixture-'+randomUUID();
-  // This test runs only against the disposable Compose installation. Make the
-  // fixture first in the queue without disturbing any other notification.
   psql(`INSERT INTO background_notifications(event_key,kind,scope_key,payload,available_at)
-    VALUES('${id}','backup-health','installation','{"type":"checkpoint-failed","secret":"synthetic-redacted"}','1900-01-01')`);
+    VALUES('${id}','backup-health','installation','{"type":"checkpoint-failed","secret":"synthetic-redacted"}','1899-01-01'),
+          ('${id}-second','backup-health','installation','{"type":"checkpoint-failed"}','1900-01-01')`);
+  const secondId=psql(`SELECT notification_id FROM background_notifications WHERE event_key='${id}-second'`);
   const notificationId=psql(`SELECT notification_id FROM background_notifications WHERE event_key='${id}'`);
   try{
     const unauthorized=await fetch(baseUrl+'/maintenance/backup-alerts/claim',{method:'POST',signal:AbortSignal.timeout(5000)});
     assert.equal(unauthorized.status,401);
-    // Synthetic consumer only obtains fixed text and reports a deliberately
-    // uncertain acknowledgement; no actual Slack/n8n interaction.
-    const claimed=await request('/maintenance/backup-alerts/claim',{});
-    assert.equal(claimed.status,200);
-    assert.equal(claimed.body.notificationId,notificationId);
-    assert.equal(claimed.body.type,'checkpoint-failed');
-    assert.ok(!JSON.stringify(claimed.body).includes('synthetic-redacted'));
-    const receipt={notificationId,claimToken:claimed.body.claimToken,outcome:'delivery-uncertain'};
-    const settled=await request('/maintenance/backup-alerts/settle',receipt);
-    assert.equal(settled.status,200);
-    const replay=await request('/maintenance/backup-alerts/settle',receipt);
-    assert.equal(replay.status,409);
-    assert.equal(psql(`SELECT state||':'||attempts FROM background_notifications WHERE notification_id='${notificationId}'`),'uncertain:1');
-  }finally{psql(`DELETE FROM background_notifications WHERE notification_id='${notificationId}'`);}
+    assert.equal((await request('/maintenance/backup-alerts/claim',{})).status,403);
+    const code=`
+      const {createBoundedPool}=require('./dist/db-pool.js');
+      const {maintenanceDatabaseConfig}=require('./dist/maintenance.js');
+      const {pgBackupDeliveryStore,digestRef}=require('./dist/backup-alert-delivery-binding.js');
+      const p1=createBoundedPool('maintenance-writer',maintenanceDatabaseConfig(process.env,'MAINTENANCE_WRITER','maintenance_writer'),()=>{});
+      const p2=createBoundedPool('maintenance-writer',maintenanceDatabaseConfig(process.env,'MAINTENANCE_WRITER','maintenance_writer'),()=>{});
+      const binding={tokenId:'fixture-consumer',destinationRef:digestRef('fixture-destination'),senderRef:digestRef('fixture-sender')};
+      (async()=>{
+        const a=pgBackupDeliveryStore(p1),b=pgBackupDeliveryStore(p2),now=new Date();
+        const claim=await a.claim(binding,now);
+        if(!claim||claim.notificationId!=='${notificationId}')throw Error('expected isolated fixture claim');
+        const base={notificationId:claim.notificationId,claimToken:claim.claimToken,destinationRef:binding.destinationRef,senderRef:binding.senderRef};
+        const uncertain=await a.settle(binding,{...base,outcome:'delivery-uncertain'},now);
+        const rejected=await b.settle(binding,{...base,outcome:'rejected'},now);
+        const wrong=await b.settle({...binding,tokenId:'wrong'},{...base,outcome:'delivered',receiptRef:digestRef('fixture-receipt')},now);
+        const receipt={...base,outcome:'delivered',receiptRef:digestRef('fixture-receipt')};
+        const delivered=await b.settle(binding,receipt,now),replayed=await a.settle(binding,receipt,now);
+        const mismatch=await a.settle(binding,{...receipt,receiptRef:digestRef('other-receipt')},now);
+        const second=await b.claim(binding,now);
+        if(second?.notificationId!=='${secondId}')throw Error('expected second isolated fixture claim');
+        const secondReceipt={...receipt,notificationId:second.notificationId,claimToken:second.claimToken};
+        const reuse=await b.settle(binding,secondReceipt,now);
+        const secondUncertain=await b.settle(binding,{...secondReceipt,outcome:'delivery-uncertain',receiptRef:undefined},now);
+        console.log(JSON.stringify({uncertain,rejected,wrong,delivered,replayed,mismatch,reuse,secondUncertain}));
+      })().finally(()=>Promise.all([p1.end(),p2.end()])).catch(()=>process.exitCode=1);`;
+    const result=JSON.parse(maintenanceWorkerShell(`node -e '${code.replaceAll("'", "'\\''")}'`));
+    assert.deepEqual(result,{uncertain:true,rejected:false,wrong:false,delivered:true,replayed:true,mismatch:false,reuse:false,secondUncertain:true});
+    assert.equal(psql(`SELECT state||':'||attempts FROM background_notifications WHERE notification_id='${notificationId}'`),'delivered:1');
+    assert.equal(psql(`SELECT count(*) FROM backup_alert_delivery_attempts WHERE notification_id='${notificationId}' AND outcome='delivered'`),'1');
+    assert.equal(psql(`SELECT state||':'||attempts FROM background_notifications WHERE notification_id='${secondId}'`),'uncertain:1');
+  }finally{psql(`DELETE FROM background_notifications WHERE notification_id IN ('${notificationId}','${secondId}')`);}
 });

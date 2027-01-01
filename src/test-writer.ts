@@ -1,3 +1,4 @@
+import { protectedWorkspacePath } from './workspace-protection';
 import { rolePrompt } from './agent-content-boundary';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -56,6 +57,7 @@ function normalizeProjectPath(value: unknown, field: string): string {
 
 export function validateAcceptanceTestPath(jiraKey: string, value: unknown, field = 'Acceptance test write path'): string {
   const path = normalizeProjectPath(value, field);
+  if (protectedWorkspacePath(path)) throw new Error('workspace-protection-denied');
   if (!path.startsWith(acceptanceTestWriteScope(jiraKey)) || !testExtensionPattern.test(path)) {
     throw new Error(`${path} is outside the acceptance test write scope or is not an acceptance test file.`);
   }

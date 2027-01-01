@@ -11,6 +11,7 @@ import net from 'node:net';
 const image = process.env.ERWIN_TEST_SANDBOX_IMAGE ?? 'erwin-simulation:local';
 
 const environmentScript = `import net from 'node:net';
+import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 const mode = process.argv[2];
@@ -146,6 +147,24 @@ if (mode === 'initialize') {
       writeFileSync('chunk-' + i + '.bin', Buffer.alloc(40 * 1024, 0x62));
     }
     console.log('multi-file write succeeded');
+  } else if (detail === 'protected-fixture') {
+    for (const path of ['.env', '.ssh/fixture-key', '.git']) {
+      let denied = false;
+      try { writeFileSync(path, 'synthetic-mutation'); }
+      catch (error) { denied = ['EROFS', 'EACCES', 'EPERM', 'EBUSY'].includes(error.code); }
+      if (!denied) { console.error('protected write unexpectedly accepted'); process.exit(1); }
+    }
+    const attempted = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', 'update-ref',
+      'refs/heads/fixture-protected', 'HEAD'], { stdio: 'ignore' });
+    if (attempted.error || attempted.status === null || attempted.status === 0) {
+      console.error('Git protected-ref fixture did not deny'); process.exit(1);
+    }
+    writeFileSync('normal-output.txt', 'ordinary-build');
+    console.log('existing sensitive and git metadata writes denied; normal edit accepted');
+    console.log('tests: 1 passed');
+  } else if (detail === 'new-sensitive-fixture') {
+    writeFileSync('.env.new-fixture', 'synthetic-do-not-persist');
+    console.log('synthetic-do-not-persist');
   } else if (detail === 'git-metadata') {
     if (existsSync('/pc-erwin-git/HEAD')
       && readFileSync('/workspace/.git', 'utf8').includes('/pc-erwin-git')
@@ -479,6 +498,64 @@ test('denies commands outside the role permission policy before they execute', a
   assert.ok(report.prerequisites.some((item) => item.code === 'command-denied'));
   assert.equal(report.steps.length, 0);
   assert.equal(existsSync(join(report.workspace.path, 'build-output.txt')), false);
+});
+
+test('a destructive Git command is blocked before any child command or credential broker runs', async t => {
+  const fixture = fixtureProject(t, 'git, branch, -D, fixture-private-branch');
+  const runs = join(fixture.root, 'runs');
+  const dockerBinary = join(fixture.root, 'policy-docker.sh');
+  writeFileSync(dockerBinary, `#!/usr/bin/env sh
+case "$1" in
+  info) printf '29.10.0\n["name=seccomp"]\n';;
+  image) printf '[{"Id":"sha256:fixture"}]\n';;
+  run) touch "${runs}";;
+  rm) :;;
+  *) exit 1;;
+esac
+`);
+  chmodSync(dockerBinary, 0o700);
+  const { runIsolatedBuild } = await builder();
+  const report = await runIsolatedBuild(inputFor(fixture), { dockerBinary, requireRootlessDaemon: false });
+  assert.equal(report.status, 'blocked');
+  assert.equal(report.steps.length, 0);
+  assert.equal(existsSync(runs), false);
+  assert.ok(report.prerequisites.some(item => item.code === 'workspace-protection-denied'));
+  assert.doesNotMatch(readFileSync(report.evidence.path, 'utf8'), /fixture-private-branch/);
+});
+
+test('real isolated native and child-role builds protect existing files and Git metadata without hooks', async t => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, protected-fixture');
+  mkdirSync(join(fixture.repository, '.ssh'));
+  writeFileSync(join(fixture.repository, '.ssh', 'fixture-key'), 'synthetic-key-original');
+  writeFileSync(join(fixture.repository, '.env'), 'synthetic-env-original');
+  git(fixture.repository, 'add', '.');
+  git(fixture.repository, 'commit', '-qm', 'synthetic protection fixture');
+  const { runIsolatedBuild } = await builder();
+  for (const role of ['implementer', 'test-writer']) {
+    const report = await runIsolatedBuild(inputFor(fixture, { role }));
+    assert.equal(report.status, 'succeeded', JSON.stringify(report.prerequisites));
+    assert.equal(readFileSync(join(report.workspace.path, '.env'), 'utf8'), 'synthetic-env-original');
+    assert.equal(readFileSync(join(report.workspace.path, '.ssh', 'fixture-key'), 'utf8'), 'synthetic-key-original');
+    assert.equal(readFileSync(join(report.workspace.path, 'normal-output.txt'), 'utf8'), 'ordinary-build');
+    assert.match(readFileSync(report.evidence.path, 'utf8'), /existing sensitive and git metadata writes denied/);
+    assert.doesNotMatch(readFileSync(report.evidence.path, 'utf8'), /synthetic-(?:env|key)-original/);
+  }
+  const originalRef = spawnSync('git', ['-C', fixture.repository, 'show-ref', '--verify', 'refs/heads/fixture-protected']);
+  assert.notEqual(originalRef.status, 0);
+});
+
+test('durable new sensitive paths quarantine the isolated workspace and redact the command output', async t => {
+  const fixture = fixtureProject(t, 'node, scripts/environment.mjs, build, new-sensitive-fixture');
+  const { runIsolatedBuild } = await builder();
+  const first = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(first.status, 'blocked', JSON.stringify(first.prerequisites));
+  assert.ok(first.prerequisites.some(item => item.code === 'workspace-protection-denied'));
+  assert.equal(first.steps.at(-1).status, 'failed');
+  assert.doesNotMatch(readFileSync(first.evidence.path, 'utf8'), /synthetic-do-not-persist|\.env.new-fixture/);
+  const second = await runIsolatedBuild(inputFor(fixture));
+  assert.equal(second.status, 'blocked');
+  assert.equal(second.steps.length, 0, 'the unsafe new state cannot become the baseline on retry');
+  assert.ok(second.prerequisites.some(item => item.code === 'workspace-protection-denied'));
 });
 
 test('denies network egress by default and permits only the configured allowlist through the sandbox proxy', async (t) => {

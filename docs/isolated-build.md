@@ -178,3 +178,40 @@ That line is converted into a structured prerequisite so the next operator actio
 - Keep `workspaceRoot` on storage controlled by PC Erwin, without commas in its path.
 - Use separate workspace roots or at least separate Runs for unrelated concurrent projects.
 - Treat evidence as operational data: it is redacted, but it can still reveal command names, file paths and project output.
+
+### Workspace protection (#177)
+
+The global policy cannot be widened by a Project allow or a valid role scope.
+Host ACP reads/writes reject Git metadata and sensitive environment/key/credential
+paths, including canonical aliases and new paths beneath a protected directory.
+Native adapter sessions request read-only provider tools; permitted changes are
+made by the existing host-mediated/staged filesystem handlers. Delivery will
+reject protected paths in an implementation diff even if the plan names them.
+A trusted adapter's actual enforcement of read-only metadata is not an OS sandbox
+for an arbitrary adapter executable; live-native compliance remains unverified
+until separately authorized.
+
+Build commands are argv arrays, not shell strings: direct Git invocation is
+restricted to evidence-only subcommands, with no global options or mutation/output
+options. Actual child processes see the isolated Git marker and copied metadata
+mounted read-only, independent of Git hooks. Existing sensitive files and
+directories are also individually mounted read-only in writable role workspaces.
+Linked or special sensitive paths, hard-linked files, nested mounts and unreadable
+protection state block the command. A host-owned baseline seal outside the child
+mount records only a digest of protected relative names, modes, and streamed
+contents; no file contents are persisted/exported. Normal writes remain usable.
+If a build changes persistent protected state, the step is blocked, denial evidence
+omits rejected arguments/output, and the original seal prevents subsequent reuse
+from adopting the unsafe state. An authorized operator must inspect/retire a
+quarantined slot, rather than silently accept it.
+
+**Boundary:** arbitrary project code can still create and remove new sensitive
+paths within its writable disposable worktree between scans. Existing-path bind
+mounts prevent direct writes; the final state seal detects persistent new or
+changed protected paths and blocks verification/delivery, but is not an OS-level
+per-path prohibition on transient creation or indirect ordinary-file deletion.
+Real child agent dispatch and adapter/OS enforcement in #138 and a dedicated
+rootless VM acceptance run must be validated separately. The synthetic CI Docker
+fixture exercises protected Git metadata and sensitive mounts without hooks,
+ordinary edits in both writable roles, and persistent new-path quarantine; it
+does not prove native provider or rootless VM compliance.

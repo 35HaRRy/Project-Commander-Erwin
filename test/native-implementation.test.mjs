@@ -549,7 +549,7 @@ test('implementer cannot write git metadata even when prompted to', async () => 
     verificationRunner: verification().runner,
     pullRequestClient: prClient().client,
     pushBranch: async () => {},
-  }), /implementer ACP request failed/);
+  }), /tool-denied/);
   const gitLink = await readFile(join(workspaceRoot, 'PILOT-13', '1', 'implementer', 'worktree', '.git'), 'utf8');
   assert.match(gitLink, /^gitdir: /);
 });

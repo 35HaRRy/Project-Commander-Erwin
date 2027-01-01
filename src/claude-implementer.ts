@@ -1,8 +1,9 @@
 import { rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
 import { emitTelemetry } from './telemetry.js';
+import { protectedWorkspacePath } from './workspace-protection';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { AcpClient, AcpRpcError } from './acp-client.js';
 import { ensureAcpModelSelection } from './acp-model-selection.js';
 import { assertWorkerCannotWriteSharedMemory } from './shared-memory-guard.js';
@@ -125,9 +126,20 @@ function scopedWritePaths(paths: readonly string[]): Set<string> {
 async function writeScopedImplementationFile(cwd: string, rel: string, content: string, allowed: ReadonlySet<string>): Promise<void> {
   const root = await realpath(cwd);
   assertWorkerCannotWriteSharedMemory([rel], 'implementer');
+  if (protectedWorkspacePath(rel)) throw new Error('workspace-protection-denied');
   if (!allowed.has(rel)) throw new Error(`${rel} is outside the Implementer write scope.`);
   const path = resolve(cwd, rel);
   const parent = dirname(path);
+  // Do not create directories through a linked ancestor before checking it.
+  let componentPath = root;
+  for (const component of dirname(rel).split('/').filter(part => part !== '.')) {
+    componentPath = join(componentPath, component);
+    const info = await lstat(componentPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (info && !info.isDirectory()) throw new Error('The Implementer write path must not use linked directories.');
+  }
   await mkdir(parent, { recursive: true });
   const realParent = await realpath(parent);
   if (!insidePath(root, realParent)) throw new Error('The Implementer write parent escapes the project workspace.');

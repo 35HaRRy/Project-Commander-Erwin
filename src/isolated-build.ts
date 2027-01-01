@@ -1,3 +1,5 @@
+import { captureProtectedWorkspace, workspaceCommandAllowed, WorkspaceProtectionError, type ProtectedWorkspaceSeal } from './workspace-protection';
+import { emitTelemetry } from './telemetry';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
@@ -1177,6 +1179,7 @@ function workspacePaths(input: IsolatedBuildInput, role: IsolatedBuildRole) {
     evidenceDirectory: join(base, 'evidence'),
     lock: join(base, '.lock'),
     state: join(base, 'environment-state.json'),
+    protectionState: join(base, 'workspace-protection.json'),
     gitMetadata: join(base, 'git-metadata'),
   };
 }
@@ -1481,6 +1484,7 @@ async function runSandboxedCommand(
   secrets: readonly string[],
   workspaceKey: string,
   gitMetadata: WorktreeGitMetadata,
+  protectedSeal: ProtectedWorkspaceSeal,
   identity: SandboxIdentity,
   diskLimits: Required<SandboxDiskLimits>,
   resourceLimits: Required<SandboxResourceLimits>,
@@ -1521,6 +1525,7 @@ async function runSandboxedCommand(
       ...network.env,
       GIT_CONFIG_SYSTEM: '/dev/null',
       GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_OPTIONAL_LOCKS: '0',
       ...credentialEnv,
     };
     const envDirectory = await mkdtemp(join(tmpdir(), 'erwin-build-env-'));
@@ -1555,6 +1560,7 @@ async function runSandboxedCommand(
           '--mount', `type=bind,source=${worktree},target=/workspace${write ? '' : ',readonly'}`,
           '--mount', `type=bind,source=${gitDirFile},target=/workspace/.git,readonly`,
           '--mount', `type=bind,source=${gitMetadata.directory},target=/pc-erwin-git,readonly`,
+          ...protectedSeal.mounts.flatMap(rel => ['--mount', `type=bind,source=${join(worktree, rel)},target=/workspace/${rel},readonly`]),
           '--user', `${identity.uid}:${identity.gid}`,
           '--env-file', process.platform === 'linux' ? '/proc/self/fd/3' : '/dev/fd/3',
           '--entrypoint', command.run[0],
@@ -2031,7 +2037,24 @@ export async function runIsolatedBuild(
     report.environment.initialize = environment.initialize.length === 0 ? 'not-run' : initialized ? 'reused' : 'run';
     report.environment.maintenance = environment.maintenance.length ? 'run' : 'not-run';
 
+    const protectionDenied = async (phase: StepEvidence['phase'] | null) => {
+      report.status = 'blocked';
+      report.prerequisites.push(prerequisite(
+        'workspace-protection-denied',
+        'The workspace protection policy denied an operation.',
+        'Inspect the isolated workspace and approved command policy. Do not retry a changed protected workspace implicitly.',
+      ));
+      if (phase) report.failure = { step: phase, exitCode: null, detail: 'Workspace protection policy denied the operation.' };
+      emitTelemetry('lead.role.rejected', { role, roleReason: 'tool-denied', outcome: 'rejected' });
+      // Never persist the rejected arguments, paths, or process output as
+      // denial evidence. In particular do not serialize environment.yaml.
+      await finalizeEvidence(report, paths.evidenceDirectory, null);
+    };
     for (const { command } of commands) {
+      if (!workspaceCommandAllowed(command.run, [...Object.keys(command.env), ...command.credentials.map(request => request.env)])) {
+        await protectionDenied(null);
+        return report;
+      }
       if (!executableAllowed(command, role)) {
         report.prerequisites.push(prerequisite(
           'command-denied',
@@ -2041,6 +2064,29 @@ export async function runIsolatedBuild(
         await finalizeEvidence(report, paths.evidenceDirectory, environment);
         return report;
       }
+    }
+
+    // Host-owned sibling state is outside the container's writable mount.
+    // A rejected durable modification cannot become the baseline on retry.
+    let protectedSeal: ProtectedWorkspaceSeal;
+    try {
+      protectedSeal = await captureProtectedWorkspace(paths.worktree);
+      const protectionFile = await lstat(paths.protectionState).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (worktree.reused && protectionFile) {
+        if (!protectionFile.isFile() || protectionFile.nlink !== 1) throw new WorkspaceProtectionError();
+        const prior = JSON.parse(await readFile(paths.protectionState, 'utf8')) as { version?: number; digest?: string };
+        // A trusted red->green checkpoint can advance HEAD without changing
+        // protected state. Only the protected state digest is authoritative.
+        if (prior.version !== 1 || prior.digest !== protectedSeal.digest) throw new WorkspaceProtectionError();
+      } else {
+        await writeJsonAtomic(paths.protectionState, { version: 1, digest: protectedSeal.digest });
+      }
+    } catch {
+      await protectionDenied(null);
+      return report;
     }
 
     for (const [commandIndex, { phase, command }] of commands.entries()) {
@@ -2059,7 +2105,7 @@ export async function runIsolatedBuild(
       try {
         stepResult = await runSandboxedCommand(
           dockerBinary, environment.image, paths.worktree, role, phase, command,
-          mergedCredentials, credentialSecrets, `${input.jiraKey}/${input.run}/${role}`, worktree.git,
+          mergedCredentials, credentialSecrets, `${input.jiraKey}/${input.run}/${role}`, worktree.git, protectedSeal,
           identity, diskLimits, resourceLimits, dockerEnv,
         );
       } catch (error) {
@@ -2074,6 +2120,25 @@ export async function runIsolatedBuild(
         return report;
       }
       const { step, diskLimitExceeded, workspaceBytes, diskScanFailure } = stepResult;
+      let protectedStateChanged = false;
+      try {
+        const after = await captureProtectedWorkspace(paths.worktree);
+        protectedStateChanged = after.digest !== protectedSeal.digest;
+      } catch {
+        // Quota scan failure already blocks further execution. Otherwise an
+        // unreadable protection scan is itself fail-closed.
+        protectedStateChanged = !diskScanFailure;
+      }
+      const output = step.stdout + '\n' + step.stderr;
+      const reportedReadonlyFailure = step.status === 'failed' && /EROFS|EACCES|EPERM|read-only|permission denied/i.test(output)
+        && [...protectedSeal.mounts, '/pc-erwin-git', '/workspace/.git'].some(path => output.includes(path));
+      if (protectedStateChanged || reportedReadonlyFailure) {
+        // Quarantine changed state with the original host seal. Keep only
+        // a redacted record of the executed command's failure.
+        report.steps.push({ ...step, command: [], name: 'protected-operation', stdout: '', stderr: '', status: 'failed' });
+        await protectionDenied(phase);
+        return report;
+      }
       report.steps.push(step);
       if (diskScanFailure) {
         // The command already ran. Keep its redacted output and exit status
@@ -2149,7 +2214,7 @@ export async function runIsolatedBuild(
         worktreeExitCode = removed.code;
         cleanupErrors.push(removed.stderr.trim() || removed.stdout.trim() || 'git worktree remove failed.');
       }
-      for (const target of [paths.gitMetadata, paths.state]) {
+      for (const target of [paths.gitMetadata, paths.state, paths.protectionState]) {
         try {
           await rm(target, { recursive: true, force: true });
         } catch (error) {

@@ -1,3 +1,4 @@
+import { protectedWorkspacePath } from './workspace-protection';
 import type { ToolPermissionPolicy } from './tool-permissions';
 import { rolePrompt } from './agent-content-boundary';
 import type { RoleContractVersion } from './role-contract.js';
@@ -432,9 +433,7 @@ function normalizeProjectPath(path: string): string {
     || normalized.split('/').some((part) => !part || part === '.' || part === '..')) {
     throw new ImplementationError(`${path} is not a project-relative path inside the repository.`, 'ImplementationWriteOutsideScope');
   }
-  if (normalized === '.git' || normalized.startsWith('.git/')) {
-    throw new ImplementationError(`${path} is git metadata and cannot be implemented.`, 'ImplementationWriteOutsideScope');
-  }
+  if (protectedWorkspacePath(normalized)) throw new ImplementationError('workspace-protection-denied', 'ImplementationWriteOutsideScope');
   return normalized;
 }
 

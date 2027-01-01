@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { currentTelemetry, emitTelemetry, type EventFields } from './telemetry.js';
 import { RoleContractError, validateRoleLaunch, type RoleSessionGuard } from './role-contract.js';
 import { beginModelCall } from './model-call-accounting';
-import { authorizeMediatedTool, rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
+import { assertProtectedMediatedPath, authorizeMediatedTool, rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { createClaudeTelemetrySession } from './claude-telemetry.js';
 
 export interface AcpProcessExit {
@@ -375,7 +375,7 @@ export class AcpClient {
       if (!handler) {
         throw new AcpRpcError(-32601, `Unsupported client method ${String(message.method)}`);
       }
-      if (this.options.toolPermissionPolicy && this.options.roleGuard
+      if (this.options.roleGuard
         && (message.method === 'fs/read_text_file' || message.method === 'fs/write_text_file')) {
         const prompt = this.tracePrompt;
         if (!prompt || (typeof id !== 'string' && typeof id !== 'number') || this.livePolicyRequests.has(id)) {
@@ -385,10 +385,15 @@ export class AcpClient {
         policyTracked = true;
         const started = Date.now();
         try {
-          await authorizeMediatedTool({ policy: this.options.toolPermissionPolicy, role: this.options.roleGuard.contract,
-            method: message.method, cwd: this.options.cwd, sessionId: this.traceSession ?? '', requestId: id,
-            params: message.params, writeInScope: this.options.toolWriteInScope, authorize: this.options.toolAuthorize,
-            isActive: () => Boolean(prompt && this.tracePrompt === prompt && this.child.stdin.writable) });
+          const isActive = () => Boolean(prompt && this.tracePrompt === prompt && this.child.stdin.writable);
+          if (this.options.toolPermissionPolicy) {
+            await authorizeMediatedTool({ policy: this.options.toolPermissionPolicy, role: this.options.roleGuard.contract,
+              method: message.method, cwd: this.options.cwd, sessionId: this.traceSession ?? '', requestId: id,
+              params: message.params, writeInScope: this.options.toolWriteInScope, authorize: this.options.toolAuthorize, isActive });
+          } else if (isObject(message.params) && typeof message.params.path === 'string') {
+            await assertProtectedMediatedPath(this.options.cwd, message.params.path);
+          }
+          if (!isActive()) this.options.roleGuard.rejectPolicyTool();
           this.options.roleGuard.assertActive();
           this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: prompt, rpcMethod: message.method,
             outcome: 'allowed', durationMs: Date.now() - started });

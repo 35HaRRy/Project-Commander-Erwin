@@ -252,6 +252,8 @@ export class RoleSessionGuard {
     if (++this.prompts > this.contract.budget.maxPrompts) this.fail('prompt-limit');
   }
 
+  rejectPolicyTool(): never { return this.fail('tool-denied'); }
+
   recordDeniedTool(): void {
     emitTelemetry('lead.role.rejected', { role: this.contract.role, roleVersion: this.contract.version, roleReason: 'tool-denied', outcome: 'rejected' });
   }

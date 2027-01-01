@@ -333,6 +333,7 @@ async function main() {
     'incident_triage_runs',
     'skill_invocation_events',
     'human_decision_requests',
+    'tool_permission_requests',
     'step_budget_reservations',
     'implementation_runs',
     'subscription_accounts',

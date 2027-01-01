@@ -2,7 +2,7 @@ import type { Pool } from 'pg';
 import type { DashboardQueueItem } from './dashboard-ui-contract';
 import { decisionActions, type DecisionAction } from './human-decision';
 
-type ExtraGate = 'clarity-gate' | 'dependency-approval' | 'task-budget' | 'rollback-approval';
+type ExtraGate = 'clarity-gate' | 'dependency-approval' | 'task-budget' | 'rollback-approval' | 'tool-permission';
 interface RequestRow {
   jira_key: string;
   run: number;
@@ -28,12 +28,14 @@ const gates: Record<ExtraGate, { kind: DashboardQueueItem['kind']; title: string
   'clarity-gate': {kind: 'clarity', title: 'Missing Task information', actions: ['grill', 'start-as-is']},
   'dependency-approval': {kind: 'dependency', title: 'New dependency approval', actions: ['approve', 'reject']},
   'task-budget': {kind: 'budget', title: 'Task budget increase approval', actions: ['approve', 'reject']},
+  'tool-permission': {kind: 'tool-permission', title: 'Tool permission approval', actions: ['approve', 'reject']},
   'rollback-approval': {kind: 'rollback', title: 'Deployment rollback approval', actions: ['approve', 'reject']},
 };
 function evidencePath(gate: ExtraGate, key: string, run: number) {
   const prefix = `/runs/${encodeURIComponent(key)}/${run}`;
   switch (gate) {
     case 'task-budget': return `/dashboard/budgets?project=${encodeURIComponent(key.split('-', 1)[0])}`;
+    case 'tool-permission':
     case 'clarity-gate': return `/dashboard/tasks/${encodeURIComponent(key)}/${run}`;
     case 'dependency-approval': return `${prefix}/implementation`;
     case 'rollback-approval': return `${prefix}/deployment`;
@@ -79,11 +81,11 @@ export async function readAdditionalDecisionQueue(pool: Pool, now: Date): Promis
   const [requests, checkpoints] = await Promise.all([
     pool.query<RequestRow>(`
       WITH latest AS (
-        SELECT DISTINCT ON (hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate)
+        SELECT DISTINCT ON (hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate, CASE WHEN hdr.gate = 'tool-permission' THEN hdr.revision ELSE '' END)
           hdr.*
         FROM human_decision_requests hdr
-        WHERE hdr.gate IN ('clarity-gate', 'dependency-approval', 'task-budget', 'rollback-approval')
-        ORDER BY hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate,
+        WHERE hdr.gate IN ('clarity-gate', 'dependency-approval', 'task-budget', 'rollback-approval', 'tool-permission')
+        ORDER BY hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate, CASE WHEN hdr.gate = 'tool-permission' THEN hdr.revision ELSE '' END,
           hdr.requested_at DESC, hdr.decision_round DESC, hdr.revision DESC
       )
       SELECT hdr.jira_key, hdr.run, hdr.execution_id, hdr.gate, hdr.revision,
@@ -96,7 +98,12 @@ export async function readAdditionalDecisionQueue(pool: Pool, now: Date): Promis
           SELECT 'jira-lead/' || j.jira_key || '/' || j.run::text FROM jira_runs j
           WHERE j.jira_key = hdr.jira_key AND j.run = hdr.run AND j.execution_id = hdr.execution_id
         )) AS workflow_id FROM latest hdr
-      WHERE NOT EXISTS (
+      WHERE (hdr.gate <> 'tool-permission' OR EXISTS (
+        SELECT 1 FROM tool_permission_requests t WHERE t.jira_key = hdr.jira_key AND t.run = hdr.run
+          AND t.execution_id = hdr.execution_id AND t.revision = hdr.revision AND t.status = 'pending'
+          AND t.expires_at > clock_timestamp() AND t.live_until > clock_timestamp()
+      ))
+      AND NOT EXISTS (
         SELECT 1 FROM human_decisions hd
         WHERE hd.jira_key = hdr.jira_key AND hd.run = hdr.run AND hd.execution_id = hdr.execution_id
           AND hd.gate = hdr.gate AND hd.revision = hdr.revision AND hd.decision_round = hdr.decision_round

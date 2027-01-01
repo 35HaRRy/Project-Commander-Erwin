@@ -522,7 +522,7 @@ test('versioned Apps overlays stay restrictive and transactional across projects
 
   const children = pgSubagentExecutionStore(worker);
   const schedule = buildSubagentExecutionSchedule([{id:'a',files:['a']},{id:'b',files:['b']}], 10_000, false);
-  const run = {jiraKey:'ALPHA-2',run:1,workflowId:'lead/ALPHA-2/1',executionId:'fixture'};
+  const run = {jiraKey:'ALPHA-2',run:1,workflowId:'lead/ALPHA-2/1',executionId:'00000000-0000-4000-8000-000000000136'};
   const start = input => children.startRun(run,{mode:'subagent-driven',reasons:[],schedule:input});
   const started = await start(schedule);
   assert.deepEqual(groupSubtasks(started.schedule).map(g=>g.length),[1,1]);

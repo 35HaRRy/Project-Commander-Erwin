@@ -40,6 +40,7 @@ interface RoutePolicy {
   globalOnly?: boolean;
   requireFreshAuth?: boolean;
   projectKey?: string | null;
+  personalSubscription?: boolean;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -190,14 +191,28 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
     return {role:'admin',scope:write?'api:write':'api:read',projectKey:taskProject,globalOnly:taskProject===null,...(write?{requireFreshAuth:true}:{})};
   }
 
-  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
-    if (pathname.startsWith('/subscription-accounts')) {
-      return {
-        role: 'viewer',
-        scope: 'api:read',
-        globalOnly: true,
-      };
+  if(pathname==='/agent-assignment-decision-table'||pathname==='/agent-assignments/effective'){
+    const project=validProject(query?.projectKey);
+    return {role:'viewer',scope:'api:read',globalOnly:!project,projectKey:project||null};
+  }
+  if(pathname.startsWith('/subscription-accounts')) {
+    const route=request.routeOptions?.url;
+    const personalRead=(method==='GET'||method==='HEAD') && (route==='/subscription-accounts'||route==='/subscription-accounts/:accountId/consumption');
+    const personalWrite=(method==='POST' && [
+      '/subscription-accounts','/subscription-accounts/:accountId/test','/subscription-accounts/:accountId/sign-in',
+      '/subscription-accounts/:accountId/sign-out','/subscription-accounts/:accountId/disconnect','/subscription-accounts/:accountId/grant',
+    ].includes(route??'')) || (method==='DELETE' && route==='/subscription-accounts/:accountId');
+    // Only these personal templates use verified human ownership independently of membership.
+    // Account handlers still verify the exact owner; new aliases independently require current membership.
+    if(personalRead||personalWrite)return {role:'viewer',scope:personalRead?'api:read':'api:write',personalSubscription:true,requireFreshAuth:personalWrite};
+    if(((method==='GET'||method==='HEAD')&&route==='/subscription-accounts/projects/:projectKey/status') || (method==='POST'&&route==='/subscription-accounts/projects/:projectKey/priority')){
+      const project=pathProject(request)??null;
+      return {role:'admin',scope:read?'api:read':'api:write',projectKey:project,globalOnly:project===null,requireFreshAuth:!read};
     }
+    // Unknown/future subscription routes never inherit the personal exception.
+    return {role:'admin',scope:read?'api:read':'api:write',globalOnly:true,requireFreshAuth:!read};
+  }
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     return {
       role: 'viewer',
       scope: 'api:read',
@@ -230,7 +245,6 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
 
   if (
     pathname === '/api/dashboard/budgets/pace-decision'
-    || pathname.startsWith('/subscription-accounts')
     || pathname.startsWith('/provider-capacity')
     || pathname.startsWith('/provider-routing')
     || pathname.startsWith('/role-scorecards')
@@ -325,7 +339,9 @@ export async function registerAuthGuard(app: FastifyInstance, options: AuthGuard
     const body = asRecord(request.body);
     const explicitGlobalWrite = !['GET', 'HEAD', 'OPTIONS'].includes(method)
       && (body?.scope === 'global' || body?.scopeType === 'global');
-    if (policy.globalOnly || explicitGlobalWrite) {
+    if(policy.personalSubscription){
+      permitted=principal.kind==='user'&&!explicitGlobalWrite&&extractProjectKey(request)===null;
+    }else if (policy.globalOnly || explicitGlobalWrite) {
       permitted = hasGlobalPermission(principal, policy.role);
     } else if (policy.projectKey) {
       permitted = hasProjectPermission(principal, policy.role, policy.projectKey);

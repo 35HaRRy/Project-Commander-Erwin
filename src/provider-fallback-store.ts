@@ -68,7 +68,7 @@ async function pristine(db:Db,run:RunIdentity,proof:FallbackDenialProof):Promise
    WHERE d.call_id=$1 AND d.execution_id=$2 AND d.role=$3 AND d.reason=$4 AND b.jira_key=$5 AND b.run=$6 AND b.step_number=$7
    AND b.status='settled' AND b.actual_cost_micros=0 AND b.terminal_outcome='failed' AND b.billing_mode='subscription'
    AND d.adapter=p.agent AND d.model=p.model AND (d.reason='verified-provider-outage' OR (c.lifecycle_status='blocked' AND c.billing_choice='subscription' AND c.hold_reason=d.reason AND c.assigned_model=p.model AND c.native_account_id=d.account_id AND c.retry_after>clock_timestamp()))
-   AND a.billing->>'choice'='subscription'
+   AND a.billing->>'choice'='subscription' AND subscription_project_authorized(a.account_id,split_part(b.jira_key,'-',1))
    AND NOT EXISTS(SELECT 1 FROM model_call_costs m JOIN step_budget_reservations s USING(reservation_id) WHERE s.jira_key=b.jira_key AND s.run=b.run AND s.step_number=b.step_number)
    AND NOT EXISTS(SELECT 1 FROM step_budget_reservations s WHERE s.jira_key=b.jira_key AND s.run=b.run AND (s.status='reserved' OR (s.step_number=b.step_number AND s.attempt>b.attempt)))
    AND NOT EXISTS(SELECT 1 FROM run_provider_fallback_bindings f WHERE f.jira_key=b.jira_key AND f.run=b.run AND f.role=d.role)
@@ -99,6 +99,8 @@ async function activePrimaryCapacity(db:Db,run:RunIdentity,source:Pristine,proof
  return primary;
 }
 async function recheckCandidate(db:Db,run:RunIdentity,source:Pristine,primaryCapacity:string,c:BoundCandidate):Promise<boolean>{
+ const grant=await db.query<{allowed:boolean}>(`SELECT subscription_project_authorized($1,split_part($2,'-',1)) AS allowed`,[c.accountId,run.jiraKey]);
+ if(grant.rows[0]?.allowed!==true)return false;
  const bound=await bindCandidate(db,c);
  if(!bound || bound.accountId!==c.accountId || bound.connectionRevision!==c.connectionRevision || bound.validationId!==c.validationId || bound.provider!==c.provider || bound.accountId===source.native_account_id)return false;
  // Reviewer independence remains mandatory; no implicit consent to use a different provider.
@@ -126,7 +128,13 @@ export async function prepareProviderFallback(pool:Pool,run:RunIdentity,proof:Fa
   const primaryCapacity=await activePrimaryCapacity(client,run,source,proof);if(!primaryCapacity)return {mode:config.mode,proposal:null};
   const existing=await client.query<Proposal>('SELECT * FROM run_provider_fallback_requests WHERE denial_call_id=$1',[proof.callId]);
   if(existing.rows[0])return {mode:config.mode,proposal:existing.rows[0].settings_revision===config.revision?publicProposal(existing.rows[0],evidenceUrl):null};
-  for(const candidate of config.candidates){
+  // Project order narrows only same-provider already-explicitly approved alternatives. It cannot add a candidate, bypass shared quotas or change billing.
+  const {rows:priority}=await client.query<{ordered_accounts:string[]}>(`SELECT ordered_accounts FROM project_subscription_priority WHERE project_key=split_part($1,'-',1)`,[run.jiraKey]);
+  const order=priority[0]?.ordered_accounts??[];
+  const rank=(c:BoundCandidate)=>{const i=order.indexOf(c.accountId);return i<0?Number.MAX_SAFE_INTEGER:i;};
+  const sameProvider=config.candidates.filter(c=>c.provider===source.model_provider&&c.role===proof.role).sort((a,b)=>rank(a)-rank(b));
+  const candidates=config.candidates.map(c=>c.provider===source.model_provider&&c.role===proof.role?sameProvider.shift()!:c);
+  for(const candidate of candidates){
    if(candidate.role!==proof.role || !await recheckCandidate(client,run,source,primaryCapacity,candidate))continue;
    const {rows}=await client.query<Proposal>(`INSERT INTO run_provider_fallback_requests(denial_call_id,jira_key,run,execution_id,role,settings_revision,mode,candidate,account_id)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) RETURNING *`,[proof.callId,run.jiraKey,run.run,run.executionId,proof.role,config.revision,config.mode,JSON.stringify(candidate),candidate.accountId]);

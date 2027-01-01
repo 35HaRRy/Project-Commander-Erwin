@@ -9,7 +9,7 @@ import type {
   DashboardModelCatalogEntry,
   DashboardReviewConsentState,
   DashboardRoleSelection,
-  DashboardSubscriptionAccount,
+  DashboardSubscriptionAccount, DashboardSubscriptionGrantMode,
 } from '../../src/dashboard-agents-contract';
 import { getCsrfToken } from './auth-api';
 
@@ -114,8 +114,8 @@ export function disconnectSubscriptionAccount(
   });
 }
 
-export function readDecisionTable(): Promise<DashboardDecisionTable> {
-  return requestJson<DashboardDecisionTable>('/agent-assignment-decision-table');
+export function readDecisionTable(projectKey?:string): Promise<DashboardDecisionTable> {
+  return requestJson<DashboardDecisionTable>(`/agent-assignment-decision-table${projectKey?`?projectKey=${encodeURIComponent(projectKey)}`:''}`);
 }
 
 export async function readModelCatalog(): Promise<DashboardModelCatalogEntry[]> {
@@ -202,3 +202,13 @@ export type {FallbackSettings,FallbackMode,FallbackCandidateSetting} from '../..
 import type {FallbackSettings} from '../../src/provider-fallback-policy';
 export function readFallbackSettings():Promise<FallbackSettings>{return requestJson('/api/dashboard/provider-fallback-settings');}
 export function saveFallbackSettings(settings:FallbackSettings):Promise<FallbackSettings>{return requestJson('/api/dashboard/provider-fallback-settings',{method:'PUT',body:JSON.stringify({expectedRevision:settings.revision,mode:settings.mode,candidates:settings.candidates})});}
+
+export function changeSubscriptionGrant(accountId:string,mode:DashboardSubscriptionGrantMode,projectKeys:string[],expectedRevision:string){
+  return requestJson<DashboardSubscriptionAccount>(`/subscription-accounts/${encodeURIComponent(accountId)}/grant`,{method:'POST',body:JSON.stringify({mode,projectKeys,expectedRevision})});
+}
+export interface SubscriptionUsage {recordedCalls:string;unfinishedCalls:string;reportedInputTokens:string;reportedOutputTokens:string;recordedCostMicros:string;callsMissingUsage:string}
+export function subscriptionUsage(accountId:string){return requestJson<SubscriptionUsage>(`/subscription-accounts/${encodeURIComponent(accountId)}/consumption`);}
+export interface ProjectSubscriptionStatus {accountId:string;provider:DashboardAgentProvider;connectionState:string;validationStatus:string}
+export interface ProjectSubscriptionPriority {accountIds:string[];revision:string|null}
+export function projectSubscriptionStatus(projectKey:string){return requestJson<{accounts:ProjectSubscriptionStatus[];priority:ProjectSubscriptionPriority}>(`/subscription-accounts/projects/${encodeURIComponent(projectKey)}/status`);}
+export function changeProjectSubscriptionPriority(projectKey:string,accountIds:string[],expectedRevision:string|null){return requestJson<ProjectSubscriptionPriority>(`/subscription-accounts/projects/${encodeURIComponent(projectKey)}/priority`,{method:'POST',body:JSON.stringify({accountIds,expectedRevision})});}

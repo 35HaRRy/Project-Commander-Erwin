@@ -15,6 +15,7 @@ import { readConfig, readQueue, readTask, submitDecision, type DecisionOutcome }
 import { probeAuthSession, readAuthProviders, type DashboardAuthProvider, type DashboardAuthSession } from './auth-api';
 import { VerifiedSessionContext, useVerifiedActor, useVerifiedSession, projectChoices, projectFilterForSession } from './operator-session';
 import { useRetainedSnapshot } from './retained-snapshot';
+import { PersonalSubscriptionsPage } from './PersonalSubscriptionsPage';
 import { AgentsSettingsPage } from './AgentsSettingsPage';
 import { AppsDefaultsPage } from './AppsDefaultsPage';
 import { BudgetsQuotasPage } from './BudgetsQuotasPage';
@@ -574,6 +575,7 @@ export default function App() {
   const isControls = /^\/dashboard\/controls\/?$/.test(path);
   const isAgentsSettings = /^\/dashboard\/settings\/agents\/?$/.test(path);
   const isAppsDefaults = /^\/dashboard\/settings\/apps\/?$/.test(path);
+  const isPersonalProfile = /^\/dashboard\/settings\/profile\/?$/.test(path);
   const isSessionsSettings = /^\/dashboard\/settings\/sessions\/?$/.test(path);
 
   const [authChecked, setAuthChecked] = useState(Boolean(fixture));
@@ -647,6 +649,7 @@ export default function App() {
         ...(!fixture || isAppsDefaults
           ? [{ id: 'apps-defaults', label: 'Apps defaults', href: '/dashboard/settings/apps', active: isAppsDefaults }]
           : []),
+        ...(!fixture || isPersonalProfile ? [{id:'profile',label:'User Profile',href:'/dashboard/settings/profile',active:isPersonalProfile}] : []),
         ...(!fixture || isSessionsSettings
           ? [{ id: 'sessions', label: 'Sessions & Auth', href: sessionsHref, active: isSessionsSettings }]
           : []),
@@ -679,6 +682,7 @@ export default function App() {
                   />
                 : isAppsDefaults
                   ? <AppsDefaultsPage key={authSession?.sessionId ?? 'no-session'} />
+                  : isPersonalProfile ? <PersonalSubscriptionsPage key={authSession?.sessionId??'no-session'}/>
                   : isSessionsSettings
                   ? <SessionsSettingsPage session={authSession} onSignedOut={() => setAuthSession(null)} />
                   : match
@@ -692,7 +696,7 @@ export default function App() {
     const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[href]');
     if (!anchor || anchor.hasAttribute('download') || (anchor.target && anchor.target !== '_self')) return;
     const url = new URL(anchor.href);
-    const dashboardRoute = /^\/dashboard(?:\/(?:health|budgets|reports|controls|baseline|settings\/(?:agents|apps|sessions)|tasks\/[A-Z][A-Z0-9_]{1,19}-\d+\/\d+))?\/?$/;
+    const dashboardRoute = /^\/dashboard(?:\/(?:health|budgets|reports|controls|baseline|settings\/(?:agents|apps|sessions|profile)|tasks\/[A-Z][A-Z0-9_]{1,19}-\d+\/\d+))?\/?$/;
     if (url.origin !== window.location.origin || !dashboardRoute.test(url.pathname) || url.hash) return;
     if (readFixtureSelector(url.searchParams) !== fixture) return;
     event.preventDefault();

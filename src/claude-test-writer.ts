@@ -1,3 +1,4 @@
+import { rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { advertisedAcpFamilyModel, ensureAcpModelSelection } from './acp-model-selection.js';
 import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
 import { emitTelemetry } from './telemetry.js';
@@ -34,6 +35,7 @@ export interface ClaudeCodeTestWriterOptions {
   /** Rechecks Project policy, account and billing immediately before each prompt. */
   authorize?: () => Promise<void>;
   roleContractVersion?: RoleContractVersion;
+  toolPermissionPolicy?: ToolPermissionPolicy;
   reservedCostMicros?: number;
 }
 
@@ -159,15 +161,10 @@ export async function runClaudeCodeTestWriter(options: ClaudeCodeTestWriterOptio
         responseText += textFromContent(params.update.content);
       }
     },
-    permissionHandler: (params) => {
-      const permission = isObject(params) ? params : {};
-      const choices = Array.isArray(permission.options) ? permission.options.filter(isObject) : [];
-      const reject = choices.find((option) => option.kind === 'reject_once')
-        ?? choices.find((option) => option.kind === 'reject_always');
-      return reject && typeof reject.optionId === 'string'
-        ? { outcome: 'selected', optionId: reject.optionId }
-        : { outcome: 'cancelled' };
-    },
+    permissionHandler: rejectNativePermission,
+    toolPermissionPolicy: options.toolPermissionPolicy,
+    toolWriteInScope: (path) => { validateAcceptanceTestPath(options.jiraKey, path); return true; },
+    toolAuthorize: options.authorize,
     requestHandlers: filesystem.handlers,
   });
   const cancellation = new TestWriterCancelledError();

@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { currentTelemetry, emitTelemetry, type EventFields } from './telemetry.js';
 import { RoleContractError, validateRoleLaunch, type RoleSessionGuard } from './role-contract.js';
 import { beginModelCall } from './model-call-accounting';
+import { authorizeMediatedTool, rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { createClaudeTelemetrySession } from './claude-telemetry.js';
 
 export interface AcpProcessExit {
@@ -38,6 +39,9 @@ export interface AcpClientOptions {
   telemetryProvider?: EventFields['provider'];
   onNotification?: (method: string, params: unknown) => void;
   onStderr?: (line: string) => void;
+  toolPermissionPolicy?: ToolPermissionPolicy;
+  toolWriteInScope?: (path: string) => boolean;
+  toolAuthorize?: () => Promise<void>;
   permissionHandler?: (params: unknown) => Promise<unknown> | unknown;
   requestHandlers?: Record<string, (params: unknown) => Promise<unknown> | unknown>;
 }
@@ -59,6 +63,7 @@ export class AcpClient {
   private closeNativeTelemetry: (() => void) | undefined;
   private adapterSessionId: string | undefined;
   private modelOutputBytes = 0;
+  private readonly livePolicyRequests = new Map<string | number, string>();
 
   private emit(name: Parameters<typeof emitTelemetry>[0], fields: EventFields): void {
     if (!this.traceScope?.exporter.enabled) return;
@@ -312,6 +317,13 @@ export class AcpClient {
     if (!pending) return;
     this.pending.delete(id);
     clearTimeout(pending.timer);
+    if (pending.promptId && [...this.livePolicyRequests.values()].includes(pending.promptId)) {
+      this.traceRequest(pending, true);
+      try { this.options.roleGuard?.rejectPolicyTool(); }
+      catch (error) { pending.reject(error instanceof Error ? error : new RoleContractError('tool-denied')); return; }
+      pending.reject(new RoleContractError('tool-denied'));
+      return;
+    }
     if (isObject(message.error)) {
       const code = typeof message.error.code === 'number' ? message.error.code : -32000;
       const text = typeof message.error.message === 'string' ? message.error.message : 'ACP request failed.';
@@ -329,8 +341,10 @@ export class AcpClient {
 
   private async answerRequest(message: Record<string, unknown>): Promise<void> {
     const id = message.id as string | number;
+    let policyTracked = false;
     try {
       if (this.options.roleGuard && !this.options.roleGuard.authorizeTool(String(message.method))) {
+        if (this.options.toolPermissionPolicy) this.options.roleGuard.rejectPolicyTool();
         throw new AcpRpcError(-32601, 'Client method is outside the role tool allowlist.');
       }
       if (message.method === 'session/request_permission' && this.options.permissionHandler) {
@@ -347,6 +361,10 @@ export class AcpClient {
         this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: this.tracePrompt,
           toolId: typeof tool.toolCallId === 'string' ? tool.toolCallId : undefined, outcome: decision,
           rpcMethod: 'session/request_permission' });
+        // A native permission cannot prove a host-mediated target. In an
+        // explicitly configured policy session this denial terminates dispatch,
+        // rather than inviting the adapter to retry or seek a wider provider.
+        if (this.options.toolPermissionPolicy && decision !== 'allowed') this.options.roleGuard?.rejectPolicyTool();
         this.send({ jsonrpc: '2.0', id, result: { outcome } });
         return;
       }
@@ -356,6 +374,37 @@ export class AcpClient {
       const handler = this.options.requestHandlers?.[String(message.method)];
       if (!handler) {
         throw new AcpRpcError(-32601, `Unsupported client method ${String(message.method)}`);
+      }
+      if (this.options.toolPermissionPolicy && this.options.roleGuard
+        && (message.method === 'fs/read_text_file' || message.method === 'fs/write_text_file')) {
+        const prompt = this.tracePrompt;
+        if (!prompt || (typeof id !== 'string' && typeof id !== 'number') || this.livePolicyRequests.has(id)) {
+          this.options.roleGuard.rejectPolicyTool();
+        }
+        this.livePolicyRequests.set(id, prompt!);
+        policyTracked = true;
+        const started = Date.now();
+        try {
+          await authorizeMediatedTool({ policy: this.options.toolPermissionPolicy, role: this.options.roleGuard.contract,
+            method: message.method, cwd: this.options.cwd, sessionId: this.traceSession ?? '', requestId: id,
+            params: message.params, writeInScope: this.options.toolWriteInScope, authorize: this.options.toolAuthorize,
+            isActive: () => Boolean(prompt && this.tracePrompt === prompt && this.child.stdin.writable) });
+          this.options.roleGuard.assertActive();
+          this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: prompt, rpcMethod: message.method,
+            outcome: 'allowed', durationMs: Date.now() - started });
+        } catch (error) {
+          const failure = error instanceof Error ? error : new RoleContractError('tool-denied');
+          this.emit('acp.tool.decision', { sessionId: this.traceSession, promptId: prompt, rpcMethod: message.method,
+            outcome: failure instanceof RoleContractError ? 'denied' : 'failure', durationMs: Date.now() - started,
+            ...(failure instanceof RoleContractError ? { roleReason: 'tool-denied' as const } : {}) });
+          // A post-consent account/Project authorization check can throw a
+          // nonretryable ModelCallNotAuthorized, not a RoleContractError. Poison
+          // the live role and reject its prompt with the original failure before
+          // the adapter receives a generic RPC error; it cannot fake completion.
+          try { this.options.roleGuard.rejectPolicyTool(); } catch { /* role is now permanently stopped */ }
+          this.rejectAll(failure);
+          throw failure;
+        }
       }
       this.send({ jsonrpc: '2.0', id, result: await handler(message.params) ?? {} });
       this.emit('acp.tool.result', { sessionId: this.traceSession, promptId: this.tracePrompt,
@@ -373,6 +422,8 @@ export class AcpClient {
       } catch {
         // The agent may already have exited; its exit rejects any pending client requests.
       }
+    } finally {
+      if (policyTracked) this.livePolicyRequests.delete(id);
     }
   }
 
@@ -381,13 +432,8 @@ export class AcpClient {
    * stale requests without selecting an option. #174 may add a separate
    * host-authorized policy path; content or a provider callback cannot opt in. */
   private rejectRolePermission(params: unknown): { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } {
-    if (!this.traceSession || !isObject(params) || params.sessionId !== this.traceSession || !Array.isArray(params.options)) return { outcome: 'cancelled' };
-    const options = params.options;
-    if (options.some(option => !isObject(option) || typeof option.optionId !== 'string' || !option.optionId)) return { outcome: 'cancelled' };
-    const choices = options as Record<string, unknown>[];
-    if (new Set(choices.map(option => option.optionId)).size !== choices.length) return { outcome: 'cancelled' };
-    const reject = choices.find(option => option.kind === 'reject_once') ?? choices.find(option => option.kind === 'reject_always');
-    return reject ? { outcome: 'selected', optionId: reject.optionId as string } : { outcome: 'cancelled' };
+    if (!this.traceSession || !isObject(params) || params.sessionId !== this.traceSession) return { outcome: 'cancelled' };
+    return rejectNativePermission(params) as { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' };
   }
 
   private rejectAll(error: Error): void {

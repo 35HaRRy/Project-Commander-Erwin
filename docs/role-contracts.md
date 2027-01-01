@@ -104,3 +104,54 @@ collector failure with synthetic ACP processes. Existing Planner, Reviewer,
 Test writer, native implementation, correction, account/adapter, and historical
 replay tests remain applicable. The role boundary is tested with real ACP
 protocol subprocesses but **not** a paid or live model session.
+
+## Host tool permission policy (#174)
+
+An operator may configure the **worker** (not the agent or a Task prompt) with
+`PC_ERWIN_TOOL_PERMISSION_RULES`, a JSON array of rules:
+
+```json
+[
+  {"action":"Read","target":"docs/**","effect":"allow"},
+  {"action":"Write","target":"src/**","effect":"ask","role":"implementer"},
+  {"action":"Read","target":"private/**","effect":"deny"},
+  {"action":"Read","target":"docs/internal/**","effect":"ask","projectKey":"PILOT"}
+]
+```
+
+Each rule has action `Read`, `Write`, `Exec` or `Fetch`, a case-sensitive
+workspace-relative glob (wildcards include dot-prefixed path segments), effect `deny`, `ask` or `allow`, and optional
+role and Project filters. Invalid configuration fails closed. Rules are
+combined, not chosen by order: matching deny wins, then ask, then allow.
+No matching rule preserves the existing mediated filesystem boundary.
+Global rules are not overridden by Project allow rules. This does **not**
+expand immutable role capabilities: current roles cannot Exec or Fetch;
+unknown actions and unmediated native permission requests never gain access.
+Already enforced write scopes, protected metadata/credential paths and
+symlink/path checks still apply. In particular, an untrusted adapter's
+`session/request_permission` metadata cannot authorize native tool execution;
+only the host-mediated filesystem RPC has a verifiable scope and target.
+No persistent `allow_always` choice is returned. These checks are not a
+replacement for OS isolation of a native executable (#120/#177).
+
+An eligible ask pauses the live ACP operation and appears on the existing
+authenticated dashboard decision queue. A one-off revision contains a fresh
+nonce plus the request's session, RPC identity, role and exact parameters;
+the stored decision is bound to that revision, Task, Run and Temporal
+execution. Only the existing authorized #147 decision route may record the
+first approve/reject; the worker consumes approval once. The user sees the
+operation's role and scoped target, not file contents, raw ACP metadata or
+credentials. A missing/closed/stale lease cannot authorize anything. The
+worker renews the pending lease every 250 ms (5-second loss fence), for at
+most 90 seconds or the remaining live prompt lifetime. Worker loss,
+cancellation, expired consent, premature prompt completion and rejection
+fail closed. Account, billing or Project authorization is rechecked after consent; a failed check terminates the pending prompt without accepting adapter output. A new request/restarted session must ask again, even if the
+provider reuses its request ID. Rejection is a permanent role policy error,
+not an account interruption, provider fallback or transient retry. Existing
+model-call reservations and settlement remain authoritative.
+
+Without a configured rule set existing mediated role behavior is retained.
+Configured rule precedence and one-off consent apply at host RPC entry
+points; provider-native operations outside ACP mediation are not made safe
+by these rules. Real provider adapter compliance and full workspace/
+command protection remain separate #138/#177 acceptance work.

@@ -26,7 +26,10 @@ operator has approved the hostname, DNS, firewall and OAuth callback configurati
 configuration change does not provision DNS, open firewall rules, deploy the stack, or obtain
 a public certificate. See [secure dashboard and evidence links](secure-dashboard-origin.md)
 for the route allowlist, private services, certificate renewal, origin/CSRF checks, safe rollout,
-and isolated test evidence.
+and isolated test evidence (#137). Actual public DNS/firewall, ACME issuance, automated
+renewal and authorized live connectivity are a separate operator-owned acceptance issue
+[#225](https://github.com/35HaRRy/Project-Commander-Erwin/issues/225), requiring explicit
+deployment authorization.
 
 Set `PC_ERWIN_PUBLIC_API_URL` to the exact HTTPS DNS origin (no path, credentials, query,
 fragment or nonstandard port). Only the Caddy port mappings are published. The default bind

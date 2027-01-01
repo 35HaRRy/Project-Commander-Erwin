@@ -1,5 +1,11 @@
 # Secure dashboard and Run evidence (#137)
 
+Issue #137 delivers the implementation, production configuration and isolated HTTPS
+acceptance. The owner-approved operational proof is tracked separately in
+[#225](https://github.com/35HaRRy/Project-Commander-Erwin/issues/225), an operator-owned
+critical issue that depends on #137. Merging #137 is not authorization to deploy or
+modify public DNS, firewall, credentials, integrations or certificate issuance.
+
 ## One HTTPS origin
 
 Production Compose starts the explicitly versioned official Caddy 2.11.9 Alpine image on its own network shared only with the API. All other
@@ -35,7 +41,11 @@ exception is needed. Use the authenticated dashboard detail route in notificatio
 approved GitHub/Google identity returns to that route. The shell is not evidence; the
 subsequent API fetch requires a valid session or scoped read token. A trace/workflow/Run
 identifier alone is never authority. Path-named Run/Task/Project identity determines
-authorization. A conflicting explicit body or query Project/Task selector is rejected before any protected Run read/write. Memory-context pin and Retro additionally derive their Project from the Task reference rather than trusting body overrides.
+authorization. All explicit path/body/query Project and Task selectors must agree before
+protected evidence is read or changed. Memory-context pin, Retro and invalidation derive
+the destination from the Task reference rather than trusting body overrides; explicitly
+global mutations require global permission. Unfiltered or opaque internal memory API
+operations require global authority unless the handler consumes an authorized scope.
 
 Cookie-session operations require the configured HTTPS origin and trusted effective host
 and scheme. POST/PUT/PATCH/DELETE also require an exact nonempty Origin and CSRF token
@@ -54,7 +64,7 @@ Local development still permits the legacy loopback evidence setup; use one expl
 `PC_ERWIN_PUBLIC_API_URL` (for example `http://127.0.0.1:5173` when using Vite) for
 local browser mutations and OAuth callbacks.
 
-## Operator rollout (not executed by the PR)
+## Operator rollout and operational proof (#225; not executed by #137)
 
 1. Inspect `.env.production.example` and configure real secrets through the approved
    private secret store. Choose an unused ingress subnet, dynamic API subrange excluding
@@ -96,7 +106,12 @@ and the full CI/replay suite.
 
 The private-CA test verifies the real TLS/route boundary and persistent certificate state,
 not actual public ACME issuance, renewal or external OAuth/Webhook connectivity. Those
-require the approved production DNS, network and provider configuration; this PR does not
-perform those actions. Ingress denial telemetry emits sanitized endpoint/outcome,
+require the approved production DNS, network and provider configuration and are explicitly
+tracked under [#225](https://github.com/35HaRRy/Project-Commander-Erwin/issues/225).
+The implementation acceptance for #137 is configuration validation and isolated TLS, not
+public issuance or renewal. #225 must independently verify public access and issuance,
+certificate persistence across restart, automated renewal, authorized live connectivity,
+and sanitized deployment/rollback and renewal-monitoring evidence. The operator must
+approve the target and each live action before proceeding. Ingress denial telemetry emits sanitized endpoint/outcome,
 applicable Task/Run and duration (no headers, cookies, credentials, request body or trace
 payload). It is best effort; collector failure never changes authorization or dispatch. Caddy error logs remove the entire request object and response headers; request access logs are not enabled.

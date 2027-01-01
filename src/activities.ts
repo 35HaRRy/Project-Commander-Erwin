@@ -1,3 +1,5 @@
+import { createRunToolPermissionPolicy, toolPermissionStore } from './tool-permission-store';
+import type { DecisionReply } from './human-decision';
 import { emitTelemetry } from './telemetry';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { AgentProvider } from './acp-validation';
@@ -157,6 +159,7 @@ export function createActivities(
   const mergeQueueActivities = createMergeQueueActivities(pool, scopedImplementationConfig);
   const memoryConsolidationActivities = createMemoryConsolidationActivities(pool);
   return {
+    recordToolPermissionDecision: (run: RunIdentity, reply: DecisionReply) => toolPermissionStore(pool).submit(run, reply),
     ...createWorkflowStepControlActivities(pool),
     ...createTestWriterActivities(pool, {
       ...testWriterConfig,
@@ -387,6 +390,7 @@ export function createActivities(
               roleContractVersion: pinnedPlanner.roleContractVersion,
               reservedCostMicros: pinnedPlanner.reservedCostMicros,
               authorize: pinnedPlanner.authorize,
+              toolPermissionPolicy: createRunToolPermissionPolicy(pool, run, index),
               cancellationSignal,
             })).output;
           } finally {
@@ -515,6 +519,7 @@ export function createActivities(
             reservedCostMicros: pinnedImplementer.reservedCostMicros,
             modelProvider: pinnedImplementer.modelProvider,
             authorize: pinnedImplementer.authorize,
+            toolPermissionPolicy: createRunToolPermissionPolicy(pool, run, index),
           },
           repositoryPath,
           workspaceRoot,

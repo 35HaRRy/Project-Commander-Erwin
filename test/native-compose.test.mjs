@@ -9,7 +9,11 @@ const escaped = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 test('native compose override runs unprivileged worker alongside its dedicated rootless daemon without privileged host Docker socket', () => {
   const dockerfile = readFileSync('Dockerfile', 'utf8');
-  assert.match(dockerfile, /apt-get install -y --no-install-recommends git docker\.io openssh-client/);
+  assert.match(dockerfile, /FROM docker:29\.10\.2-cli AS sandbox-docker-cli/);
+  assert.match(dockerfile, /COPY --from=sandbox-docker-cli \/usr\/local\/bin\/docker \/usr\/local\/bin\/docker/);
+  assert.match(dockerfile, /RUN docker --version \| grep -F 29\.10\.2/);
+  assert.match(dockerfile, /apt-get install -y --no-install-recommends git openssh-client/);
+  assert.doesNotMatch(dockerfile, /apt-get install[^\n]*docker\.io/);
   assert.match(dockerfile, /\r?\nUSER node(?:\r?\n)?$/);
   const config = execFileSync('docker', ['compose', '-f', 'compose.yaml', '-f', 'compose.native.yaml', 'config'], {
     encoding: 'utf8',

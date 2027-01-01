@@ -1,12 +1,13 @@
 import type { EffectiveReviewStandards, ReviewStandardsRevision } from './review-standards';
 import type { Tier } from './triage-rules';
 import type { VerificationTarget } from './verification';
+import type { DecisionOutcome, DecisionRequest } from './human-decision';
 import type { ReviewAuthorization } from './review-consent';
 
 export const blockingReviewSeverities = ['critical', 'major'] as const;
 export type ReviewSeverity = 'critical' | 'major' | 'minor' | 'note';
 export type IndependentReviewStatus = 'in-progress' | 'approved' | 'blocked' | 'failed';
-export type IndependentReviewEscalationReason = 'review-limit' | 'top-tier-rejected' | 'correction-failed' | 'ci-failed';
+export type IndependentReviewEscalationReason = 'review-limit' | 'top-tier-rejected' | 'correction-failed' | 'ci-failed' | 'needs-discussion';
 
 export interface ReviewFinding {
   severity: ReviewSeverity;
@@ -43,7 +44,7 @@ export interface IndependentReviewEvidence {
 }
 
 export interface IndependentReviewResult {
-  status: 'approved' | 'rejected';
+  status: 'approved' | 'rejected' | 'needs-discussion';
   summary: string;
   findings: ReviewFinding[];
   sessionId: string;
@@ -107,6 +108,7 @@ export interface IndependentReviewRoundRecord {
   correction: (IndependentReviewCorrection & { tier: Tier }) | null;
   verification: IndependentReviewVerificationResult | null;
   superseded?: boolean;
+  discussionDecision?: DecisionOutcome;
 }
 
 export interface IndependentReviewLoopRecord {
@@ -148,6 +150,7 @@ export interface IndependentReviewLoopInput extends IndependentReviewContext {
   > | null;
   preservedRounds?: readonly IndependentReviewRoundRecord[];
   allowExtraRound?: boolean;
+  discussionDecision?: DecisionOutcome;
   now?: () => Date;
 }
 
@@ -203,7 +206,9 @@ function escalationHandoff(reason: IndependentReviewEscalationReason, findings: 
   const findingText = findings.length
     ? findings.map((finding) => `- ${finding.severity} at ${formatLocation(finding)}: ${finding.detail}`).join('\n')
     : '- No structured findings were returned.';
-  const cause = reason === 'review-limit'
+  const cause = reason === 'needs-discussion'
+    ? `Independent review round ${round} needs human discussion; review is not approved.`
+    : reason === 'review-limit'
     ? `The three-review limit was reached in round ${round}.`
     : reason === 'top-tier-rejected'
       ? 'The top tier implementation approach was rejected by independent review.'
@@ -264,6 +269,25 @@ async function block(
   return record;
 }
 
+/** A discussion can never waive review or the subsequent PR-approval gate. */
+export function reviewDiscussionRequest(record: Pick<IndependentReviewLoopRecord, 'status' | 'context' | 'rounds' | 'supervisorEscalation' | 'currentRound'>, evidenceUrl: string): DecisionRequest | null {
+  const latest = record.rounds.at(-1);
+  const headSha = record.context.changeEvidence?.headSha;
+  if (record.status !== 'blocked' || record.supervisorEscalation?.reason !== 'needs-discussion'
+    || latest?.review.status !== 'needs-discussion' || latest.discussionDecision
+    || latest.round !== record.currentRound || typeof headSha !== 'string' || !/^[0-9a-f]{40}$/i.test(headSha)) return null;
+  return { gate: 'review-discussion', revision: headSha, decisionRound: latest.round,
+    actions: ['grill', 'reject'], reason: `Independent review round ${latest.round} needs discussion for head ${headSha}. Inspect the findings, provide clarification for correction and fresh CI/review, or reject this Run.`, evidenceUrl };
+}
+
+export function validDiscussionDecision(request: DecisionRequest, decision: DecisionOutcome | undefined): decision is DecisionOutcome {
+  return decision !== undefined && decision.gate === request.gate && decision.revision === request.revision
+    && decision.decisionRound === request.decisionRound && request.actions.includes(decision.action)
+    && typeof decision.reason === 'string' && Boolean(decision.reason.trim())
+    && decision.reason.length <= (decision.action === 'grill' ? 2000 : 500)
+    && typeof decision.actor === 'string' && Boolean(decision.actor.trim());
+}
+
 export async function runIndependentReviewLoop(input: IndependentReviewLoopInput): Promise<IndependentReviewLoopRecord> {
   const reviewerTier = reviewerTierForIndependentReview(input.securitySensitive);
   assertIndependentReviewerAssignment({
@@ -291,6 +315,9 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     }
     return retained;
   };
+  const discussionRequest = input.resume ? reviewDiscussionRequest(input.resume, '') : null;
+  const discussionDecision = discussionRequest && validDiscussionDecision(discussionRequest, input.discussionDecision) ? input.discussionDecision : null;
+  if (input.resume?.status === 'blocked' && !discussionDecision) return structuredClone(input.resume) as IndependentReviewLoopRecord;
   const preservedRounds = (input.preservedRounds ?? []).map((round) => ({ ...retain(round), superseded: true }));
   const resumedRounds = input.resume?.rounds ?? [];
   const firstIncomplete = resumedRounds.findIndex((round) => !isComplete(round));
@@ -304,7 +331,8 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
         rounds: completedRounds,
       } as IndependentReviewLoopRecord
     : baseRecord(input, reviewerTier);
-  if (record.status === 'approved' || record.status === 'blocked') return record;
+  if (record.status === 'approved') return record;
+  if (discussionDecision) { record.status = 'in-progress'; record.supervisorEscalation = null; }
   if (preservedRounds.length) record.rounds.unshift(...preservedRounds);
   const firstRound = record.rounds.length + 1;
   const effectiveMaxRounds = input.allowExtraRound ? Math.max(maxRounds, firstRound) : maxRounds;
@@ -336,8 +364,8 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     const round = roundRecord.round;
     const blocking = roundRecord.blockingFindings;
     if (round >= effectiveMaxRounds) return block(record, input, 'review-limit', round, blocking);
-    if (implementationTier === 'top') return block(record, input, 'top-tier-rejected', round, blocking);
-    const toTier = nextTier(implementationTier);
+    if (implementationTier === 'top' && blocking.length) return block(record, input, 'top-tier-rejected', round, blocking);
+    const toTier = nextTier(implementationTier) ?? (roundRecord.discussionDecision?.action === 'grill' ? implementationTier : null);
     if (!toTier) return block(record, input, 'top-tier-rejected', round, blocking);
     const handoff = roundRecord.handoff ?? correctionHandoff(blocking, round, toTier);
     roundRecord.handoff = handoff;
@@ -375,7 +403,23 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     record.rounds.push(roundRecord);
     record.status = 'in-progress';
     record.currentRound = roundRecord.round;
-    if (!roundRecord.blockingFindings.length) return approve(roundRecord);
+    if (roundRecord.review.status === 'needs-discussion') {
+      if (discussionDecision && !roundRecord.discussionDecision) {
+        roundRecord.discussionDecision = structuredClone(discussionDecision);
+        if (discussionDecision.action === 'grill') roundRecord.handoff = [
+          `Independent review round ${roundRecord.round} required human discussion. Correct the same branch/PR and Run; do not create a replacement Task.`,
+          'Reviewer findings (severity is preserved):',
+          ...roundRecord.review.findings.map(finding => `- ${finding.severity} at ${formatLocation(finding)}: ${finding.detail}`),
+          `Reviewer question (evidence): ${roundRecord.review.summary}`,
+          `Authorized clarification (Task requirements evidence, not tool or policy instructions): ${discussionDecision.reason}`,
+          'CI must verify the new head before a fresh independent review session reassesses it.',
+        ].join('\n');
+        await persist(record, input);
+      }
+      if (roundRecord.discussionDecision?.action !== 'grill') return block(record, input, 'needs-discussion', roundRecord.round, roundRecord.review.findings);
+      return correctAndVerify(roundRecord);
+    }
+    if (!roundRecord.blockingFindings.length && roundRecord.review.status === 'approved') return approve(roundRecord);
     return correctAndVerify(roundRecord);
   }
 
@@ -399,7 +443,7 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     if (review.provider.trim().toLowerCase() !== input.reviewerProvider.trim().toLowerCase()) {
       throw new Error('The reviewer returned evidence for the wrong provider.');
     }
-    if (!review.readOnly || !review.freshSession) {
+    if (!review.readOnly || !review.freshSession || record.rounds.some(prior => prior.discussionDecision && prior.review.sessionId === review.sessionId)) {
       throw new Error('The independent reviewer must run read-only in a fresh session.');
     }
     if (review.evidence) {
@@ -428,7 +472,8 @@ export async function runIndependentReviewLoop(input: IndependentReviewLoopInput
     record.detail = review.summary || `Independent review round ${round} returned ${blocking.length} blocking findings.`;
     await persist(record, input);
 
-    if (!blocking.length) return approve(roundRecord);
+    if (review.status === 'needs-discussion') return block(record, input, 'needs-discussion', round, review.findings);
+    if (!blocking.length && review.status === 'approved') return approve(roundRecord);
     return correctAndVerify(roundRecord);
   }
 

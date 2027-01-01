@@ -14,6 +14,14 @@ The reviewer uses at least the mid tier. Risk-labelled, security-sensitive work 
 
 The loop allows at most three review rounds. It escalates to the supervisor when the limit is reached, when the top-tier implementation is rejected, when correction produces no new head commit, or when CI does not verify a correction. Escalation preserves the blocking findings and locations. Rejected work never creates a replacement Task.
 
+## Needs Discussion
+
+Unresolved reviewer questions are not approvals, even if every finding has minor or note severity. The immutable v1 reviewer output keeps the existing `summary` and `findings` keys: `summary` begins with the exact `NEEDS_DISCUSSION:` marker followed by the question. The host derives the typed `needs-discussion` outcome and records it and every finding/location in the review round. The Run holds merge.
+
+The shared #147 decision queue offers **Clarify and correct** (the existing text-answer `grill` action) or **Reject**, never a direct approval. The request and answer bind to the exact execution, reviewed SHA and review round. The host checks the current PR head before accepting the answer and checks the durable decision, verification and review standards again before correction. Stale answers cannot authorize a correction. If the PR changed externally while the question was pending, the operator must resolve the stale Run through the existing recovery controls; the old answer is not carried to the changed head.
+
+A clarification is evidence for the existing scoped Implementer, not a new permission, model selection or scope override. It returns work to the same branch, PR and Run; a correction must produce a new head and pass CI, followed by an independent fresh Reviewer session and the usual PR approval. The existing review-round limit, blocking severity rules, top-tier rejection boundary, budget, step-control and provider/role authorization gates still apply. A rejection stops the review path and preserves the answered discussion. No replacement Task is created. The dashboard and review evidence endpoint retain historical discussion rounds, findings and whether the question was answered.
+
 ## Configuration
 
 Native review uses the implementation configuration as its enablement and workspace carrier. The Reviewer adapter command, account environment and model come from the Run pin; these static settings only enable the native reviewer path and supply platform sandbox flags:

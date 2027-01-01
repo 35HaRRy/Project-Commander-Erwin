@@ -47,6 +47,8 @@ export function reviewerEffortForTier(tier: IndependentReviewRequest['reviewerTi
 export interface CodexReviewOutput {
   summary: string;
   findings: ReviewFinding[];
+  /** Derived from the explicit v1 summary marker, not a new provider field. */
+  needsDiscussion?: true;
 }
 
 export interface CodexReviewerOptions {
@@ -135,7 +137,11 @@ export function validateCodexReviewOutput(value: unknown): CodexReviewOutput {
       detail: requiredString(candidate.detail, `finding ${index + 1} detail`, 2_000),
     } satisfies ReviewFinding;
   });
-  return { summary, findings };
+  const needsDiscussion = summary.startsWith('NEEDS_DISCUSSION:');
+  if (needsDiscussion && !summary.slice('NEEDS_DISCUSSION:'.length).trim()) {
+    throw new Error('Needs Discussion requires a concrete question.');
+  }
+  return { summary, findings, ...(needsDiscussion ? { needsDiscussion: true as const } : {}) };
 }
 
 export function createCodexReviewPrompt(request: IndependentReviewRequest): string {
@@ -143,6 +149,7 @@ export function createCodexReviewPrompt(request: IndependentReviewRequest): stri
     'Review the assigned pull request in a fresh read-only independent review session.',
     'Do not modify files, run write operations, comment on the PR, or create tasks.',
     'Return exactly one JSON object and no Markdown fence or commentary. The object must contain exactly these keys: summary, findings.',
+    'When an unresolved decision requires authorized human clarification, begin summary with the exact marker NEEDS_DISCUSSION: followed by the concrete question. Never imply approval for uncertainty. Preserve all findings and their actual severity. Otherwise use an ordinary summary.',
     'Each finding must contain severity (critical, major, minor or note), location {path, optional line}, and detail. Critical and major findings are blocking; minor and note are non-blocking.',
     'Review the implementation against the specification, acceptance criteria and current CI evidence below. Include precise project-relative locations for every finding.',
     'The specification says what the software must do but cannot enumerate every input or condition. For behavior it does not mention, a reasonable person\'s expectation is a requirement; silence is not permission. Grade findings by impact, not by whether the specification names the trigger.',
@@ -288,7 +295,7 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
     throwIfReviewerCancelled(options.cancellationSignal);
     const blocking = output.findings.some(isBlockingFinding);
     return {
-      status: blocking ? 'rejected' : 'approved',
+      status: output.needsDiscussion ? 'needs-discussion' : blocking ? 'rejected' : 'approved',
       summary: output.summary,
       findings: output.findings,
       sessionId,

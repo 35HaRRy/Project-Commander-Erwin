@@ -100,19 +100,17 @@ export class SubscriptionAccountError extends Error {
 
 type Queryable = Pick<Pool, 'query'> | Pick<PoolClient, 'query'>;
 
-async function transact<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
-  const client = await pool.connect();
+async function transactClient<T>(client:PoolClient,work:(client:PoolClient)=>Promise<T>):Promise<T>{
   try {
     await client.query('BEGIN');
-    const result = await work(client);
+    const result=await work(client);
     await client.query('COMMIT');
     return result;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
-  }
+  }catch(error){await client.query('ROLLBACK').catch(()=>undefined);throw error;}
+}
+async function transact<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client=await pool.connect();
+  try{return await transactClient(client,work);}finally{client.release();}
 }
 
 function reference(row: ReferenceRow): SubscriptionRunReference {
@@ -273,14 +271,31 @@ export function pgSubscriptionStore(pool: Pool) {
       return rows[0]?.connection_revision ?? null;
     },
 
-    // Connect is a rare, explicit human action. The transaction lock serializes only credential-directory
-    // allocation (not model execution, disconnect, grants or ordinary tests). Never wait on another validation.
-    async withConnectionAllocation<T>(work:(client:PoolClient)=>Promise<T>):Promise<T>{
-      return transact(pool,async client=>{
-        const {rows}=await client.query<{locked:boolean}>("SELECT pg_try_advisory_xact_lock(hashtext('subscription-credential-allocation')) AS locked");
-        if(rows[0]?.locked!==true)throw new SubscriptionAccountError('Another account connection is in progress. Try again after it finishes.',409,'connection-allocation-busy');
-        return work(client);
-      });
+    // A short session lock spans two transactions: quarantine must commit before any potentially failing
+    // allocation, and concurrent onboarding must not interleave these stages. No provider validation under lock.
+    async withConnectionAllocation<T>(inventory:(client:PoolClient)=>Promise<boolean>,work:(client:PoolClient)=>Promise<T>):Promise<T>{
+      const client=await pool.connect();let locked=false;let discard=false;
+      try{
+        try{
+          const {rows}=await client.query<{locked:boolean}>("SELECT pg_try_advisory_lock(hashtext('subscription-credential-allocation')) AS locked");
+          locked=rows[0]?.locked===true;
+        }catch(error){discard=true;throw error;}
+        if(!locked)throw new SubscriptionAccountError('Another account connection is in progress. Try again after it finishes.',409,'connection-allocation-busy');
+        const resolved=await transactClient(client,inventory);
+        if(!resolved)throw new SubscriptionAccountError('Legacy credential inventory must be resolved by an authorized host operator before connecting accounts. Do not reuse or copy legacy credentials.',409,'legacy-credential-inventory-required');
+        return await transactClient(client,work);
+      }finally{
+        if(locked){try{const {rows}=await client.query<{unlocked:boolean}>("SELECT pg_advisory_unlock(hashtext('subscription-credential-allocation')) AS unlocked");if(rows[0]?.unlocked!==true)discard=true;}catch{discard=true;}}
+        client.release(discard);
+      }
+    },
+    async legacyCredentialHomes(db:Queryable):Promise<(string|null)[]>{
+      const {rows}=await db.query<{credential_home:string|null}>(`SELECT connection_config->>'configHome' AS credential_home FROM subscription_accounts WHERE owner_user_id IS NULL
+        UNION SELECT credential_home FROM subscription_credential_allocations WHERE owner_user_id IS NULL AND provider IS NULL AND account_alias IS NULL`);
+      return rows.map(row=>row.credential_home);
+    },
+    async quarantineLegacyCredentialHome(canonical:string,db:Queryable):Promise<void>{
+      await db.query('INSERT INTO subscription_legacy_credential_reservations(credential_home) VALUES($1) ON CONFLICT DO NOTHING',[canonical]);
     },
     async configHomeInUse(provider:AgentProvider,accountAlias:string,configHome:string,ownerUserId:string,db:Queryable):Promise<boolean>{
       const {rows}=await db.query<{exists:boolean}>(`SELECT EXISTS(
@@ -290,6 +305,8 @@ export function pgSubscriptionStore(pool: Pool) {
         UNION ALL SELECT 1 FROM subscription_credential_allocations a
           WHERE (a.credential_home=$3 OR starts_with(a.credential_home,$3||'/') OR starts_with($3,a.credential_home||'/'))
             AND (a.credential_home<>$3 OR a.owner_user_id IS DISTINCT FROM $4 OR a.provider IS DISTINCT FROM $1 OR a.account_alias IS DISTINCT FROM $2)
+        UNION ALL SELECT 1 FROM subscription_legacy_credential_reservations a
+          WHERE a.credential_home=$3 OR starts_with(a.credential_home,$3||'/') OR starts_with($3,a.credential_home||'/')
       ) AS exists`,[provider,accountAlias,configHome,ownerUserId]);
       return rows[0]?.exists===true;
     },

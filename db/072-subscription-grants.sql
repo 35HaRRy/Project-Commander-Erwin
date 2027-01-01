@@ -138,3 +138,11 @@ INSERT INTO subscription_credential_allocations(credential_home)
  WHERE connection_config->>'configHome' LIKE '/_%'
  ON CONFLICT DO NOTHING;
 GRANT SELECT,INSERT ON subscription_credential_allocations TO control_writer;
+
+-- Legacy lexical locations may have referred to a different on-disk directory. Canonical
+-- targets are quarantined independently of personal allocations, without transferring ownership.
+CREATE TABLE subscription_legacy_credential_reservations (
+  credential_home text PRIMARY KEY CHECK (length(credential_home) BETWEEN 2 AND 2000 AND left(credential_home,1)='/'),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+GRANT SELECT,INSERT ON subscription_legacy_credential_reservations TO control_writer;

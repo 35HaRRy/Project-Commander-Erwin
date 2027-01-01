@@ -444,6 +444,19 @@ async function resolveConfigHomeOnDisk(
   return configHome;
 }
 
+/** Metadata only: identify the present canonical target of a legacy path, never open its contents.
+ * Unresolved or non-isolated legacy locations require operator inventory, not assumptions about ownership. */
+export async function inspectLegacyCredentialHome(raw:string|null,policy:AdapterLaunchPolicy):Promise<string|null>{
+  try {
+    const lexical=validateConfigHomeLexical(raw??undefined,policy);
+    if(!lexical)return null;
+    const roots=await existingRealpaths(policy.allowedConfigHomes);
+    const canonical=await realpath(lexical);
+    if(canonical.length>2000 || normalizePosixAbsolutePath(canonical)!==canonical || !roots.some(root=>isStrictSubpath(canonical,root)) || !(await stat(canonical)).isDirectory())return null;
+    return canonical;
+  }catch{return null;}
+}
+
 export async function resolveAdapterLaunch(
   input: AdapterLaunchInput,
   policy: AdapterLaunchPolicy,

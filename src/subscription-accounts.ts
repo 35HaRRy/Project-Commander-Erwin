@@ -11,6 +11,7 @@ import {
   AdapterLaunchPolicyError,
   adapterLaunchPolicyFromEnv,
   resolveAdapterLaunch,
+  inspectLegacyCredentialHome,
   validateAdapterLaunchInput,
   type AdapterLaunchPolicy,
 } from './adapter-launch-policy.js';
@@ -256,6 +257,14 @@ export async function registerSubscriptionAccounts(
     const ownerUserId=request.auth.userId;
     try {
       const allocation=await store.withConnectionAllocation(async client=>{
+        let complete=true;
+        for(const home of await store.legacyCredentialHomes(client)){
+          const canonical=await inspectLegacyCredentialHome(home,policy);
+          if(canonical===null){complete=false;continue;}
+          await store.quarantineLegacyCredentialHome(canonical,client);
+        }
+        return complete;
+      },async client=>{
         const accountId=await store.accountIdFor(input.provider,input.accountAlias,ownerUserId,client);
         const configHome=input.configHome!;
         if(await store.configHomeInUse(input.provider,input.accountAlias,configHome,ownerUserId,client))throw new SubscriptionAccountError('Credential directory is already reserved; choose a new isolated canonical directory.',409,'credential-store-not-isolated');

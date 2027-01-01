@@ -308,3 +308,19 @@ test('rejected inputs never spawn a process while approved adapter validation su
   }, { launchPolicy: policy });
   assert.equal(okReport.connections[0].status, 'available', JSON.stringify(okReport.connections[0].unavailableReasons));
 });
+
+test('legacy credential inventory resolves only existing approved directory metadata', async(t)=>{
+  const {adapterLaunchPolicyFromEnv,inspectLegacyCredentialHome}=await import('../dist/adapter-launch-policy.js');
+  const box=createSandbox(t);
+  const directory=join(box.configRoot,'legacy-canonical');mkdirSync(directory);
+  const alias=join(box.configRoot,'legacy-alias');symlinkSync(directory,alias);
+  const missing=join(box.configRoot,'missing');
+  const unresolved=join(box.configRoot,'unresolved');symlinkSync(missing,unresolved);
+  const regular=join(box.configRoot,'regular');writeFileSync(regular,'synthetic fixture');
+  const policy=adapterLaunchPolicyFromEnv({PC_ERWIN_ALLOWED_CONFIG_HOMES:box.configRoot});
+  assert.equal(await inspectLegacyCredentialHome(alias,policy),directory);
+  assert.equal(await inspectLegacyCredentialHome(directory,policy),directory);
+  for(const candidate of [null,missing,unresolved,regular,box.outsideConfig,box.configRoot]){
+    assert.equal(await inspectLegacyCredentialHome(candidate,policy),null);
+  }
+});

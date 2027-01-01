@@ -2,7 +2,7 @@ import { subscriptionOwnerHeaders } from './fixtures/subscription-owner-auth.mjs
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomBytes, randomInt } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -530,4 +530,49 @@ test('Project ownership grants deny empty, legacy, revoked, disconnected, and di
   const reconnected=await request('/subscription-accounts',connectionPayload(`grants-${suffix}@example.test`));assert.equal(reconnected.status,201);assert.equal(allowed('ALPHA'),'f');
   assert.equal((await request(`/subscription-accounts/${id}?actor=synthetic-cleanup`,undefined,'DELETE')).status,200);
   const removedHome=await fetch(baseUrl+'/subscription-accounts',{method:'POST',headers:other,body:JSON.stringify(connectionPayload(`removed-grants-${suffix}@example.test`,{configHome:reservedHome}))});assert.equal(removedHome.status,409,'removal never transfers directory ownership');
+});
+
+
+test('legacy canonical targets remain quarantined through denial, retarget and retirement; unresolved inventory denies onboarding',async(t)=>{
+  copyFixture();
+  // Disposable empty directories only; no provider config or credentials are copied/read.
+  const root=`/tmp/erwin-legacy-inventory-${suffix}`,first=`${root}/first`,second=`${root}/second`,alias=`${root}/legacy`,fresh=`${root}/fresh`,orphan=`${root}/unresolved-orphan`;
+  const legacyId=randomUUID(),legacyAlias=`legacy-inventory-${suffix}@example.test`,freshAlias=`fresh-inventory-${suffix}@example.test`;
+  const attempt=(name,home)=>request('/subscription-accounts',connectionPayload(`${name}-${suffix}@example.test`,{configHome:home}));
+  compose('exec','-T','api','mkdir','-p',first,second);
+  compose('exec','-T','api','ln','-s',first,alias);
+  t.after(()=>{
+    psql(`DELETE FROM subscription_accounts WHERE account_id='${legacyId}' OR account_alias='${freshAlias}'; DELETE FROM subscription_credential_allocations WHERE credential_home IN ('${alias}','${fresh}','${orphan}'); DELETE FROM subscription_legacy_credential_reservations WHERE credential_home IN ('${first}','${second}')`);
+    compose('exec','-T','api','rm','-rf',root);
+  });
+  psql(`INSERT INTO subscription_accounts(account_id,provider,account_alias,connection_state,validation_status,billing,connection_config,capabilities,validation_sample,unavailable_reasons)
+    VALUES ('${legacyId}','claude-code','${legacyAlias}','unavailable','unavailable','{}',jsonb_build_object('configHome','${alias}'),'{}','{}','[]');
+    INSERT INTO subscription_credential_allocations(credential_home) VALUES ('${alias}'),('${orphan}')`);
+  const partial=await attempt('legacy-partial-inventory',`${root}/other`);assert.equal(partial.status,409);assert.equal(partial.body.code,'legacy-credential-inventory-required');assert.equal(JSON.stringify(partial.body).includes(root),false);
+  assert.equal(psql(`SELECT count(*) FROM subscription_legacy_credential_reservations WHERE credential_home='${first}'`),'1','resolved metadata survives a different unresolved legacy reservation');
+  psql(`DELETE FROM subscription_credential_allocations WHERE credential_home='${orphan}'`); // Disposable fixture-only remediation.
+  const denied=await attempt('legacy-first',first);
+  assert.equal(denied.status,409);assert.equal(denied.body.code,'credential-store-not-isolated');assert.equal(JSON.stringify(denied.body).includes(root),false);
+  // The denied allocation must not roll back the canonical quarantine.
+  assert.equal(psql(`SELECT count(*) FROM subscription_legacy_credential_reservations WHERE credential_home='${first}'`),'1');
+  assert.equal(psql(`SELECT subscription_project_authorized('${legacyId}','ALPHA')`),'f');
+  assert.equal((await request('/subscription-accounts',connectionPayload(legacyAlias,{configHome:fresh}))).status,409,'legacy alias cannot be claimed');
+  compose('exec','-T','api','rm',alias);compose('exec','-T','api','ln','-s',second,alias);
+  assert.equal((await attempt('legacy-second',second)).status,409);
+  assert.equal((await attempt('legacy-first-retargeted',first)).status,409);
+  assert.equal(psql(`SELECT count(*) FROM subscription_legacy_credential_reservations WHERE credential_home IN ('${first}','${second}')`),'2');
+  const created=await request('/subscription-accounts',connectionPayload(freshAlias,{configHome:fresh}));assert.equal(created.status,201,JSON.stringify(created.body));
+  const id=created.body.accountId;
+  const permitted=await request(`/subscription-accounts/${id}/grant`,{mode:'selected-projects',projectKeys:['ALPHA'],expectedRevision:created.body.projectAccess.revision});assert.equal(permitted.status,200);
+  assert.equal((await request(`/subscription-accounts/${id}/disconnect`,{actor:'synthetic'})).status,200);assert.equal(psql(`SELECT subscription_project_authorized('${id}','ALPHA')`),'f');
+  compose('exec','-T','api','rm',alias);compose('exec','-T','api','ln','-s',`${root}/missing`,alias);
+  const unresolved=await attempt('legacy-unresolved',`${root}/other`);assert.equal(unresolved.status,409);assert.equal(unresolved.body.code,'legacy-credential-inventory-required');assert.equal(JSON.stringify(unresolved.body).includes(root),false);
+  assert.equal((await request('/subscription-accounts',connectionPayload(freshAlias,{configHome:fresh}))).status,409,'unresolved inventory also blocks new reconnect validation');
+  compose('exec','-T','api','rm',alias);compose('exec','-T','api','ln','-s',second,alias);
+  psql(`UPDATE subscription_accounts SET connection_config='{}' WHERE account_id='${legacyId}'`);
+  const implicit=await attempt('legacy-implicit',`${root}/other`);assert.equal(implicit.status,409);assert.equal(implicit.body.code,'legacy-credential-inventory-required');
+  // Fixture-only retirement of the old row and its lexical reservation: the permanent canonical quarantine remains.
+  psql(`DELETE FROM subscription_accounts WHERE account_id='${legacyId}'; DELETE FROM subscription_credential_allocations WHERE credential_home='${alias}'`);
+  assert.equal((await attempt('legacy-first-retired',first)).status,409);assert.equal((await attempt('legacy-second-retired',second)).status,409);
+  const reconnect=await request('/subscription-accounts',connectionPayload(freshAlias,{configHome:fresh}));assert.equal(reconnect.status,201);assert.equal(reconnect.body.projectAccess.mode,'no-project-access');assert.equal(psql(`SELECT subscription_project_authorized('${id}','ALPHA')`),'f');
 });

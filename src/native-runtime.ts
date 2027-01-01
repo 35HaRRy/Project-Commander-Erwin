@@ -148,7 +148,7 @@ export async function startIsolatedNativeRuntime(input: NativeRuntimeInput, raw 
     if (image?.Id !== profile.image || Object.keys(image.Config?.Volumes ?? {}).length) throw new NativeRuntimeError();
     let brokerSocket: string | undefined;
     if (profile.providerEndpoint && cwd) {
-      brokerDir = await mkdtemp(join(dirname(cwd),'.erwin-native-gateway-'));
+      brokerDir = await mkdtemp(join(dirname(cwd),'.erwin-ng-'));
       if (!testLocal) await verifyProductionDaemon(env,brokerDir);
       brokerSocket = join(brokerDir,'gateway.sock');
       gateway = await startNativeProviderGateway(brokerSocket,profile.providerEndpoint,input.telemetryProvider!,profile.providerModel!,fixtureExchange);

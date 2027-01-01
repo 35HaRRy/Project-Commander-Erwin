@@ -81,7 +81,14 @@ export async function startNativeProviderGateway(socketPath: string, name: Nativ
   if (await lstat(socketPath).then(() => true, () => false)) throw new Error('native-provider-endpoint-denied');
   let gate: AbortController | undefined, active: AbortController | undefined, consumed = false, tokenCeiling = 0;
   const server = createServer({ maxHeaderSize: 4096, requestTimeout: timeout, headersTimeout: 5000 }, (request,response) => {
-    if (!gate || gate.signal.aborted || active || consumed || !validRequest(request, endpoint)) { response.once('finish',()=>request.destroy()); reject(response); return; }
+    if (!gate || gate.signal.aborted || active || consumed || !validRequest(request, endpoint)) {
+      // For a bounded, declared body allow the rejection response to flush;
+      // destroying a socket while the peer writes the body can reset it.
+      const length=request.headers['content-length'];
+      if (request.headers['transfer-encoding']===undefined && typeof length==='string' && /^\d{1,7}$/.test(length) && Number(length)<=maxBody) request.resume();
+      else response.once('finish',()=>request.destroy());
+      reject(response); return;
+    }
     const admitted = gate; const ceiling = tokenCeiling; active = admitted; consumed = true;
     const clear = () => { if (active===admitted) active=undefined; };
     const chunks: Buffer[] = []; let size = 0;

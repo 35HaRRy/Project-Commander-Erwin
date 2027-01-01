@@ -40,7 +40,7 @@ test('private broker admits at most one exact bound model plain-text request and
 test('actual isolated Docker image shim has no direct network and only a gated synthetic broker socket',async t=>{
   const image=execFileSync('docker',['image','inspect','--format','{{.Id}}','erwin-simulation:local'],{encoding:'utf8'}).trim();
   const cwd=await mkdtemp(join(process.cwd(),'.native-gateway-fixture-'));t.after(()=>rm(cwd,{recursive:true,force:true}));
-  const code=`const fs=require('fs');const readline=require('readline');const url=process.env.ANTHROPIC_BASE_URL;const okay=/^http:\\/\\/127\\.0\\.0\\.1:\\d+$/.test(url)&&!process.env.ANTHROPIC_API_KEY&&!fs.existsSync('/var/run/docker.sock')&&!fs.existsSync('/run/erwin-rootless/docker.sock')&&fs.readFileSync('/proc/net/route','utf8').trim().split('\\n').length===1; if(!okay)process.exit(2);readline.createInterface({input:process.stdin}).on('line',async()=>{const res=await fetch(url+'/v1/messages',{method:'POST',headers:{'content-type':'application/json'},body:${JSON.stringify(JSON.stringify(payload))}});console.log(JSON.stringify({status:res.status}));});`;
+  const code=`const fs=require('fs');const readline=require('readline');const url=process.env.ANTHROPIC_BASE_URL;const okay=/^http:\\/\\/127\\.0\\.0\\.1:\\d+$/.test(url)&&!process.env.ANTHROPIC_API_KEY&&!fs.existsSync('/var/run/docker.sock')&&!fs.existsSync('/run/erwin-rootless/docker.sock')&&fs.readFileSync('/proc/net/route','utf8').trim().split('\\n').length===1; const socket=fs.statSync('/run/erwin-provider.sock');if(!okay||!socket.isSocket()||socket.uid!==process.getuid()||(socket.mode&511)!==384){console.error('synthetic-socket-identity-failed');process.exit(2);}readline.createInterface({input:process.stdin}).on('line',async()=>{const res=await fetch(url+'/v1/messages',{method:'POST',headers:{'content-type':'application/json'},body:${JSON.stringify(JSON.stringify(payload))}});console.log(JSON.stringify({status:res.status}));});`;
   const input={command:'/approved/fixture',args:['-e',code],cwd,env:{},telemetryProvider:'claude-code',roleGuard:{}};
   const entry={command:input.command,args:input.args,image,entrypoint:'/usr/local/bin/node',workspaceRoots:[process.cwd()],providerEndpoint:'anthropic-messages',providerModel:model};
   const profiles=JSON.stringify({'claude-code':entry});
@@ -48,7 +48,8 @@ test('actual isolated Docker image shim has no direct network and only a gated s
   await assert.rejects(startIsolatedNativeRuntime(input,profiles,true),/isolation-unavailable/);
   let calls=0;const runtime=await startIsolatedNativeRuntime(input,profiles,true,async()=>{calls++;return{status:200,contentType:'application/json',body:Buffer.from('{}')};});
   t.after(()=>runtime.close());
+  let diagnostic='';runtime.child.stderr.setEncoding('utf8');runtime.child.stderr.on('data',data=>{diagnostic=(diagnostic+data).slice(-200);});
   const lines=createInterface({input:runtime.child.stdout});const iterator=lines[Symbol.asyncIterator]();
-  async function ask(){runtime.child.stdin.write('probe\n');const line=await iterator.next();return JSON.parse(line.value).status;}
-  try {assert.equal(await ask(),403);const close=runtime.openPrompt(model,10000);assert.equal(await ask(),200);assert.equal(await ask(),403);close();assert.equal(await ask(),403);assert.equal(calls,1);} finally {runtime.child.stdin.end();await runtime.close();}
+  async function ask(){runtime.child.stdin.write('probe\n');const line=await iterator.next();await new Promise(resolve=>setTimeout(resolve,20));assert.ok(!line.done,diagnostic);return JSON.parse(line.value).status;}
+  try {assert.equal(await ask(),403,diagnostic);const close=runtime.openPrompt(model,10000);assert.equal(await ask(),200,diagnostic);assert.equal(await ask(),403,diagnostic);close();assert.equal(await ask(),403,diagnostic);assert.equal(calls,1);} finally {runtime.child.stdin.end();await runtime.close();}
 });

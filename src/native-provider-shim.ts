@@ -17,7 +17,13 @@ async function main(): Promise<void> {
     const upstream = request({socketPath:'/run/erwin-provider.sock',method:'POST',path:endpoint.route,agent:false,timeout:30000,headers:{host:'erwin-provider-gateway','content-type':'application/json','content-length':length}}, response=>{
       outgoing.writeHead(response.statusCode??502,{'content-type':'application/json','connection':'close'});response.pipe(outgoing);
     });
-    upstream.on('error',()=>{if(!outgoing.headersSent)outgoing.writeHead(502);outgoing.end();});
+    upstream.on('error',error=>{
+      const code=(error as NodeJS.ErrnoException).code;
+      // Stable transport category only; never raw path, headers, body or error.
+      const reason=['ENOENT','EACCES','EPERM','ECONNREFUSED','ECONNRESET','EPIPE','ETIMEDOUT'].includes(code??'')?code:'unavailable';
+      process.stderr.write(`native-provider-gateway-${reason}\n`);
+      if(!outgoing.headersSent)outgoing.writeHead(502);outgoing.end();
+    });
     upstream.on('timeout',()=>upstream.destroy());incoming.on('error',()=>upstream.destroy());outgoing.on('close',()=>upstream.destroy());incoming.pipe(upstream);
   });
   server.on('connect',(_r,s)=>s.destroy());server.on('upgrade',(_r,s)=>s.destroy());

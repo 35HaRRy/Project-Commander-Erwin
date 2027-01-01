@@ -2,11 +2,11 @@ import type { DecisionAction } from './human-decision';
 
 export const fixtureNow = '2026-12-16T12:00:00.000Z';
 
-export type DashboardGate = 'plan-approval' | 'pr-approval' | 'task-budget' | 'clarity-gate' | 'dependency-approval' | 'rollback-approval' | 'tool-permission';
+export type DashboardGate = 'plan-approval' | 'pr-approval' | 'task-budget' | 'clarity-gate' | 'dependency-approval' | 'rollback-approval' | 'tool-permission' | 'provider-fallback';
 export type DashboardAction = DecisionAction;
 
 export interface DashboardQueueItem {
-  kind: 'plan' | 'pr' | 'budget' | 'clarity' | 'dependency' | 'rollback' | 'budget-hold' | 'tool-permission';
+  kind: 'plan' | 'pr' | 'budget' | 'clarity' | 'dependency' | 'rollback' | 'budget-hold' | 'tool-permission' | 'provider-fallback';
   jiraKey: string;
   run: number;
   projectKey: string;

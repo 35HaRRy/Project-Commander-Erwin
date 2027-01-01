@@ -1,3 +1,5 @@
+import { prepareProviderFallback, applyProviderFallback } from './provider-fallback-store.js';
+import type {FallbackDenialProof} from './provider-fallback-policy.js';
 import { createRunToolPermissionPolicy, toolPermissionStore } from './tool-permission-store';
 import type { DecisionReply } from './human-decision';
 import { emitTelemetry } from './telemetry';
@@ -385,6 +387,7 @@ export function createActivities(
               model: pinnedPlanner.model,
               costModel: pinnedPlanner.costModel,
               costBillingMode: pinnedPlanner.costBillingMode,
+              capacityAccount: pinnedPlanner.capacityAccount,
               modelConfigId: pinnedPlanner.modelConfigId,
               modelSelectionMode: pinnedPlanner.agent === 'codex' ? 'exact' : 'family',
               roleContractVersion: pinnedPlanner.roleContractVersion,
@@ -405,6 +408,7 @@ export function createActivities(
         if (error instanceof PlannerCancelledError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         await recordOutcome(pool, run, index, 'failed', `Claude Code planning failed: ${message.slice(0, 500)}`);
+        if (error instanceof ApplicationFailure && error.type === 'ProviderCapacityHeld') throw error;
         throw ApplicationFailure.nonRetryable(`Claude Code planning failed: ${message}`, 'PlannerOutputInvalid');
       }
       if (plannerMode === 'acp') await assertNativePlanRiskScope(run, index, plan.intendedFiles, 'planner');
@@ -513,6 +517,7 @@ export function createActivities(
             model: pinnedImplementer.model,
             costModel: pinnedImplementer.costModel,
             costBillingMode: pinnedImplementer.costBillingMode,
+            capacityAccount: pinnedImplementer.capacityAccount,
             modelConfigId: pinnedImplementer.modelConfigId,
             modelSelectionMode: pinnedImplementer.agent === 'codex' ? 'exact' : 'family',
             roleContractVersion: pinnedImplementer.roleContractVersion,
@@ -602,6 +607,7 @@ export function createActivities(
           pullRequest: latest?.pullRequest ?? existing?.pullRequest ?? null,
         }).catch(() => undefined);
         await recordOutcome(pool, run, index, 'failed', detail, false);
+        if (error instanceof ApplicationFailure && error.type === 'ProviderCapacityHeld') throw error;
         throw ApplicationFailure.nonRetryable(detail, 'NativeImplementationFailed');
       } finally {
         clearInterval(heartbeats);
@@ -638,6 +644,8 @@ export function createActivities(
       const detail = `Claude Code plan stored (${produced.record.planSha256.slice(0, 12)}); execution mode reassessed to ${produced.reassessment.mode}.${approvalText}`;
       await recordOutcome(pool, run, index, approval?.action === 'reject' ? 'rejected' : 'succeeded', detail);
     },
+    async prepareNativeProviderFallback(run:RunIdentity,proof:FallbackDenialProof,evidenceUrl:string){return prepareProviderFallback(pool,run,proof,evidenceUrl);},
+    async applyNativeProviderFallback(run:RunIdentity,proof:FallbackDenialProof){return applyProviderFallback(pool,run,proof);},
     async reserveStepBudget(run: RunIdentity, index: number, step: Step, budget?: SimulationBudget, attempt?: number) {
       const configuredStep = budget?.steps?.find((item) => item.step === step);
       // Native model work reserves using the verified price for its already-pinned assignment.
@@ -651,7 +659,7 @@ export function createActivities(
       if (roles.length && !budget?.price) {
         const prices = await pool.query<{input_rate: string | null; output_rate: string | null}>(
           `SELECT MAX(model.input_price_micro_usd_per_million) AS input_rate, MAX(model.output_price_micro_usd_per_million) AS output_rate
-             FROM run_agent_assignment_pins pin JOIN provider_routing_models model
+             FROM effective_run_agent_assignment_pins pin JOIN provider_routing_models model
                ON model.provider = pin.model_provider AND model.model = pin.model AND model.adapter = pin.agent
             WHERE pin.jira_key = $1 AND pin.run = $2 AND pin.role = ANY($3::text[]) AND model.pricing_verified
               AND model.pricing_verified_at IS NOT NULL`, [run.jiraKey, run.run, roles],

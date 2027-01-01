@@ -1,3 +1,5 @@
+import {fallbackDenialProof} from './provider-fallback-policy';
+import { providerCapacityRetryDelay } from './provider-capacity-retry';
 import {
   allHandlersFinished, ApplicationFailure, CancellationScope, condition, defineQuery, defineSignal, defineUpdate, executeChild, isCancellation, log, patched, sleep,
   proxyActivities, setHandler, startChild, workflowInfo, type ChildWorkflowHandle,
@@ -70,6 +72,8 @@ const {
   startToCloseTimeout: '30 seconds',
   retry: { initialInterval: '1 second', maximumAttempts: 5 },
 });
+
+const {prepareNativeProviderFallback,applyNativeProviderFallback}=proxyActivities<ReturnType<typeof createActivities>>({startToCloseTimeout:'30 seconds',retry:{maximumAttempts:3}});
 
 const { checkWorkflowStep, abandonWorkflowStep } = proxyActivities<ReturnType<typeof createActivities>>({
   startToCloseTimeout: '30 seconds',
@@ -414,6 +418,22 @@ async function resolveHumanDecision(
   return outcome;
 }
 
+
+/** Exact new patched workflow boundary, after the failed attempt settled. Never
+ * changes an active session or retries an explicitly rejected fallback proposal. */
+async function resolveCapacityFallback(error:unknown,step:Step,run:RunIdentity,supervisor:string|undefined,registry:ReturnType<typeof installDecisionHandler>,evidenceBaseUrl:string|undefined):Promise<'applied'|'hold'|'wait-reset'> {
+  const proof=fallbackDenialProof(error,step);
+  if(!proof||!patched('provider-fallback-policy-v1'))return 'wait-reset';
+  const prepared=await prepareNativeProviderFallback(run,proof,`${decisionEvidenceBase(evidenceBaseUrl)}/dashboard/tasks/${encodeURIComponent(run.jiraKey)}/${run.run}`);
+  if(!prepared.proposal)return 'wait-reset';
+  if(prepared.proposal.mode==='controlled'){
+    if(!supervisor)return 'hold';
+    const decision=await resolveHumanDecision(run,prepared.proposal.request,supervisor,registry,true);
+    registry.invalidate(prepared.proposal.request);
+    if(decision.action!=='approve')return 'hold';
+  }
+  return await applyNativeProviderFallback(run,proof)?'applied':'hold';
+}
 
 async function resolveNativePrApprovalDecision(
   run: RunIdentity,
@@ -2283,6 +2303,13 @@ export async function lead(input: Simulation, supervisor?: string, evidenceBaseU
             )
           : { status: await runUnbudgetedStep(effectiveInput, identity, stepNumber, step, supervisor, registry) } as StepExecution;
       } catch (error) {
+        const fallback = runRecoveryEnabled ? await resolveCapacityFallback(error,step,identity,supervisor,registry,evidenceBaseUrl) : 'wait-reset';
+        if(fallback==='applied')continue;
+        const providerDelay = runRecoveryEnabled && fallback==='wait-reset' ? providerCapacityRetryDelay(error,Date.now(),step) : null;
+        if (providerDelay !== null && patched('provider-capacity-first-prompt-retry-v1')) {
+          await sleep(providerDelay);
+          continue; // Re-enter scheduler Run's step admission and fresh monetary reservation.
+        }
         if (!isCancellation(error) && runRecoveryEnabled && (effectiveInput.recovery?.pauseOnFailure || effectiveInput.recovery?.enabled)) {
           const checkpointId = recoveryController.nextCheckpointId('failed', stepNumber);
           const message = error instanceof Error ? error.message : String(error);
@@ -2858,6 +2885,13 @@ export async function jiraLead(input: JiraLeadInput, supervisor?: string, eviden
               emergencyControlsEnabled,
             );
           } catch (error) {
+            const fallback = workflowUpgradeV2 ? await resolveCapacityFallback(error,step,identity,supervisor,registry,evidenceBaseUrl) : 'wait-reset';
+            if(fallback==='applied')continue;
+            const providerDelay = workflowUpgradeV2 && fallback==='wait-reset' ? providerCapacityRetryDelay(error,Date.now(),step) : null;
+            if (providerDelay !== null && patched('provider-capacity-first-prompt-retry-v1')) {
+              await sleep(providerDelay);
+              continue; // Recheck quota, budget, active Run and step holds after the known reset.
+            }
             if (!isCancellation(error) && jiraRecoveryAndScopeV1) {
               const checkpointId = recoveryController.nextCheckpointId('failed', stepNumber);
               const message = error instanceof Error ? error.message : String(error);

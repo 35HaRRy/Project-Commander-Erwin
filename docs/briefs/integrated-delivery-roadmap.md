@@ -39,6 +39,9 @@ flowchart TD
     T --> N["#209 live Claude validation"]
     N --> V
     T --> Q["#141 Capacity"]
+    Q --> L["#228 Authorized real quota verification"]
+    N --> L
+    Y["#195 Provider research"] --> L
     Q --> F["#184 Refusals"]
     F --> V
     T --> H["#149 Tracker contract"]
@@ -57,7 +60,7 @@ flowchart TD
 | Observability | Temporal owns execution state. Code writes the authoritative append-only event log. #175 correlates Claude Code, ACP and Lead activity through OpenTelemetry, including missing coverage on existing paths. #149 preserves legacy correlation when introducing permanent Task IDs. #175 uses offline synthetic ACP/native events through an actual collector; #209 independently requires authorized live Claude Code and managed settings validation before #194 or production activation. #209 is not a development prerequisite. |
 | Permissions | #171 defines role limits. #174 applies deny before ask before allow. #177 protects files and commands inside #120 isolation. #178 treats external content as data. Overrides cannot relax global restrictions. |
 | Decisions | #147 owns authorization, revision checks and the first valid response across Slack, dashboard and T3 Code. #174, #181 and #190 supply requests; #183 adds a channel. Reject stale answers even after reconnect. |
-| Routing | #132 owns provider eligibility and ADR-0013 consent. #141 handles capacity, outages and Task-specific paid API consent. #148 owns grants. #184 handles confirmed capability mismatches only. Stop on safety, policy or ambiguous refusals. #195 gates each new model's activation without blocking policy implementation. |
+| Routing | #132 owns provider eligibility and ADR-0013 consent. #141 handles capacity, outages, operator-selected fallback modes and Task-specific paid API consent. #228 tracks actual read-only quota collector validation separately; it remains blocked until #195, #209 and separately authorized provider access. #148 owns grants. #184 handles confirmed capability mismatches only. Stop on safety, policy or ambiguous refusals. #195 gates each new model's activation without blocking policy implementation. |
 | Recovery and delivery | #134 preserves workflow state. #180 restores Git content. #145 retains successful siblings and invalidates affected evidence on changes. #150 owns one integrated delivery PR per Task, including repairs (#189) and external workers. A post-merge documentation change requires a separately activated Task (#182). |
 | Issue Trackers | Jira can ship first. #149 supplies identity and deduplication. #151 and #152 provide GitHub parity for delivery and proposals from #179, #182, #192 and #193. Create proposals in Awaiting Human with `disengaged`. Comment text never executes commands. #188 may match authenticated events to predefined workflows; reject bot echoes and replay. |
 | Operations | #139 enforces global and Project controls. Emergency Stop takes precedence over Emergency Pause. Pause Intake only affects new Runs. #176 holds individual steps; #146 exposes those controls in Apps. Releasing a narrower hold preserves broader restrictions. |
@@ -112,6 +115,7 @@ The last column lists direct prerequisites, including completed ones. Read each 
 | [#138](https://github.com/35HaRRy/Project-Commander-Erwin/issues/138) | [A1.1] Execute real child changes under isolation | Open | critical | #117, #120, #123, #132, #171, #174, #177, #178 |
 | [#140](https://github.com/35HaRRy/Project-Commander-Erwin/issues/140) | [B3] Settle real model costs and resolve budget holds | Open | critical | #118, #134, #175 |
 | [#141](https://github.com/35HaRRy/Project-Commander-Erwin/issues/141) | [B5] Apply capacity decisions to real execution | Open | high | #132, #135, #175 |
+| [#228](https://github.com/35HaRRy/Project-Commander-Erwin/issues/228) | Verify actual authorized provider quota readings and reset receipts | Blocked (authorized actual source required) | high | #141, #195, #209 |
 | [#145](https://github.com/35HaRRy/Project-Commander-Erwin/issues/145) | [A1.2] Integrate children and recover partial failures | Open | critical | #134, #138, #180 |
 | [#150](https://github.com/35HaRRy/Project-Commander-Erwin/issues/150) | [A1.3] Settle child costs and deliver one verified PR | Open | critical | #140, #145 |
 | [#172](https://github.com/35HaRRy/Project-Commander-Erwin/issues/172) | Provide reusable planning, implementation and review skills | Open | high | #171 |

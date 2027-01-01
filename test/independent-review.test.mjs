@@ -976,7 +976,7 @@ test('a consented Reviewer sharing an interrupted Implementer account enters the
       let rows = [];
       if (sql.includes('FROM implementation_runs')) rows = [{ pull_request: { number: 5, url: 'https://github.com/example/test/pull/5', title: 'test' }, branch: 'test', base_ref: 'main' }];
       else if (sql.includes('FROM verification_runs')) rows = [{ mode: 'native', status: 'verified', rounds: [{ assessment: { headSha: 'test-sha' } }] }];
-      else if (sql.includes('FROM run_agent_assignment_pins')) rows = sql.includes('pin.role') ? [pins[0]] : pins;
+      else if (sql.includes('FROM effective_run_agent_assignment_pins')) rows = sql.includes('pin.role') ? [pins[0]] : pins;
       else if (sql.includes('FROM run_policy_pins')) rows = [{ confidential: true, policy_missing: false, permitted_providers: ['anthropic'] }];
       else if (sql.includes('FROM project_lifecycle')) rows = [{ policy: { confidential: true, permittedProviders: ['anthropic'] } }];
       else if (sql.includes('FROM agent_assignment_decision_options')) rows = [account];

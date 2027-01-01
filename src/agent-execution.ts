@@ -1,3 +1,4 @@
+import type { CapacityAccountBinding } from './provider-capacity-runtime.js';
 import { getRoleContract, resolvePinnedRoleVersion, validateRoleLaunch, RoleContractError, type AgentRole, type RoleContractVersion } from './role-contract.js';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { Pool } from 'pg';
@@ -33,6 +34,7 @@ export interface PinnedAgentExecution {
   costModel: string;
   costBillingMode: 'subscription' | 'api';
   accountAlias: string;
+  capacityAccount?: CapacityAccountBinding;
   modelProvider: string;
   tier: 'cheap' | 'mid' | 'top';
   modelConfigId: string;
@@ -61,6 +63,10 @@ export class AgentExecutionError extends Error {
 interface ExecutionRow {
   role: AssignmentRole;
   assignment?: unknown;
+  fallback_account_id?:string|null;
+  fallback_connection_revision?:string|null;
+  fallback_validation_id?:string|null;
+  fallback_execution_id?:string|null;
   agent: AgentProvider;
   model: string;
   account_alias: string | null;
@@ -179,7 +185,7 @@ export async function resolveRoleContext(
 export async function resolveConfiguredRoleContext(pool: Pool | null, run: RunKey, role: 'test-writer', stepNumber: number): Promise<RoleContext> {
   if (!pool) return { roleContractVersion: resolvePinnedRoleVersion(undefined, role) };
   const { rows } = await pool.query<{ assignment: unknown }>(
-    'SELECT assignment FROM run_agent_assignment_pins WHERE jira_key = $1 AND run = $2 AND role = $3',
+    'SELECT assignment FROM effective_run_agent_assignment_pins WHERE jira_key = $1 AND run = $2 AND role = $3',
     [run.jiraKey, run.run, 'planner'],
   );
   return resolveRoleContext(pool, run, role, rows[0]?.assignment, stepNumber);
@@ -194,6 +200,57 @@ export function configuredClaudeAuthorization(pool: Pool | null, run: RunKey, ta
   });
 }
 
+/** An independently configured Test writer is not a Planner/Implementer pin.
+ * Resolve its explicit operator-selected account; never infer it from the
+ * implementation command, inherited API key or whichever account is available. */
+export async function resolveConfiguredTestWriterExecution(
+  pool: Pool, run: RunKey, accountAlias: string, env: NodeJS.ProcessEnv = process.env, task?: SimulatedTaskInput,
+): Promise<Pick<PinnedAgentExecution,'command'|'args'|'env'|'capacityAccount'|'costBillingMode'|'authorize'>> {
+  const model = getRoleContract('test-writer').model.configuredModel!;
+  const read = async (): Promise<ExecutionRow> => {
+    const {rows} = await pool.query<ExecutionRow>(
+      `SELECT account_id, connection_revision, validation_id, provider, connection_state, validation_status, billing,
+              connection_config, capabilities, validation_sample, account_alias
+         FROM subscription_accounts a
+        WHERE provider='claude-code' AND account_alias=$1 AND connection_state='available' AND validation_status='available'
+          AND EXISTS (SELECT 1 FROM subscription_account_validations v WHERE v.account_id=a.account_id AND v.validation_id=a.validation_id AND v.status='available')`,
+      [accountAlias],
+    );
+    const row=rows[0];
+    if (!row?.account_id || !row.connection_revision || !row.validation_id || !row.connection_config || !row.billing ||
+        row.provider !== 'claude-code' || row.account_alias !== accountAlias || row.connection_state !== 'available' || row.validation_status !== 'available' ||
+        (row.billing.choice === 'paid-api' && row.billing.paidApiOptIn !== true) ||
+        !accountHasExecutableEvidence({accountId:row.account_id,provider:row.provider,accountAlias:row.account_alias,
+          connectionState:row.connection_state,validationStatus:row.validation_status,capabilities:row.capabilities,validationSample:row.validation_sample}) ||
+        !accountSupportsModel({accountId:row.account_id,provider:row.provider,accountAlias:row.account_alias,
+          connectionState:row.connection_state,validationStatus:row.validation_status,capabilities:row.capabilities,validationSample:row.validation_sample},model)) {
+      fail('test-writer-account-unavailable','The configured Test writer account lacks verified executable Sonnet evidence or paid opt-in.');
+    }
+    return row;
+  };
+  await configuredClaudeAuthorization(pool,run,task)();
+  const account = await read();
+  const bound = {accountAlias,accountId:account.account_id!,connectionRevision:account.connection_revision!,validationId:account.validation_id!};
+  let launch;
+  try {
+    launch=await resolveAdapterLaunch({provider:'claude-code',command:account.connection_config!.command,args:account.connection_config!.args,configHome:account.connection_config!.configHome},
+      adapterLaunchPolicyFromEnv(env),{requireWorkspace:false});
+  } catch(error) {
+    if(error instanceof AdapterLaunchPolicyError) fail(error.code,error.message);
+    throw error;
+  }
+  return {
+    command:launch.command,args:launch.args,env:providerChildEnvironment('claude-code',account.billing!,env,launch.configHome),
+    capacityAccount:bound,costBillingMode:account.billing!.choice === 'paid-api' ? 'api' : 'subscription',
+    authorize:nonRetryableAuthorization(async()=>{
+      await configuredClaudeAuthorization(pool,run,task)();
+      const current=await read();
+      if(current.account_id!==bound.accountId || current.connection_revision!==bound.connectionRevision || current.validation_id!==bound.validationId || current.billing?.choice!==account.billing?.choice)
+        fail('test-writer-account-changed','The configured Test writer account binding changed; do not dispatch using the old credentials.');
+    }),
+  };
+}
+
 export async function resolvePinnedAgentExecution(
   pool: Pool,
   run: RunKey,
@@ -206,12 +263,13 @@ export async function resolvePinnedAgentExecution(
     `SELECT
        pin.role,
        pin.assignment,
+       pin.fallback_account_id,pin.fallback_connection_revision,pin.fallback_validation_id,pin.fallback_execution_id,
        pin.agent,
        pin.model,
        pin.account_alias,
        pin.model_provider,
        ${executionColumns}
-     FROM run_agent_assignment_pins pin
+     FROM effective_run_agent_assignment_pins pin
      LEFT JOIN subscription_accounts account
        ON account.provider = pin.agent AND account.account_alias = pin.account_alias
      LEFT JOIN agent_assignment_decision_options decision
@@ -221,12 +279,16 @@ export async function resolvePinnedAgentExecution(
   );
   const row = rows[0];
   if (!row) fail('assignment-pin-missing', `No ${role} assignment pin exists for ${run.jiraKey} Run ${run.run}.`);
+  if(row.fallback_account_id && (row.account_id!==row.fallback_account_id || row.connection_revision!==row.fallback_connection_revision || row.validation_id!==row.fallback_validation_id || row.billing?.choice!=='subscription' || !('executionId' in run) || run.executionId!==row.fallback_execution_id)) fail('fallback-binding-stale','The approved same-Run fallback account or execution has changed. Manual recovery required.');
   const roleContext = await resolveRoleContext(pool, run, role, row.assignment, stepNumber);
   const execution = await executionFromRow(row, env, roleContext);
   await assertRunPolicy(pool, run, row, task);
   return {
     ...execution,
-    authorize: nonRetryableAuthorization(() => resolvePinnedAgentExecution(pool, run, role, env, task, stepNumber)),
+    authorize: nonRetryableAuthorization(async()=>{
+      const current=await resolvePinnedAgentExecution(pool, run, role, env, task, stepNumber);
+      if(current.agent!==execution.agent || current.model!==execution.model || current.accountAlias!==execution.accountAlias || current.costBillingMode!==execution.costBillingMode || JSON.stringify(current.capacityAccount)!==JSON.stringify(execution.capacityAccount)) fail('assignment-binding-stale','The role account binding changed before dispatch.');
+    }),
   };
 }
 
@@ -240,7 +302,7 @@ export async function resolveReviewerExecution(
   stepNumber?: number,
 ): Promise<ReviewerExecution> {
   const { rows: pins } = await pool.query<{ role: AssignmentRole; agent: AgentProvider; model: string; account_alias: string | null; model_provider: string; configured: RoleAssignment | null; assignment?: unknown }>(
-    `SELECT role, agent, model, account_alias, model_provider, assignment, assignment -> 'configured' AS configured FROM run_agent_assignment_pins
+    `SELECT role, agent, model, account_alias, model_provider, assignment, assignment -> 'configured' AS configured FROM effective_run_agent_assignment_pins
       WHERE jira_key = $1 AND run = $2 AND role IN ('implementer', 'reviewer')`,
     [run.jiraKey, run.run],
   );
@@ -375,6 +437,9 @@ async function executionFromRow(row: ExecutionRow, env: NodeJS.ProcessEnv, roleC
     costModel: row.model,
     costBillingMode: row.billing.choice === 'paid-api' ? 'api' : 'subscription',
     accountAlias: row.account_alias,
+    capacityAccount: row.connection_revision && row.validation_id ? {
+      accountAlias:row.account_alias, accountId:row.account_id, connectionRevision:row.connection_revision, validationId:row.validation_id,
+    } : undefined,
     modelProvider: row.model_provider,
     tier: row.tier,
     modelConfigId: modelConfigId.trim(),

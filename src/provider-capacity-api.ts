@@ -1,3 +1,5 @@
+import {hasGlobalPermission} from './auth.js';
+import {readProviderFallbackSettings,changeProviderFallbackSettings} from './provider-fallback-store.js';
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import {
@@ -12,6 +14,7 @@ import {
   type WeeklyPaceDecision,
   type WorkPriority,
 } from './provider-capacity';
+import { grantTaskPaidConsent, previewTaskPaidCost, type PaidConsentInput } from './provider-capacity-admission.js';
 import { pgProviderCapacityStore } from './provider-capacity-store';
 
 export interface ProviderCapacityApiOptions {
@@ -41,11 +44,56 @@ export async function registerProviderCapacityApi(
 ): Promise<void> {
   const store = pgProviderCapacityStore(options.pool);
 
+  app.get('/api/dashboard/provider-fallback-settings', async (request,reply)=>{
+    if(request.auth?.kind!=='user'||!hasGlobalPermission(request.auth,'admin'))return reply.code(403).send({message:'Global human administrator required'});
+    return readProviderFallbackSettings(options.pool);
+  });
+  app.put<{Body:{expectedRevision:number;mode:string;candidates:unknown[]}}>('/api/dashboard/provider-fallback-settings',{
+    schema:{body:{type:'object',additionalProperties:false,required:['expectedRevision','mode','candidates'],properties:{
+      expectedRevision:{type:'integer',minimum:0},mode:{type:'string',enum:['new-run','controlled','automatic']},candidates:{type:'array',maxItems:12,items:{type:'object',additionalProperties:false,required:['role','adapter','model','accountAlias'],properties:{role:{type:'string',enum:['planner','implementer']},adapter:{type:'string',enum:['claude-code','codex']},model:{type:'string',minLength:1,maxLength:120},accountAlias:{type:'string',minLength:1,maxLength:120}}}}
+    }}}
+  },async (request,reply)=>{
+    if(request.auth?.kind!=='user'||!hasGlobalPermission(request.auth,'admin'))return reply.code(403).send({message:'Global human administrator required'});
+    const {expectedRevision,mode,candidates}=request.body;
+    try{const result=await changeProviderFallbackSettings(options.pool,{mode,candidates},expectedRevision,request.auth);return result??reply.code(409).send({message:'Settings changed or candidate is not a verified subscription assignment; reload and review.'});}
+    catch(error){if(error instanceof Error && ['Invalid fallback settings','Invalid fallback candidate','Duplicate fallback candidate'].includes(error.message))return reply.code(400).send({message:error.message});throw error;}
+  });
+
+  app.get<{ Querystring: Omit<PaidConsentInput,'approvedAdditionalCostMicros'> }>('/provider-capacity/task-paid-estimate', {
+    schema: {querystring:{type:'object',additionalProperties:false,required:['jiraKey','run','adapter','model','accountAlias'],properties:{
+      jiraKey:{type:'string',pattern:jiraKeyPattern},run:{type:'integer',minimum:1,maximum:2147483647},adapter:{type:'string',enum:['claude-code','codex']},
+      model:{type:'string',minLength:1,maxLength:120},accountAlias:{type:'string',minLength:1,maxLength:120},
+    }}},
+  }, async (request,reply)=>{
+    if(request.auth?.kind!=='user')return reply.code(403).send({message:'Verified human required'});
+    const estimate=await previewTaskPaidCost(options.pool,request.query,request.auth);
+    return estimate?reply.code(200).send(estimate):reply.code(404).send({message:'Task paid estimate unavailable'});
+  });
+
+  app.post<{ Body: PaidConsentInput }>('/provider-capacity/task-paid-consents', {
+    schema: { body: {type:'object', additionalProperties:false,
+      required:['jiraKey','run','adapter','model','accountAlias','approvedAdditionalCostMicros'],
+      properties: {
+        jiraKey:{type:'string',pattern:jiraKeyPattern}, run:{type:'integer', minimum:1, maximum:2147483647},
+        adapter:{type:'string',enum:['claude-code','codex']}, model:{type:'string',minLength:1,maxLength:120},
+        accountAlias:{type:'string',minLength:1,maxLength:120},
+        approvedAdditionalCostMicros:{type:'integer',minimum:1,maximum:1_000_000_000_000_000},
+      },
+    } },
+  }, async (request, reply) => {
+    // Task Project admin route auth and fresh session/CSRF are required by registerAuthGuard.
+    // Service tokens and client-supplied actor strings can never approve paid usage.
+    if (request.auth?.kind !== 'user') return reply.code(403).send({message:'Fresh verified human consent required'});
+    const grant = await grantTaskPaidConsent(options.pool, request.body, request.auth);
+    return grant ? reply.code(201).send(grant) : reply.code(409).send({message:'Task budget, current account, model eligibility or matching consent unavailable'});
+  });
+
   app.put<{
     Params: { provider: string };
     Body: {
       billingChoice: CapacityBillingChoice;
       quotaSource?: CapacitySource;
+      reliableLocalUsage?: boolean;
       fiveHourLimitTokens: number;
       fiveHourUsedTokens?: number;
       fiveHourWindowStartedAt?: string;
@@ -71,6 +119,7 @@ export async function registerProviderCapacityApi(
         properties: {
           billingChoice: { type: 'string', enum: capacityBillingChoices },
           quotaSource: { type: 'string', enum: capacitySources },
+          reliableLocalUsage: { type: 'boolean' },
           fiveHourLimitTokens: tokenCount,
           fiveHourUsedTokens: tokenCount,
           fiveHourWindowStartedAt: { type: 'string', minLength: 1, maxLength: 64 },

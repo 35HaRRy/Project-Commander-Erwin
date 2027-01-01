@@ -525,6 +525,23 @@ test('scheduled reservations replace affected paths only for triage input', asyn
   assert.equal(triageTaskForScheduledFiles(task, undefined), task);
 });
 
+test('quota reset reconsiders tasks in priority order without bypassing unrelated manual Project hold',async()=>{
+  const {inMemoryTaskSchedulerStore}=await import('../dist/task-scheduler-store.js');
+  const {chooseEligibleTasks,resolveSchedulerLimits}=await import('../dist/task-scheduler.js');
+  const store=inMemoryTaskSchedulerStore();
+  await store.enqueue(enqueueInput({jiraKey:'ALPHA-1',priority:'highest',plannedFiles:['a.ts']}));
+  await store.enqueue(enqueueInput({jiraKey:'BETA-1',projectKey:'BETA',priority:'highest',plannedFiles:['b.ts']}));
+  await store.enqueue(enqueueInput({jiraKey:'GAMMA-1',projectKey:'GAMMA',priority:'low',plannedFiles:['c.ts']}));
+  const tasks=await store.listTasks(),limits=resolveSchedulerLimits(await store.readConfig());
+  const now=new Date('2026-12-15T12:00:00Z'),manualHolds=new Set(['BETA']);
+  const blocked=chooseEligibleTasks(tasks,{},limits,10,now,manualHolds,new Set(['ALPHA-1/1']));
+  assert.deepEqual(blocked.eligible.map(task=>task.jiraKey),['GAMMA-1']);
+  assert.ok(blocked.waiting.find(item=>item.task.jiraKey==='ALPHA-1').reasons.includes('provider-capacity'));
+  const reset=chooseEligibleTasks(tasks,{},limits,10,now,manualHolds,new Set());
+  assert.deepEqual(reset.eligible.map(task=>task.jiraKey),['ALPHA-1','GAMMA-1']);
+  assert.ok(reset.waiting.find(item=>item.task.jiraKey==='BETA-1').reasons.includes('project-hold'));
+});
+
 test('a duplicate tick adopts the exact workflow accepted before an expired scheduler lease, without redispatch', async () => {
   const { inMemoryTaskSchedulerStore } = await import('../dist/task-scheduler-store.js');
   const { evaluateSchedulerTasks } = await import('../dist/task-scheduler-api.js');

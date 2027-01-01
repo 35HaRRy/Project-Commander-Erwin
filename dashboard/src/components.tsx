@@ -136,6 +136,7 @@ export function gateLabel(gate: DashboardGate): string {
   if (gate === 'task-budget') return 'Task budget approval';
   if (gate === 'clarity-gate') return 'Missing information';
   if (gate === 'dependency-approval') return 'Dependency approval';
+  if (gate === 'provider-fallback') return 'Provider fallback';
   if (gate === 'tool-permission') return 'Tool permission';
   if (gate === 'rollback-approval') return 'Rollback approval';
   return 'PR approval';

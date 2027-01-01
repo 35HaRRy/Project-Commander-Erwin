@@ -384,7 +384,7 @@ test('an independent Reviewer uses the Implementer pin identity without requirin
     async query(sql) {
       queries.push(sql);
       let rows = [];
-      if (sql.includes('FROM run_agent_assignment_pins')) rows = [
+      if (sql.includes('FROM effective_run_agent_assignment_pins')) rows = [
         { role: 'implementer', agent: 'codex', model: 'gpt-5.1-codex', model_provider: 'openai', account_alias: 'offline@example.test' },
         account,
       ];

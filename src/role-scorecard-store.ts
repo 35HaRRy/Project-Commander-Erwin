@@ -115,7 +115,7 @@ export function pgRoleScorecardStore(pool: Pool) {
 
     async readRunPins(run: RunKey): Promise<{ role: AssignmentRole; model: string }[]> {
       const { rows } = await pool.query<{ role: AssignmentRole; model: string }>(
-        'SELECT role, model FROM run_agent_assignment_pins WHERE jira_key = $1 AND run = $2',
+        'SELECT role, model FROM effective_run_agent_assignment_pins WHERE jira_key = $1 AND run = $2',
         [run.jiraKey, run.run],
       );
       return rows;

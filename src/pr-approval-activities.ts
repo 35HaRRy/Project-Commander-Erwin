@@ -1,3 +1,4 @@
+import { createRunSkillRecorder } from './role-skill-evidence';
 import { createRunToolPermissionPolicy } from './tool-permission-store';
 import { Context, sleep as activitySleep } from '@temporalio/activity';
 import { resolvePinnedAgentExecution } from './agent-execution';
@@ -353,8 +354,15 @@ export function createPrApprovalActivities(pool: Pool, implementationConfig: Ver
       try {
         const approval = implementation.dependency.approval;
         const pinned = await resolvePinnedAgentExecution(pool, run, 'implementer', { ...process.env, ...implementationConfig.env }, task, index);
+        const skills = await createRunSkillRecorder(pool, {
+          run, index, step: 'human-approval', roleVersion: pinned.roleContractVersion,
+          revision: correctionKey, model: pinned.model, provider: pinned.agent,
+        });
         const correction = await runNativeImplementation({
           run,
+          skillsVersion: skills.skillsVersion,
+          beforeSkillPrompt: skills.invoked,
+          afterSkillVerification: skills.verified,
           task: {
             ...task,
             title: `${task?.title ?? produced.record.plan.subtasks[0]?.id ?? run.jiraKey} — human rejection correction ${round.round}`.slice(0, 500),

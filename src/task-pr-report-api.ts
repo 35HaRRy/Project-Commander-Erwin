@@ -1,3 +1,4 @@
+import { isHostRoleSkillName } from './role-skills';
 import { randomUUID } from 'node:crypto';
 import type { FastifyPluginAsync } from 'fastify';
 import type { Pool } from 'pg';
@@ -170,6 +171,9 @@ export const registerTaskPrReportApi: FastifyPluginAsync<TaskPrReportApiOptions>
     }
     const { jiraKey } = request.params;
     const body = request.body;
+    if (body.idempotencyKey.trim().startsWith('role-skill:v1:') || isHostRoleSkillName(body.skillName.trim())) {
+      return reply.code(400).send({ message: 'Host role skill evidence must be recorded by the worker.' });
+    }
     const expectedStep = steps[body.stepNumber - 1];
     if (expectedStep !== body.step) {
       return reply.code(400).send({ message: `Step ${body.stepNumber} must be '${expectedStep}', not '${body.step}'` });

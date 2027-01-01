@@ -45,7 +45,7 @@
     "test:incident-triage": "npm run build && node --test test/incident-triage.test.mjs test/incident-triage-compose.test.mjs",
     "test:stuck-work": "npm run build && node --test test/stuck-work.test.mjs test/stuck-work-compose.test.mjs",
     "test:task-pr-report": "npm run build && node --test test/task-pr-report.test.mjs test/task-pr-report-compose.test.mjs",
-    "test:role-contract": "npm run build && node --test test/role-contract.test.mjs test/untrusted-content.test.mjs test/tool-permissions.test.mjs test/tool-permission-compose.test.mjs",
+    "test:role-contract": "npm run build && node --test test/role-contract.test.mjs test/role-skills.test.mjs test/untrusted-content.test.mjs test/tool-permissions.test.mjs test/tool-permission-compose.test.mjs",
     "test:role-scorecard": "npm run build && node --test test/role-scorecard.test.mjs test/role-scorecard-compose.test.mjs",
     "test:verification": "npm run build && node --test test/verification.test.mjs",
     "test:review-approval": "npm run build && node --test test/independent-review.test.mjs test/pr-approval.test.mjs",

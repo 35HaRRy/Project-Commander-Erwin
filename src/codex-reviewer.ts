@@ -1,3 +1,4 @@
+import { roleSkillInstructions } from './role-skills';
 import { rejectNativePermission, type ToolPermissionPolicy } from './tool-permissions';
 import { rolePrompt } from './agent-content-boundary.js';
 import { getRoleContract, validateRoleLaunch, validateRoleInput, roleClientCapabilities, roleSessionMetadata, RoleSessionGuard, type RoleContractVersion } from './role-contract.js';
@@ -59,6 +60,8 @@ export interface CodexReviewerOptions {
   modelConfigId?: string;
   modelSelectionMode?: 'exact' | 'family';
   request: IndependentReviewRequest;
+  skillsVersion?: string;
+  beforePrompt?: () => Promise<void>;
   timeoutMs?: number;
   cancellationSignal?: AbortSignal;
   /** Rechecks Project policy, account and billing immediately before each prompt. */
@@ -136,9 +139,10 @@ export function validateCodexReviewOutput(value: unknown): CodexReviewOutput {
   return { summary, findings };
 }
 
-export function createCodexReviewPrompt(request: IndependentReviewRequest): string {
+export function createCodexReviewPrompt(request: IndependentReviewRequest, skillsVersion?: string): string {
   const instructions = [
     'Review the assigned pull request in a fresh read-only independent review session.',
+    ...roleSkillInstructions('review', skillsVersion),
     'Do not modify files, run write operations, comment on the PR, or create tasks.',
     'Return exactly one JSON object and no Markdown fence or commentary. The object must contain exactly these keys: summary, findings.',
     'Each finding must contain severity (critical, major, minor or note), location {path, optional line}, and detail. Critical and major findings are blocking; minor and note are non-blocking.',
@@ -271,10 +275,12 @@ export async function runReadOnlyReviewer(options: CodexReviewerOptions): Promis
       role: 'reviewer',
       timeoutMs: options.timeoutMs,
     });
+    await options.beforePrompt?.();
     await options.authorize?.();
+    throwIfReviewerCancelled(options.cancellationSignal);
     await client.request('session/prompt', {
       sessionId,
-      prompt: [{ type: 'text', text: createCodexReviewPrompt(options.request) }],
+      prompt: [{ type: 'text', text: createCodexReviewPrompt(options.request, options.skillsVersion) }],
     }, options.timeoutMs ?? 240_000);
     throwIfReviewerCancelled(options.cancellationSignal);
     const output = roleGuard.validateOutput(() => validateCodexReviewOutput(parseJsonObject(responseText)));

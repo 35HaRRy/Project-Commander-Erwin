@@ -24,7 +24,11 @@ const conflict=()=>new TestLabLifecycleError('Test Lab registration or request c
 export function pgTestLabLifecycleStore(pool:Pool,now:()=>Date=()=>new Date()):TestLabLifecycleStore {
   return {
     async list(project){
-      const [a,b]=await Promise.all([pool.query<RegRow>('SELECT * FROM test_lab_registrations WHERE project_key=$1 ORDER BY environment_id LIMIT 1000',[project]),pool.query<RunRow>('SELECT * FROM test_lab_run_requests WHERE project_key=$1 ORDER BY created_at DESC,run_id LIMIT 1000',[project])]);
+      const [a,b]=await Promise.all([pool.query<RegRow>('SELECT * FROM test_lab_registrations WHERE project_key=$1 ORDER BY environment_id LIMIT 1000',[project]),pool.query<RunRow>(`SELECT * FROM (
+        SELECT * FROM test_lab_run_requests WHERE project_key=$1 AND status NOT IN ('passed','failed','cancelled')
+        UNION ALL
+        (SELECT * FROM test_lab_run_requests WHERE project_key=$1 AND status IN ('passed','failed','cancelled') ORDER BY created_at DESC,run_id LIMIT 1000)
+      ) AS visible_requests ORDER BY created_at DESC,run_id`,[project])]);
       return {registrations:a.rows.map(reg),requests:b.rows.map(run),execution:'not-connected'};
     },
     async configure(raw,enabled,expectedVersion,actor){

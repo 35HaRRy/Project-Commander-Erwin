@@ -35,6 +35,15 @@ test('real PostgreSQL serializes offline registration, reservations and syntheti
       await assert.rejects(()=>recovered.change(project,queued.runId,{type:'approve',revision:1,actor,binding:nextBinding,eligible:true}));
       const cancelled=await recovered.change(project,queued.runId,{type:'stop',revision:1,actor:'fixture-op'});assert.equal(cancelled.status,'cancelled');
       assert.deepEqual(await recovered.change(project,queued.runId,{type:'stop',revision:1,actor:'fixture-op'}),cancelled);
+      // Older active request remains visible even after 1001 newer terminal rows.
+      const recent={...nextBinding,registrationVersion:5};await recovered.configure(recent,true,4,actor);
+      const old=await recovered.request(recent,'older-'+${id},'fixture-op');
+      await a.query("INSERT INTO test_lab_run_requests(run_id,environment_id,project_key,binding,revision,status,cleanup,created_at,updated_at) SELECT $1||g,$2,$3,$4,2,'cancelled','not-started',now()+interval '1 day',now()+interval '1 day' FROM generate_series(1,1001) g",['hist-'+${id}+'-',env,project,JSON.stringify(recent)]);
+      const history=await recovered.list(project);
+      assert.equal(history.requests.filter(q=>q.status==='cancelled'||q.status==='failed'||q.status==='passed').length,1000);
+      assert.equal(history.requests.filter(q=>q.runId===old.runId&&q.status==='requested').length,1);
+      assert.equal(history.requests.length,1001);
+      assert.equal((await recovered.change(project,old.runId,{type:'stop',revision:1,actor:'fixture-op'})).status,'cancelled');
       console.log('offline-lifecycle-passed');
     }finally{await Promise.all([a.end(),b.end()]);}
   `;

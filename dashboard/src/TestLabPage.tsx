@@ -13,6 +13,7 @@ function currentAvailability(env:TestLabEnvironmentView,serverNow:number,thresho
 export function TestLabPage(){
   const session=useVerifiedSession();
   const [project,setProject]=useState('');
+  const [recoveryProject,setRecoveryProject]=useState('');
   const [status,setStatus]=useState<TestLabResult|''>('');
   const [profile,setProfile]=useState('');
   const [reload,setReload]=useState(0);
@@ -42,6 +43,11 @@ export function TestLabPage(){
   useEffect(()=>{const timer=window.setInterval(()=>setTick(value=>value+1),1000);return ()=>window.clearInterval(timer);},[]);
   const visible=state.key===key?state:null;
   const data=visible?.data;
+  // Lifecycle recovery has its own scoped authorization and durable records.
+  // Never reuse stale evidence for operations that require fresh eligibility.
+  const knownProjects=session?Object.keys(session.user.projectRoles):[];
+  const projectOptions=[...new Set(session?.user.globalRole?[...knownProjects,...(data?.projects??[]),...(project?[project]:[])]:knownProjects)].sort();
+  const lifecycleProject=projectOptions.includes(project)?project:'';
   // Advance freshness using elapsed monotonic time, not an untrusted local clock.
   const serverNow=data?Date.parse(data.generatedAt)+Math.max(0,performance.now()-(visible?.loadedAt??0)):0;
   void tick;
@@ -51,21 +57,26 @@ export function TestLabPage(){
     </div>
     <div className="test-lab-toolbar"><button type="button" className="secondary-button" onClick={()=>setReload(v=>v+1)}>Refresh</button>
       {data&&<span className="muted">Last read {formatDisplayTime(data.generatedAt)}</span>}</div>
-    {!session?<StateView kind="error" title="Test Lab data unavailable" body="A verified operator session is required."/>:
-      visible?.error?<StateView kind="error" title="Test Lab data unavailable" body="The current snapshot or permission could not be verified. Refresh after resolving the issue."/>:
-      !data?<StateView kind="loading" title="Loading Test Lab" body="Reading authorized evidence."/>:
-      <>
-      <div className="test-lab-filters">
+    {session&&<div className="test-lab-filters">
         <label htmlFor="test-lab-project">Project<select id="test-lab-project" value={project} onChange={e=>setProject(e.target.value)}>
-          <option value="">All authorized projects</option>{(session.user.globalRole?data.projects:Object.keys(session.user.projectRoles).sort()).map(p=><option key={p}>{p}</option>)}
+          <option value="">All authorized projects</option>{projectOptions.map(p=><option key={p}>{p}</option>)}
         </select></label>
+        {session.user.globalRole&&!data&&<form onSubmit={e=>{e.preventDefault();if(/^[A-Z][A-Z0-9_]{0,39}$/.test(recoveryProject))setProject(recoveryProject);}}>
+          <label>Recovery Project key<input value={recoveryProject} onChange={e=>setRecoveryProject(e.target.value)} maxLength={40}/></label>
+          <button type="submit" className="secondary-button" disabled={!/^[A-Z][A-Z0-9_]{0,39}$/.test(recoveryProject)}>View scoped requests</button>
+        </form>}
         <label htmlFor="test-lab-status">Run result<select id="test-lab-status" value={status} onChange={e=>setStatus(e.target.value as TestLabResult|'')}>
           <option value="">All results</option><option value="passed">Passed</option><option value="blocked">Blocked</option><option value="failed">Failed</option>
         </select></label>
         <label htmlFor="test-lab-profile">Profile<select id="test-lab-profile" value={profile} onChange={e=>setProfile(e.target.value)}>
           <option value="">All profiles</option><option value="backup-alert-readiness-v1">Backup alert readiness v1</option>
         </select></label>
-      </div>
+      </div>}
+    {session&&<TestLabLifecyclePanel key={lifecycleProject+'/'+session.sessionId} project={lifecycleProject} refresh={reload} environments={data?data.environments.map(e=>({...e,availability:currentAvailability(e,serverNow,data.staleThresholdMs)})):[]}/>}
+    {!session?<StateView kind="error" title="Test Lab data unavailable" body="A verified operator session is required."/>:
+      visible?.error?<StateView kind="error" title="Test Lab data unavailable" body="The current snapshot or permission could not be verified. Refresh after resolving the issue."/>:
+      !data?<StateView kind="loading" title="Loading Test Lab" body="Reading authorized evidence."/>:
+      <>
       <section className="test-lab-section" aria-label="Environments"><h2>Environments</h2>
         {!data.environments.length?<StateView kind="empty" title="No registered environments" body="An operator must stage verified environment metadata first."/>:
           <div className="test-lab-grid">{data.environments.map(env=>{
@@ -84,7 +95,6 @@ export function TestLabPage(){
           <dl><dt>Version</dt><dd>{p.version}</dd><dt>Projects</dt><dd>{p.projects.join(', ')}</dd><dt>Minimum RAM</dt><dd>{gib(p.minimumMemoryBytes)}</dd><dt>Minimum disk</dt><dd>{gib(p.minimumDiskBytes)}</dd><dt>Readiness timeout</dt><dd>{p.readyTimeoutSeconds}s</dd></dl>
           <p className="muted">Preloaded exact images, reviewed source and dedicated rootless environment required. No external delivery.</p></article>)}</div>}
       </section>
-      <TestLabLifecyclePanel key={project+'/'+session.sessionId} project={project} environments={data.environments.map(e=>({...e,availability:currentAvailability(e,serverNow,data.staleThresholdMs)}))}/>
       <section className="test-lab-section" aria-label="Run history"><h2>Run history</h2><p className="muted">Completed historical records only. Missing final evidence is never a pass.</p>
         {!data.runs.length?<StateView kind="empty" title="No matching run evidence" body="No final evidence matches the selected filters."/>:
           <div className="test-lab-grid">{data.runs.map(r=>{

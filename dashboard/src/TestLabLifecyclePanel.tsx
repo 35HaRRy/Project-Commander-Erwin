@@ -5,11 +5,11 @@ import type { TestLabEnvironmentView } from '../../src/test-lab-dashboard-contra
 import type { TestLabBinding } from '../../src/test-lab-lifecycle';
 import type { TestLabLifecycleView } from '../../src/test-lab-lifecycle-store';
 const rank=(role:string|null|undefined)=>({viewer:1,operator:2,admin:3,owner:4}[role as 'viewer']??0);
-export function TestLabLifecyclePanel({project,environments}:{project:string;environments:TestLabEnvironmentView[]}){
+export function TestLabLifecyclePanel({project,environments,refresh}:{project:string;environments:TestLabEnvironmentView[];refresh:number}){
   const session=useVerifiedSession();
   const [version,setVersion]=useState(0),[environment,setEnvironment]=useState(''),[commit,setCommit]=useState(''),[issue,setIssue]=useState(''),[pr,setPr]=useState('');
   const [feedback,setFeedback]=useState('');const [pending,setPending]=useState(false);
-  const identity=JSON.stringify([session?.sessionId,session?.user.userId,session?.user.globalRole,session?.user.projectRoles,project,version]);
+  const identity=JSON.stringify([session?.sessionId,session?.user.userId,session?.user.globalRole,session?.user.projectRoles,project,version,refresh]);
   const [state,setState]=useState<{key:string;view:TestLabLifecycleView|null;error:boolean}>({key:'',view:null,error:false});
   const root='/api/dashboard/test-lab/lifecycle/projects/'+encodeURIComponent(project);
   useEffect(()=>{

@@ -34,7 +34,9 @@ jobs:
           tar -xzf "$scanner_dir/release.tar.gz" -C "$scanner_dir" gitleaks
           bash scripts/ci-secret-scan.sh "$scanner_dir/gitleaks" "$SCAN_BASE"
       - run: npm ci --no-audit
-      - run: node --test test/ci-artifacts.test.mjs
+      - run: node --test test/ci-artifacts.test.mjs test/test-lab.test.mjs
+        env:
+          ERWIN_TESTLAB_COMPOSE_CONFIG: '1' # normalize only; no fixture start or networking
       - name: Enforce dependency severity gate
         run: |
           set -euo pipefail

@@ -29,10 +29,10 @@ test('Test Lab read-only view fits mobile, filters and clears protected data on 
   assert.ok(await page.evaluate('document.body.innerText.includes("Unknown")'));
   assert.equal(await page.evaluate('document.documentElement.scrollWidth <= innerWidth'),true);
   assert.equal(await page.evaluate('document.querySelector(\'a[href="/dashboard/test-lab"]\')?.getAttribute("aria-current")'),'page');
-  await page.evaluate("const s=document.querySelector('#test-lab-status');s.value='failed';s.dispatchEvent(new Event('change',{bubbles:true}));");
+  await page.evaluate("(()=>{const s=document.querySelector('#test-lab-status');s.value='failed';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
   await untilBrowser(page,'document.body.innerText.includes("No matching run evidence")','filtered empty');
   assert.equal(calls.at(-1).status,'failed');
-  await page.evaluate("const s=document.querySelector('#test-lab-status');s.value='';s.dispatchEvent(new Event('change',{bubbles:true}));");
+  await page.evaluate("(()=>{const s=document.querySelector('#test-lab-status');s.value='';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
   await untilBrowser(page,'document.body.innerText.includes("pilot-history")','history restored');
   denied=true;
   await page.evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='Refresh').click()");

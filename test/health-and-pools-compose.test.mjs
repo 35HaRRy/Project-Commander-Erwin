@@ -208,5 +208,7 @@ test('compose: long reports and maintenance backups complete under bounded pools
     await delay(250);
   }
   assert.ok(completed, 'Timed out waiting for maintenance backup to succeed');
-  assert.ok(completed.details.postgres.tables.lead_events.sha256.length === 64);
+  assert.equal(completed.details.format,'encrypted-jsonl-v2');
+  assert.ok(completed.details.postgres.tablesChecked > 0);
+  assert.ok(completed.details.encryptedBytes > 0);
 });

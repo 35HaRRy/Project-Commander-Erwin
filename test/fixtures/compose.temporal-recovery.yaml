@@ -1,0 +1,72 @@
+# Entirely isolated test-only PostgreSQL + Temporal pair. No host or production mounts.
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: fixture
+      POSTGRES_PASSWORD: isolated-fixture-only
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1::5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fixture -d postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  source-temporal:
+    image: temporalio/auto-setup:1.29.1
+    environment:
+      DB: postgres12
+      DB_PORT: "5432"
+      POSTGRES_USER: fixture
+      POSTGRES_PWD: isolated-fixture-only
+      POSTGRES_SEEDS: postgres
+      DBNAME: fixture_temporal_state
+      VISIBILITY_DBNAME: fixture_temporal_visibility
+    ports:
+      - "127.0.0.1::7233"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "namespace", "describe", "--namespace", "default", "--address", "source-temporal:7233"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+  memory-writer:
+    # Disposable fixture only: no production mounts, credentials or restart.
+    image: postgres:18
+    restart: "no"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        while true; do
+          printf '%s' synthetic-memory-for-paired-restore > /fixture-memory/record.tmp
+          mv /fixture-memory/record.tmp /fixture-memory/record
+          sleep 1
+        done
+    volumes:
+      - "${ERWIN_RECOVERY_MEMORY_ROOT:?Set the disposable test fixture directory}:/fixture-memory"
+  target-temporal:
+    image: temporalio/auto-setup:1.29.1
+    environment:
+      DB: postgres12
+      DB_PORT: "5432"
+      POSTGRES_USER: fixture
+      POSTGRES_PWD: isolated-fixture-only
+      POSTGRES_SEEDS: postgres
+      # Existing restored schema and namespace must never be initialized or replaced.
+      SKIP_SCHEMA_SETUP: "true"
+      SKIP_DEFAULT_NAMESPACE_CREATION: "true"
+      DBNAME: erwin_restore_temporal_state
+      VISIBILITY_DBNAME: erwin_restore_temporal_visibility
+    ports:
+      - "127.0.0.1::7233"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "target-temporal:7233"]
+      interval: 3s
+      timeout: 5s
+      retries: 60

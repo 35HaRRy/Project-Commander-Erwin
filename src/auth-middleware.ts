@@ -172,6 +172,11 @@ export function resolveRoutePolicy(request: FastifyRequest): RoutePolicy {
     return { role: 'admin', scope: 'api:write', globalOnly: project === null, projectKey: project, requireFreshAuth: true };
   }
 
+  if (pathname === '/api/dashboard/maintenance' || pathname.startsWith('/api/dashboard/maintenance/')) {
+    const read = method === 'GET' || method === 'HEAD';
+    return { role: 'admin', scope: read ? 'maintenance:read' : 'maintenance:write',
+      globalOnly: true, requireFreshAuth: !read };
+  }
   if (pathname === '/api/dashboard/apps-defaults' || pathname === '/api/dashboard/apps-defaults/preview'
     || pathname.startsWith('/api/dashboard/apps-defaults/projects/')) {
     // Path identity only; query/body selectors cannot grant global access.

@@ -71,3 +71,10 @@ export async function taskSchedulerTickWorkflow(): Promise<unknown> {
 export async function stuckWorkTickWorkflow(): Promise<unknown> {
   return scanStuckWork();
 }
+
+const { scanMaintenanceBackupHealth } = proxyActivities<{ scanMaintenanceBackupHealth(): Promise<unknown> }>({
+  startToCloseTimeout: '5 minutes', retry: { maximumAttempts: 2 },
+});
+export async function maintenanceBackupHealthWorkflow(): Promise<unknown> {
+  return scanMaintenanceBackupHealth();
+}

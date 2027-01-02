@@ -76,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [slack-compose, main-contracts]
+        suite: [slack-compose, main-contracts, isolated-temporal-recovery]
     env:
       # Synthetic ACP fixture accounts only; production admission ignores this exception.
       PC_ERWIN_TEST_UNCONFIGURED_CAPACITY: 'true'
@@ -112,6 +112,8 @@ jobs:
         run: npm test
       - if: matrix.suite == 'main-contracts'
         run: npm run test:replay
+      - if: matrix.suite == 'isolated-temporal-recovery'
+        run: node --test test/temporal-persistence-recovery.test.mjs
       - if: always()
         run: |
           node scripts/ci-artifacts.mjs verify-output "$ERWIN_CI_BUILD_ARTIFACT"

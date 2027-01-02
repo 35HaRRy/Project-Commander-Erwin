@@ -17,6 +17,8 @@ import {
 } from './auth';
 import { pgAuthStore } from './auth-store';
 import { assertProductionRuntimeConfig } from './deployment-security';
+import { registerBackupAlertDeliveryApi } from './backup-alert-delivery-api';
+import { pgBackgroundNotifications } from './background-notifications';
 import { maintenanceDatabaseConfig, maintenanceTaskQueue } from './maintenance';
 
 type JobRow = {
@@ -98,19 +100,28 @@ async function main(): Promise<void> {
     if (!principal) {
       return reply.code(401).send({ message: 'Maintenance API bearer token is missing or invalid' });
     }
+    request.auth = principal;
     const isRead = request.method === 'GET' || request.method === 'HEAD';
     const requiredScope = isRead ? 'maintenance:read' : 'maintenance:write';
     if (!hasScope(principal, requiredScope)) {
       return reply.code(403).send({ message: `Service credential lacks required scope: ${requiredScope}` });
     }
-    const requiredRole = isRead ? 'viewer' : 'admin';
+    const requiredRole = 'admin';
     if (!hasGlobalPermission(principal, requiredRole)) {
       return reply.code(403).send({
         message: isRead
-          ? 'Global service credential is required for maintenance reads'
+          ? 'Global Admin role is required for maintenance reads'
           : 'Global Admin role is required for maintenance mutations',
       });
     }
+  });
+
+  // The existing private Maintenance API bearer/role guard above applies.
+  await registerBackupAlertDeliveryApi(app, {
+    store: pgBackgroundNotifications(pool),
+    belongsToInstallationBackup: async id => Boolean((await pool.query(
+      "SELECT 1 FROM background_notifications WHERE notification_id=$1::uuid AND kind='backup-health' AND scope_key='installation'",[id])).rowCount),
+    audit: event => app.log.info(event),
   });
 
   registerHealthRoutes(app, {

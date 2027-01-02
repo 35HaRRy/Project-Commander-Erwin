@@ -1,7 +1,7 @@
 import './fixtures/test-auth-preload.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
@@ -106,10 +106,19 @@ test('scheduled maintenance backs up protected data rehearse-restores it and rep
   assert.equal(backupStart.status, 202, JSON.stringify(backupStart.body));
   const backup = await waitForJob('backups', backupStart.body.workflowId, 'succeeded', 'successful backup');
   assert.equal(backup.details.policyVersion, '2026-12-15');
-  assert.ok(backup.details.postgres.tables.lead_events.rowCount >= 0);
-  assert.ok(backup.details.postgres.tables.lead_events.sha256.length === 64);
-  assert.ok(Array.isArray(backup.details.temporal.executions));
-  assert.ok(backup.details.memory.repositories.some((repo) => repo.fileCount > 0 && repo.sha256.length === 64));
+  assert.equal(backup.details.format,'encrypted-jsonl-v2');
+  assert.ok(backup.details.postgres.tablesChecked > 0);
+  assert.ok(backup.details.temporal.executionCount >= 0);
+  assert.ok(backup.details.memory.files > 0);
+  assert.equal(backup.details.storage.local,'succeeded');
+  assert.equal(backup.details.storage.offsite,'not-configured');
+  assert.ok(backup.details.encryptedBytes > 0);
+  assert.equal(maintenanceWorkerShell(`head -c 8 /backups/${backup.backupId}/postgres/lead_events.jsonl.gz.enc`),'ERWINB02');
+  const marker = JSON.parse(maintenanceWorkerShell(`cat /backups/${backup.backupId}/manifest.json`));
+  assert.equal(marker.format,'encrypted-jsonl-v2');
+  assert.equal(marker.postgres,undefined);
+  assert.equal(marker.memory,undefined);
+  assert.equal(maintenanceWorkerShell(`test ! -f /backups/${backup.backupId}/temporal/executions.json && echo encrypted`),'encrypted');
 
   const rehearsalStart = await request('/maintenance/restore-rehearsals', { trigger: 'manual-test' });
   assert.equal(rehearsalStart.status, 202, JSON.stringify(rehearsalStart.body));
@@ -120,12 +129,49 @@ test('scheduled maintenance backs up protected data rehearse-restores it and rep
   assert.ok(rehearsal.details.representativeRecords.temporal.executionsChecked >= 0);
   assert.ok(rehearsal.details.representativeRecords.memory.filesChecked > 0);
 
+  const dashboardReports = await fetch(apiBaseUrl + '/api/dashboard/maintenance', {signal:AbortSignal.timeout(5000)});
+  assert.equal(dashboardReports.status,200);
+  const dashboard = await dashboardReports.json();
+  assert.ok(dashboard.backups.some(row=>row.backup_id===backup.backupId && row.local_status==='succeeded'));
+  assert.ok(dashboard.rehearsals.some(row=>row.backup_id===backup.backupId && row.status==='verified'));
+  assert.equal(dashboard.backups[0].details,undefined);
+  const legacyId='backup-'+randomUUID().replaceAll('-','')+'-attempt-1';
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const row=JSON.stringify({synthetic:'legacy'});
+  const bytes='legacy memory fixture';
+  const digest=hash(JSON.stringify([hash(row)]));
+  const legacyManifest={policyVersion:'2026-12-15',backupId:legacyId,completedAt:new Date().toISOString(),
+    postgres:{tables:{fixture:{rowCount:1,sha256:digest,file:'postgres/fixture.jsonl'}}},
+    temporal:{sha256:hash('[]'),executions:[]},
+    memory:{repositories:[{name:'fixture',files:[{path:'file',sha256:hash(bytes)}]}]}};
+  const encoded=value=>Buffer.from(value).toString('base64');
+  try{
+    maintenanceWorkerShell(`mkdir -p /backups/${legacyId}/postgres /backups/${legacyId}/temporal /backups/${legacyId}/memory/fixture
+      echo '${encoded(JSON.stringify(legacyManifest))}' | base64 -d > /backups/${legacyId}/manifest.json
+      echo '${encoded(row+'\n')}' | base64 -d > /backups/${legacyId}/postgres/fixture.jsonl
+      echo '${encoded('{"executions":[]}')}' | base64 -d > /backups/${legacyId}/temporal/executions.json
+      echo '${encoded(bytes)}' | base64 -d > /backups/${legacyId}/memory/fixture/file`);
+    const legacyStart=await request('/maintenance/restore-rehearsals',{trigger:'legacy-fixture',backupId:legacyId});
+    assert.equal(legacyStart.status,202);
+    const legacy=await waitForJob('restoreRehearsals',legacyStart.body.workflowId,'verified','legacy JSON restore');
+    assert.equal(legacy.details.representativeRecords.memory.filesChecked,1);
+  } finally { maintenanceWorkerShell(`rm -rf /backups/${legacyId}`); }
+
   const missing = await request('/maintenance/restore-rehearsals', { trigger: 'manual-test', backupId: 'missing-backup' });
   assert.equal(missing.status, 202, JSON.stringify(missing.body));
   const failed = await waitForJob('restoreRehearsals', missing.body.workflowId, 'failed', 'failed restore report');
   assert.match(failed.error, /missing-backup|not found/i);
   const reportAfterFailure = await reports();
   assert.ok(reportAfterFailure.failedRestores.some((job) => job.workflowId === missing.body.workflowId));
+  const file=`/backups/${backup.backupId}/temporal/history.jsonl.gz.enc`;
+  try {
+    maintenanceWorkerShell(`cp ${file} ${file}.fixture-original; node -e 'const fs=require("node:fs");const fd=fs.openSync(process.argv[1],"r+");const byte=Buffer.alloc(1);fs.readSync(fd,byte,0,1,25);byte[0]^=255;fs.writeSync(fd,byte,0,1,25);fs.closeSync(fd)' ${file}`);
+    const corrupted=await request('/maintenance/restore-rehearsals',{trigger:'corruption-fixture',backupId:backup.backupId});
+    assert.equal(corrupted.status,202);
+    const failure=await waitForJob('restoreRehearsals',corrupted.body.workflowId,'failed','authenticated ciphertext corruption rejection');
+    assert.match(failure.error,/restore verification failed/i);
+  } finally { maintenanceWorkerShell(`mv ${file}.fixture-original ${file}`); }
+
 });
 
 test('cleanup expires closed workflow history while retaining live history and audit evidence', async (t) => {
@@ -189,4 +235,64 @@ test('cleanup expires closed workflow history while retaining live history and a
   const timeline = await timelineResponse.json();
   assert.equal(timeline.length, 4);
   assert.ok(timeline.some((event) => event.stepNumber === 1 && event.executionId === closedExecution));
+});
+
+test('backup failure alerts use durable reservations and never duplicate across replica scans',async(t)=>{
+  if(process.env.REPLAY_CHECK==='1')return t.skip('replay check does not exercise maintenance');
+  const id='backup-'+randomUUID().replaceAll('-','')+'-attempt-1';
+  psql(`INSERT INTO maintenance_backup_runs(backup_id,workflow_id,trigger,status,completed_at)
+    VALUES('${id}','fixture/${id}','synthetic-alert','failed',clock_timestamp())`);
+  try{
+    const code=`
+      const {createBoundedPool}=require('./dist/db-pool.js');
+      const {maintenanceDatabaseConfig}=require('./dist/maintenance.js');
+      const {scanBackupHealth,backupAlertKind}=require('./dist/maintenance-alerts.js');
+      const {pgBackgroundNotifications,deliverBackgroundNotification}=require('./dist/background-notifications.js');
+      const p1=createBoundedPool('maintenance-writer',maintenanceDatabaseConfig(process.env,'MAINTENANCE_WRITER','maintenance_writer'),()=>{});
+      const p2=createBoundedPool('maintenance-writer',maintenanceDatabaseConfig(process.env,'MAINTENANCE_WRITER','maintenance_writer'),()=>{});
+      const seen=[];
+      const send=async claim=>{seen.push(claim.notificationId);};
+      (async()=>{await Promise.all([scanBackupHealth(p1),scanBackupHealth(p2)]);
+        await scanBackupHealth(p1);
+        const reserved=await p1.query("SELECT notification_id FROM background_notifications WHERE event_key=$1",['backup-failed:${id}']);
+        const notificationId=reserved.rows[0].notification_id;
+        await Promise.all([p1,p2].map(pool=>deliverBackgroundNotification({store:pgBackgroundNotifications(pool),kind:backupAlertKind,notificationId,send})));
+        const rows=await p1.query("SELECT notification_id,state,attempts FROM background_notifications WHERE event_key=$1",['backup-failed:${id}']);
+        console.log(JSON.stringify({rows:rows.rows,seen:seen.filter(item=>item===rows.rows[0]?.notification_id)}));
+      })().finally(()=>Promise.all([p1.end(),p2.end()])).catch(()=>process.exitCode=1);`;
+    const result=JSON.parse(maintenanceWorkerShell(`node -e '${code.replaceAll("'", "'\\''")}'`));
+    assert.equal(result.rows.length,1);
+    assert.equal(result.rows[0].state,'delivered');
+    assert.equal(result.rows[0].attempts,1);
+    assert.equal(result.seen.length,1);
+  }finally{
+    psql(`DELETE FROM background_notifications WHERE event_key='backup-failed:${id}'; DELETE FROM maintenance_backup_runs WHERE backup_id='${id}'`);
+  }
+});
+
+test('private authenticated backup pull/ack uses real durable leases, never sends external messages or retries uncertain attempts',async t=>{
+  if(process.env.REPLAY_CHECK==='1')return t.skip('replay check does not exercise maintenance');
+  const id='backup-pull-fixture-'+randomUUID();
+  // This test runs only against the disposable Compose installation. Make the
+  // fixture first in the queue without disturbing any other notification.
+  psql(`INSERT INTO background_notifications(event_key,kind,scope_key,payload,available_at)
+    VALUES('${id}','backup-health','installation','{"type":"checkpoint-failed","secret":"synthetic-redacted"}','1900-01-01')`);
+  const notificationId=psql(`SELECT notification_id FROM background_notifications WHERE event_key='${id}'`);
+  try{
+    const unauthorized=await fetch(baseUrl+'/maintenance/backup-alerts/claim',{method:'POST',signal:AbortSignal.timeout(5000)});
+    assert.equal(unauthorized.status,401);
+    // Synthetic consumer only obtains fixed text and reports a deliberately
+    // uncertain acknowledgement; no actual Slack/n8n interaction.
+    const claimed=await request('/maintenance/backup-alerts/claim',{});
+    assert.equal(claimed.status,200);
+    assert.equal(claimed.body.notificationId,notificationId);
+    assert.equal(claimed.body.type,'checkpoint-failed');
+    assert.ok(!JSON.stringify(claimed.body).includes('synthetic-redacted'));
+    const receipt={notificationId,claimToken:claimed.body.claimToken,outcome:'delivery-uncertain'};
+    const settled=await request('/maintenance/backup-alerts/settle',receipt);
+    assert.equal(settled.status,200);
+    const replay=await request('/maintenance/backup-alerts/settle',receipt);
+    assert.equal(replay.status,409);
+    assert.equal(psql(`SELECT state||':'||attempts FROM background_notifications WHERE notification_id='${notificationId}'`),'uncertain:1');
+  }finally{psql(`DELETE FROM background_notifications WHERE notification_id='${notificationId}'`);}
 });

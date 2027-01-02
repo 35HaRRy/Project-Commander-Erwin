@@ -1,10 +1,15 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { activityInfo } from '@temporalio/activity';
 import type { Client } from '@temporalio/client';
 import type { Pool, PoolClient } from 'pg';
-import { resolveExportLimits } from './db-pool';
+import { digestIdentifier, type TelemetryExporter } from './telemetry';
+import { copyBackupOffsiteIfFree, type OffsiteBackupAdapter } from './backup-artifact';
+import { removeExpiredCoherentCheckpoints } from './coherent-checkpoint';
+import { encryptedBackupFormat, exportEncryptedPostgres, exportEncryptedTemporal, exportEncryptedMemory,
+  writeEncryptedManifest, readEncryptedManifest, verifyEncryptedBackup, type EncryptedManifest } from './maintenance-streaming';
 
 export const maintenancePolicyVersion = '2026-12-15';
 export const maintenanceTaskQueue = 'maintenance';
@@ -64,6 +69,9 @@ export interface MaintenanceActivityConfig {
   backupRoot: string;
   memoryRepositories: MemoryRepositorySource[];
   temporal: Client;
+  backupKey: Buffer;
+  offsite?: OffsiteBackupAdapter;
+  telemetry?: TelemetryExporter;
 }
 
 export interface MaintenanceJobInput {
@@ -124,10 +132,6 @@ function stableStringify(value: unknown): string {
   return JSON.stringify(canonicalize(value));
 }
 
-function jsonable(value: unknown): unknown {
-  return canonicalize(value);
-}
-
 function requireSafeId(value: string, name: string): string {
   if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value)) throw new Error(`${name} is not a safe artifact identifier.`);
   return value;
@@ -181,13 +185,14 @@ async function insertRunning(
   id: string,
   workflowId: string | undefined,
   trigger: string,
-): Promise<void> {
-  await pool.query(
+): Promise<boolean> {
+  const result = await pool.query(
     `INSERT INTO ${table} (${idColumn}, workflow_id, trigger, status)
      VALUES ($1, $2, $3, 'running')
      ON CONFLICT DO NOTHING`,
     [id, workflowId ?? `manual/${id}`, trigger],
   );
+  return result.rowCount === 1;
 }
 
 async function completeJob(
@@ -219,165 +224,6 @@ async function completeJob(
   );
 }
 
-async function exportTable(client: PoolClient, table: string, directory: string): Promise<TableBackupMetadata> {
-  const quotedTable = quoteIdentifier(table);
-  const file = path.join(directory, `${table}.jsonl`);
-  await mkdir(directory, { recursive: true });
-  const output = await open(file, 'w');
-  const rowHashes: string[] = [];
-  let rowCount = 0;
-  try {
-    await client.query(`DECLARE maintenance_export_cursor NO SCROLL CURSOR FOR SELECT row_to_json(t) AS row FROM ${quotedTable} AS t`);
-    for (;;) {
-      const batch = await client.query<{ row: unknown }>('FETCH 500 FROM maintenance_export_cursor');
-      if (batch.rows.length === 0) break;
-      for (const { row } of batch.rows) {
-        const canonical = canonicalize(row);
-        rowHashes.push(sha256(stableStringify(canonical)));
-        await output.write(`${JSON.stringify(canonical)}\n`, null, 'utf8');
-        rowCount++;
-      }
-    }
-    await client.query('CLOSE maintenance_export_cursor');
-  } finally {
-    await output.close();
-  }
-  return {
-    rowCount,
-    sha256: sha256(JSON.stringify(rowHashes.sort())),
-    file: `postgres/${table}.jsonl`,
-  };
-}
-
-async function exportPostgres(pool: Pool, directory: string): Promise<Record<string, TableBackupMetadata>> {
-  const limits = resolveExportLimits();
-  const client = await pool.connect();
-  let clientError: Error | null = null;
-  const onClientError = (error: Error) => {
-    clientError ??= error;
-  };
-  client.on('error', onClientError);
-  try {
-    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    try {
-      await client.query(`SET LOCAL statement_timeout = ${limits.statementTimeoutMs}`);
-      await client.query(`SET LOCAL idle_in_transaction_session_timeout = ${limits.idleInTransactionSessionTimeoutMs}`);
-      const tables = await client.query<{ table_name: string }>(
-        `SELECT table_name FROM information_schema.tables
-         WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-         ORDER BY table_name`,
-      );
-      const metadata: Record<string, TableBackupMetadata> = {};
-      for (const { table_name: table } of tables.rows) {
-        if (clientError) throw clientError;
-        metadata[table] = await exportTable(client, table, directory);
-      }
-      if (clientError) throw clientError;
-      await client.query('COMMIT');
-      return metadata;
-    } catch (error) {
-      if (!clientError) {
-        try { await client.query('ROLLBACK'); } catch { /* preserve the export failure */ }
-      }
-      throw error;
-    }
-  } finally {
-    client.off('error', onClientError);
-    client.release(clientError ?? undefined);
-  }
-}
-
-async function exportTemporal(client: Client, directory: string): Promise<BackupManifest['temporal']> {
-  await mkdir(directory, { recursive: true });
-  const namespace = client.options.namespace;
-  const executions: { summary: unknown; history: unknown }[] = [];
-  const summaries: BackupManifest['temporal']['executions'] = [];
-  for await (const info of client.workflow.list({ pageSize: 100 })) {
-    const history = await client.workflow.getHandle(info.workflowId, info.runId).fetchHistory();
-    const execution = {
-      summary: jsonable({
-        type: info.type,
-        workflowId: info.workflowId,
-        runId: info.runId,
-        taskQueue: info.taskQueue,
-        status: info.status,
-        historyLength: info.historyLength,
-        startTime: info.startTime,
-        closeTime: info.closeTime,
-      }),
-      history: jsonable(history),
-    };
-    executions.push(execution);
-    summaries.push({
-      workflowId: info.workflowId,
-      runId: info.runId,
-      type: info.type,
-      historyEventCount: history.events?.length ?? 0,
-      sha256: sha256(stableStringify(execution)),
-    });
-  }
-  await writeJson(path.join(directory, 'executions.json'), { namespace, executions });
-  return {
-    namespace,
-    executionCount: executions.length,
-    sha256: digestRows(executions),
-    executions: summaries,
-  };
-}
-
-async function walkFiles(root: string): Promise<string[]> {
-  const output: string[] = [];
-  async function walk(relative: string): Promise<void> {
-    const directory = path.join(root, relative);
-    const entries = await readdir(directory, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      const childRelative = relative ? path.join(relative, entry.name) : entry.name;
-      if (entry.isDirectory()) {
-        await walk(childRelative);
-      } else if (entry.isFile()) {
-        output.push(childRelative);
-      }
-    }
-  }
-  await walk('');
-  return output;
-}
-
-async function copyMemoryRepositories(
-  repositories: MemoryRepositorySource[],
-  destination: string,
-): Promise<BackupManifest['memory']['repositories']> {
-  const backedUp: BackupManifest['memory']['repositories'] = [];
-  for (const repository of repositories) {
-    requireSafeId(repository.name, 'Memory repository name');
-    const files: { path: string; sha256: string; bytes: number }[] = [];
-    if (!(await exists(repository.path))) {
-      throw new Error(`Configured memory repository ${repository.name} is missing at ${repository.path}.`);
-    }
-    for (const relative of await walkFiles(repository.path)) {
-      const source = path.join(repository.path, relative);
-      const target = path.join(destination, repository.name, relative);
-      await mkdir(path.dirname(target), { recursive: true });
-      await copyFile(source, target);
-      const content = await readFile(target);
-      files.push({
-        path: relative.split(path.sep).join('/'),
-        sha256: sha256(content),
-        bytes: content.byteLength,
-      });
-    }
-    backedUp.push({
-      name: repository.name,
-      sourcePath: repository.path,
-      fileCount: files.length,
-      sha256: sha256(JSON.stringify(files.map((file) => [file.path, file.sha256]).sort())),
-      files,
-    });
-  }
-  return backedUp;
-}
-
 function jobId(prefix: string, workflowId: string | undefined): string {
   return `${prefix}-${sha256(workflowId ?? randomUUID()).slice(0, 32)}`;
 }
@@ -386,56 +232,77 @@ async function runBackup(config: MaintenanceActivityConfig, input: MaintenanceJo
   const backupId = `${jobId('backup', input.workflowId)}-attempt-${activityInfo().attempt}`;
   const trigger = input.trigger ?? 'manual';
   await mkdir(config.backupRoot, { recursive: true });
-  await insertRunning(config.writerPool, 'maintenance_backup_runs', 'backup_id', backupId, input.workflowId, trigger);
+  const claimed = await insertRunning(config.writerPool, 'maintenance_backup_runs', 'backup_id', backupId, input.workflowId, trigger);
+  if (!claimed) {
+    // A duplicate activity invocation cannot mutate the owning attempt's row
+    // or files. Retries get a new attempt id from Temporal.
+    const prior = (await config.writerPool.query<{status:string;details:unknown}>(
+      'SELECT status,details FROM maintenance_backup_runs WHERE backup_id=$1',[backupId])).rows[0];
+    if (prior?.status === 'succeeded') return prior.details;
+    throw new Error('Backup attempt already claimed.');
+  }
   const destination = path.join(config.backupRoot, backupId);
+  let created = false;
+  let finalized = false;
   try {
     requireSafeId(backupId, 'Backup id');
-    await rm(destination, { recursive: true, force: true });
-    await mkdir(destination, { recursive: true });
+    if (await exists(destination)) {
+      // A worker retry/duplicate may discover an earlier complete artifact.
+      // Never overwrite it, even if its DB acknowledgement was lost.
+      const prior = (await config.writerPool.query<{status:string;details:unknown}>(
+        'SELECT status,details FROM maintenance_backup_runs WHERE backup_id=$1',[backupId])).rows[0];
+      if(prior?.status==='succeeded')return prior.details;
+      throw new Error('Backup attempt directory already exists.');
+    }
+    await mkdir(destination, { mode: 0o700 });
+    created = true;
     const startedAt = new Date().toISOString();
-    const postgres = await exportPostgres(config.readerPool, path.join(destination, 'postgres'));
-    const temporal = await exportTemporal(config.temporal, path.join(destination, 'temporal'));
-    const repositories = await copyMemoryRepositories(config.memoryRepositories, path.join(destination, 'memory'));
+    const postgres = await exportEncryptedPostgres(config.readerPool, destination, backupId, config.backupKey);
+    const temporal = await exportEncryptedTemporal(config.temporal, destination, backupId, config.backupKey);
+    const memory = await exportEncryptedMemory(config.memoryRepositories, destination, backupId, config.backupKey);
     const completedAt = new Date().toISOString();
-    const manifest: BackupManifest = {
-      policyVersion: maintenancePolicyVersion,
-      backupId,
-      trigger,
-      startedAt,
-      completedAt,
-      retention: maintenanceRetention,
-      postgres: { tables: postgres },
-      temporal,
-      memory: { repositories },
+    const manifest: EncryptedManifest = {
+      format: encryptedBackupFormat, backupId, startedAt, completedAt, postgres, temporal, memory,
     };
-    await writeJson(path.join(destination, 'manifest.json'), manifest);
+    const manifestMetadata = await writeEncryptedManifest(destination, manifest, config.backupKey);
+    let encryptedBytes = manifestMetadata.encryptedBytes + temporal.encryptedBytes
+      + Object.values(postgres.tables).reduce((n, table) => n + table.encryptedBytes, 0)
+      + memory.files.reduce((n, file) => n + file.encryptedBytes, 0);
+    // The plaintext retention marker contains no record, source path, key or
+    // file manifest. The actual manifest is authenticated and encrypted.
+    await writeJson(path.join(destination, 'manifest.json'), {
+      format: encryptedBackupFormat, policyVersion: maintenancePolicyVersion, backupId, startedAt, completedAt,
+    });
+    finalized = true;
+    encryptedBytes += (await stat(path.join(destination,'manifest.json'))).size;
+    const offsite = await copyBackupOffsiteIfFree({ adapter: config.offsite, directory: destination, backupId,
+      encryptedBytes, artifacts: Object.keys(postgres.tables).length + memory.files.length + 3 });
     const details = {
       policyVersion: maintenancePolicyVersion,
+      format: encryptedBackupFormat,
       backupId,
-      destination,
-      postgres: { tables: postgres },
-      temporal,
-      memory: {
-        repositories: repositories.map((repository) => ({
-          name: repository.name,
-          sourcePath: repository.sourcePath,
-          fileCount: repository.fileCount,
-          sha256: repository.sha256,
-        })),
+      encryptedBytes,
+      storage: {
+        local: 'succeeded', offsite: offsite.status,
+        warning: offsite.warning,
       },
+      postgres: { tablesChecked: Object.keys(postgres.tables).length,
+        rows: Object.values(postgres.tables).reduce((n, table) => n + table.rowCount, 0) },
+      temporal: { executionCount: temporal.executionCount, eventCount: temporal.eventCount },
+      memory: { files: memory.files.length },
     };
     await completeJob(
       config.writerPool, 'maintenance_backup_runs', 'backup_id', backupId,
       'succeeded', details, undefined, destination,
     );
     return details;
-  } catch (error) {
-    await rm(destination, { recursive: true, force: true }).catch(() => undefined);
+  } catch {
+    if (created && !finalized) await rm(destination, { recursive: true, force: true }).catch(() => undefined);
     await completeJob(
       config.writerPool, 'maintenance_backup_runs', 'backup_id', backupId,
-      'failed', { backupId, destination }, errorMessage(error), destination,
+      'failed', { backupId, storage: { local: finalized ? 'succeeded' : 'failed', offsite: 'unknown' } }, 'Backup attempt or reporting failed.', destination,
     );
-    throw error;
+    throw new Error('Backup export failed.');
   }
 }
 
@@ -476,7 +343,6 @@ async function verifyRowsInSchema(client: PoolClient, schema: string, dataset: s
 
 async function verifyMemoryRestore(
   backupDirectory: string,
-  restoreDirectory: string,
   manifest: BackupManifest,
 ): Promise<number> {
   let checked = 0;
@@ -485,11 +351,9 @@ async function verifyMemoryRestore(
     for (const file of repository.files) {
       const relative = requireSafeRelativePath(file.path, 'Memory repository file');
       const source = path.join(backupDirectory, 'memory', repository.name, ...relative.split('/'));
-      const target = path.join(restoreDirectory, 'memory', repository.name, ...relative.split('/'));
-      await mkdir(path.dirname(target), { recursive: true });
-      await copyFile(source, target);
-      const content = await readFile(target);
-      if (sha256(content) !== file.sha256) {
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(source)) hash.update(chunk);
+      if (hash.digest('hex') !== file.sha256) {
         throw new Error(`Memory restore hash mismatch for ${repository.name}/${file.path}.`);
       }
       checked++;
@@ -509,16 +373,33 @@ async function rehearseRestore(config: MaintenanceActivityConfig, input: Mainten
     if (!backupId) throw new Error('No successful backup is available for restore rehearsal.');
     requireSafeId(backupId, 'Backup id');
     const backupDirectory = path.join(config.backupRoot, backupId);
-    const manifest = await readJson<BackupManifest>(path.join(backupDirectory, 'manifest.json')).catch(() => {
+    const manifest = await readJson<BackupManifest & { format?: string }>(path.join(backupDirectory, 'manifest.json')).catch(() => {
       throw new Error(`Backup ${backupId} not found or has no readable manifest.`);
     });
     if (manifest.backupId !== backupId || manifest.policyVersion !== maintenancePolicyVersion) {
       throw new Error(`Backup ${backupId} manifest does not match policy ${maintenancePolicyVersion}.`);
     }
 
+    if (manifest.format === encryptedBackupFormat) {
+      const encrypted = await readEncryptedManifest(backupDirectory, backupId, config.backupKey);
+      const schema = rehearsalSchema(rehearsalId);
+      const client = await config.writerPool.connect();
+      const startedAt = Date.now();
+      try {
+          const representativeRecords = await verifyEncryptedBackup(client, schema, backupDirectory, encrypted, config.backupKey);
+          const details = { rehearsalId, backupId, isolated: true, format: encryptedBackupFormat,
+            representativeRecords, verifiedAt: new Date().toISOString(), durationMs: Date.now() - startedAt,
+            assurance: 'isolated-logical-verification-only',
+            temporalRecovery: 'History archive verification is not restoration of live Temporal persistence.' };
+          await completeJob(config.writerPool, 'maintenance_restore_rehearsals', 'rehearsal_id', rehearsalId,
+            'verified', details, undefined, undefined, backupId);
+          return details;
+      } finally {
+        client.release();
+      }
+    }
+
     const schema = rehearsalSchema(rehearsalId);
-    const restoreDirectory = path.join(config.backupRoot, 'restore-rehearsals', rehearsalId);
-    await mkdir(restoreDirectory, { recursive: true });
     const client = await config.writerPool.connect();
     let tablesChecked = 0;
     try {
@@ -561,7 +442,7 @@ async function rehearseRestore(config: MaintenanceActivityConfig, input: Mainten
         throw new Error('Restored Temporal data failed representative hash verification.');
       }
 
-      const filesChecked = await verifyMemoryRestore(backupDirectory, restoreDirectory, manifest);
+      const filesChecked = await verifyMemoryRestore(backupDirectory, manifest);
       const details = {
         rehearsalId,
         backupId,
@@ -585,12 +466,12 @@ async function rehearseRestore(config: MaintenanceActivityConfig, input: Mainten
         client.release();
       }
     }
-  } catch (error) {
+  } catch {
     await completeJob(
       config.writerPool, 'maintenance_restore_rehearsals', 'rehearsal_id', rehearsalId,
-      'failed', { rehearsalId, backupId, isolated: true }, errorMessage(error), undefined, backupId,
+      'failed', { rehearsalId, backupId, isolated: true }, 'Backup not found or restore verification failed.', undefined, backupId,
     );
-    return { rehearsalId, backupId, status: 'failed', error: errorMessage(error) };
+    return { rehearsalId, backupId, status: 'failed', error: 'Backup not found or restore verification failed.' };
   }
 }
 
@@ -641,7 +522,7 @@ async function cleanupExpiredEventHistory(pool: Pool, olderThanDays: number) {
   }
 }
 
-async function removeExpiredBackupArtifacts(root: string): Promise<{ backupDirectoriesRemoved: number; rehearsalDirectoriesRemoved: number }> {
+async function removeExpiredBackupArtifacts(root: string, key: Buffer): Promise<{ backupDirectoriesRemoved: number; rehearsalDirectoriesRemoved: number }> {
   const now = Date.now();
   const incompleteArtifactRetentionMs = 24 * 60 * 60 * 1000;
   let backupDirectoriesRemoved = 0;
@@ -659,9 +540,13 @@ async function removeExpiredBackupArtifacts(root: string): Promise<{ backupDirec
       }
       continue;
     }
-    let manifest: BackupManifest;
+    let manifest: BackupManifest & { format?: string };
     try {
-      manifest = await readJson<BackupManifest>(manifestFile);
+      manifest = await readJson<BackupManifest & { format?: string }>(manifestFile);
+      if (manifest.format === encryptedBackupFormat) {
+        const authenticated = await readEncryptedManifest(directory, entry.name, key);
+        if (authenticated.completedAt !== manifest.completedAt) continue;
+      }
     } catch {
       continue;
     }
@@ -699,8 +584,9 @@ async function runCleanup(config: MaintenanceActivityConfig, input: MaintenanceJ
       config.writerPool,
       Math.max(input.eventHistoryOlderThanDays ?? maintenanceRetention.eventHistoryDays, maintenanceRetention.eventHistoryDays),
     );
-    const artifacts = await removeExpiredBackupArtifacts(config.backupRoot);
-    const details = { cleanupId, eventHistory, artifacts };
+    const artifacts = await removeExpiredBackupArtifacts(config.backupRoot, config.backupKey);
+    const coherentCheckpointDirectoriesRemoved=await removeExpiredCoherentCheckpoints(config.backupRoot,config.backupKey,new Date());
+    const details = { cleanupId, eventHistory, artifacts: {...artifacts,coherentCheckpointDirectoriesRemoved} };
     await completeJob(config.writerPool, 'maintenance_cleanup_runs', 'cleanup_id', cleanupId, 'succeeded', details);
     return details;
   } catch (error) {
@@ -712,16 +598,50 @@ async function runCleanup(config: MaintenanceActivityConfig, input: MaintenanceJ
   }
 }
 
+export async function observeMaintenance<T>(telemetry: TelemetryExporter | undefined, name: 'backup' | 'restore-rehearsal' | 'cleanup' | 'backup-health',
+  work: () => Promise<T>): Promise<T> {
+  const started = Date.now();
+  let failed = true;
+  try {
+    const result = await work();
+    failed = Boolean(result && typeof result === 'object' && 'status' in result && result.status === 'failed');
+    return result;
+  } finally {
+    // Installation-scoped jobs have no Task/Project/Run: never invent one.
+    // No payload, artifact path, source row, credentials or raw error strings.
+    try {
+      const info = activityInfo();
+      const workflowId = info.workflowExecution?.workflowId;
+      const executionId = info.workflowExecution?.runId;
+      if (telemetry?.enabled && workflowId && executionId) {
+        const ended = Date.now();
+        telemetry.enqueue({
+          traceId: digestIdentifier(JSON.stringify(['maintenance',workflowId,executionId])),
+          spanId: randomBytes(8).toString('hex'), name: 'maintenance.' + name, kind: 1,
+          startTimeUnixNano: String(BigInt(started)*1_000_000n), endTimeUnixNano: String(BigInt(ended)*1_000_000n),
+          attributes: [
+            {key:'erwin.workflow_ref',value:{stringValue:digestIdentifier(workflowId)}},
+            {key:'erwin.execution_ref',value:{stringValue:digestIdentifier(executionId)}},
+            {key:'erwin.attempt',value:{intValue:String(info.attempt)}},
+            {key:'erwin.duration_ms',value:{intValue:String(ended-started)}},
+            {key:'erwin.outcome',value:{stringValue:failed?'failure':'success'}},
+          ], status:{code:failed?2:1},
+        });
+      }
+    } catch { /* telemetry is nonblocking */ }
+  }
+}
+
 export function createMaintenanceActivities(config: MaintenanceActivityConfig) {
   return {
     async runMaintenanceBackup(input: MaintenanceJobInput) {
-      return runBackup(config, input);
+      return observeMaintenance(config.telemetry,'backup',() => runBackup(config,input));
     },
     async rehearseMaintenanceRestore(input: MaintenanceJobInput) {
-      return rehearseRestore(config, input);
+      return observeMaintenance(config.telemetry,'restore-rehearsal',() => rehearseRestore(config,input));
     },
     async runMaintenanceCleanup(input: MaintenanceJobInput) {
-      return runCleanup(config, input);
+      return observeMaintenance(config.telemetry,'cleanup',() => runCleanup(config,input));
     },
   };
 }

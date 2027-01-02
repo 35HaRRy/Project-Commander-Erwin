@@ -47,6 +47,7 @@ import { createTaskSchedulerDispatcher, createTaskSchedulerExecutionProbe, creat
 import { pgTaskSchedulerStore } from './task-scheduler-store';
 import { registerAgentAssignments } from './agent-assignment-api';
 import { registerAppsDefaultsApi } from './apps-defaults-api';
+import { registerTestLabDashboardApi } from './test-lab-dashboard-api';
 import { registerReviewConsentApi } from './review-consent-api';
 import { registerSimulatedRunRoutes } from './simulated-runs-api';
 import { loadSimulationPolicy } from './simulation-policy';
@@ -144,6 +145,7 @@ async function main() {
   });
   await app.register(registerAgentAssignments, { pool });
   await registerAppsDefaultsApi(app, { pool });
+  await registerTestLabDashboardApi(app, { snapshotPath: process.env.ERWIN_TEST_LAB_SNAPSHOT_PATH });
   await app.register(registerReviewConsentApi, { pool, temporal });
   await app.register(registerPostMergeApi, { store: pgPostMergeStore(pool) });
   await app.register(registerDeploymentApi, { store: pgDeploymentStore(pool) });

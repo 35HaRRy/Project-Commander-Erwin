@@ -22,6 +22,7 @@ import { BudgetsQuotasPage } from './BudgetsQuotasPage';
 import { BudgetHoldControls } from './BudgetHoldControls';
 import { ProjectHealthPage } from './ProjectHealthPage';
 import { RunReportsPage } from './RunReportsPage';
+import { TestLabPage } from './TestLabPage';
 import { SessionsSettingsPage } from './SessionsSettingsPage';
 import { EmergencyControlsPage } from './EmergencyControlsPage';
 import {
@@ -572,6 +573,7 @@ export default function App() {
   const isHealth = /^\/dashboard\/health\/?$/.test(path);
   const isBudgets = /^\/dashboard\/budgets\/?$/.test(path);
   const isReports = /^\/dashboard\/reports\/?$/.test(path);
+  const isTestLab = /^\/dashboard\/test-lab\/?$/.test(path);
   const isControls = /^\/dashboard\/controls\/?$/.test(path);
   const isAgentsSettings = /^\/dashboard\/settings\/agents\/?$/.test(path);
   const isAppsDefaults = /^\/dashboard\/settings\/apps\/?$/.test(path);
@@ -628,7 +630,7 @@ export default function App() {
     return () => { cancelled = true; };
   }, [fixture, authRetry]);
 
-  const queueHref = (isAgentsSettings || isAppsDefaults || isSessionsSettings || isHealth || isBudgets || isReports || isControls) ? '/dashboard/' : withFixture(query, '/dashboard/');
+  const queueHref = (isAgentsSettings || isAppsDefaults || isSessionsSettings || isHealth || isBudgets || isReports || isTestLab || isControls) ? '/dashboard/' : withFixture(query, '/dashboard/');
   const healthHref = '/dashboard/health';
   const budgetsHref = '/dashboard/budgets';
   const reportsHref = '/dashboard/reports';
@@ -642,6 +644,7 @@ export default function App() {
         { id: 'health', label: 'Project health', href: healthHref, active: isHealth },
         { id: 'budgets', label: 'Budgets & Quotas', href: budgetsHref, active: isBudgets },
         { id: 'reports', label: 'Reports & Scorecards', href: reportsHref, active: isReports },
+        ...(!fixture || isTestLab ? [{ id: 'test-lab', label: 'Test Lab', href: '/dashboard/test-lab', active: isTestLab }] : []),
         { id: 'agents', label: 'Agents & Subscriptions', href: settingsHref, active: isAgentsSettings },
         ...(!fixture || isControls
           ? [{ id: 'controls', label: 'Emergency controls', href: controlsHref, active: isControls }]
@@ -668,6 +671,8 @@ export default function App() {
             ? <BudgetsQuotasPage query={query} navigate={navigate} />
             : isReports
               ? <RunReportsPage query={query} navigate={navigate} />
+              : isTestLab
+                ? <TestLabPage key={authSession?.sessionId ?? 'no-session'} />
               : isControls
                 ? <EmergencyControlsPage query={query} actorEmail={authSession?.user.email} />
                 : isAgentsSettings
@@ -696,7 +701,7 @@ export default function App() {
     const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[href]');
     if (!anchor || anchor.hasAttribute('download') || (anchor.target && anchor.target !== '_self')) return;
     const url = new URL(anchor.href);
-    const dashboardRoute = /^\/dashboard(?:\/(?:health|budgets|reports|controls|baseline|settings\/(?:agents|apps|sessions|profile)|tasks\/[A-Z][A-Z0-9_]{1,19}-\d+\/\d+))?\/?$/;
+    const dashboardRoute = /^\/dashboard(?:\/(?:health|budgets|reports|test-lab|controls|baseline|settings\/(?:agents|apps|sessions|profile)|tasks\/[A-Z][A-Z0-9_]{1,19}-\d+\/\d+))?\/?$/;
     if (url.origin !== window.location.origin || !dashboardRoute.test(url.pathname) || url.hash) return;
     if (readFixtureSelector(url.searchParams) !== fixture) return;
     event.preventDefault();

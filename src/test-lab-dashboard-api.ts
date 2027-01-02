@@ -7,7 +7,7 @@ import { parseTestLabSnapshot, projectTestLabSnapshot, TEST_LAB_PROFILE, testLab
 
 const base='/api/dashboard/test-lab';
 const maxBytes=2*1024**2;
-async function readSnapshot(path:string|undefined,now:Date):Promise<TestLabSnapshot>{
+export async function readSnapshot(path:string|undefined,now:Date):Promise<TestLabSnapshot>{
   if(!path)return {schemaVersion:1,environments:[],runs:[]};
   if(!isAbsolute(path))throw Error('Invalid snapshot configuration');
   const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);

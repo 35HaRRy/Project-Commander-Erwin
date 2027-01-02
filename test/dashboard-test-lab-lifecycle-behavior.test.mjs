@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import Fastify from 'fastify';
+import {registerDashboardStatic} from '../dist/dashboard-static.js';
+import {launchChromePage,untilBrowser} from './helpers/chrome-cdp.mjs';
+test('offline request panel shows no connected runner and records only confirmed exact synthetic request on mobile',async t=>{
+  const app=Fastify();const now=new Date().toISOString();const binding={projectKey:'ALPHA',environmentId:'vm-alpha',registrationVersion:1,profile:'backup-alert-readiness-v1',commit:'a'.repeat(40),issue:237,pr:240};const calls=[];let requested=false;let denied=false;
+  app.get('/api/auth/session',async()=>({kind:'user',sessionId:'fixture',csrfToken:'fixture-csrf',authenticatedAt:now,isFresh:true,user:{userId:'fixture-op',email:'op@example.test',displayName:'Operator',globalRole:null,projectRoles:{ALPHA:'operator'}}}));
+  app.get('/api/dashboard/test-lab',async()=>({generatedAt:now,staleThresholdMs:300000,projects:['ALPHA'],environments:[{projectKey:'ALPHA',environmentId:'vm-alpha',observedAt:now,runtime:'rootless-verified',freeMemoryBytes:3*1024**3,freeDiskBytes:8*1024**3,availability:'available'}],profiles:[],runs:[]}));
+  const root='/api/dashboard/test-lab/lifecycle/projects/ALPHA';
+  app.get(root,async(req,reply)=>denied?reply.code(403).send({message:'denied'}):({registrations:[{binding,enabled:true}],requests:requested?[{runId:'fixture-run',binding,revision:1,status:'requested',cleanup:'not-started',createdAt:now,updatedAt:now}]:[],execution:'not-connected'}));
+  app.post(root+'/requests',async(req,reply)=>{calls.push({body:req.body,csrf:req.headers['x-csrf-token']});requested=true;return reply.code(201).send({runId:'fixture-run'});});
+  await registerDashboardStatic(app);await app.listen({host:'127.0.0.1',port:0});t.after(()=>app.close());
+  const page=await launchChromePage();t.after(()=>page.close());await page.setViewport(390,844);await page.navigate('http://127.0.0.1:'+app.server.address().port+'/dashboard/test-lab');
+  await untilBrowser(page,'document.body.innerText.includes("Select one authorized Project")','project selection');
+  await page.evaluate("(()=>{const s=document.querySelector('#test-lab-project');s.value='ALPHA';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
+  await untilBrowser(page,'document.body.innerText.includes("Request offline test")','scoped panel');
+  assert.ok(await page.evaluate('document.body.innerText.includes("Runner not connected")'));assert.equal(await page.evaluate('document.documentElement.scrollWidth <= innerWidth'),true);
+  await page.evaluate("(()=>{window.confirm=()=>false;Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Request offline test').click();})()");assert.equal(calls.length,0);
+  await page.evaluate("(()=>{window.confirm=()=>true;Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Request offline test').click();})()");
+  await untilBrowser(page,'document.body.innerText.includes("fixture-run")','request record');assert.deepEqual(calls,[{body:{binding,confirmed:true},csrf:'fixture-csrf'}]);
+  assert.equal(await page.evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Request offline test').disabled"),true);
+  denied=true;await page.evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Refresh requests').click()");await untilBrowser(page,'document.body.innerText.includes("Test requests unavailable")','scope denial');assert.equal(await page.evaluate('document.body.innerText.includes("fixture-run")'),false);
+});

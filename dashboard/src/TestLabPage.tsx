@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Badge, StateView, formatDisplayTime } from './components';
 import { useVerifiedSession } from './operator-session';
+import { TestLabLifecyclePanel } from './TestLabLifecyclePanel';
 import type { TestLabDashboard, TestLabEnvironmentView, TestLabResult } from '../../src/test-lab-dashboard-contract';
 
 const resultLabels:Record<TestLabResult,string>={passed:'Passed (historical)',blocked:'Blocked',failed:'Failed'};
@@ -45,8 +46,8 @@ export function TestLabPage(){
   const serverNow=data?Date.parse(data.generatedAt)+Math.max(0,performance.now()-(visible?.loadedAt??0)):0;
   void tick;
   return <main className="page test-lab-page">
-    <div className="page-heading"><h1>Integration Test Lab <Badge>Read only</Badge></h1>
-      <p className="muted">Operator-staged offline evidence. No VM or external service controls.</p>
+    <div className="page-heading"><h1>Integration Test Lab <Badge>Offline</Badge></h1>
+      <p className="muted">Operator-staged evidence and scoped offline requests. No connected runner or external service controls.</p>
     </div>
     <div className="test-lab-toolbar"><button type="button" className="secondary-button" onClick={()=>setReload(v=>v+1)}>Refresh</button>
       {data&&<span className="muted">Last read {formatDisplayTime(data.generatedAt)}</span>}</div>
@@ -83,6 +84,7 @@ export function TestLabPage(){
           <dl><dt>Version</dt><dd>{p.version}</dd><dt>Projects</dt><dd>{p.projects.join(', ')}</dd><dt>Minimum RAM</dt><dd>{gib(p.minimumMemoryBytes)}</dd><dt>Minimum disk</dt><dd>{gib(p.minimumDiskBytes)}</dd><dt>Readiness timeout</dt><dd>{p.readyTimeoutSeconds}s</dd></dl>
           <p className="muted">Preloaded exact images, reviewed source and dedicated rootless environment required. No external delivery.</p></article>)}</div>}
       </section>
+      <TestLabLifecyclePanel key={project+'/'+session.sessionId} project={project} environments={data.environments.map(e=>({...e,availability:currentAvailability(e,serverNow,data.staleThresholdMs)}))}/>
       <section className="test-lab-section" aria-label="Run history"><h2>Run history</h2><p className="muted">Completed historical records only. Missing final evidence is never a pass.</p>
         {!data.runs.length?<StateView kind="empty" title="No matching run evidence" body="No final evidence matches the selected filters."/>:
           <div className="test-lab-grid">{data.runs.map(r=>{

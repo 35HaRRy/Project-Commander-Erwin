@@ -757,3 +757,17 @@ legend { margin-bottom: .25rem; padding: 0; color: var(--muted); font-size: var(
 .apps-defaults-page fieldset { min-inline-size: 0; }
 .apps-defaults-page input:not([type="checkbox"]), .apps-defaults-page select { max-width: 100%; }
 .apps-defaults-page button { white-space: normal; max-width: 100%; }
+
+/* Test Lab: bounded read-only evidence cards; never require horizontal page scrolling. */
+.test-lab-page, .test-lab-section, .test-lab-card { min-width: 0; overflow-wrap: anywhere; }
+.test-lab-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+.test-lab-filters, .test-lab-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: .75rem; min-width: 0; }
+.test-lab-filters label { display: grid; gap: .35rem; min-width: 0; font-weight: 600; }
+.test-lab-section { display: grid; gap: .65rem; }
+.test-lab-card { border: 1px solid var(--line); border-radius: var(--radius-md); padding: .85rem; background: var(--panel); display: grid; gap: .5rem; align-content: start; }
+.test-lab-card-heading { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .5rem; justify-content: space-between; min-width: 0; }
+.test-lab-card h3 { font-size: var(--text-sm); margin: 0; min-width: 0; }
+.test-lab-card dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: .35rem .6rem; margin: 0; }
+.test-lab-card dt { color: var(--muted); }
+.test-lab-card dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.test-lab-card a { color: var(--accent-text); }

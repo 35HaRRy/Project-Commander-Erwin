@@ -30,3 +30,46 @@ A started attempt stops its own project, not other Compose projects. Named data 
 ## Verification status
 
 The Node contract/runner tests work without Docker and run in ordinary CI. CI additionally normalizes the fixed profile with the official Compose CLI, without starting containers; the real CLI identity-rejection path is exercised without contacting Docker. A real VM launch and actual positive service-health result must be verified in a separately approved disposable rootless environment. The existing local VM acceptance, independent guest firewall and controlled Slack access are separate operational proofs. No simulated result is treated as a real delivery receipt.
+
+## Read-only dashboard (issue #238)
+
+The **Test Lab** dashboard at `/dashboard/test-lab` reads an administrator-staged, redacted snapshot; it never contacts the VM, runs a command, uploads data, or edits the evidence directory. It is unregistered by default. An operator may use the existing #237 verified evidence, keeping the original immutable file outside the application.
+
+Set `ERWIN_TEST_LAB_SNAPSHOT_PATH` on the API process to one absolute path inside a dedicated read-only, operator-managed directory. For a container deployment, an operator can supply a separate approved Compose override with only that directory mounted read-only:
+
+```yaml
+services:
+  api:
+    environment:
+      ERWIN_TEST_LAB_SNAPSHOT_PATH: /run/erwin-testlab/snapshot.json
+    volumes:
+      - /operator/approved/test-lab-dashboard:/run/erwin-testlab:ro
+```
+
+This is a configuration example, not a deployment instruction or authorization. The directory must not contain credentials, raw logs, or other application data. Ensure the API user can read the regular snapshot file; it must not be group- or world-writable and must not be a symbolic link. The server refuses a snapshot larger than 2 MiB, unknown fields, duplicate identities, malformed dates/IDs, future timestamps, or inconsistent evidence. It exposes a generic unavailable response, never the snapshot path or raw error.
+
+Snapshot v1 consists of exactly three keys: `schemaVersion: 1`, `environments: []`, and `runs: []`. Each environment row is scoped to a Project and contains ONLY these fields, populated from the operator's genuine observation:
+
+```json
+{
+  "projectKey": "EXAMPLE",
+  "environmentId": "test-vm",
+  "observedAt": "2027-01-01T09:00:00.000Z",
+  "runtime": "rootless-verified",
+  "freeMemoryBytes": 3221225472,
+  "freeDiskBytes": 8589934592,
+  "availability": "available"
+}
+```
+
+This sample is illustrative, not actual environment evidence. Use `runtime: "unverified"` and/or `availability: "unverified"` with null resource readings where verification is missing. Explicit `unavailable` and readings below 2 GiB RAM / 5 GiB disk remain unavailable. Observations over five minutes old are stale, even when the previous result was available. The dashboard clock advances freshness without performing network probes. Refresh requests read the current snapshot; authorization loss clears the shown data. Historical pass records are not a current live health/capability claim.
+
+Populate `runs` with the exact JSON records from #237's final `evidence.json` files (not claim/plan files). Do not modify evidence, add arbitrary fields, enter real tokens, or mark missing evidence as passed. To assemble a snapshot from a separately maintained JSON array of environment observations and exact final evidence records, on the operator's controlled machine use, for example:
+
+```sh
+node --input-type=module -e 'import {readFileSync,writeFileSync} from "node:fs";const [env,...runs]=process.argv.slice(1);const read=p=>JSON.parse(readFileSync(p,"utf8"));writeFileSync("snapshot.new.json",JSON.stringify({schemaVersion:1,environments:read(env),runs:runs.map(read)},null,2)+"\n",{flag:"wx",mode:0o600});' environments.json /operator/reviewed/evidence.json
+```
+
+Review the output and preserve the original evidence; atomically stage the reviewed snapshot in the dedicated directory (do not overwrite a newer snapshot accidentally). The dashboard does not import, alter, or deduplicate unrelated files on its own. If the snapshot isn't configured, it shows no registered environments. If a final run has no currently registered environment, its environment is explicitly unregistered; the run's immutable result still means only the prior offline verification.
+
+Authenticated human Project viewers receive only authorized Projects and exact Project/environment/run evidence URLs. Filters are Project, result and the fixed offline readiness profile. The separate evidence endpoint never accepts filesystem paths, and raw model payloads/credentials do not enter the view; v1 runner model provenance is displayed as unknown where not recorded. The profile lists resource prerequisites and time bounds; no control buttons and no live Slack integration are added. #239 covers any future separately authorized start/stop control. Existing dashboard fixture/baseline routes are unchanged.
